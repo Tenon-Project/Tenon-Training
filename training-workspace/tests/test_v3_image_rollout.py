@@ -13,12 +13,14 @@ pytestmark = pytest.mark.unit
 
 
 def _admin():
+    """创建管理员操作者上下文"""
     from backend.dtos import ActorContext
 
     return ActorContext(user_id=1, username="admin", is_superuser=True)
 
 
 def _runtime_defaults() -> dict[str, object]:
+    """创建运行时默认配置的测试数据"""
     return {
         "cpu_weight": 100,
         "memory_high_percent": 80,
@@ -51,6 +53,7 @@ def _runtime_defaults() -> dict[str, object]:
 
 
 def _release(*, version: int = 2, attestation: str = "2") -> dict[str, object]:
+    """创建发布版本的测试数据"""
     return {
         "name": "code-server",
         "version": version,
@@ -73,6 +76,7 @@ def _release(*, version: int = 2, attestation: str = "2") -> dict[str, object]:
 
 
 def _service(host, release):
+    """创建镜像发布服务的测试实例"""
     from backend.repositories import WorkspaceImageRolloutRepository
     from backend.services.image_rollout import WorkspaceImageRolloutService
 
@@ -84,6 +88,7 @@ def _service(host, release):
 
 
 def _template_row(*, template_id: str, version: int, state: str) -> dict[str, object]:
+    """创建模板行数据的测试辅助函数"""
     row = {
         **_release(version=version, attestation=str(version)),
         "id": template_id,
@@ -102,6 +107,7 @@ def _template_row(*, template_id: str, version: int, state: str) -> dict[str, ob
 
 
 def test_v3_rollout_registration_replays_and_release_version_is_not_cas_version() -> None:
+    """验证 v3 发布注册重放且发布版本不是 CAS 版本"""
     from backend.dtos import ActorContext
     from backend.exceptions import WorkspaceForbidden
 
@@ -134,6 +140,7 @@ def test_v3_rollout_registration_replays_and_release_version_is_not_cas_version(
 
 
 def test_v3_canary_assigns_only_stable_stopped_workspace_bucket() -> None:
+    """验证 v3 金丝雀仅分配稳定的停止工作区分桶"""
     host = _host()
     template_model = host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"]
     old_id = str(uuid4())
@@ -198,6 +205,7 @@ def test_v3_canary_assigns_only_stable_stopped_workspace_bucket() -> None:
 
 
 def test_v3_blocked_release_assigns_and_promotes_verified_rollback_on_start() -> None:
+    """验证 v3 阻塞发布在启动时分配并提升已验证回滚"""
     host = _host()
     old_id, blocked_id, workspace_id = (str(uuid4()) for _ in range(3))
     templates = host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows
@@ -246,6 +254,7 @@ def test_v3_blocked_release_assigns_and_promotes_verified_rollback_on_start() ->
 def test_v3_start_promotes_compatible_deprecated_release_to_latest_active(
     has_pending_target: bool,
 ) -> None:
+    """验证 v3 启动将兼容的废弃发布提升到最新活动版本"""
     host = _host()
     old_id, pending_id, active_id, workspace_id = (str(uuid4()) for _ in range(4))
     templates = host.gateway.declared_v3_models[
@@ -305,6 +314,7 @@ def test_v3_start_promotes_compatible_deprecated_release_to_latest_active(
 
 
 def test_v3_release_detail_returns_version_history_and_validated_pool_catalog() -> None:
+    """验证 v3 发布详情返回版本历史和已验证池目录"""
     from backend.dtos import ActorContext
     from backend.exceptions import WorkspaceForbidden, WorkspaceProtocolError
     from backend.repositories import WorkspaceImageRolloutRepository
@@ -375,6 +385,7 @@ def test_v3_release_detail_returns_version_history_and_validated_pool_catalog() 
 
 
 def test_v3_release_template_definition_is_persisted_and_strictly_validated() -> None:
+    """验证 v3 发布模板定义被持久化且严格验证"""
     from backend.exceptions import WorkspaceProtocolError
 
     host = _host()

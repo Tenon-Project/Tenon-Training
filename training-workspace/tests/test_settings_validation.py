@@ -9,6 +9,7 @@ POOL_ID = "123e4567-e89b-12d3-a456-426614174000"
 
 
 def _request(**overrides):
+    """构建运行时池策略设置验证的请求数据"""
     values = {
         "allowed_runtime_target_kinds": ["dedicated_hosts"],
         "default_runtime_pool_id": POOL_ID,
@@ -23,6 +24,7 @@ def _request(**overrides):
 
 
 def _install(monkeypatch, *, pool=None):
+    """安装设置验证的测试依赖，配置插件桩和运行时宿主"""
     from backend import settings_validation
 
     selected = pool or {
@@ -44,6 +46,7 @@ def _install(monkeypatch, *, pool=None):
 def test_runtime_pool_policy_setting_validator_accepts_matching_available_pool(
     monkeypatch,
 ):
+    """验证运行时池策略设置验证器接受匹配的可用池"""
     from backend.settings_validation import validate_runtime_pool_policy_settings
 
     _install(monkeypatch)
@@ -63,6 +66,7 @@ def test_runtime_pool_policy_setting_validator_rejects_invalid_values(
     overrides,
     message,
 ):
+    """验证运行时池策略设置验证器拒绝无效值"""
     from backend.settings_validation import validate_runtime_pool_policy_settings
 
     _install(monkeypatch)
@@ -72,6 +76,7 @@ def test_runtime_pool_policy_setting_validator_rejects_invalid_values(
 
 
 def test_runtime_pool_policy_validator_accepts_unconfigured_default_pool(monkeypatch):
+    """验证运行时池策略验证器接受未配置的默认池"""
     from backend.settings_validation import validate_runtime_pool_policy_settings
 
     _install(monkeypatch)
@@ -86,6 +91,7 @@ def test_runtime_pool_policy_validator_accepts_unconfigured_default_pool(monkeyp
     ["panel_local", "dedicated_hosts", "fixed_node", "node_group"],
 )
 def test_runtime_pool_policy_validator_accepts_each_target_kind(monkeypatch, target_kind):
+    """验证运行时池策略验证器接受每种目标类型"""
     from backend.settings_validation import validate_runtime_pool_policy_settings
 
     _install(
@@ -113,6 +119,7 @@ def test_runtime_pool_policy_setting_validator_rejects_mismatched_or_unavailable
     pool,
     message,
 ):
+    """验证运行时池策略设置验证器拒绝不匹配或不可用池"""
     from backend.settings_validation import validate_runtime_pool_policy_settings
 
     _install(monkeypatch, pool=pool)

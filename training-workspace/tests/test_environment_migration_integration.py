@@ -8,6 +8,7 @@ from django.test import RequestFactory
 
 
 def _host_with_legacy(arches=("x86_64",)):
+    """构建包含遗留环境的测试宿主夹具"""
     import test_v3_lifecycle as fixture
     from unittest.mock import patch
     from test_v3_image_rollout import _template_row
@@ -21,6 +22,7 @@ def _host_with_legacy(arches=("x86_64",)):
 
 
 def test_legacy_import_pins_actual_signed_image_and_never_guesses_recipe():
+    """验证遗留导入绑定实际签名镜像且不猜测配方"""
     from backend.repositories.environment import EnvironmentRepository
     from backend.services.environment_legacy import seed_legacy_environment, LEGACY_GLOBAL_RESOURCES
     from backend.exceptions import WorkspaceConflictError
@@ -50,6 +52,7 @@ def test_legacy_import_pins_actual_signed_image_and_never_guesses_recipe():
 
 
 def test_legacy_ambiguous_arch_or_absent_attestation_fails_closed():
+    """验证遗留导入在架构歧义或验证缺失时拒绝操作"""
     from test_v3_image_rollout import _template_row
     from backend.services.environment_legacy import seed_legacy_environment
     from backend.exceptions import WorkspaceConflictError
@@ -70,6 +73,7 @@ def test_legacy_ambiguous_arch_or_absent_attestation_fails_closed():
 
 
 def _request(body=None, *, user=1, admin=True, method="POST"):
+    """构建带 JWT 载荷的 HTTP 请求对象"""
     request = RequestFactory().generic(method, "/admin/environment/changes", HTTP_IDEMPOTENCY_KEY=body["request_id"] if body else "")
     request.context = None
     request.jwt_payload = SimpleNamespace(user_id=user, username="actor", is_superuser=admin)
@@ -78,6 +82,7 @@ def _request(body=None, *, user=1, admin=True, method="POST"):
 
 
 def test_guard_pass_executes_once_and_request_poll_is_actor_bound(monkeypatch):
+    """验证审批通过执行一次且请求轮询与操作者绑定"""
     from test_environment import config
     from backend.api import environment
     from backend.repositories.environment import EnvironmentRepository
@@ -109,6 +114,7 @@ def test_guard_pass_executes_once_and_request_poll_is_actor_bound(monkeypatch):
 
 
 def test_guard_confirm_request_is_pending_until_executor(monkeypatch):
+    """验证确认请求在执行器前保持待处理状态"""
     from test_environment import config
     from backend.api import environment
     from backend.repositories.environment import EnvironmentRepository
@@ -142,6 +148,7 @@ def test_guard_confirm_request_is_pending_until_executor(monkeypatch):
 
 
 def test_gc_keeps_active_arch_sources_historical_bindings_and_external_aliases():
+    """验证垃圾回收保留活跃架构源、历史绑定和外部别名"""
     from backend.services.environment_gc import image_reclamation_plan
     from backend.services.environment_legacy import seed_legacy_environment
     from test_v3_image_rollout import _template_row
@@ -170,6 +177,7 @@ def test_gc_keeps_active_arch_sources_historical_bindings_and_external_aliases()
 
 
 def test_partial_apply_preserves_imported_arch_and_full_rollback_restores_legacy():
+    """验证部分应用保留导入架构且完整回滚恢复遗留状态"""
     from backend.services.environment_legacy import seed_legacy_environment, LEGACY_GLOBAL_RESOURCES
     from backend.repositories.environment import EnvironmentRepository
     from backend.services.environment import EnvironmentRecipe
@@ -209,8 +217,7 @@ def test_partial_apply_preserves_imported_arch_and_full_rollback_restores_legacy
     assert current.resources.memory_bytes==8<<30
     assert env.artifact_digest(legacy["id"],"x86_64")==legacy["image_digest"]
     assert env.artifact_digest(artifact["id"],"arm64")==artifact["image_digest"]
-    # The same original signed image with its original resource values is
-    # restored; unverifiable software recipe remains explicitly unavailable.
+    # 恢复原始签名镜像及其原始资源值；不可验证的软件配方保持明确不可用
     restored=env.rollback(actor_id=1,request_id=str(uuid4()),base_revision_id=active,
                           target_id=baseline,expected_hash=saved["draft_hash"])
     assert restored!=baseline
@@ -223,6 +230,7 @@ def test_partial_apply_preserves_imported_arch_and_full_rollback_restores_legacy
 
 
 def test_ambiguous_legacy_requires_exact_guarded_selection_and_catalog_hash():
+    """验证歧义遗留需要精确的受保护选择和目录哈希"""
     from backend.services.environment_legacy import seed_legacy_environment, legacy_migration_status
     from backend.services.environment_actions import execute_change
     from backend.repositories.environment import EnvironmentRepository
@@ -250,6 +258,7 @@ def test_ambiguous_legacy_requires_exact_guarded_selection_and_catalog_hash():
 
 
 def test_live_managed_recheck_rejects_missing_registry_image_before_commit(monkeypatch):
+    """验证实时托管复查在提交前拒绝缺失注册表镜像"""
     from backend.services import environment_requests
     from backend.services.environment_legacy import seed_legacy_environment
     from backend.repositories.environment import EnvironmentRepository
@@ -286,6 +295,7 @@ def test_live_managed_recheck_rejects_missing_registry_image_before_commit(monke
 
 
 def test_build_kind_crash_upgrade_cannot_rebind_old_request_or_receipt(monkeypatch):
+    """验证构建类型崩溃升级不能重绑定旧请求或回执"""
     from src.plugin_sdk.data import CreateRecord
     from backend.api import environment
     from backend.exceptions import WorkspaceForbidden
@@ -305,7 +315,7 @@ def test_build_kind_crash_upgrade_cannot_rebind_old_request_or_receipt(monkeypat
         row = rows.create(CreateRecord({
             "actor_id": 1, "action": "build", "key": body["request_id"],
             "payload_hash": payload_digest(body), "state": state, "guard_ref": old_guard,
-            # Omitted guard_kind exactly models pre-split writer / migration.
+            # 省略 guard_kind 精确模拟拆分前的写入方/迁移场景
         }), idempotency_key="environment-request:" + body["request_id"])
         response = environment.environment_change(_request(body))
         assert response.status_code == 200
@@ -321,7 +331,7 @@ def test_build_kind_crash_upgrade_cannot_rebind_old_request_or_receipt(monkeypat
         assert after["state"] == state and after.get("guard_ref") == old_guard
         assert not after.get("guard_kind")
 
-    # Existing HIGH apply/rollback/legacy requests retain the same kind.
+    # 现有 HIGH apply/rollback/legacy 请求保持相同类型
     old_apply = {"action": "rollback", "request_id": str(uuid4()), "draft_hash": "1" * 64,
                  "base_revision_id": str(uuid4()), "options": {"target_id": str(uuid4())}}
     old_guard = str(uuid4())
@@ -340,6 +350,7 @@ def test_build_kind_crash_upgrade_cannot_rebind_old_request_or_receipt(monkeypat
 
 
 def test_new_build_api_routes_exact_kind_and_checks_pending_host_kind(monkeypatch):
+    """验证新构建 API 路由精确类型并检查待处理宿主类型"""
     from test_environment import config
     from backend.api import environment
     from backend.repositories.environment import EnvironmentRepository

@@ -1,3 +1,4 @@
+"""工作区运行策略调整的服务层与 HTTP 路由契约测试。"""
 from __future__ import annotations
 
 import json
@@ -14,6 +15,7 @@ NOW = datetime(2026, 8, 21, 10, 0, tzinfo=timezone.utc)
 
 
 def _actor(user_id: int, *, superuser: bool = False):
+    """构造指定用户标识与超级用户标志的行动者上下文。"""
     from backend.dtos import ActorContext
 
     return ActorContext(
@@ -36,6 +38,7 @@ def _workspace_row(
     last_started_at: datetime | None = None,
     deleted_at: datetime | None = None,
 ) -> None:
+    """向声明的 Workspace 模型行集合追加一条工作区种子记录。"""
     rows = host.gateway.declared_v3_models["Workspace"].rows
     rows.append({
         "id": workspace_id,
@@ -70,6 +73,7 @@ def _workspace_row(
 
 
 def _service(host, *, role: str = "admin", user_summaries=None, resolve_runtime_placement=None):
+    """构造带固定项目角色与可选归属/放置解析的工作区访问服务。"""
     from backend.repositories import WorkspaceAccessRepository
     from backend.services.access import WorkspaceAccessService
 
@@ -85,6 +89,7 @@ def _service(host, *, role: str = "admin", user_summaries=None, resolve_runtime_
 
 
 def _policy_kwargs(**overrides) -> dict[str, object]:
+    """生成策略更新默认请求参数并应用测试覆盖项。"""
     kwargs: dict[str, object] = {
         "workspace_id": "",
         "expected_version": 1,
@@ -98,6 +103,7 @@ def _policy_kwargs(**overrides) -> dict[str, object]:
 
 
 def _updated_workspace_row(host, workspace_id: str) -> dict[str, object]:
+    """按工作区标识取回当前行并返回独立副本。"""
     row = next(
         item for item in host.gateway.declared_v3_models["Workspace"].rows
         if item["id"] == workspace_id
@@ -106,6 +112,7 @@ def _updated_workspace_row(host, workspace_id: str) -> dict[str, object]:
 
 
 def test_policy_update_requires_project_admin_role() -> None:
+    """策略更新必须由项目管理员角色执行，普通成员被拒绝且不产生操作记录。"""
     from backend.exceptions import WorkspaceForbidden
 
     host = _host()
@@ -143,6 +150,7 @@ def test_policy_update_requires_project_admin_role() -> None:
 def test_policy_update_validates_fields_before_any_write(
     overrides: dict[str, object], message: str
 ) -> None:
+    """非法字段在写入前被拒绝，工作区与操作记录均保持不变。"""
     from backend.exceptions import WorkspaceValidationError
 
     host = _host()
@@ -166,6 +174,7 @@ def test_policy_update_validates_fields_before_any_write(
 
 
 def test_policy_update_rejects_dead_states_and_missing_workspaces() -> None:
+    """已过期/删除中状态返回冲突，已删除或跨项目工作区返回不存在。"""
     from backend.exceptions import WorkspaceConflictError, WorkspaceNotFound
 
     host = _host()
@@ -206,6 +215,7 @@ def test_policy_update_rejects_dead_states_and_missing_workspaces() -> None:
 
 
 def test_policy_update_rejects_no_op_and_version_conflict() -> None:
+    """无实际变更与乐观版本冲突分别被校验错误和冲突错误拒绝。"""
     from backend.exceptions import WorkspaceConflictError, WorkspaceValidationError
 
     host = _host()
@@ -233,6 +243,7 @@ def test_policy_update_rejects_no_op_and_version_conflict() -> None:
 
 
 def test_policy_update_recomputes_active_deadlines_and_records_operation() -> None:
+    """运行中工作区按新策略重算空闲与最长运行截止时间，并记录成功操作。"""
     host = _host()
     project_id, workspace_id = str(uuid4()), str(uuid4())
     started = NOW - timedelta(hours=1)
@@ -285,6 +296,7 @@ def test_policy_update_recomputes_active_deadlines_and_records_operation() -> No
 
 
 def test_policy_update_idle_recomputes_and_inactive_keeps_deadlines() -> None:
+    """空闲工作区重算空闲截止，停止工作区保留空截止时间但更新策略值。"""
     host = _host()
     project_id, idle_id, stopped_id = str(uuid4()), str(uuid4()), str(uuid4())
     active = NOW - timedelta(minutes=10)
@@ -330,6 +342,7 @@ def test_policy_update_idle_recomputes_and_inactive_keeps_deadlines() -> None:
 
 
 def test_policy_update_is_idempotent_and_detects_replay_conflicts() -> None:
+    """相同幂等键重放返回同一操作；键被异类操作占用时检测冲突。"""
     from backend.exceptions import WorkspaceConflictError
 
     host = _host()
@@ -397,6 +410,7 @@ def test_policy_update_is_idempotent_and_detects_replay_conflicts() -> None:
 
 
 def test_policy_update_missing_activity_timestamps_fall_back_to_now() -> None:
+    """活动/启动时间缺失时以当前时钟回退计算截止时间。"""
     host = _host()
     project_id, workspace_id = str(uuid4()), str(uuid4())
     _workspace_row(
@@ -425,6 +439,7 @@ def test_policy_update_missing_activity_timestamps_fall_back_to_now() -> None:
 
 
 def test_list_and_detail_attach_owner_summaries() -> None:
+    """列表与详情附加所有者摘要，摘要缺失时回退为空字符串。"""
     host = _host()
     project_id, workspace_id, other_workspace_id = (
         str(uuid4()) for _ in range(3)
@@ -474,6 +489,7 @@ def test_list_and_detail_attach_owner_summaries() -> None:
 
 
 def test_workspace_detail_reports_only_matching_verified_storage_metric() -> None:
+    """详情仅在放置指标、资源池与硬配额均匹配时上报已验证的存储后端。"""
     host = _host()
     project_id, workspace_id = str(uuid4()), str(uuid4())
     _workspace_row(host, workspace_id=workspace_id, project_id=project_id)
@@ -525,6 +541,7 @@ def _local_request_helper():
 
 
 def test_http_workspace_policy_route_is_strict_scoped_and_audited(monkeypatch):
+    """HTTP 策略路由严格限定请求字段、校验归属并写入审计，重放不重复审计。"""
     _request = _local_request_helper()
 
     from backend.api import _helpers as H

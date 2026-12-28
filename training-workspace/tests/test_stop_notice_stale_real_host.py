@@ -1,4 +1,4 @@
-"""Queued warning must not retarget a changed Workspace/lease."""
+"""排队中的警告不得重新指向已变更的工作区或租约"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -14,6 +14,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
 
 
 def test_actual_notice_worker_checks_current_version_deadline_and_lease(workspace_database, monkeypatch):
+    """验证实际通知 Worker 检查当前版本、截止时间和租约"""
     import backend
     from backend.repositories import WorkspaceAccessRepository, WorkspaceMaintenanceRepository
 
@@ -44,34 +45,33 @@ def test_actual_notice_worker_checks_current_version_deadline_and_lease(workspac
     row = edit({"state":"idle", "desired_state":"running", "idle_deadline":now+timedelta(seconds=95),
         "max_run_deadline":now+timedelta(hours=2), "stop_notice_sent_at":None})
     original = body(row.version)
-    # Worker ran before the notice marker CAS: exact original version is valid.
+    # Worker 在通知标记 CAS 前运行：精确原始版本有效
     assert backend.stop_notice_worker_handler(original)["notified"] is True
     assert notices[-1]["lease_id"] == str(lease.id)
     assert notices[-1]["fencing_epoch"] == lease.fencing_epoch
     assert notices[-1]["placement_version"] == lease.placement_version
-    # Worker ran after exactly one marker update: same lease/deadline still valid.
+    # Worker 在恰好一次标记更新后运行：同一租约/截止时间仍有效
     assert WorkspaceMaintenanceRepository(data).mark_stop_notice_sent(
         workspace_id=wid, expected_version=row.version, now=datetime.now(timezone.utc))
     assert backend.stop_notice_worker_handler(original)["notified"] is True
     n = len(notices)
-    # Different project and forged lease returned by an external boundary.
+    # 不同项目和外部边界返回的伪造租约
     assert backend.stop_notice_worker_handler({**original,"project_id":str(uuid4())})["notified"] is False
     resolved[0] = {**resolve(wid), "lease_id":str(uuid4())}
     assert backend.stop_notice_worker_handler(original)["notified"] is False
     resolved[0] = None
     assert len(notices) == n
-    # Real activity changes version/state/deadline; no stale notice to active lease.
+    # 真实活动改变版本/状态/截止时间；无过期通知指向活动租约
     WorkspaceAccessRepository(data).report_activity(workspace_id=wid, project_id=pid, owner_user_id=7,
         now=datetime.now(timezone.utc))
     assert backend.stop_notice_worker_handler(original)["notified"] is False
     assert len(notices) == n
-    # Even an exact version is insufficient when the deadline expired or is
-    # outside the real future 120-second warning window.
+    # 即使精确版本也不足：截止时间已过期或在真实未来 120 秒警告窗口外
     for deadline in (now-timedelta(seconds=1), now+timedelta(seconds=600)):
         row = edit({"state":"idle", "idle_deadline":deadline, "stop_notice_sent_at":None})
         assert backend.stop_notice_worker_handler(body(row.version))["notified"] is False
     assert len(notices) == n
-    # Current maximum-runtime warning on running workspace is still valid.
+    # 运行中工作区的当前最大运行时警告仍然有效
     row = edit({"state":"running","max_run_deadline":datetime.now(timezone.utc)+timedelta(seconds=95),
         "stop_notice_sent_at":None})
     assert backend.stop_notice_worker_handler(body(row.version,reason="max_runtime"))["notified"] is True

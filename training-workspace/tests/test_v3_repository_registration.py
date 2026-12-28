@@ -1,4 +1,4 @@
-"""托管仓库登记的宿主委托调用（worker 上下文代属主登记）。"""
+"""托管仓库登记的宿主委托调用（worker 上下文代属主登记）"""
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -8,6 +8,7 @@ from src.plugin_sdk.errors import PluginPermissionError
 
 
 def _value(**changes):
+    """构建仓库登记请求的测试数据"""
     return {
         "actor": {"user_id": 7, "username": "user-7", "is_superuser": False},
         "project_id": str(uuid4()),
@@ -20,6 +21,7 @@ def _value(**changes):
 
 
 def test_registration_issues_delegation_for_the_workspace_owner():
+    """验证登记为工作区所有者签发委托"""
     from backend.services.repository_registration import register_managed_repository
 
     value = _value()
@@ -49,6 +51,7 @@ def test_registration_issues_delegation_for_the_workspace_owner():
 
 
 def test_registration_rejects_invalid_actor_or_scope_before_issuing():
+    """验证登记在签发前拒绝无效操作者或范围"""
     from backend.exceptions import WorkspaceProtocolError
     from backend.services.repository_registration import register_managed_repository
 
@@ -72,6 +75,7 @@ def test_registration_rejects_invalid_actor_or_scope_before_issuing():
 
 
 def test_registration_delegation_failure_propagates_without_delegated_call():
+    """验证登记委托失败传播且不执行委托调用"""
     from backend.services.repository_registration import register_managed_repository
 
     issued, called = [], []

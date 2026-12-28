@@ -5,6 +5,7 @@ import pytest
 
 
 def binding(project_id=None, repository_id=None, **changes):
+    """创建编辑器仓库绑定配置的测试数据"""
     return {'project_id': project_id or str(uuid4()), 'repository_id': repository_id or str(uuid4()),
         'user_id': 7, 'membership_version': 3, 'name': 'classifier',
         'url': 'ssh://git@git.example.test/team/classifier.git',
@@ -12,6 +13,7 @@ def binding(project_id=None, repository_id=None, **changes):
 
 
 def test_fixed_delegation_reads_project_repository_as_the_actual_user():
+    """验证固定委托模式以实际用户身份读取项目仓库"""
     from backend.services.editor_repository import resolve_editor_repository
 
     value = binding()
@@ -30,6 +32,7 @@ def test_fixed_delegation_reads_project_repository_as_the_actual_user():
     {'is_superuser': True}, {'url': 'ssh://root:password@git.example.test/team/classifier.git'},
     {'web_url': 'javascript:alert(1)'}, {'repository_id': str(uuid4())}])
 def test_binding_parser_rejects_scope_changes_or_untrusted_references(changes):
+    """验证绑定解析器拒绝范围变更或不可信引用"""
     from backend.exceptions import WorkspaceProtocolError
     from backend.services.editor_repository import EditorRepository
 
@@ -39,6 +42,7 @@ def test_binding_parser_rejects_scope_changes_or_untrusted_references(changes):
 
 
 def test_lifecycle_persists_selected_repository_and_rejects_idempotency_rebinding():
+    """验证生命周期持久化选中的仓库并拒绝幂等重绑定"""
     from datetime import datetime, timezone
     from backend.repositories import WorkspaceLifecycleRepository, WorkspaceAccessRepository
     from backend.services.lifecycle import WorkspaceLifecycleService, WorkspaceConflict
@@ -63,6 +67,7 @@ def test_lifecycle_persists_selected_repository_and_rejects_idempotency_rebindin
 
 
 def test_existing_private_session_rejects_rebinding_without_modifying_code_or_volume():
+    """验证现有私有会话拒绝重绑定且不修改代码或卷"""
     from datetime import datetime, timezone
     from backend.dtos import ActorContext
     from backend.exceptions import WorkspaceRepositoryMismatch

@@ -1,4 +1,4 @@
-"""Automatic idle stop retries with host ORM/data SDK and Worker operation flow."""
+"""自动空闲停止在真实宿主上的重试流程，涵盖 ORM/data SDK 与 Worker 操作链路"""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -14,6 +14,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
 
 
 def _scenario(workspace_database, monkeypatch):
+    """构建空闲保存阻塞的测试场景，配置维护、生命周期和操作服务"""
     from backend.repositories import (
         WorkspaceAccessRepository, WorkspaceImageRolloutRepository,
         WorkspaceLifecycleRepository, WorkspaceMaintenanceRepository,
@@ -88,6 +89,7 @@ def _scenario(workspace_database, monkeypatch):
 
 
 def _block_once(f):
+    """执行一次空闲阻塞流程，验证重试调度和操作失败处理"""
     assert f.run(f.base)["idle_marked"] == 1
     grace_deadline = parse_datetime_value(f.rows().fields["idle_deadline"])
     assert grace_deadline == f.base + timedelta(seconds=300)
@@ -111,8 +113,7 @@ def _block_once(f):
         "reason": "idle_timeout", "retry_at": retry.isoformat(), "retry_seconds": 300,
     }
     assert result["operation"]["result_json"]["runtime_stop_binding"]["lease_id"] == str(f.lease.id)
-    # The owner-facing operation API exposes the safe retry projection, not
-    # the host's opaque runtime binding checkpoint.
+    # 面向用户操作 API 暴露安全重试投影，不暴露宿主不透明的运行时绑定检查点
     import json
     from test_http_api import _request
     from backend.api.workspaces import list_workspace_operations
@@ -128,6 +129,7 @@ def _block_once(f):
 
 
 def test_idle_save_blocked_worker_retries_no_notice_spam_and_releases_after_clean(workspace_database, monkeypatch):
+    """验证空闲保存阻塞时 Worker 重试不刷屏通知且在清理后释放"""
     f = _scenario(workspace_database, monkeypatch)
     retry = _block_once(f)
     assert f.run(retry - timedelta(seconds=120))["stop_notices_sent"] == 0
@@ -151,6 +153,7 @@ def test_idle_save_blocked_worker_retries_no_notice_spam_and_releases_after_clea
 
 @pytest.mark.parametrize("source", ["owner", "runtime"])
 def test_real_activity_cancels_idle_retry_and_restores_full_timeout(workspace_database, monkeypatch, source):
+    """验证真实活动取消空闲重试并恢复完整超时"""
     f = _scenario(workspace_database, monkeypatch)
     retry = _block_once(f)
     active = retry - timedelta(seconds=60)
@@ -171,6 +174,7 @@ def test_real_activity_cancels_idle_retry_and_restores_full_timeout(workspace_da
 
 
 def test_max_runtime_still_forced_audited_before_idle_retry(workspace_database, monkeypatch):
+    """验证最大运行时间到达时仍强制停止并审计，在空闲重试前"""
     from backend import _audit_forced_stop_risk
     f = _scenario(workspace_database, monkeypatch)
     f.edit({"max_run_deadline": f.base + timedelta(minutes=7)})
@@ -190,6 +194,7 @@ def test_max_runtime_still_forced_audited_before_idle_retry(workspace_database, 
 
 
 def test_idle_scan_rechecks_activity_before_marking_idle(workspace_database, monkeypatch):
+    """验证空闲扫描在标记前重新检查活动状态"""
     import backend.repositories.maintenance as module
     f = _scenario(workspace_database, monkeypatch)
     old = module._bounded_list
@@ -204,6 +209,7 @@ def test_idle_scan_rechecks_activity_before_marking_idle(workspace_database, mon
 
 
 def test_overdue_dispatch_rejects_candidate_made_stale_by_activity(workspace_database, monkeypatch):
+    """验证逾期派发拒绝因活动而过期的候选项"""
     from backend.repositories.maintenance import WorkspaceMaintenanceRepository
     f = _scenario(workspace_database, monkeypatch)
     f.edit({"state": "idle", "idle_deadline": f.base})
@@ -217,6 +223,7 @@ def test_overdue_dispatch_rejects_candidate_made_stale_by_activity(workspace_dat
     assert f.rows().fields["state"] == "running" and not f.tasks
 
 def test_notice_rejects_naive_invalid_expired_and_outside_window(workspace_database, monkeypatch):
+    """验证通知拒绝无时区、无效、过期和窗口外时间"""
     from backend.repositories.maintenance import WorkspaceMaintenanceRepository
     f = _scenario(workspace_database, monkeypatch)
     f.edit({"state": "idle", "idle_deadline": f.base + timedelta(seconds=120)})
@@ -234,20 +241,20 @@ def test_notice_rejects_naive_invalid_expired_and_outside_window(workspace_datab
             lambda *a, **kw: ({"workspace": {**fields, "idle_deadline": value}, "reason": "idle_timeout"},))
         assert f.maintenance._request_imminent_stop_notices(now=f.base, limit=100) == 0
         assert not f.notices
-    # Real serialized date, explicitly offset and at the 120-second boundary.
+    # 真实序列化日期，显式偏移并处于 120 秒边界
     monkeypatch.setattr(WorkspaceMaintenanceRepository, "imminent_stop_candidates", original)
     assert isinstance(f.rows().fields["idle_deadline"], str)
     assert f.maintenance._request_imminent_stop_notices(now=f.base, limit=100) == 1
 
 
 def test_idle_mark_cas_conflict_does_not_abort_maintenance(workspace_database, monkeypatch):
+    """验证空闲标记 CAS 冲突不会中止维护流程"""
     import backend.repositories.maintenance as module
     from backend.state import transition_workspace
     f = _scenario(workspace_database, monkeypatch)
     assert transition_workspace("stopping", "idle") == "idle"
     real_version = module._version
-    # Generate a genuine host CAS rejection without relying on SQLite
-    # thread scheduling. This branch represents a write after re-read.
+    # 生成真实宿主 CAS 拒绝，不依赖 SQLite 线程调度。此分支表示重读后的写入。
     monkeypatch.setattr(module, "_version", lambda value, kind, **kw:
         real_version(value, kind, **kw) - 1 if kind == "workspace" else real_version(value, kind, **kw))
     assert f.repository.mark_idle(now=f.base, grace_seconds=300, limit=100) == 0
@@ -255,6 +262,7 @@ def test_idle_mark_cas_conflict_does_not_abort_maintenance(workspace_database, m
 
 
 def test_actual_worker_handler_save_blocked_returns_idle_retry(workspace_database, monkeypatch):
+    """验证实际 Worker 处理器在保存阻塞时返回空闲重试"""
     import backend
     from backend.api import _helpers
     f = _scenario(workspace_database, monkeypatch)
@@ -280,6 +288,7 @@ def test_actual_worker_handler_save_blocked_returns_idle_retry(workspace_databas
     assert f.resolve(f.wid)["active"] is True and not f.revoked and not audit
 
 def test_operation_retry_projection_rejects_extra_fields_wrong_reason_and_naive_time():
+    """验证操作重试投影拒绝额外字段、错误原因和无时区时间"""
     from backend.services.access import _operation_record
     marker = {"reason": "idle_timeout", "retry_at": "2026-07-17T16:05:00+00:00", "retry_seconds": 300}
     value = {"kind": "stop", "state": "failed", "error_code": "runtime_stop_save_blocked"}

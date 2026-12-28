@@ -12,6 +12,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _migration_assignment(path: Path, name: str):
+    """从迁移文件解析指定名称的赋值语句"""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     for node in tree.body:
         if not isinstance(node, ast.Assign):
@@ -22,6 +23,7 @@ def _migration_assignment(path: Path, name: str):
 
 
 def _effective_manifest() -> dict:
+    """加载有效清单，合并 Hook 定义和 YAML 配置"""
     from src.apps.plugin.core.loader import PluginLoader
     from src.plugin_sdk.hook_registry import HookDefinitions, HookRegistry
 
@@ -44,6 +46,7 @@ def _effective_manifest() -> dict:
 
 
 def test_workspace_manifest_loads_have_independent_model_fields():
+    """验证工作区清单加载具有独立的模型字段"""
     from workspace_test_manifest import load_test_manifest
 
     manifest = load_test_manifest()
@@ -55,6 +58,7 @@ def test_workspace_manifest_loads_have_independent_model_fields():
 
 
 def test_manifest_declares_plugin_only_database_and_cross_plugin_boundaries():
+    """验证清单声明仅插件数据库和跨插件边界"""
     manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
     assert manifest["id"] == "training-workspace"
@@ -186,6 +190,7 @@ def test_manifest_declares_plugin_only_database_and_cross_plugin_boundaries():
 
 
 def test_routes_use_narrow_permissions_and_models_are_hook_owned():
+    """验证路由使用窄权限且模型由 Hook 拥有"""
     manifest = _effective_manifest()
     routes = {
         (item["path"], tuple(item["methods"])): item["required_permission"]
@@ -332,6 +337,7 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
 
 
 def test_model_definitions_cover_workspace_control_facts_and_constraints():
+    """验证模型定义覆盖工作区控制事实和约束"""
     from backend.model_definitions import DATABASE_MODELS_BY_NAME
 
     assert set(DATABASE_MODELS_BY_NAME) == {
@@ -480,6 +486,7 @@ def test_model_definitions_cover_workspace_control_facts_and_constraints():
 
 
 def test_workspace_migration_chain_never_switches_to_scm_models_or_drops_workspace_tables():
+    """验证工作区迁移链从不切换到 SCM 模型或删除工作区表"""
     from backend.model_definitions import DATABASE_MODELS_BY_NAME
 
     migration_dir = PLUGIN_ROOT / "backend" / "plugin_migrations"
@@ -548,6 +555,7 @@ def test_workspace_migration_chain_never_switches_to_scm_models_or_drops_workspa
 
 
 def test_workspace_and_operation_state_machines_reject_skips_and_terminal_revival():
+    """验证工作区和操作状态机拒绝跳过和终态复活"""
     from backend.state import (
         InvalidStateTransition,
         transition_operation,
@@ -587,6 +595,7 @@ def test_workspace_and_operation_state_machines_reject_skips_and_terminal_reviva
 
 
 def test_workspace_state_export_matches_every_persisted_transition_state():
+    """验证工作区状态导出匹配所有持久化转换状态"""
     from backend.state import WORKSPACE_STATES
 
     assert WORKSPACE_STATES == frozenset({
@@ -610,6 +619,7 @@ def test_workspace_state_export_matches_every_persisted_transition_state():
 def test_registered_models_enforce_workspace_operation_and_reservation_uniqueness(
     workspace_database,
 ):
+    """验证注册模型强制执行工作区操作和预订唯一性"""
     import uuid
     from datetime import datetime, timedelta
 
@@ -672,6 +682,7 @@ def test_registered_models_enforce_workspace_operation_and_reservation_uniquenes
 
 
 def test_environment_settings_registered_in_system_settings_without_duplicate_menu():
+    """验证环境设置注册在系统设置中且无重复菜单"""
     manifest = _effective_manifest()
     required = "plugin.training-workspace.workspace.environment.manage"
     entry = manifest["config_entry"]

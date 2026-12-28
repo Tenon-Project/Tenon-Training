@@ -8,6 +8,7 @@ from test_v3_capability_reads import OPERATION_ID, _host, _start, _workspace
 
 
 def environment():
+    """构建运行时启动绑定守卫的测试环境"""
     from backend.repositories.runtime_operations import WorkspaceRuntimeOperationRepository
 
     host = _host()
@@ -26,6 +27,7 @@ def environment():
 
 @pytest.mark.parametrize('changed', ['operation_cancelled', 'operation_succeeded', 'workspace_stopping', 'pool_changed', 'different_operation', 'different_lease'])
 def test_late_binding_write_cannot_replace_current_runtime(changed):
+    """验证迟到的绑定写入不能替换当前运行时"""
     host, repository, request = environment()
     models = host.gateway.declared_v3_models
     if changed == 'operation_cancelled':
@@ -47,6 +49,7 @@ def test_late_binding_write_cannot_replace_current_runtime(changed):
 
 
 def test_same_start_can_advance_prepared_binding_to_active_without_workspace_version_change():
+    """验证同一启动可在不改变工作区版本的情况下推进绑定到活动"""
     host, repository, request = environment()
     workspace_version = host.gateway.declared_v3_models['Workspace'].rows[0]['version']
     prepared = repository.sync_binding(**request)

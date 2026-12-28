@@ -2,6 +2,7 @@ from datetime import timezone
 
 
 def test_default_workspace_service_clocks_are_utc_aware():
+    """验证工作区服务的默认时钟返回带时区的 UTC 时间"""
     from backend.repositories import (
         WorkspaceImageMigrationRepository,
         WorkspaceImageRolloutRepository,

@@ -12,6 +12,7 @@ pytestmark = pytest.mark.unit
 
 
 def _template(template_id: str, *, version: int, schema: int, state: str) -> dict[str, object]:
+    """创建运行时模板版本的测试数据"""
     return {
         "id": template_id, "name": "code-server", "version": version,
         "repository_version": 1, "image_digest": "sha256:" + str(version) * 64,
@@ -30,6 +31,7 @@ def _template(template_id: str, *, version: int, schema: int, state: str) -> dic
 
 
 def _facts(host):
+    """构建镜像迁移的测试事实数据"""
     workspace_id, source_id, target_id = (str(uuid4()) for _ in range(3))
     host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows.extend([
         _template(source_id, version=1, schema=1, state="deprecated"),
@@ -57,6 +59,7 @@ def _facts(host):
 
 
 def test_v3_image_migration_commits_stages_around_external_volume_calls() -> None:
+    """验证 v3 镜像迁移在外部卷调用周围提交阶段"""
     from backend.repositories import WorkspaceImageMigrationRepository
     from backend.services.image_migration import WorkspaceImageMigrationService
 
@@ -90,6 +93,7 @@ def test_v3_image_migration_commits_stages_around_external_volume_calls() -> Non
 
 
 def test_v3_image_migration_failure_restores_and_persists_retryable_failure() -> None:
+    """验证 v3 镜像迁移失败恢复并持久化可重试失败"""
     from backend.exceptions import WorkspaceConflictError
     from backend.repositories import WorkspaceImageMigrationRepository
     from backend.services.image_migration import WorkspaceImageMigrationService

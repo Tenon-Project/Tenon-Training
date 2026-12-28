@@ -13,6 +13,7 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """创建测试宿主，声明快照凭据所需的模型"""
     host = FakeHost(plugin_id="training-workspace").declare_model(
         "WorkspaceGitBinding",
         fields={
@@ -44,6 +45,7 @@ def _host() -> FakeHost:
 
 
 def _intent(host, workspace_id, project_id, repository_id, operation_id, commit_sha):
+    """构建快照意图的测试数据，创建工作区和操作记录"""
     host.gateway.declared_v3_models['Workspace'].rows.append({'id': workspace_id, 'project_id': project_id, 'owner_user_id': 7, 'deleted_at': None})
     host.gateway.declared_v3_models['WorkspaceOperation'].rows.append({'id': operation_id, 'workspace_id': workspace_id,
         'actor_user_id': 7, 'kind': 'submit_training', 'state': 'running', 'version': 1, 'result_json': {},
@@ -51,12 +53,14 @@ def _intent(host, workspace_id, project_id, repository_id, operation_id, commit_
 
 
 def _lease(**kwargs):
+    """构建密钥委托租约的测试数据"""
     return SecretDelegationLease(token='delegation-token', issuer_plugin_id='training-workspace',
         target_plugin_id=kwargs['target_plugin_id'], target_namespace=kwargs['target_namespace'],
         target_key=kwargs['target_key'], purpose=kwargs['purpose'], expires_at=kwargs['expires_at'])
 
 
 def test_snapshot_delegation_checkpoint_binds_owner_operation_and_fixed_expiry():
+    """验证快照委托检查点绑定所有者、操作和固定过期时间"""
     from backend.repositories import WorkspaceGitBindingRepository
 
     host = _host()
@@ -83,6 +87,7 @@ def test_snapshot_delegation_checkpoint_binds_owner_operation_and_fixed_expiry()
 def test_v3_snapshot_credential_delegates_persisted_readonly_deploy_key(
     deploy_key_state: str,
 ) -> None:
+    """验证 v3 快照凭据委托持久化的只读部署密钥"""
     from backend.dtos import ActorContext
     from backend.repositories import WorkspaceGitBindingRepository
     from backend.services.snapshot_credentials import WorkspaceSnapshotCredentialService
@@ -138,6 +143,7 @@ def test_v3_snapshot_credential_delegates_persisted_readonly_deploy_key(
 
 
 def test_v3_snapshot_credential_missing_binding_fails_before_external_calls() -> None:
+    """验证 v3 快照凭据缺失绑定在外部调用前失败"""
     from backend.dtos import ActorContext
     from backend.exceptions import WorkspaceProtocolError
     from backend.repositories import WorkspaceGitBindingRepository
@@ -160,6 +166,7 @@ def test_v3_snapshot_credential_missing_binding_fails_before_external_calls() ->
 
 
 def test_v3_snapshot_credential_accepts_typed_secret_delegation_lease() -> None:
+    """验证 v3 快照凭据接受类型化密钥委托租约"""
     from backend.dtos import ActorContext
     from backend.repositories import WorkspaceGitBindingRepository
     from backend.services.snapshot_credentials import WorkspaceSnapshotCredentialService

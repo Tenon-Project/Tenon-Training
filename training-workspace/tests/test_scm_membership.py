@@ -9,6 +9,7 @@ PROJECT = '123e4567-e89b-12d3-a456-426614174000'
 
 
 def empty_context():
+    """创建空插件上下文，声明测试所需的数据模型"""
     from src.plugin_sdk.testing import FakeHost
     host = FakeHost(plugin_id='training-workspace')
     for name, fields, filters in (
@@ -21,10 +22,12 @@ def empty_context():
 
 
 def task(**changes):
+    """构建成员任务的测试数据"""
     return {'project_id': PROJECT, 'user_id': 42, 'actor_user_id': 7, **changes}
 
 
 def event(**changes):
+    """构建成员角色变更事件的测试数据"""
     return PluginEvent(
         name='training.project.member.role_changed', source_plugin='training-core', timestamp=1770000000,
         data={'project_id': PROJECT, 'user_id': 42, 'role': 'viewer', 'previous_role': 'developer', 'admin_user_id': 7, **changes},
@@ -32,6 +35,7 @@ def event(**changes):
 
 
 def test_member_event_dispatches_identity_only_and_uses_a_stable_delivery_key(monkeypatch):
+    """验证成员事件仅分发身份且使用稳定投递键"""
     from backend.services import scm_membership as module
     queued = []
     monkeypatch.setattr(module, 'get_plugin', lambda _name: SimpleNamespace(host_enqueue_task=lambda *args, **kwargs: queued.append((args, kwargs))))
@@ -44,6 +48,7 @@ def test_member_event_dispatches_identity_only_and_uses_a_stable_delivery_key(mo
 
 @pytest.mark.parametrize('source', ['', 'other-plugin', 'system'])
 def test_member_event_rejects_untrusted_sources(source):
+    """验证成员事件拒绝不可信源"""
     from backend.services.scm_membership import handle_membership_event
     with pytest.raises(PermissionError):
         handle_membership_event(PluginEvent(name=event().name, source_plugin=source, data=event().data))
@@ -51,12 +56,14 @@ def test_member_event_rejects_untrusted_sources(source):
 
 @pytest.mark.parametrize('changes', [{'user_id': True}, {'admin_user_id': False}, {'role': 'superuser'}, {'previous_role': []}, {'unexpected': 'secret'}])
 def test_member_event_rejects_malformed_payloads(changes):
+    """验证成员事件拒绝畸形载荷"""
     from backend.services.scm_membership import handle_membership_event
     with pytest.raises(ValueError):
         handle_membership_event(event(**changes))
 
 
 def test_member_worker_projects_the_current_role_not_the_historical_event_role():
+    """验证成员 Worker 投影当前角色而非历史事件角色"""
     from backend.services.scm_membership import scm_membership_worker
     calls = []
     def api(plugin_id, method, value):
@@ -80,6 +87,7 @@ def test_member_worker_projects_the_current_role_not_the_historical_event_role()
     {'project_id': PROJECT, 'user_id': 42, 'desired_role': 'read', 'membership_version': 9, 'token': 'secret'},
 ])
 def test_member_worker_rejects_invalid_core_snapshot_before_scm(result):
+    """验证成员 Worker 在 SCM 前拒绝无效核心快照"""
     from backend.services.scm_membership import scm_membership_worker
     plugin = SimpleNamespace(call_plugin_api=lambda *_args: result, host_call_scm_provider=lambda *_args: pytest.fail('invalid snapshot must not reach SCM'))
     with pytest.raises(ValueError):
@@ -87,6 +95,7 @@ def test_member_worker_rejects_invalid_core_snapshot_before_scm(result):
 
 
 def test_project_sync_includes_removed_users_known_only_to_scm():
+    """验证项目同步包含仅 SCM 已知的移除用户"""
     from backend.services.scm_membership import scm_project_membership_worker, TASK_TYPE
     queued = []
     plugin = SimpleNamespace(
@@ -102,6 +111,7 @@ def test_project_sync_includes_removed_users_known_only_to_scm():
 
 
 def test_provider_internal_key_error_is_not_misreported_as_an_unbound_project():
+    """验证提供方内部 KeyError 不被误报为未绑定项目"""
     from backend.services.scm_membership import scm_project_membership_worker
     def broken(*_args):
         raise KeyError('internal provider defect')
@@ -112,6 +122,7 @@ def test_provider_internal_key_error_is_not_misreported_as_an_unbound_project():
 
 
 def test_project_reconciliation_does_not_reenqueue_unchanged_versions():
+    """验证项目调和不会重新入队未变更的版本"""
     from backend.services.scm_membership import scm_project_membership_worker
     plugin = SimpleNamespace(
         ctx=empty_context(),
@@ -140,6 +151,7 @@ class TestUnboundErrorRecognition:
         assert _unbound(Wrapped('插件 training-core 执行错误: 项目未绑定托管代码仓库')) is True
 
     def test_bare_lookup_error_from_provider_is_unbound(self):
+        """提供方裸 LookupError 视为未绑定"""
         from backend.services.scm_membership import _unbound
 
         assert _unbound(LookupError('unbound')) is True
@@ -151,6 +163,7 @@ class TestUnboundErrorRecognition:
         assert _unbound(KeyError('internal provider defect')) is False
 
     def test_unrelated_wrapped_error_is_not_unbound(self):
+        """无关的包装错误不视为未绑定"""
         from backend.services.scm_membership import _unbound
 
         class Wrapped(Exception):
@@ -175,6 +188,7 @@ class TestUnboundErrorRecognition:
         assert self._worker(plugin, {'project_id': PROJECT, 'user_id': 42, 'actor_user_id': 7}) == {'status': 'unbound'}
 
 def test_project_reconcile_coalesces_across_time_buckets_but_versions_stay_distinct():
+    """验证项目调和跨时间桶合并但版本保持独立"""
     from backend.services.scm_membership import enqueue_project_membership
     queued = []
     plugin = SimpleNamespace(host_enqueue_task=lambda *args, **kwargs: queued.append((args, kwargs)))

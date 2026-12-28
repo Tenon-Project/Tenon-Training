@@ -5,6 +5,7 @@ import pytest
 
 
 def _environment(revoke):
+    """构建部署密钥清理的测试环境，配置撤销回调"""
     from backend.services.runtime_operations import WorkspaceRuntimeOperationService
     workspace_id, project_id, repository_id, operation_id = (str(uuid4()) for _ in range(4))
     git = {'code_repository_id': repository_id, 'deploy_key_state': 'pending', 'repository_version': 1,
@@ -23,12 +24,14 @@ def _environment(revoke):
 
 
 def _receipt(request, state='revoked'):
+    """构建撤销回执的测试数据"""
     return {'grant_id': str(uuid4()), 'code_repository_id': request['code_repository_id'],
         'consumer_resource_id': request['consumer_resource_id'], 'purpose': request['purpose'],
         'access': request['access'], 'fingerprint': 'SHA256:public', 'state': state, 'ssh_known_hosts': 'pinned-host-key'}
 
 
 def test_pending_partial_creation_sends_saved_public_identity_and_deletes_all_material():
+    """验证待处理部分创建发送已保存公钥身份并删除全部材料"""
     run, git, deleted, requests = _environment(_receipt)
     run()
     assert len(deleted) == 3
@@ -37,6 +40,7 @@ def test_pending_partial_creation_sends_saved_public_identity_and_deletes_all_ma
 
 
 def test_local_not_found_is_not_a_native_absence_proof():
+    """验证本地未找到不作为原生缺席证明"""
     from src.plugin_sdk.errors import PluginNotFoundError
 
     def missing(_request):
@@ -49,6 +53,7 @@ def test_local_not_found_is_not_a_native_absence_proof():
 
 
 def test_native_recovery_pending_is_not_reported_as_completed():
+    """验证原生恢复待处理状态不报告为已完成"""
     from src.plugin_sdk.errors import PluginConflictError, PluginError
 
     run, _, deleted, requests = _environment(lambda request: _receipt(request, 'revoking'))

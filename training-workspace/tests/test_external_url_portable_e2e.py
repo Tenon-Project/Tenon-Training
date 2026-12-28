@@ -24,6 +24,7 @@ from backend.services.provisioning import _valid_clone_urls
 
 
 def _parse(url: str):
+    """用真实 urlsplit 解析 URL，不 mock 解析行为。"""
     return urlsplit(url)
 
 
@@ -60,6 +61,7 @@ class TestSwitchDisabledMatchesStrictBaseline:
         ],
     )
     def test_disabled_equals_strict_rules(self, url: str, expected: bool) -> None:
+        """开关关闭时与严格规则完全等价，显式传 False 与缺省一致。"""
         assert external_url.is_https_or_loopback_http(_parse(url)) is expected
         # 显式传 False 与不传 keyword 行为一致
         assert external_url.is_https_or_loopback_http(
@@ -111,20 +113,24 @@ class TestSettingResolverFailClosed:
 
     @pytest.mark.parametrize("value", [None, 0, 1, "true", "True", [True], {True: 1}])
     def test_non_boolean_values_are_closed(self, value: object) -> None:
+        """非布尔设置值一律视为开关关闭。"""
         plugin = _SettingPlugin(value)
         assert external_url.is_portable_e2e_git_http_enabled(plugin) is False
 
     def test_explicit_true_only(self) -> None:
+        """仅显式布尔 True 才开启开关，False 保持关闭。"""
         plugin = _SettingPlugin(True)
         assert external_url.is_portable_e2e_git_http_enabled(plugin) is True
         assert external_url.is_portable_e2e_git_http_enabled(_SettingPlugin(False)) is False
 
     def test_setting_read_error_fail_closed(self) -> None:
+        """设置读取抛错时 fail-closed，视为开关关闭。"""
         plugin = _SettingPlugin(True, raise_error=True)
         assert external_url.is_portable_e2e_git_http_enabled(plugin) is False
 
 
 def _editor_value(**changes: object) -> dict[str, object]:
+    """构造编辑器仓库默认值并应用测试覆盖项。"""
     value: dict[str, object] = {
         "project_id": "123e4567-e89b-12d3-a456-426614174001",
         "repository_id": "aa10e567-e89b-12d3-a456-426614174002",
@@ -143,6 +149,7 @@ class TestEditorRepositoryWiring:
     """编辑器仓库 web_url 校验透传开关（临时域名高端口 ON 才放行）。"""
 
     def test_off_rejects_temporary_high_port_web_url(self) -> None:
+        """开关关闭时拒绝临时域名高端口 web_url。"""
         with pytest.raises(Exception) as exc_info:
             EditorRepository.parse(
                 _editor_value(), project_id="123e4567-e89b-12d3-a456-426614174001", user_id=7
@@ -150,6 +157,7 @@ class TestEditorRepositoryWiring:
         assert "URLs are invalid" in str(exc_info.value)
 
     def test_on_accepts_temporary_high_port_web_url(self) -> None:
+        """开关开启时放行临时域名高端口 web_url。"""
         parsed = EditorRepository.parse(
             _editor_value(),
             project_id="123e4567-e89b-12d3-a456-426614174001",
@@ -159,6 +167,7 @@ class TestEditorRepositoryWiring:
         assert parsed.web_url == "http://workspace-0123456789ab.localhost:55312/training/workspace-repo"
 
     def test_on_still_rejects_lookupalike_web_url(self) -> None:
+        """开关开启时仍拒绝 look-alike 后缀的 web_url。"""
         with pytest.raises(Exception):
             EditorRepository.parse(
                 _editor_value(
@@ -174,12 +183,14 @@ class TestProvisioningCloneUrlWiring:
     """SCM clone URL 校验透传开关（https 侧临时域名高端口 ON 才放行）。"""
 
     def test_off_rejects_high_port_self_managed_clone_urls(self) -> None:
+        """开关关闭时拒绝自管理 clone URL 的高端口形态。"""
         assert _valid_clone_urls(
             "http://workspace-0123456789ab.localhost:55312/training/workspace-repo.git",
             "ssh://git@workspace-0123456789ab.localhost:2222/training/workspace-repo.git",
         ) is False
 
     def test_on_accepts_high_port_temporary_clone_urls(self) -> None:
+        """开关开启时放行临时域名高端口 clone URL。"""
         assert _valid_clone_urls(
             "http://workspace-0123456789ab.localhost:55312/training/workspace-repo.git",
             "ssh://git@workspace-0123456789ab.localhost:2222/training/workspace-repo.git",
@@ -187,6 +198,7 @@ class TestProvisioningCloneUrlWiring:
         ) is True
 
     def test_on_still_rejects_lookalike_clone_https_url(self) -> None:
+        """开关开启时仍拒绝 look-alike 后缀的 clone https URL。"""
         assert _valid_clone_urls(
             "http://workspace-0123456789ab.localhost.evil.com:55312/x.git",
             "ssh://git@workspace-0123456789ab.localhost:2222/x.git",

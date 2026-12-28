@@ -7,6 +7,7 @@ from backend.services.inference_contract import parse_extension_artifact, parse_
 
 
 def test_provider_contract_rejects_private_or_unbounded_input():
+    """验证推理提供方契约拒绝私有或无界输入"""
     value = {"name":"openai-prod","protocol":"openai_responses","base_url":"https://api.example.test/v1","egress_policy":"llm-egress","timeout_seconds":60,"max_concurrency":8,"max_request_bytes":1024,"max_response_bytes":2048,"max_stream_seconds":120,"models":["gpt-4.1-mini"]}
     assert parse_inference_provider(value).models == ("gpt-4.1-mini",)
     # 2026-12-13 用户裁决：base_url 放开 https 强制与 IP/localhost 限制，
@@ -40,6 +41,7 @@ def test_provider_contract_rejects_private_or_unbounded_input():
 
 
 def test_extension_artifact_contract_requires_internal_hashed_artifact():
+    """验证扩展制品契约要求内部哈希制品"""
     value = {"extension_id":"ms-python.python","version":"1.2.3","sha256":"a" * 64,"artifact_ref":"minio-object://training-workspace/extensions/ms-python.python-1.2.3.vsix","signature_ref":"minio-object://training-workspace/extensions/ms-python.python-1.2.3.vsix.sig","capabilities":["chat","tools"]}
     assert parse_extension_artifact(value).extension_id == "ms-python.python"
     value["artifact_ref"] = "https://marketplace.example.test/a.vsix"
@@ -48,6 +50,7 @@ def test_extension_artifact_contract_requires_internal_hashed_artifact():
 
 
 def test_settlement_usage_is_bounded_by_the_admitted_provider_transport_limits():
+    """验证结算用量受已接受提供方传输限制约束"""
     from backend.repositories.inference import _validate_usage_bounds
 
     provider = RecordDTO(

@@ -1,4 +1,4 @@
-"""Targeted canary and blocked-release rollback safety, using the declared repository contracts."""
+"""定向金丝雀与阻塞发布回滚安全，使用声明的仓库契约"""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -11,6 +11,7 @@ from test_v3_image_rollout import _admin, _host, _release, _template_row
 
 
 def _scenario():
+    """构建定向金丝雀回滚的测试场景"""
     from backend.repositories import WorkspaceImageRolloutRepository
     from backend.services.image_rollout import WorkspaceImageRolloutService
 
@@ -54,11 +55,13 @@ def _scenario():
 
 
 def _canary(service, old, draft, ids):
+    """执行金丝雀转换的测试辅助函数"""
     return service.transition(_admin(), template_id=draft, target_state="canary", canary_percent=0,
                               rollback_target_id=old, block_reason="", workspace_ids=ids)
 
 
 def test_exact_targeted_canary_cas_noop_replay_and_no_other_assignments():
+    """验证精确定向金丝雀 CAS 无操作重放且无其他分配"""
     _, models, service, old, draft, ids = _scenario()
     rows = models["Workspace"].rows
     bindings = models["WorkspaceImageBinding"].rows
@@ -74,6 +77,7 @@ def test_exact_targeted_canary_cas_noop_replay_and_no_other_assignments():
 
 @pytest.mark.parametrize("bad", ["duplicate", "active", "wrong_arch", "missing"])
 def test_invalid_explicit_cohort_is_atomic(bad):
+    """验证无效显式队列是原子的"""
     from backend.exceptions import TrainingWorkspaceError
     host, models, service, old, draft, ids = _scenario()
     snapshot = deepcopy({key: models[key].rows for key in ("Workspace", "WorkspaceImageBinding", "WorkspaceRuntimeTemplateVersion")})
@@ -85,6 +89,7 @@ def test_invalid_explicit_cohort_is_atomic(bad):
 
 
 def test_stale_workspace_cas_rolls_back_release_and_prior_cohort_assignment(monkeypatch):
+    """验证过期工作区 CAS 回滚发布和先前队列分配"""
     from backend.repositories import image_rollout
     from backend.exceptions import TrainingWorkspaceError
 
@@ -104,6 +109,7 @@ def test_stale_workspace_cas_rolls_back_release_and_prior_cohort_assignment(monk
 
 
 def test_block_clears_pending_current_stays_and_active_recovers_no_volume_mutation():
+    """验证阻塞清除待处理、当前保持且活动恢复无卷变更"""
     _, models, service, old, draft, ids = _scenario()
     _canary(service, old, draft, [ids[0], ids[1]])
     service.resolve_for_start(ids[0])

@@ -7,6 +7,7 @@ from src.plugin_sdk.errors import PluginPermissionError, PluginValidationError
 
 
 def specification(*, has_remote=False):
+    """构建仓库供给规格的测试数据"""
     return {'operation_id': str(uuid4()), 'generation': 1, 'claim_version': 2, 'project_id': str(uuid4()),
         'repository_id': str(uuid4()), 'repository_name': 'classifier', 'description': 'Image classification',
         'project_display_name': 'Vision', 'default_branch': 'main', 'actor_user_id': 7,
@@ -14,7 +15,10 @@ def specification(*, has_remote=False):
 
 
 class Plugin:
+    """插件桩，模拟 training-core 的 API 调用和 SCM 提供方"""
+
     def __init__(self, spec):
+        """初始化插件桩，加载供给规格"""
         self.spec = spec
         self.calls = []
         self.tasks = []
@@ -45,6 +49,7 @@ class Plugin:
 
 
 def environment(monkeypatch, *, has_remote=False):
+    """构建项目仓库桥接的测试环境，配置插件桩和上下文"""
     from backend.services import project_repository_bridge as service
 
     spec = specification(has_remote=has_remote)
@@ -58,6 +63,7 @@ def environment(monkeypatch, *, has_remote=False):
 
 
 def test_provision_only_calls_scm_and_never_creates_session_or_runtime(monkeypatch):
+    """验证供给仅调用 SCM 且从不创建会话或运行时"""
     service, plugin, payload = environment(monkeypatch)
     result = service.public_call('provision', payload)
     assert set(result) == {'project_id', 'repository_id', 'url', 'web_url', 'default_branch'}
@@ -69,6 +75,7 @@ def test_provision_only_calls_scm_and_never_creates_session_or_runtime(monkeypat
 
 
 def test_sync_waits_for_applied_version_and_current_role_not_desired_version_alone(monkeypatch):
+    """验证同步等待已应用版本和当前角色而非仅期望版本"""
     service, plugin, payload = environment(monkeypatch, has_remote=True)
     plugin.members = [
         {'user_id': 7, 'version': 3, 'synced_version': 3, 'role': 'admin', 'state': 'synced'},
@@ -83,6 +90,7 @@ def test_sync_waits_for_applied_version_and_current_role_not_desired_version_alo
 
 
 def test_removed_native_member_must_also_finish_revocation(monkeypatch):
+    """验证移除的原生成员也必须完成撤销"""
     service, plugin, payload = environment(monkeypatch, has_remote=True)
     plugin.members = [{'user_id': row['user_id'], 'version': 3, 'synced_version': 3, 'role': row['role'], 'state': 'synced'} for row in plugin.spec['members']]
     plugin.members.append({'user_id': 9, 'version': 3, 'synced_version': 2, 'role': 'removed', 'state': 'pending'})
@@ -93,6 +101,7 @@ def test_removed_native_member_must_also_finish_revocation(monkeypatch):
 
 @pytest.mark.parametrize('changed', ['caller', 'actor', 'project_scope'])
 def test_bridge_rejects_untrusted_or_cross_scope_identity_before_scm(monkeypatch, changed):
+    """验证桥接在 SCM 前拒绝不可信或跨范围身份"""
     service, plugin, payload = environment(monkeypatch)
     if changed == 'caller':
         monkeypatch.setattr(service, 'get_caller_plugin_id', lambda: 'other-plugin')
@@ -107,6 +116,7 @@ def test_bridge_rejects_untrusted_or_cross_scope_identity_before_scm(monkeypatch
 
 @pytest.mark.parametrize('extra', ['actor_user_id', 'project_id', 'is_superuser', 'repository_name'])
 def test_bridge_cannot_accept_replacement_identity_or_intent_fields(monkeypatch, extra):
+    """验证桥接不能接受替换身份或意图字段"""
     service, plugin, payload = environment(monkeypatch)
     with pytest.raises(PluginValidationError):
         service.public_call('provision', {**payload, extra: 'replacement'})
@@ -126,6 +136,7 @@ class TestProvisionCloneUrlPortableWiring:
 
     @classmethod
     def _clone_urls_patch(cls, plugin, https_url, ssh_url):
+        """补丁 SCM 提供方返回值以替换克隆 URL"""
         original = plugin.host_call_scm_provider
 
         def patched(operation, payload):  # type: ignore[no-untyped-def]
@@ -140,6 +151,7 @@ class TestProvisionCloneUrlPortableWiring:
         plugin.host_call_scm_provider = patched
 
     def test_off_rejects_high_port_clone_url_from_scm(self, monkeypatch):
+        """验证开关关闭时拒绝 SCM 返回的高端口克隆 URL"""
         service, plugin, payload = environment(monkeypatch)
         self._clone_urls_patch(plugin, self.PORTABLE_HTTPS, self.PORTABLE_SSH)
         monkeypatch.setattr(service, 'is_portable_e2e_git_http_enabled', lambda plugin: False)
@@ -147,6 +159,7 @@ class TestProvisionCloneUrlPortableWiring:
             service.public_call('provision', payload)
 
     def test_on_accepts_exact_temporary_high_port_clone_url(self, monkeypatch):
+        """验证开关开启时接受精确临时高端口克隆 URL"""
         service, plugin, payload = environment(monkeypatch)
         self._clone_urls_patch(plugin, self.PORTABLE_HTTPS, self.PORTABLE_SSH)
         monkeypatch.setattr(service, 'is_portable_e2e_git_http_enabled', lambda plugin: True)
@@ -155,6 +168,7 @@ class TestProvisionCloneUrlPortableWiring:
         assert result['web_url'] == 'http://workspace-0123456789ab.localhost:55312/vision/classifier'
 
     def test_on_still_rejects_lookalike_clone_url(self, monkeypatch):
+        """验证开关开启时仍拒绝相似伪造克隆 URL"""
         service, plugin, payload = environment(monkeypatch)
         self._clone_urls_patch(
             plugin,

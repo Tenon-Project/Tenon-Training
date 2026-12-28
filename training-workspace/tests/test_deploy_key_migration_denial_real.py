@@ -16,6 +16,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
 
 @pytest.fixture
 def migration(workspace_database):
+    """构建迁移测试夹具，提供配置好的 WorkspaceProvisioningService 实例"""
     from backend.repositories import WorkspaceLifecycleRepository, WorkspaceProvisioningRepository
     from backend.services.lifecycle import WorkspaceLifecycleService
     from backend.services.provisioning import WorkspaceProvisioningService
@@ -69,6 +70,7 @@ def migration(workspace_database):
 @pytest.mark.parametrize('membership_version', [4, 2**63-1])
 @pytest.mark.parametrize('state', ['pending', 'active', 'revoking'])
 def test_verified_denial_revokes_only_scope_and_converges(migration, workspace_database, membership_version, state):
+    """验证已确认的拒绝场景仅撤销指定范围的部署密钥并收敛到最终状态"""
     from backend.repositories import WorkspaceMaintenanceRepository
     f = migration
     f.mode['version'] = membership_version
@@ -91,6 +93,7 @@ def test_verified_denial_revokes_only_scope_and_converges(migration, workspace_d
 
 
 def test_pending_revoke_and_provider_error_are_retryable(migration, workspace_database):
+    """验证待撤销状态和提供方错误可重试且状态保持不变"""
     from backend.exceptions import WorkspaceConflictError
     f = migration
     f.mode['revoke_state'] = 'revoking'
@@ -109,6 +112,7 @@ def test_pending_revoke_and_provider_error_are_retryable(migration, workspace_da
 
 @pytest.mark.parametrize('kind', ['generic_denial', 'temporary', 'other_user', 'normal_new_create', 'other_project'])
 def test_unverified_denial_never_revokes(migration, workspace_database, kind):
+    """验证未确认的拒绝场景不触发撤销操作且保持待处理状态"""
     from backend.exceptions import WorkspaceForbidden, WorkspaceProtocolError
     f = migration
     kwargs = {'deploy_key_migration': True}

@@ -17,6 +17,7 @@ GIB = 1024**3
 
 
 def test_live_capacity_failure_persists_and_private_editor_reports_only_current_owner(workspace_database, monkeypatch):
+    """验证实时容量失败持久化且私有编辑器仅报告当前所有者"""
     from src.apps.core.runtime_control.tests.test_runtime_contracts import IMAGE_DIGEST, _create_pool, _create_inventory_host
     from src.apps.core.runtime_control.models import RuntimePoolHostMembership
     from src.apps.plugin.tests.ports.test_runtime_control_port import _gateway
@@ -73,19 +74,19 @@ def test_live_capacity_failure_persists_and_private_editor_reports_only_current_
     assert response.status_code==200
     payload=json.loads(response.content)['data']
     assert payload['workspace']['id']==wid and payload['start_failure']=={'code':op['error_code'],'details':details}
-    # Even a project admin sees only their own private editor, not another member's error.
+    # 即使是项目管理员也只能看到自己的私有编辑器，而非其他成员的错误
     other=json.loads(workspaces.get_private_editor(_request('GET',user_id=9),pid).content)['data']
     assert other=={'workspace':None}
     foreign=json.loads(workspaces.get_private_editor(_request('GET',user_id=7),str(uuid4())).content)['data']
     assert foreign=={'workspace':None}
-    # Explicit re-open gets one new operation; no stale failure on the new pending workspace.
+    # 显式重新打开获得一个新操作；新的待处理工作区上不残留旧失败
     reopened=access.open_private_editor(ActorContext(user_id=7,username='user-7',is_superuser=False),project_id=pid)
     assert reopened['workspace']['state']=='queued' and 'start_failure' not in reopened
     assert dispatch[-1]['operation_id']!=old_id and workspace_database['WorkspaceOperation'].objects.filter(workspace_id=wid,kind='start').count()==2
     assert 'start_failure' not in access.get_private_editor(ActorContext(user_id=7,username='user-7',is_superuser=False),project_id=pid)
-    # The old failure remains durable audit history; it cannot replace current operation state.
+    # 旧失败保持持久审计历史；不能替代当前操作状态
     assert data.repository('WorkspaceOperation').get(key=RecordKey(old_id)).fields['error_code']=='runtime_pool_capacity_unavailable'
-    # A concurrent explicit start accepted during GET must not return a stale terminal failure.
+    # GET 期间并发显式启动已接受时，不得返回过期的终态失败
     newer_id=dispatch[-1]['operation_id']
     second_failure=life.fail_operation(operation_id=newer_id,workspace_id=wid,error_code='runtime_pool_capacity_unavailable',
         error_message='capacity temporarily unavailable',error_details=details)
@@ -105,6 +106,7 @@ def test_live_capacity_failure_persists_and_private_editor_reports_only_current_
 
 @pytest.mark.parametrize(('pool_state','expected_code'), [('capacity','runtime_pool_placement_unavailable'),('down','runtime_pool_down'),('draining','runtime_pool_draining'),('missing','runtime_pool_missing')])
 def test_first_editor_open_reports_status_without_allocating_storage(workspace_database,monkeypatch,pool_state,expected_code):
+    """验证首次编辑器打开报告状态且不分配存储"""
     from backend.repositories import WorkspaceAccessRepository, WorkspaceLifecycleRepository
     from backend.services.access import WorkspaceAccessService
     from backend.services.lifecycle import WorkspaceLifecycleService

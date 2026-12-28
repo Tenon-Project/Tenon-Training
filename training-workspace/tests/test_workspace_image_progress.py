@@ -8,6 +8,7 @@ from test_v3_capability_reads import OPERATION_ID,_host,_start,_workspace
 
 
 def test_progress_marker_is_owned_bounded_and_does_not_resurrect_cancelled_start():
+    """验证进度标记有归属、有界且不复活已取消的启动"""
     from backend.repositories.runtime_start_cleanup import WorkspaceRuntimeStartCleanupRepository
     from backend.repositories.access import WorkspaceAccessRepository
     host=_host();project_id=str(uuid4());workspace_id=str(_workspace(host,project_id=project_id,owner_user_id=21).id)
@@ -35,6 +36,7 @@ def test_progress_marker_is_owned_bounded_and_does_not_resurrect_cancelled_start
 from security.test_environment_preview import setup,Host,uid
 
 def test_preview_pending_keeps_same_resource_no_lease_and_retries_only_original_preview(setup,monkeypatch):
+    """验证预览待处理保持同一资源、无租约且仅重试原始预览"""
     from backend.services import environment_preview as module
     repo,attempt,_=setup;now=datetime.now(timezone.utc);created=repo.create(1,attempt,uid(),now=now)
     host=Host();original=host.prepare_runtime
@@ -55,6 +57,7 @@ def test_preview_pending_keeps_same_resource_no_lease_and_retries_only_original_
 
 
 def test_preview_expired_pending_does_not_resurrect(setup,monkeypatch):
+    """验证预览过期待处理不复活"""
     from backend.services import environment_preview as module
     repo,attempt,_=setup;created=repo.create(1,attempt,uid(),now=datetime.now(timezone.utc))
     host=Host()

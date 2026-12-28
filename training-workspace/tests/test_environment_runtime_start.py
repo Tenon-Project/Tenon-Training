@@ -12,6 +12,7 @@ from test_v3_lifecycle import _host
 
 
 def _fixture():
+    """构建环境版本启动操作的测试夹具数据"""
     host = _host()
     rows = host.gateway.declared_v3_models
     old, arm, x86, workspace, operation, project, pool, r1, r2, build = (str(uuid4()) for _ in range(10))
@@ -52,6 +53,7 @@ def _fixture():
 
 
 def test_start_freezes_revision_and_promotes_only_after_ready():
+    """验证启动冻结版本且仅在就绪后提升"""
     from backend.repositories import WorkspaceImageRolloutRepository, WorkspaceLifecycleRepository
     host, rows, workspace, operation, old, arm, r1, r2 = _fixture()
     repo = WorkspaceImageRolloutRepository(host.context().data)
@@ -78,6 +80,7 @@ def test_start_freezes_revision_and_promotes_only_after_ready():
 
 
 def test_start_rejects_incompatible_placement_architecture():
+    """验证启动拒绝不兼容的放置架构"""
     from backend.repositories import WorkspaceImageRolloutRepository
     host, rows, workspace, operation, old, _arm, _r1, _r2 = _fixture()
     repo = WorkspaceImageRolloutRepository(host.context().data)
@@ -99,7 +102,7 @@ def test_start_rejects_incompatible_placement_architecture():
     (None, False),
 ])
 def test_stopped_zfs_workspace_start_uses_sdk_wire_timestamp(measured_at, accepted):
-    """The transactional start checks the same normalized measurement as access."""
+    """验证事务性启动检查与访问相同的规范化测量值"""
     from backend.repositories import WorkspaceLifecycleRepository
     from backend.services.lifecycle import WorkspaceConflict, WorkspaceLifecycleService
 

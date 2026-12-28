@@ -14,6 +14,7 @@ USAGE_ID = "123e4567-e89b-42d3-a456-426614174091"
 
 
 def _non_preview_data():
+    """构建非预览数据的测试夹具"""
     def repository(kind):
         assert kind == "WorkspaceEnvPreview"
         return SimpleNamespace(list=lambda query: SimpleNamespace(records=[]))
@@ -22,6 +23,7 @@ def _non_preview_data():
 
 
 def traffic_event(**payload_overrides):
+    """构建流量使用事件的测试数据"""
     payload = {
         "protocol": "http", "window_started_at_ms": 1_752_355_200_000,
         "window_ended_at_ms": 1_752_355_201_500, "ingress_bytes": 1024,
@@ -40,6 +42,7 @@ def traffic_event(**payload_overrides):
 
 
 def test_traffic_usage_payload_rejects_unknown_fields_and_unbounded_values():
+    """验证流量使用载荷拒绝未知字段和无界值"""
     from backend.services.traffic_usage import parse_traffic_usage_event
 
     unknown = traffic_event()
@@ -55,6 +58,7 @@ def test_traffic_usage_payload_rejects_unknown_fields_and_unbounded_values():
 
 
 def test_runtime_event_handler_only_enqueues_valid_traffic_usage(monkeypatch):
+    """验证运行时事件处理器仅入队有效流量使用"""
     import backend
 
     calls = []
@@ -76,6 +80,7 @@ def test_runtime_event_handler_only_enqueues_valid_traffic_usage(monkeypatch):
 
 
 def test_runtime_event_handler_broker_admission_resolves_transient_secret_only(monkeypatch):
+    """验证运行时事件处理器代理接受仅解析临时密钥"""
     import backend
     from backend.api import _helpers
     from backend.dtos import ActorContext
@@ -159,6 +164,7 @@ def test_runtime_event_handler_broker_admission_resolves_transient_secret_only(m
 
 
 def test_runtime_event_handler_broker_admission_rejects_mismatched_capability_without_secret(monkeypatch):
+    """验证运行时事件处理器代理接受拒绝不匹配能力且无密钥"""
     import backend
     from backend.api import _helpers
     from backend.dtos import ActorContext
@@ -214,6 +220,7 @@ def test_runtime_event_handler_broker_admission_rejects_mismatched_capability_wi
 
 
 def test_runtime_event_handler_broker_settlement_uses_agent_bound_workspace(monkeypatch):
+    """验证运行时事件处理器代理结算使用 Agent 绑定的工作区"""
     import backend
     from backend.api import _helpers
     from backend import repositories
@@ -270,6 +277,7 @@ def test_runtime_event_handler_broker_settlement_uses_agent_bound_workspace(monk
 
 
 def test_runtime_event_handler_broker_settlement_rejects_extra_capability(monkeypatch):
+    """验证运行时事件处理器代理结算拒绝额外能力"""
     import backend
     from backend.api import _helpers
     from backend import repositories
@@ -309,6 +317,7 @@ def test_runtime_event_handler_broker_settlement_rejects_extra_capability(monkey
 
 
 def _traffic_host():
+    """构建流量测试的宿主夹具"""
     from test_v3_traffic_usage import _host
 
     host = _host()
@@ -326,6 +335,7 @@ def _traffic_host():
 
 
 def test_traffic_worker_records_anomaly_audit_and_owner_notification(monkeypatch):
+    """验证流量 Worker 记录异常审计和所有者通知"""
     import backend
     from backend.services import traffic_usage
     from time import time
@@ -384,6 +394,7 @@ def test_traffic_worker_records_anomaly_audit_and_owner_notification(monkeypatch
 
 
 def test_traffic_worker_groups_disconnects_and_limits_separately(monkeypatch):
+    """验证流量 Worker 分别分组断开连接和限流"""
     import backend
     from time import time
 

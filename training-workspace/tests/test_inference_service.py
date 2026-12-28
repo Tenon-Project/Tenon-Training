@@ -8,6 +8,7 @@ import pytest
 
 
 def _provider() -> dict[str, object]:
+    """创建推理提供方的测试配置数据"""
     return {
         "name": "managed-openai", "protocol": "openai_chat", "base_url": "https://api.example.test/v1",
         "egress_policy": "approved-ai", "timeout_seconds": 30, "max_concurrency": 2,
@@ -17,7 +18,10 @@ def _provider() -> dict[str, object]:
 
 
 class Repository:
+    """推理服务的测试仓储实现，模拟提供方、凭据和会话管理"""
+
     def __init__(self):
+        """初始化测试仓储，加载默认提供方"""
         self.providers = [{"id": str(uuid4()), **_provider(), "state": "active", "version": 1}]
         self.credentials: list[dict[str, object]] = []
         self.pool: list[dict[str, object]] = []
@@ -128,6 +132,7 @@ class Repository:
 
 
 def _service(repository: Repository, events: list[tuple[str, dict, str]]):
+    """创建推理服务的测试实例，注入依赖"""
     from backend.services.inference import WorkspaceInferenceService
     return WorkspaceInferenceService(
         repository,
@@ -139,23 +144,28 @@ def _service(repository: Repository, events: list[tuple[str, dict, str]]):
 
 
 def _actor(user_id=7, superuser=False):
+    """创建操作者上下文的测试辅助函数"""
     from backend.dtos import ActorContext
     return ActorContext(user_id=user_id, is_superuser=superuser)
 
 
 def _workspace(owner=7):
+    """创建工作区的测试配置数据"""
     return {"id": str(uuid4()), "project_id": str(uuid4()), "owner_user_id": owner}
 
 
 def _artifact(extension_id="vendor.safe"):
+    """创建扩展制品的测试配置数据"""
     return {"extension_id": extension_id, "version": "1.2.3", "sha256": "a" * 64, "artifact_ref": "minio-object://training-workspace/extensions/vendor.safe.vsix", "signature_ref": "minio-object://training-workspace/extensions/vendor.safe.vsix.sig", "capabilities": ["chat"]}
 
 
 def _source():
+    """创建扩展源的测试配置数据"""
     return {"name": "workspace-extensions", "artifact_prefix": "minio-object://training-workspace/extensions", "public_key_ref": "plugin-secret://training-workspace/extension-signing/public"}
 
 
 def test_platform_pool_requires_admin_and_never_returns_secret_ref():
+    """验证平台池需要管理员权限且从不返回密钥引用"""
     from backend.exceptions import WorkspaceForbidden
     repository, events = Repository(), []
     service = _service(repository, events)
@@ -170,6 +180,7 @@ def test_platform_pool_requires_admin_and_never_returns_secret_ref():
 
 
 def test_user_byok_is_not_eligible_for_platform_pool_and_runs_are_enqueued():
+    """验证用户 BYOK 不符合平台池条件且运行被入队"""
     from backend.exceptions import WorkspaceValidationError
     repository, events = Repository(), []
     service = _service(repository, events)
@@ -188,6 +199,7 @@ def test_user_byok_is_not_eligible_for_platform_pool_and_runs_are_enqueued():
 
 
 def test_platform_admission_uses_the_managed_pool_and_never_exposes_key_value():
+    """验证平台接受使用托管池且从不暴露密钥值"""
     repository, events = Repository(), []
     service = _service(repository, events)
     provider_id = repository.providers[0]["id"]
@@ -206,6 +218,7 @@ def test_platform_admission_uses_the_managed_pool_and_never_exposes_key_value():
 
 
 def test_runtime_broker_settlement_requires_the_agent_event_workspace_binding():
+    """验证运行时代理结算需要 Agent 事件的工作区绑定"""
     from backend.exceptions import WorkspaceForbidden
 
     class SettlementRepository(Repository):
@@ -249,6 +262,7 @@ def test_runtime_broker_settlement_requires_the_agent_event_workspace_binding():
 
 
 def test_broker_admission_uses_platform_by_default_and_user_byok_only_after_explicit_selection():
+    """验证代理接受默认使用平台且用户 BYOK 仅在显式选择后"""
     repository, events = Repository(), []
     service = _service(repository, events)
     provider_id = repository.providers[0]["id"]
@@ -280,6 +294,7 @@ def test_broker_admission_uses_platform_by_default_and_user_byok_only_after_expl
 
 
 def test_selected_user_byok_failure_never_silently_falls_back_to_platform_pool():
+    """验证选定用户 BYOK 失败绝不静默回退到平台池"""
     from backend.exceptions import WorkspaceConflictError
     repository, events = Repository(), []
     service = _service(repository, events)
@@ -296,6 +311,7 @@ def test_selected_user_byok_failure_never_silently_falls_back_to_platform_pool()
 
 
 def test_revoked_byok_retries_secret_cleanup_after_a_transient_failure() -> None:
+    """验证撤销的 BYOK 在瞬时失败后重试密钥清理"""
     from backend.services.inference import WorkspaceInferenceService
 
     repository, events = Repository(), []
@@ -335,6 +351,7 @@ def test_revoked_byok_retries_secret_cleanup_after_a_transient_failure() -> None
 
 
 def test_newer_user_byok_rotates_the_existing_session_on_next_admission() -> None:
+    """验证较新用户 BYOK 在下次接受时轮换现有会话"""
     repository, events = Repository(), []
     service = _service(repository, events)
     provider_id = repository.providers[0]["id"]
@@ -364,6 +381,7 @@ def test_newer_user_byok_rotates_the_existing_session_on_next_admission() -> Non
 
 
 def test_usage_cost_is_derived_from_provider_pricing_not_client_input() -> None:
+    """验证用量成本从提供方定价推导而非客户端输入"""
     from backend.repositories.inference import _cost_microunits
 
     provider = SimpleNamespace(fields={
@@ -380,6 +398,7 @@ def test_usage_cost_is_derived_from_provider_pricing_not_client_input() -> None:
 
 
 def test_extension_request_must_match_current_policy_and_is_persisted_for_restart():
+    """验证扩展请求必须匹配当前策略并为重启持久化"""
     from backend.exceptions import WorkspaceForbidden
     repository, events = Repository(), []
     service = _service(repository, events)
@@ -398,6 +417,7 @@ def test_extension_request_must_match_current_policy_and_is_persisted_for_restar
 
 
 def test_session_rejects_disabled_provider_or_model_outside_administrator_catalog():
+    """验证会话拒绝禁用提供方或管理员目录外的模型"""
     from backend.exceptions import WorkspaceConflictError
     repository, events = Repository(), []
     service = _service(repository, events)
@@ -414,6 +434,7 @@ def test_session_rejects_disabled_provider_or_model_outside_administrator_catalo
 
 
 def test_extension_policy_replaces_same_scope_with_a_new_revision():
+    """验证扩展策略以新版本替换同范围策略"""
     repository, events = Repository(), []
     service = _service(repository, events)
     workspace = _workspace()

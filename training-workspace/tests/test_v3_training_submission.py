@@ -13,6 +13,7 @@ _ENV_PRESET_VERSION_ID = "5c8e7f4a-2d2b-4b6f-9a1c-1a2b3c4d5e6f"
 
 
 def _host() -> FakeHost:
+    """创建测试宿主，声明训练提交所需的模型"""
     host = FakeHost(plugin_id="training-workspace")
     host.declare_model(
         "Workspace", fields={"id": "uuid", "deleted_at": "datetime", "project_id": "uuid", "owner_user_id": "int", "state": "str"},
@@ -36,6 +37,7 @@ def _host() -> FakeHost:
 
 
 def _seed(host: FakeHost):
+    """构建训练提交的测试数据，创建工作区和操作记录"""
     workspace_id, operation_id, project_id, repository_id = (str(uuid4()) for _ in range(4))
     host.gateway.declared_v3_models["Workspace"].rows.append({"id": workspace_id, "deleted_at": None,
         'project_id': project_id, 'owner_user_id': 7, 'state': 'running'})
@@ -58,6 +60,7 @@ def _seed(host: FakeHost):
 
 
 def test_v3_training_submission_persists_progress_around_external_calls() -> None:
+    """验证 v3 训练提交在外部调用周围持久化进度"""
     from backend.repositories import WorkspaceTrainingSubmissionRepository
     from backend.services.training_submission import WorkspaceTrainingSubmissionService
 
@@ -137,6 +140,7 @@ def test_v3_training_submission_invalid_config_fails_fast_without_snapshot() -> 
 
 
 def test_v3_training_submission_snapshot_failure_commits_failed_terminal_state() -> None:
+    """验证 v3 训练提交快照失败提交失败终态"""
     from backend.repositories import WorkspaceTrainingSubmissionRepository
     from backend.services.training_submission import WorkspaceTrainingSubmissionService
 
@@ -166,6 +170,7 @@ def test_v3_training_submission_snapshot_failure_commits_failed_terminal_state()
 
 
 def test_v3_training_submission_reuses_preuploaded_snapshot_without_git_snapshot() -> None:
+    """验证 v3 训练提交复用预上传快照且无 git 快照"""
     from backend.repositories import WorkspaceTrainingSubmissionRepository
     from backend.services.training_submission import WorkspaceTrainingSubmissionService
 

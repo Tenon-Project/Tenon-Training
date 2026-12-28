@@ -15,7 +15,10 @@ from backend.exceptions import WorkspaceProtocolError
 
 
 class _Repository:
+    """扩展协调服务的测试仓储实现"""
+
     def __init__(self, descriptor, public_key: str):
+        """初始化测试仓储，加载策略和安装配置"""
         self.policy = {"id": str(uuid4()), "state": "active", "extensions_json": [descriptor]}
         self.installation = {"id": str(uuid4()), "version_lock": 1, "state": "requested", "error_code": "", **descriptor}
         self.sources = ({
@@ -48,6 +51,7 @@ class _Repository:
 
 
 def _fixture():
+    """构建扩展协调的测试夹具，生成签名归档和描述符"""
     private = MLDSA87PrivateKey.generate()
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
@@ -68,6 +72,7 @@ def _fixture():
 
 
 def test_worker_verifies_and_stages_policy_artifacts() -> None:
+    """验证工作器验证并暂存策略制品"""
     artifact, signature, descriptor, public_key = _fixture()
     repository = _Repository(descriptor, public_key)
     objects = {
@@ -91,6 +96,7 @@ def test_worker_verifies_and_stages_policy_artifacts() -> None:
 
 
 def test_worker_marks_installation_failed_without_staging_tampered_artifact() -> None:
+    """验证工作器标记篡改制品的安装失败且不暂存"""
     artifact, signature, descriptor, public_key = _fixture()
     repository = _Repository(descriptor, public_key)
     writes: dict[str, bytes] = {}
@@ -111,6 +117,7 @@ def test_worker_marks_installation_failed_without_staging_tampered_artifact() ->
 
 
 def test_worker_rejects_a_user_installation_denied_by_policy() -> None:
+    """验证工作器拒绝被策略拒绝的用户安装"""
     _artifact, _signature, descriptor, public_key = _fixture()
     repository = _Repository(descriptor, public_key)
     repository.policy["extensions_json"] = [{**descriptor, "mode": "deny"}]
@@ -130,6 +137,7 @@ def test_worker_rejects_a_user_installation_denied_by_policy() -> None:
 
 
 def test_worker_application_receipt_converges_pending_restart_to_applied() -> None:
+    """验证工作器应用回执将待重启收敛到已应用状态"""
     artifact, signature, descriptor, public_key = _fixture()
     repository = _Repository(descriptor, public_key)
     objects = {
@@ -162,6 +170,7 @@ def test_worker_application_receipt_converges_pending_restart_to_applied() -> No
 
 @pytest.mark.parametrize("member", ["../escape", "/absolute", "extension\\escape"])
 def test_worker_rejects_signed_vsix_with_unsafe_member_paths(member: str) -> None:
+    """验证工作器拒绝签名 VSIX 中的不安全成员路径"""
     artifact, _signature, descriptor, public_key = _fixture()
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:

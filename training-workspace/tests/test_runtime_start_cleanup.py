@@ -7,6 +7,7 @@ from test_v3_capability_reads import OPERATION_ID, _host, _start, _workspace
 
 
 def environment(monkeypatch, *, state='cancelled', lease_id=None):
+    """构建运行时启动清理的测试环境，配置操作和响应"""
     from backend.repositories.runtime_start_cleanup import WorkspaceRuntimeStartCleanupRepository
 
     host = _host()
@@ -40,6 +41,7 @@ def environment(monkeypatch, *, state='cancelled', lease_id=None):
 
 
 def test_request_is_durable_before_prepare_and_cleanup_ack_needs_cancellation_proof(monkeypatch):
+    """验证请求在准备前持久化且清理确认需要撤销证明"""
     from backend.services.runtime_start_cleanup import runtime_start_cleanup_worker
 
     host, repository, plugin, _, calls, _ = environment(monkeypatch)
@@ -52,6 +54,7 @@ def test_request_is_durable_before_prepare_and_cleanup_ack_needs_cancellation_pr
 
 
 def test_dispatched_pending_response_keeps_cleanup_retryable(monkeypatch):
+    """验证派发的待处理响应保持清理可重试"""
     from backend.services.runtime_start_cleanup import runtime_start_cleanup_worker
 
     lease_id = str(uuid4())
@@ -69,6 +72,7 @@ def test_dispatched_pending_response_keeps_cleanup_retryable(monkeypatch):
     {'state': 'ready'}, {'fencing_epoch': True}, {'state': 'pending', 'lease_id': None},
 ])
 def test_malformed_or_foreign_response_cannot_complete_cleanup(monkeypatch, changed):
+    """验证畸形或外部响应不能完成清理"""
     from backend.services.runtime_start_cleanup import runtime_start_cleanup_worker
 
     _, repository, plugin, response, _, _ = environment(monkeypatch)
@@ -79,6 +83,7 @@ def test_malformed_or_foreign_response_cannot_complete_cleanup(monkeypatch, chan
 
 
 def test_cleanup_checkpoint_cannot_be_changed_to_another_start(monkeypatch):
+    """验证清理检查点不能变更为另一启动"""
     host, repository, _, _, _, _ = environment(monkeypatch)
     operation = host.gateway.declared_v3_models['WorkspaceOperation'].rows[0]
     operation['result_json']['runtime_start_request']['request_id'] = str(uuid4())
@@ -88,6 +93,7 @@ def test_cleanup_checkpoint_cannot_be_changed_to_another_start(monkeypatch):
 
 @pytest.mark.parametrize('payload', [None, [], {'actor_user_id': 1}, {'workspace_id': str(uuid4())}, {'after_id': 'bad'}])
 def test_cleanup_worker_rejects_caller_identity_and_expanded_payload(payload):
+    """验证清理 Worker 拒绝调用方身份和扩展载荷"""
     from backend.services.runtime_start_cleanup import runtime_start_cleanup_worker
 
     with pytest.raises(ValueError):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 
 def test_model_record_projects_editable_django_meta_fields_without_forms_import():
+    """验证模型记录投影可编辑 Django 元字段且不导入表单"""
     from backend.services._records import model_record
 
     class Field:

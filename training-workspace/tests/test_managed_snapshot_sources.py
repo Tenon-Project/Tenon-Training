@@ -9,6 +9,7 @@ from src.plugin_sdk.secret_delegation import SecretDelegationLease
 
 
 def environment(monkeypatch):
+    """构建托管快照源的测试环境，配置插件桩和服务依赖"""
     from backend.services import managed_snapshot_sources as service
 
     snapshot_id, project_id, repository_id, grant_id = (str(uuid4()) for _ in range(4))
@@ -78,6 +79,7 @@ def environment(monkeypatch):
 
 
 def test_prepare_uses_existing_provider_and_replays_without_a_workspace(monkeypatch):
+    """验证准备使用现有提供方且重放时无工作区"""
     service, spec, payload, calls, secrets, _, _ = environment(monkeypatch)
     first = service.public_call(payload, cleanup_source=False)
     source_value = next(iter(secrets.values()))['resolved'].value
@@ -97,6 +99,7 @@ def test_prepare_uses_existing_provider_and_replays_without_a_workspace(monkeypa
 
 @pytest.mark.parametrize('changed', ['caller', 'actor', 'scope', 'delegation'])
 def test_prepare_rejects_untrusted_caller_identity_before_provider_io(monkeypatch, changed):
+    """验证准备在提供方 IO 前拒绝不可信调用方身份"""
     service, _, payload, calls, secrets, _, _ = environment(monkeypatch)
     if changed == 'caller':
         monkeypatch.setattr(service, 'get_caller_plugin_id', lambda: 'other-plugin')
@@ -113,6 +116,7 @@ def test_prepare_rejects_untrusted_caller_identity_before_provider_io(monkeypatc
 
 
 def test_cleanup_waits_for_native_revocation_and_does_not_need_a_live_user(monkeypatch):
+    """验证清理等待原生撤销且不需要活动用户"""
     service, spec, payload, _, secrets, state, _ = environment(monkeypatch)
     service.public_call(payload, cleanup_source=False)
     spec.update(cleanup=True, snapshot_version=0)
@@ -132,6 +136,7 @@ def test_cleanup_waits_for_native_revocation_and_does_not_need_a_live_user(monke
     {'deleted': False, 'replayed': False, 'stale': True},
 ])
 def test_source_delete_failure_does_not_skip_native_key_revocation(monkeypatch, receipt):
+    """验证源删除失败不跳过原生密钥撤销"""
     from src.plugin_sdk.errors import PluginValidationError
 
     service, spec, payload, calls, _, state, plugin = environment(monkeypatch)
@@ -146,6 +151,7 @@ def test_source_delete_failure_does_not_skip_native_key_revocation(monkeypatch, 
 
 
 def test_native_cleanup_failure_does_not_leave_the_source_secret_active(monkeypatch):
+    """验证原生清理失败不使源密钥保持活动"""
     service, spec, payload, _, secrets, _, plugin = environment(monkeypatch)
     service.public_call(payload, cleanup_source=False)
     spec.update(cleanup=True, snapshot_version=0)
@@ -161,6 +167,7 @@ def test_native_cleanup_failure_does_not_leave_the_source_secret_active(monkeypa
 
 
 def test_cleanup_rejects_an_invalid_native_grant_identity(monkeypatch):
+    """验证清理拒绝无效的原生授权身份"""
     from src.plugin_sdk.errors import PluginValidationError
 
     service, spec, payload, calls, _, _, plugin = environment(monkeypatch)

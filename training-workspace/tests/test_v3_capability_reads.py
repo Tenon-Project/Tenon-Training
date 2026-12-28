@@ -11,6 +11,7 @@ from workspace_test_manifest import load_test_manifest
 
 
 def _host() -> FakeHost:
+    """创建测试宿主，加载清单中的数据库模型"""
     host = FakeHost(plugin_id="training-workspace")
     models = load_test_manifest()['database_models']
     for model in models:
@@ -32,6 +33,7 @@ CLAIM_ID = '44444444-4444-4444-8444-444444444444'
 
 
 def _start(host: FakeHost, workspace_id: str, lease_id: str, *, operation_id: str = OPERATION_ID):
+    """启动工作区运行时，创建操作和绑定记录"""
     data = host.context().data
     workspace = next(row for row in host.gateway.declared_v3_models['Workspace'].rows if row['id'] == workspace_id)
     workspace.update(state='starting', desired_state='running')
@@ -50,6 +52,7 @@ def _start(host: FakeHost, workspace_id: str, lease_id: str, *, operation_id: st
 
 
 def _reserve(host, workspace_id, lease_id, *, epoch, scopes, expires_at):
+    """预订密钥意图，创建能力凭据预留"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
     from backend.capability_contracts import CapabilitySecretIntent
 
@@ -68,6 +71,7 @@ def _workspace(
     state: str = "running",
     deleted_at=None,
 ):
+    """创建工作区测试数据并返回记录键"""
     workspace_id = host.next_uuid("Workspace")
     host.gateway.declared_v3_models["Workspace"].rows.append({
         "id": workspace_id,
@@ -95,6 +99,7 @@ def _grant(
     revoked_at=None,
     secret_ref: str = "plugin-secret://training-workspace/runtime-capability/probe",
 ):
+    """创建能力授权记录"""
     return host.context().data.repository("WorkspaceCapabilityGrant").create(
         CreateRecord({
             "workspace_id": workspace_id,
@@ -118,6 +123,7 @@ def _grant(
 
 
 def test_capability_reads_are_owned_and_reject_deleted_workspace():
+    """验证能力读取属于所有者且拒绝已删除工作区"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -149,6 +155,7 @@ def test_capability_reads_are_owned_and_reject_deleted_workspace():
 
 
 def test_capability_grant_reads_exclude_revoked_grants_and_bind_lease():
+    """验证能力授权读取排除已撤销授权并绑定租约"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -207,6 +214,7 @@ def test_capability_grant_reads_exclude_revoked_grants_and_bind_lease():
     ),
 )
 def test_workspace_record_accepts_every_persisted_state(state: str):
+    """验证工作区记录接受每个持久化状态"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -231,6 +239,7 @@ def test_workspace_record_accepts_every_persisted_state(state: str):
 
 
 def test_historical_capability_grant_with_null_idempotency_key_remains_readable():
+    """验证幂等键为空的历史能力授权保持可读"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -261,6 +270,7 @@ def test_historical_capability_grant_with_null_idempotency_key_remains_readable(
 
 
 def test_capability_grant_accepts_real_host_iso_datetime_transport():
+    """验证能力授权接受真实宿主 ISO 日期时间传输"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -292,6 +302,7 @@ def test_capability_grant_accepts_real_host_iso_datetime_transport():
 
 
 def test_capability_lease_read_requires_exact_fencing_epoch():
+    """验证能力租约读取需要精确围栏纪元"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -325,6 +336,7 @@ def test_capability_lease_read_requires_exact_fencing_epoch():
 def test_capability_lease_read_rejects_invalid_epoch_before_data_access(
     fencing_epoch: object,
 ):
+    """验证能力租约读取在数据访问前拒绝无效纪元"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -347,6 +359,7 @@ def test_capability_lease_read_rejects_invalid_epoch_before_data_access(
 
 
 def test_capability_replacement_is_transactional_and_replay_does_not_change_grant():
+    """验证能力替换是事务性的且重放不改变授权"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -426,6 +439,7 @@ def test_capability_replacement_is_transactional_and_replay_does_not_change_gran
 
 
 def test_capability_replacement_rolls_back_revocation_when_create_fails():
+    """验证能力替换在创建失败时回滚撤销"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -489,6 +503,7 @@ def test_capability_replacement_rolls_back_revocation_when_create_fails():
 
 
 def test_capability_revocation_is_transactional_and_replay_has_no_updates():
+    """验证能力撤销是事务性的且重放无更新"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -547,6 +562,7 @@ def test_capability_revocation_is_transactional_and_replay_has_no_updates():
 
 
 def test_v3_capability_service_keeps_secret_side_effects_outside_data_transactions():
+    """验证 v3 能力服务将密钥副作用置于数据事务外"""
     from test_capability_secret_claims import SecretHost
     from backend.repositories.capability import WorkspaceCapabilityRepository
     from backend.services.capability import WorkspaceCapabilityService
@@ -613,6 +629,7 @@ def test_v3_capability_service_keeps_secret_side_effects_outside_data_transactio
 
 
 def test_capability_revocation_rolls_back_all_rows_when_one_update_fails():
+    """验证能力撤销在单个更新失败时回滚所有行"""
     from backend.repositories.capability import WorkspaceCapabilityRepository
 
     host = _host()
@@ -662,6 +679,7 @@ def test_capability_revocation_rolls_back_all_rows_when_one_update_fails():
 
 
 def test_v3_capability_authenticator_binds_owner_scope_and_runtime_lease():
+    """验证 v3 能力认证器绑定所有者、范围和运行时租约"""
     import hashlib
 
     from backend.repositories import WorkspaceCapabilityRepository
@@ -729,6 +747,7 @@ def test_v3_capability_authenticator_rejects_identity_scope_and_lease_mismatch(
     epoch_matches: bool,
     scope: str,
 ):
+    """验证 v3 能力认证器拒绝身份、范围和租约不匹配"""
     import hashlib
 
     from backend.repositories import WorkspaceCapabilityRepository
@@ -779,6 +798,7 @@ def test_v3_capability_authenticator_rejects_identity_scope_and_lease_mismatch(
 
 @pytest.mark.parametrize("token", (None, True, "short", "x" * 42, "x y" * 20))
 def test_v3_capability_authenticator_rejects_invalid_token_before_data(token: object):
+    """验证 v3 能力认证器在数据前拒绝无效令牌"""
     from backend.repositories import WorkspaceCapabilityRepository
     from backend.services.capability_v3 import WorkspaceCapabilityAuthenticator
     from backend.exceptions import WorkspaceForbidden

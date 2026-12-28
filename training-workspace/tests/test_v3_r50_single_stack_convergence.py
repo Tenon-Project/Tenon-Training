@@ -95,6 +95,7 @@ def _active_grants(host, workspace_id: str) -> dict[str, int]:
 
 
 def _reservation_state(host, workspace_id: str) -> str | None:
+    """查询工作区预订的当前状态"""
     rows = [
         row for row in host.gateway.declared_v3_models["WorkspaceReservation"].rows
         if row["workspace_id"] == workspace_id
@@ -105,6 +106,7 @@ def _reservation_state(host, workspace_id: str) -> str | None:
 
 
 def _binding_state(host, workspace_id: str) -> str | None:
+    """查询工作区运行时绑定的当前状态"""
     rows = [
         row for row in host.gateway.declared_v3_models["WorkspaceRuntimeBinding"].rows
         if row["workspace_id"] == workspace_id
@@ -115,6 +117,7 @@ def _binding_state(host, workspace_id: str) -> str | None:
 
 
 def _workspace_row(host, workspace_id: str) -> dict[str, object]:
+    """查询工作区的行数据"""
     rows = host.gateway.declared_v3_models["Workspace"].rows
     return next(row for row in rows if row["id"] == workspace_id)
 

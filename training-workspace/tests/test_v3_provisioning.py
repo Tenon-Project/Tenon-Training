@@ -28,6 +28,7 @@ def test_v3_provisioning_allows_http_only_for_exact_loopback_hosts(
     clone_url,
     accepted,
 ) -> None:
+    """验证 v3 供给仅对精确回环主机允许 HTTP"""
     from backend.services.provisioning import _valid_clone_urls
 
     assert _valid_clone_urls(
@@ -37,6 +38,7 @@ def test_v3_provisioning_allows_http_only_for_exact_loopback_hosts(
 
 
 def _host() -> FakeHost:
+    """创建测试宿主，声明供给所需的模型"""
     host = FakeHost(plugin_id="training-workspace")
     host.declare_model(
         "Workspace",
@@ -78,6 +80,7 @@ def _host() -> FakeHost:
 
 
 def _key_store(*, generate=None):
+    """创建密钥存储的测试实现，配置认领和解析回调"""
     from backend.services.provisioning_key_material import WorkspaceProvisioningKeyStore
     from backend.services.deploy_key_material import generate_workspace_deploy_key_pair
     from src.plugin_sdk.errors import PluginConflictError
@@ -117,6 +120,7 @@ def _key_store(*, generate=None):
 
 
 def _missing_native_key(_payload):
+    """模拟缺失原生密钥的错误响应"""
     from src.plugin_sdk.errors import PluginNotFoundError
     raise PluginNotFoundError('not created', code='scm.deploy_key_not_found')
 
@@ -127,6 +131,7 @@ def test_v3_provisioning_activates_binding_with_cas_after_external_registration(
     operation_state: str,
     repository_source: str,
 ) -> None:
+    """验证 v3 供给在外部注册后用 CAS 激活绑定"""
     from backend.repositories import WorkspaceProvisioningRepository
     from backend.services.provisioning import WorkspaceProvisioningService
     from backend.services.deploy_key_material import WorkspaceDeployKeyPair

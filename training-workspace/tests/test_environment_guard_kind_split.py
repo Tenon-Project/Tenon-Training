@@ -11,11 +11,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _payload(action, options=None):
+    """构建审批请求载荷的测试辅助函数"""
     return {"action": action, "request_id": str(uuid4()), "draft_hash": "a" * 64,
             "base_revision_id": str(uuid4()), "options": options if options is not None else {}}
 
 
 def test_host_registered_kind_uses_existing_preset_and_override_precedence(monkeypatch):
+    """验证宿主注册类型使用现有预设和覆盖优先级"""
     from src.apps.plugin.core.manifest_v2 import normalize_api_v2_guard_contract
     from src.apps.plugin.guard_registration import PluginGuardRuntime, _kind_spec
     from src.apps.core.guard.contracts import Risk, RiskPolicy, ConfirmStrength
@@ -49,6 +51,7 @@ def test_host_registered_kind_uses_existing_preset_and_override_precedence(monke
 
 
 def test_build_schema_excludes_active_changes_and_forged_retry_options():
+    """验证构建模式排除活跃变更和伪造重试选项"""
     build_schema = json.loads((ROOT / "contracts/guard/environment_build.json").read_text())
     change_schema = json.loads((ROOT / "contracts/guard/environment.json").read_text())
     for p in (_payload("build"), _payload("retry", {"build_id": str(uuid4()), "arch": "x86_64", "number": 1})):
@@ -73,11 +76,12 @@ def test_build_schema_excludes_active_changes_and_forged_retry_options():
     ("environment_build", "retry", {"build_id": str(uuid4()), "arch": "x86_64", "number": 1, "apply": True}, "build_change"),
 ])
 def test_executor_rejects_wrong_kind_or_forged_action_before_getting_plugin(monkeypatch, kind, action, options, handler):
+    """验证执行器在获取插件前拒绝错误类型或伪造动作"""
     from src.plugin_sdk import guard
     from importlib import import_module
     from test_manifest_models_state import _effective_manifest
 
-    # The real plugin loader establishes its owner namespace for decorators.
+    # 真实插件加载器为装饰器建立所有者命名空间
     _effective_manifest()
     environment_guard = import_module("plugins.training-workspace.backend.environment_guard")
     monkeypatch.setattr(environment_guard, "get_plugin", lambda *_args: pytest.fail("invalid kind reached plugin/executor"))

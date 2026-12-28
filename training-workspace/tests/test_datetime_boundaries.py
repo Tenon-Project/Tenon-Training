@@ -6,6 +6,7 @@ import pytest
 
 
 def test_workspace_datetime_boundaries_interpret_naive_values_in_system_timezone():
+    """验证工作区服务中无时区时间值按系统时区解释并转换为 UTC"""
     from backend.exceptions import WorkspaceProtocolError
     from backend.services import access, capability, image_rollout, lifecycle, runtime_events
 

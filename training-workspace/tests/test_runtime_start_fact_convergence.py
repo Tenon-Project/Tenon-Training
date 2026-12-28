@@ -8,6 +8,7 @@ from test_v3_lifecycle import _create_payload, _host
 
 
 def environment():
+    """构建运行时启动事实收敛的测试环境"""
     from backend.repositories.lifecycle import WorkspaceLifecycleRepository
     from backend.repositories.runtime_start_cleanup import WorkspaceRuntimeStartCleanupRepository
     from backend.services.lifecycle import WorkspaceLifecycleService
@@ -41,11 +42,13 @@ def environment():
 
 
 def fail(lifecycle, workspace_id, operation_id):
+    """标记操作为失败状态"""
     return lifecycle.fail_operation(operation_id=operation_id, workspace_id=workspace_id,
         error_code='start_failed', error_message='Runtime start failed')
 
 
 def proof(workspace_id, operation_id, lease_id):
+    """构建运行时启动撤销证明"""
     from backend.repositories.runtime_start_cleanup import RuntimeStartCancellation
 
     return RuntimeStartCancellation.parse({'workspace_id': workspace_id, 'request_id': operation_id,
@@ -54,6 +57,7 @@ def proof(workspace_id, operation_id, lease_id):
 
 
 def test_failed_prepared_start_keeps_reservation_until_cancellation_proof():
+    """验证失败的准备启动在撤销证明前保留预订"""
     host, lifecycle, cleanup, workspace_id, operation_id, lease_id, now = environment()
     failed = fail(lifecycle, workspace_id, operation_id)
     models = host.gateway.declared_v3_models
@@ -70,6 +74,7 @@ def test_failed_prepared_start_keeps_reservation_until_cancellation_proof():
 
 
 def test_cleanup_cannot_release_another_operations_reservation_or_binding():
+    """验证清理不能释放其他操作的预订或绑定"""
     host, lifecycle, cleanup, workspace_id, operation_id, lease_id, now = environment()
     fail(lifecycle, workspace_id, operation_id)
     item = cleanup.pending().items[0]
@@ -84,6 +89,7 @@ def test_cleanup_cannot_release_another_operations_reservation_or_binding():
 
 
 def test_late_failure_only_marks_old_operation_not_new_workspace():
+    """验证迟到失败仅标记旧操作而非新工作区"""
     host, lifecycle, _, workspace_id, operation_id, _, now = environment()
     models = host.gateway.declared_v3_models
     old = next(row for row in models['WorkspaceOperation'].rows if row['id'] == operation_id)
@@ -102,6 +108,7 @@ def test_late_failure_only_marks_old_operation_not_new_workspace():
 
 
 def test_failed_runtime_retains_user_slot_and_blocks_restarting_same_workspace():
+    """验证失败运行时保留用户槽位并阻止重启同一工作区"""
     from backend.repositories.runtime_start_facts import pending_failed_runtime_count
     from backend.services.lifecycle import WorkspaceConflict
 
@@ -119,6 +126,7 @@ def test_failed_runtime_retains_user_slot_and_blocks_restarting_same_workspace()
 
 
 def test_wrong_lease_proof_rolls_back_local_release():
+    """验证错误租约证明回滚本地释放"""
     host, lifecycle, cleanup, workspace_id, operation_id, _, now = environment()
     fail(lifecycle, workspace_id, operation_id)
     before = deepcopy(host.gateway.declared_v3_models['WorkspaceReservation'].rows)
@@ -129,6 +137,7 @@ def test_wrong_lease_proof_rolls_back_local_release():
 
 
 def test_quota_snapshot_counts_failed_runtime_until_cleanup_ack(monkeypatch):
+    """验证配额快照在清理确认前计数失败运行时"""
     from types import SimpleNamespace
     from backend.services.quota import quota_snapshot
 
@@ -146,6 +155,7 @@ def test_quota_snapshot_counts_failed_runtime_until_cleanup_ack(monkeypatch):
 
 
 def test_stale_absence_cannot_release_a_new_start_reservation():
+    """验证过期缺席不能释放新启动预订"""
     from test_v3_maintenance import _service
 
     host, _, _, workspace_id, _, _, now = environment()
@@ -163,6 +173,7 @@ def test_stale_absence_cannot_release_a_new_start_reservation():
 
 
 def test_unconfirmed_absence_keeps_expired_binding_facts():
+    """验证未确认缺席保留过期绑定事实"""
     from test_v3_maintenance import _service
 
     host, _, _, _, _, lease_id, now = environment()

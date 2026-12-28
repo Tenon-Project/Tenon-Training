@@ -11,6 +11,7 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """创建测试宿主，声明流量使用所需的模型"""
     host = FakeHost(plugin_id="training-workspace")
     host.declare_model(
         "Workspace",
@@ -52,6 +53,7 @@ def _host() -> FakeHost:
 
 
 def _event(workspace_id: str, nonce: str, *, ingress_bytes: int = 1024**3):
+    """构建流量使用事件的测试数据"""
     return {
         "workspace_id": workspace_id,
         "lease_id": str(uuid4()),
@@ -73,6 +75,7 @@ def _event(workspace_id: str, nonce: str, *, ingress_bytes: int = 1024**3):
 
 
 def test_v3_traffic_usage_ingest_is_transactional_and_nonce_idempotent() -> None:
+    """验证 v3 流量使用摄取是事务性的且 nonce 幂等"""
     from backend.repositories import WorkspaceTrafficUsageRepository
     from backend.services.traffic_usage import WorkspaceTrafficUsageService
 
@@ -108,6 +111,7 @@ def test_v3_traffic_usage_ingest_is_transactional_and_nonce_idempotent() -> None
 
 
 def test_v3_traffic_usage_replay_rejects_changed_payload_and_rolls_back() -> None:
+    """验证 v3 流量使用重放拒绝变更载荷并回滚"""
     from backend.repositories import WorkspaceTrafficUsageRepository
     from backend.services.traffic_usage import WorkspaceTrafficUsageService
 
@@ -131,6 +135,7 @@ def test_v3_traffic_usage_replay_rejects_changed_payload_and_rolls_back() -> Non
 
 
 def test_v3_traffic_usage_rejects_estimated_cost_bigint_overflow_before_write() -> None:
+    """验证 v3 流量使用在写入前拒绝估算成本 bigint 溢出"""
     from backend.repositories import WorkspaceTrafficUsageRepository
     from backend.services.traffic_usage import WorkspaceTrafficUsageService
 

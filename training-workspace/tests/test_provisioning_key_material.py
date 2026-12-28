@@ -10,6 +10,7 @@ from test_v3_provisioning import _host, _key_store
 
 
 def _environment(*, reserve=True):
+    """构建密钥材料供给的测试环境，配置工作区和操作数据"""
     from backend.repositories.provisioning import WorkspaceProvisioningRepository
 
     host = _host()
@@ -31,6 +32,7 @@ def _environment(*, reserve=True):
 
 
 def _checkpoint(repository, facts, material):
+    """将密钥材料检查点持久化到绑定记录"""
     repository.checkpoint_key_material(facts, interactive_ref=material.interactive.secret_ref,
         interactive_public_key=material.interactive.public_key, interactive_fingerprint=material.interactive.fingerprint,
         snapshot_ref=material.snapshot.secret_ref, snapshot_public_key=material.snapshot.public_key,
@@ -38,6 +40,7 @@ def _checkpoint(repository, facts, material):
 
 
 def test_host_claim_replay_and_binding_checkpoint_reuse_the_same_key_material():
+    """验证宿主认领重放和绑定检查点复用同一密钥材料"""
     _, repository, facts = _environment()
     store, rows = _key_store()
     material = store.prepare(facts, 'pinned-host-key\n')
@@ -126,6 +129,7 @@ def test_claim_conflict_reads_and_validates_concurrent_winner(monkeypatch: pytes
 
 
 def test_material_rejects_another_project_owner_or_host_policy():
+    """验证材料拒绝其他项目所有者或宿主策略"""
     from backend.exceptions import WorkspaceProtocolError
 
     _, _, facts = _environment()
@@ -139,6 +143,7 @@ def test_material_rejects_another_project_owner_or_host_policy():
 
 
 def test_source_key_private_public_and_fingerprint_must_match():
+    """验证源密钥私钥、公钥和指纹必须匹配"""
     from backend.services.deploy_key_material import generate_workspace_deploy_key_pair
 
     _, _, facts = _environment()
@@ -151,6 +156,7 @@ def test_source_key_private_public_and_fingerprint_must_match():
 
 
 def test_binding_cas_failure_rolls_back_the_operation_fence():
+    """验证绑定 CAS 失败回滚操作围栏"""
     from src.plugin_sdk.data import RecordKey, UpdateRecord
 
     host, repository, facts = _environment()
@@ -168,6 +174,7 @@ def test_binding_cas_failure_rolls_back_the_operation_fence():
 
 
 def test_retry_after_one_native_key_succeeds_does_not_generate_new_material():
+    """验证一个原生密钥成功后重试不生成新材料"""
     from backend.services.deploy_key_material import generate_workspace_deploy_key_pair
     from backend.services.provisioning import WorkspaceProvisioningService
 
