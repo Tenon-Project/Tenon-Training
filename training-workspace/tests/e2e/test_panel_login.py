@@ -14,6 +14,14 @@ from .panel_login import encrypted_login_body
 
 
 def _b64u_decode(segment: str) -> bytes:
+    """把去掉填充符的 URL-safe base64 片段还原为原始字节。
+
+    Args:
+        segment: 不含 ``=`` 填充的 URL-safe base64 字符串。
+
+    Returns:
+        解码后的原始字节。
+    """
     padding_len = (-len(segment)) % 4
     return base64.urlsafe_b64decode(segment + "=" * padding_len)
 

@@ -1,11 +1,9 @@
-"""Real managed-image admission + Guard apply/rollback over isolated Panel HTTP.
+"""在隔离面板 HTTP 上执行真实的托管镜像准入与 Guard 应用/回滚验收。
 
-Only the queued frozen build job is seeded to reuse an independently built
-artifact; the real Panel Worker must independently fetch the builder receipt,
-verify the manifest and evidence, request host admission and persist the
-artifact. The Guard, repository, TLS and live registry verification are not
-mocked. This helper refuses any database other than the explicitly isolated
-portable integration fixture's SQLite file.
+只写入处于排队状态的冻结构建任务，用于复用独立构建好的制品；真实的 Panel
+Worker 必须自行拉取构建器回执、校验清单与证据、申请宿主准入并落盘制品。
+Guard、仓库、TLS 与在线镜像仓库校验都不做 mock。本辅助脚本拒绝使用除显式
+隔离的可移植集成夹具 SQLite 文件之外的任何数据库。
 """
 from __future__ import annotations
 
@@ -34,6 +32,20 @@ django.setup()
 
 
 def _inside(docker, panel, source, payload=None):
+    """在隔离面板容器内执行脚本并取回单条证据记录。
+
+    Args:
+        docker: 受控的 docker 执行函数。
+        panel: 面板容器名。
+        source: 待执行的 Python 源码片段。
+        payload: 通过标准输入注入的参数。
+
+    Returns:
+        解析后的证据字典。
+
+    Raises:
+        RuntimeError: 输出中证据记录不是恰好一条时。
+    """
     code = _ISOLATION + "\nimport json\nargs=" + repr(payload or {}) + "\n" + source
     result = docker("exec", panel, "python", "-c", code)
     matches = [line[len(_MARKER):] for line in result.splitlines() if line.startswith(_MARKER)]
@@ -43,6 +55,7 @@ def _inside(docker, panel, source, payload=None):
 
 
 def _enqueue(docker, panel, task_type):
+    """在隔离面板容器内把指定类型的任务入队。"""
     return _inside(docker, panel, """
 from src.apps.workers.task_queue import TaskQueue
 from uuid import uuid4
@@ -57,11 +70,36 @@ def accept_managed_builder(*, panel, worker, public_port, public_netloc, public_
                            pool_id: str, job_id: str, image_digest: str,
                            repository: str, config: dict, recipe_hash: str,
                            actor_id: int = 501) -> str:
-    """Return the real succeeded attempt ID for subsequent preview acceptance.
+    """返回真实的成功尝试 ID，供后续预览验收使用。
 
-    `config` contains the exact frozen `code_server`, packages and scripts from
-    the real prebuilt job plus requested architecture/resources. All changes
-    target the caller's temporary Panel container and fixture database only.
+    ``config`` 包含来自真实预构建作业的精确冻结 ``code_server``、依赖包与
+    脚本，外加请求的架构与资源。所有改动只作用于调用方的临时面板容器与
+    夹具数据库。
+
+    Args:
+        panel: 面板容器名。
+        worker: Worker 容器名。
+        public_port: 面板对外端口。
+        public_netloc: 面板对外主机与端口。
+        public_scheme: 面板对外协议。
+        authorization: 访问认证头。
+        docker: 受控的 docker 执行函数。
+        public_json: 发起真实 HTTP 请求的函数。
+        wait_until: 轮询等待函数。
+        pool_id: 资源池 ID。
+        job_id: 构建作业 ID，形如 ``build:arch:attempt``。
+        image_digest: 目标镜像摘要。
+        repository: 镜像仓库地址。
+        config: 完整的环境配方配置。
+        recipe_hash: 配方规范化哈希。
+        actor_id: 执行者用户 ID。
+
+    Returns:
+        真实成功的构建尝试 ID。
+
+    Raises:
+        RuntimeError: 缺少真实 Worker，或任一校验、Guard 流程失败时。
+        AssertionError: 作业标识、架构、摘要、资源池或配方哈希不符时。
     """
     build_id, arch, attempt = job_id.split(":")
     assert str(UUID(build_id)) == build_id and attempt == "1"
@@ -74,9 +112,8 @@ def accept_managed_builder(*, panel, worker, public_port, public_netloc, public_
     if not worker:
         raise RuntimeError("isolated real Worker is required")
 
-    # Load the exact operator-provisioned host policy (not plugin-supplied) and
-    # place the matching credential into only the isolated plugin's secret vault.
-    # No token contents are returned or emitted in logs/test arguments.
+    # 加载运维方实际下发的宿主策略（不是插件提供的），并把匹配的凭据只写入
+    # 隔离插件的密钥保管库。令牌内容不返回、不出现在日志或测试参数中。
     _inside(docker, panel, """
 from src.apps.core.runtime_control.models import RuntimePool
 from src.apps.plugin.core.manager import plugin_manager
@@ -102,12 +139,14 @@ print('MANAGED_E2E_JSON='+json.dumps({'initialized':True}))
 """, {"pool_id": pool_id, "repository": repository, "actor_id": actor_id})
 
     def api(path, method="GET", body=None, headers=None):
+        """携带认证头调用面板接口，返回状态码与响应体。"""
         status, payload, _ = public_json(public_port, path, host=public_netloc,
                                          scheme=public_scheme, method=method, body=body,
                                          headers={**authorization, **(headers or {})})
         return status, payload
 
     def snapshot():
+        """读取环境草稿快照并断言请求成功。"""
         status, response = api(_PREFIX + "/draft")
         assert status == 200, f"environment draft HTTP {status}: {response.get('message')}"
         return response["data"]
@@ -121,6 +160,7 @@ print('MANAGED_E2E_JSON='+json.dumps({'initialized':True}))
     base_revision = baseline["active_revision_id"]
 
     def save(value):
+        """按当前草稿序号做乐观并发保存，返回保存后的草稿。"""
         current = snapshot()
         status, result = api(_PREFIX + "/draft", "PUT", value,
                              {"If-Match": str(current["draft_seq"])})
@@ -130,10 +170,9 @@ print('MANAGED_E2E_JSON='+json.dumps({'initialized':True}))
         return saved
 
     saved = save(config)
-    # Seed a queued attempt and frozen input only. It uses the exact externally
-    # built job ID so the real builder can idempotently serve its result. The
-    # application artifact, evidence, admission and succeeded state must all
-    # come exclusively from the real Worker. No fake verified artifact.
+    # 只写入一条排队中的尝试与冻结输入。它使用与外部构建完全一致的作业 ID，
+    # 让真实构建器能幂等地返回结果。应用制品、证据、准入与成功状态必须全部
+    # 来自真实 Worker，不接受任何伪造的已校验制品。
     seeded = _inside(docker, panel, """
 from src.apps.plugin.core.manager import plugin_manager
 from src.apps.plugin.core.database import PluginModelRegistry
@@ -166,6 +205,7 @@ print('MANAGED_E2E_JSON='+json.dumps({'attempt_id':str(attempt.id)}))
     _enqueue(docker, panel, "training_workspace.environment")
 
     def built():
+        """轮询构建详情，确认 Worker 已完成准入且证据齐备。"""
         status, result = api(_PREFIX + "/builds/" + build_id)
         assert status == 200, f"build detail HTTP {status}: {result.get('message')}"
         data = result["data"]
@@ -200,6 +240,7 @@ print('MANAGED_E2E_JSON='+json.dumps({'artifact_id':str(artifact.id),'admission'
     guard_ids = []
 
     def guarded(action, base, options):
+        """发起一次需 Guard 确认的变更，完成确认与外发并返回结果版本 ID。"""
         current = snapshot()
         command = {"action": action, "base_revision_id": base, "draft_hash": current["draft_hash"],
                    "request_id": str(uuid4()), "options": options}
@@ -214,6 +255,7 @@ print('MANAGED_E2E_JSON='+json.dumps({'artifact_id':str(artifact.id),'admission'
         _enqueue(docker, panel, "guard.outbox.dispatch")
         finished = {}
         def terminal():
+            """轮询 Guard 请求状态直至终态，失败即抛错。"""
             code, report = api(_PREFIX + "/requests/" + command["request_id"])
             assert code in (200, 202), f"Guard request HTTP {code}"
             current_state = report["data"]
@@ -231,8 +273,8 @@ print('MANAGED_E2E_JSON='+json.dumps({'artifact_id':str(artifact.id),'admission'
     assert active["active_revision_id"] == applied
     assert any(t["arch"] == arch and t["image_digest"] == image_digest for t in active["targets"])
     assert active["history"][0]["resources"] == config["resources"]
-    # Resource-only change and genuine rollback to a *managed* target both
-    # require the live host verifier; no legacy-only shortcut counts here.
+    # 仅改资源的变更与回滚到「托管」目标都必须经过在线宿主校验，
+    # 这里不接受任何仅遗留镜像的捷径。
     resources_only = deepcopy(config)
     idle = resources_only["resources"]["idle_timeout_seconds"]
     resources_only["resources"]["idle_timeout_seconds"] = idle + 1 if idle < 86400 else idle - 1
@@ -246,6 +288,7 @@ print('MANAGED_E2E_JSON='+json.dumps({'artifact_id':str(artifact.id),'admission'
     assert len(set(guard_ids)) == 3
 
     def guard_outbox_done():
+        """校验三条 Guard 确认记录与外发条目均已落库完成。"""
         evidence = _inside(docker, panel, """
 from src.apps.core.guard.models import GuardConfirmation, GuardOutbox
 from src.apps.core.runtime_control.models import RuntimeManagedImageAdmission

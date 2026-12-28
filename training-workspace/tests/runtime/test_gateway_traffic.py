@@ -1,3 +1,4 @@
+"""网关流量用量测试：租约绑定上报、outbox 重试持久化与代理侧计量准确性。"""
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +15,14 @@ LEASE_ID = "123e4567-e89b-12d3-a456-426614174006"
 
 
 def usage_record(**overrides):
+    """构造一条合法的流量用量记录。
+
+    Args:
+        **overrides: 需要覆盖默认字段的键值。
+
+    Returns:
+        WorkspaceTrafficRecord 实例。
+    """
     from workspace_runtime_gateway.traffic import WorkspaceTrafficRecord
 
     values = {
@@ -43,11 +52,13 @@ def usage_record(**overrides):
 
 @pytest.mark.asyncio
 async def test_gateway_traffic_outbox_delivers_strict_lease_bound_usage(tmp_path):
+    """验证用量事件严格绑定租约字段、带截止时间，且不含用户与宿主标识。"""
     from workspace_runtime_gateway.traffic import GatewayTrafficReporter
 
     delivered = []
 
     async def deliver(event):
+        """记录事件并返回受理结果。"""
         delivered.append(event)
         return {"accepted": True, "usage_id": event["nonce"]}
 
@@ -83,6 +94,7 @@ async def test_gateway_traffic_outbox_delivers_strict_lease_bound_usage(tmp_path
 
 @pytest.mark.asyncio
 async def test_gateway_traffic_outbox_survives_failure_and_process_recreation(tmp_path):
+    """验证投递失败后待处理条目留在库中，新进程可继续投递且不换 nonce。"""
     from workspace_runtime_gateway.traffic import (
         GatewayTrafficReporter,
         TrafficDeliveryError,
@@ -91,6 +103,7 @@ async def test_gateway_traffic_outbox_survives_failure_and_process_recreation(tm
     database = tmp_path / "gateway.sqlite3"
 
     async def fail(_event):
+        """模拟面板不可用而抛出投递异常。"""
         raise RuntimeError("panel unavailable")
 
     first = GatewayTrafficReporter(
@@ -106,6 +119,7 @@ async def test_gateway_traffic_outbox_survives_failure_and_process_recreation(tm
     delivered = []
 
     async def recover(event):
+        """模拟恢复后的正常投递。"""
         delivered.append(event)
         return {"accepted": True, "usage_id": event["nonce"]}
 
@@ -120,6 +134,7 @@ async def test_gateway_traffic_outbox_survives_failure_and_process_recreation(tm
 
 
 def test_gateway_traffic_record_rejects_unbounded_or_invalid_values():
+    """验证未知协议、窗口倒置、字节数与计数越界等非法用量记录被拒绝。"""
     with pytest.raises(ValueError, match="protocol"):
         usage_record(protocol="repository-user-input")
     with pytest.raises(ValueError, match="window"):
@@ -136,6 +151,7 @@ def test_gateway_traffic_record_rejects_unbounded_or_invalid_values():
 
 @pytest.mark.asyncio
 async def test_gateway_proxy_persists_and_delivers_real_http_traffic(tmp_path):
+    """验证代理转发真实 HTTP 请求后按窗口计出出入字节并投递用量事件。"""
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
         HOST_ID,
@@ -151,11 +167,13 @@ async def test_gateway_proxy_persists_and_delivers_real_http_traffic(tmp_path):
     delivery = asyncio.Event()
 
     async def accept_traffic(event):
+        """记录用量事件并唤醒等待方。"""
         delivered.append(event)
         delivery.set()
         return {"accepted": True, "usage_id": event["nonce"]}
 
     async def upstream_response(_request):
+        """返回固定响应体以产生可预期的出站字节数。"""
         return web.Response(body=b"traffic-response")
 
     upstream = web.Application()
@@ -204,6 +222,7 @@ async def test_gateway_proxy_persists_and_delivers_real_http_traffic(tmp_path):
 
 @pytest.mark.asyncio
 async def test_gateway_proxy_accounts_for_workspace_admission_rejection(tmp_path):
+    """验证并发上限触发的 429 被计入限流事件与峰值连接数。"""
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
         StaticResolver,
@@ -220,11 +239,13 @@ async def test_gateway_proxy_accounts_for_workspace_admission_rejection(tmp_path
     delivered = []
 
     async def slow_upstream(_request):
+        """占住连接直到被显式放行，用于制造并发竞争。"""
         entered.set()
         await release.wait()
         return web.Response(body=b"ok")
 
     async def accept_traffic(event):
+        """记录用量事件，出现 429 计数时唤醒等待方。"""
         delivered.append(event)
         if event["payload"]["http_429_count"]:
             limited.set()
@@ -281,6 +302,7 @@ async def test_gateway_proxy_accounts_for_workspace_admission_rejection(tmp_path
 
 @pytest.mark.asyncio
 async def test_gateway_proxy_accounts_for_upstream_503_and_aborted_upload(tmp_path):
+    """验证上游不可达导致的 503 与被中断的上传分别被计入异常断连指标。"""
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
         StaticResolver,
@@ -294,6 +316,7 @@ async def test_gateway_proxy_accounts_for_upstream_503_and_aborted_upload(tmp_pa
     failed = asyncio.Event()
 
     async def accept_traffic(event):
+        """记录用量事件并唤醒等待方。"""
         delivered.append(event)
         failed.set()
         return {"accepted": True, "usage_id": event["nonce"]}
@@ -324,6 +347,7 @@ async def test_gateway_proxy_accounts_for_upstream_503_and_aborted_upload(tmp_pa
 
 @pytest.mark.asyncio
 async def test_gateway_static_http_burst_does_not_exhaust_websocket_admission(tmp_path):
+    """验证静态 HTTP 突发打满 HTTP 配额后，WebSocket 准入额度仍独立可用。"""
     from dataclasses import replace
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
@@ -332,9 +356,11 @@ async def test_gateway_static_http_burst_does_not_exhaust_websocket_admission(tm
     )
 
     async def static(_request):
+        """返回固定短响应，用于快速打满 HTTP 请求配额。"""
         return web.Response(body=b"ok")
 
     async def ws_echo(request):
+        """建立 WebSocket 并读取到关闭为止，占住一条连接。"""
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         async for _ in socket:

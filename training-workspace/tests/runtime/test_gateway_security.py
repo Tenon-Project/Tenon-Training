@@ -1,3 +1,4 @@
+"""网关票据与会话安全测试：声明校验、签名篡改拒绝、一次性兑换与库表 schema。"""
 from __future__ import annotations
 
 import base64
@@ -17,6 +18,14 @@ TICKET_ID = "123e4567-e89b-12d3-a456-426614174009"
 
 
 def ticket_claims(**overrides: object) -> dict[str, object]:
+    """构造一份合法且类型严格的票据声明载荷。
+
+    Args:
+        **overrides: 需要覆盖默认字段的键值。
+
+    Returns:
+        票据声明字典。
+    """
     payload: dict[str, object] = {
         "schema_version": 1,
         "aud": "resource-gateway",
@@ -39,11 +48,13 @@ def ticket_claims(**overrides: object) -> dict[str, object]:
 
 @pytest.fixture
 def signing_key() -> MLDSA87PrivateKey:
+    """生成一把用于签发与验证的 ML-DSA-87 私钥。"""
     return MLDSA87PrivateKey.generate()
 
 
 @pytest.fixture
 def issuer(signing_key: MLDSA87PrivateKey):
+    """提供以固定 key id 绑定该私钥的票据签发器。"""
     from src.apps.core.runtime_control.gateway_tickets import GatewayTicketIssuer
 
     return GatewayTicketIssuer(key_id="key-2026-07", private_key=signing_key)
@@ -51,6 +62,7 @@ def issuer(signing_key: MLDSA87PrivateKey):
 
 @pytest.fixture
 def verifier(signing_key: MLDSA87PrivateKey):
+    """提供只持有对应公钥的网关票据验证器。"""
     from workspace_runtime_gateway.security import GatewayTicketVerifier
 
     return GatewayTicketVerifier(
@@ -61,6 +73,14 @@ def verifier(signing_key: MLDSA87PrivateKey):
 
 
 def _payload_segment(token: str) -> dict[str, object]:
+    """解出票据第三段的 JSON 载荷。
+
+    Args:
+        token: 以点号分隔的票据字符串。
+
+    Returns:
+        解码后的载荷字典。
+    """
     encoded = token.split(".")[2]
     raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
     return json.loads(raw)
@@ -72,6 +92,16 @@ def _sign_unchecked(
     *,
     key_id: str = "key-2026-07",
 ) -> str:
+    """绕过签发器直接按域分隔符规则签名任意载荷。
+
+    Args:
+        signing_key: 用于签名的私钥。
+        payload: 待签名的载荷字典。
+        key_id: 写入票据头部的密钥标识。
+
+    Returns:
+        四段式票据字符串。
+    """
     from workspace_runtime_gateway.security import DOMAIN_SEPARATOR, TOKEN_VERSION
 
     encoded_payload = base64.urlsafe_b64encode(
@@ -95,6 +125,18 @@ def _publish_session_route(
     route_id: str = "123e4567-e89b-12d3-a456-426614174010",
     idempotency_key: str = "route-publish-session-0001",
 ) -> None:
+    """向路由注册表发布一条会话可用的工作区路由。
+
+    Args:
+        database: 网关 SQLite 数据库路径。
+        lease_id: 租约标识。
+        fencing_epoch: 围栏纪元。
+        placement_id: 放置标识。
+        placement_version: 放置版本号。
+        route_version: 路由版本号。
+        route_id: 路由标识。
+        idempotency_key: 幂等键。
+    """
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
     host_id = "123e4567-e89b-12d3-a456-426614174004"
@@ -120,6 +162,7 @@ def _publish_session_route(
 
 
 def test_ticket_round_trip_uses_strict_typed_claims(issuer, verifier):
+    """验证票据往返后各声明字段类型严格一致，且令牌带版本与 key id 前缀。"""
     token = issuer.issue(ticket_claims())
 
     claims = verifier.verify(token, now=NOW)
@@ -136,6 +179,7 @@ def test_ticket_round_trip_uses_strict_typed_claims(issuer, verifier):
 
 
 def test_gateway_verifier_contains_public_keys_only(signing_key):
+    """验证验证器实例与模块源码都不持有或引用私钥与签发器。"""
     import inspect
 
     from workspace_runtime_gateway.security import GatewayTicketVerifier
@@ -174,6 +218,7 @@ def test_gateway_verifier_contains_public_keys_only(signing_key):
 def test_ticket_rejects_invalid_or_unknown_claims(
     signing_key, verifier, override, message
 ):
+    """验证参数化篡改的声明（受众、时间窗、TTL、类型、范围、未知字段）被拒绝。"""
     from workspace_runtime_gateway.security import TicketValidationError
 
     token = _sign_unchecked(signing_key, ticket_claims(**override))
@@ -183,6 +228,7 @@ def test_ticket_rejects_invalid_or_unknown_claims(
 
 
 def test_ticket_rejects_tampering_wrong_key_and_unknown_key(issuer, verifier):
+    """验证载荷篡改、错误公钥与未知 key id 三种情况均验证失败。"""
     from workspace_runtime_gateway.security import TicketValidationError
 
     token = issuer.issue(ticket_claims())
@@ -214,6 +260,7 @@ def test_ticket_rejects_tampering_wrong_key_and_unknown_key(issuer, verifier):
 
 
 def test_public_key_rotation_accepts_overlap_then_rejects_retired_key():
+    """验证轮换重叠期新旧票据都可验证，旧 key 退出信任集后即拒绝。"""
     from src.apps.core.runtime_control.gateway_tickets import GatewayTicketIssuer
     from workspace_runtime_gateway.security import GatewayTicketVerifier
 
@@ -244,6 +291,7 @@ def test_public_key_rotation_accepts_overlap_then_rejects_retired_key():
 def test_session_exchange_is_one_time_hash_only_and_persists_restart(
     tmp_path, issuer, verifier
 ):
+    """验证票据只能兑换一次会话、令牌与 nonce 不落明文，且重启后仍可解析会话。"""
     from workspace_runtime_gateway.store import GatewaySessionStore, TicketReplayError
 
     database = tmp_path / "gateway.sqlite3"
@@ -272,6 +320,7 @@ def test_session_exchange_is_one_time_hash_only_and_persists_restart(
 
 
 def test_concurrent_exchange_has_exactly_one_winner(tmp_path, issuer, verifier):
+    """验证并发兑换同一票据时恰好一个成功，其余全部判为重放。"""
     from workspace_runtime_gateway.store import GatewaySessionStore, TicketReplayError
 
     store = GatewaySessionStore(tmp_path / "gateway.sqlite3")
@@ -279,6 +328,7 @@ def test_concurrent_exchange_has_exactly_one_winner(tmp_path, issuer, verifier):
     token = issuer.issue(ticket_claims())
 
     def exchange() -> str:
+        """执行一次兑换，重放时返回占位串以便统计。"""
         try:
             return store.exchange_ticket(
                 token, verifier=verifier, now=NOW, session_ttl_seconds=7200
@@ -295,6 +345,7 @@ def test_concurrent_exchange_has_exactly_one_winner(tmp_path, issuer, verifier):
 
 
 def test_expired_revoked_and_stale_sessions_fail_closed(tmp_path, issuer, verifier):
+    """验证过期、水位前进后过期与工作区被撤销的会话一律失败关闭。"""
     from workspace_runtime_gateway.store import GatewaySessionStore, SessionRejectedError
 
     store = GatewaySessionStore(tmp_path / "gateway.sqlite3")
@@ -356,6 +407,7 @@ def test_expired_revoked_and_stale_sessions_fail_closed(tmp_path, issuer, verifi
 
 
 def test_store_schema_never_has_plaintext_secret_columns(tmp_path):
+    """验证票据与会话表不存在明文令牌/nonce 列，只存哈希列。"""
     from workspace_runtime_gateway.store import GatewaySessionStore
 
     database = tmp_path / "gateway.sqlite3"
@@ -382,6 +434,7 @@ def test_store_schema_never_has_plaintext_secret_columns(tmp_path):
 
 
 def test_future_store_schema_fails_closed_instead_of_downgrading(tmp_path):
+    """验证遇到更高版本的库 schema 时拒绝打开且不做降级改写。"""
     from workspace_runtime_gateway.store import GatewaySessionStore, GatewayStoreSchemaError
 
     database = tmp_path / "gateway.sqlite3"
@@ -418,6 +471,7 @@ def test_future_store_schema_fails_closed_instead_of_downgrading(tmp_path):
 
 
 def test_version_one_store_is_upgraded_to_route_schema(tmp_path):
+    """验证 v1 库被就地升级到路由 schema 并建出路由与隔离表。"""
     from workspace_runtime_gateway.store import GatewaySessionStore
 
     database = tmp_path / "gateway.sqlite3"
@@ -452,6 +506,7 @@ def test_version_one_store_is_upgraded_to_route_schema(tmp_path):
 
 
 def test_corrupt_persisted_session_scope_fails_closed(tmp_path, issuer, verifier):
+    """验证库中被篡改的会话 scope 被判为损坏并拒绝解析。"""
     from workspace_runtime_gateway.store import GatewaySessionStore, SessionRejectedError
 
     database = tmp_path / "gateway.sqlite3"
@@ -475,6 +530,7 @@ def test_corrupt_persisted_session_scope_fails_closed(tmp_path, issuer, verifier
 
 
 def test_gateway_ticket_session_is_declared_in_security_matrix():
+    """验证安全矩阵已声明网关票据会话的公钥校验、一次性与不落盘要求。"""
     from scripts.generate_security_matrix import security_matrix
 
     entry = next(

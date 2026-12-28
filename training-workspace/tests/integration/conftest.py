@@ -1,3 +1,8 @@
+"""training-workspace 集成测试夹具：按隔离包名加载 training-core 后端。
+
+提供按文件路径加载带连字符目录模块的辅助函数，以及在 training-workspace
+之外注册 training-core 数据模型的会话级夹具与逐用例清场夹具。
+"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -59,7 +64,15 @@ def _load_core_module(module_name: str, relative_path: str):
 
 @pytest.fixture(scope="session")
 def core_training_runtime(django_db_setup, django_db_blocker):
-    """Load training-core under an isolated package name beside training-workspace."""
+    """在 training-workspace 之外，以隔离包名加载 training-core。
+
+    Args:
+        django_db_setup: Django 会话级数据库初始化夹具。
+        django_db_blocker: 用于临时放开数据库访问阻止的夹具。
+
+    Returns:
+        含模型映射、模型定义与各服务模块的命名空间对象。
+    """
     from src.apps.plugin.core.database import PluginModelRegistry, register_api_v2_models
 
     package = sys.modules.get(CORE_PACKAGE)
@@ -121,6 +134,7 @@ def core_training_runtime(django_db_setup, django_db_blocker):
 
 @pytest.fixture(scope="session", autouse=True)
 def _prepare_core_training_models(request):
+    """会话内存在 django_db 用例时预先注册 training-core 数据模型。"""
     test_root = Path(__file__).resolve().parent
     if any(item.path.is_relative_to(test_root) and item.get_closest_marker("django_db") is not None
            for item in request.session.items):
@@ -129,6 +143,7 @@ def _prepare_core_training_models(request):
 
 @pytest.fixture(autouse=True)
 def _isolate_core_training_models(request):
+    """在数据库用例前后清空 training-core 相关模型数据，保证用例互相隔离。"""
     if request.node.get_closest_marker("django_db") is None:
         yield
         return

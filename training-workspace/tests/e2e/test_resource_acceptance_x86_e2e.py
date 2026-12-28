@@ -1,3 +1,9 @@
+"""x86 Linux 真实资源验收 E2E 编排脚本。
+
+在真实 Docker 宿主上创建隔离的出口网络、汇聚容器与两对工作区（出口代理 +
+运行时容器），施加内存与设备 IO 限额，依次执行 R40/R41/R42/R44/R45 检查，
+最后清理并在前后快照比对中确认没有残留。
+"""
 from __future__ import annotations
 
 import argparse
@@ -22,13 +28,14 @@ DEFAULT_RUNTIME_IMAGE = "node:20-bookworm-slim"
 ALLOWED_HOST = "egress-allow.example.test"
 ALLOWED_PORT = 8443
 RUNTIME_MEMORY_MAX_BYTES = 256 * 1024**2
-# memory.high is a soft throttle and never invokes OOM. Keep the acceptance
-# resource class close enough to memory.max for the bounded probe to exercise
-# both controls within one maintenance window.
+# memory.high 是软限流，从不触发 OOM。让验收资源档与 memory.max 足够接近，
+# 使有界探针能在同一个维护窗口内同时演练两种控制。
 RUNTIME_MEMORY_HIGH_BYTES = 240 * 1024**2
 
 
 class AcceptanceE2EError(RuntimeError):
+    """资源验收流程中的可预期失败。"""
+
     pass
 
 
@@ -38,6 +45,19 @@ def run(
     timeout: int = 120,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
+    """以有界、无 shell 的方式执行一条子进程命令。
+
+    Args:
+        argv: 命令参数序列。
+        timeout: 超时秒数，取值范围 1 到 1800。
+        check: 为 True 时返回码非零即报错。
+
+    Returns:
+        子进程完成结果。
+
+    Raises:
+        AcceptanceE2EError: 参数非法、输出超出上限，或需要检查而返回码非零时。
+    """
     if (
         not argv
         or timeout < 1
@@ -76,6 +96,8 @@ def run(
 
 
 class Harness:
+    """资源验收执行编排器：准备环境、跑检查、清理并比对快照。"""
+
     def __init__(
         self,
         *,
@@ -86,6 +108,16 @@ class Harness:
         io_device: Path,
         protected_containers: tuple[str, ...],
     ) -> None:
+        """记录编排参数并按维护窗口派生确定性的工作区标识。
+
+        Args:
+            repository_root: 仓库根目录。
+            artifact_dir: 验收产物输出目录。
+            maintenance_id: 维护窗口 ID（UUID）。
+            runtime_image: 探针运行时镜像标签。
+            io_device: 承载 Docker 数据根的块设备路径。
+            protected_containers: 必须保持运行且不得受影响的容器名。
+        """
         self.repository_root = repository_root
         self.artifact_dir = artifact_dir
         self.maintenance_id = maintenance_id
@@ -108,6 +140,14 @@ class Harness:
         self.protected_before: dict[str, str] = {}
 
     def execute(self) -> dict[str, object]:
+        """执行完整验收流程并返回结构化结果。
+
+        无论中途是否失败都会走清理与快照比对，最终状态由「无失败 + 无清理
+        错误 + 快照稳定 + 五项检查全通过」共同决定。
+
+        Returns:
+            含状态、宿主信息、检查结果与清理结论的字典。
+        """
         self._preconditions()
         self.before = self._snapshot("before")
         self._write_json("snapshot-before.json", self.before)
@@ -170,6 +210,11 @@ class Harness:
         return result
 
     def _preconditions(self) -> None:
+        """校验平台、Docker、cgroup v2、IO 设备与受保护容器等前置条件。
+
+        Raises:
+            AcceptanceE2EError: 任一前置条件不满足时。
+        """
         if (
             sys.platform != "linux"
             or platform.machine() not in {"x86_64", "amd64"}
@@ -245,6 +290,7 @@ class Harness:
             self.protected_before[name] = str(inspected[0]["Id"])
 
     def _prepare_files(self) -> None:
+        """创建工作目录并写入出口汇聚服务的源码。"""
         self.work_root.mkdir(mode=0o700)
         for name in ("enrollment", "runtime-data"):
             (self.work_root / name).mkdir(mode=0o700)
@@ -290,6 +336,14 @@ server.serve_forever()
         self._write_private(self.work_root / "sink.py", sink_source, 0o600)
 
     def _prepare_images(self) -> tuple[str, str]:
+        """确保探针镜像存在并返回运行时与 Python 镜像的不可变摘要引用。
+
+        Returns:
+            ``(运行时镜像引用, Python 镜像引用)`` 二元组。
+
+        Raises:
+            AcceptanceE2EError: 探针镜像不是 Linux amd64 时。
+        """
         self.runtime_image_was_present = (
             self._docker_completed(
                 "image", "inspect", self.runtime_image_tag, check=False
@@ -313,6 +367,11 @@ server.serve_forever()
         return runtime, python
 
     def _immutable_reference(self, image: str) -> str:
+        """返回镜像的仓库摘要引用。
+
+        Raises:
+            AcceptanceE2EError: 镜像没有不可变的仓库摘要时。
+        """
         values = self._docker_json(
             "image", "inspect", "--format", "{{json .RepoDigests}}", image
         )
@@ -326,6 +385,7 @@ server.serve_forever()
         return values[0]
 
     def _prepare_tls(self) -> None:
+        """签发一天的自签 CA 与服务器证书，并设置各自的读取权限。"""
         ca_key = self.work_root / "ca.key"
         ca_cert = self.work_root / "ca.pem"
         server_key = self.work_root / "server.key"
@@ -399,6 +459,11 @@ server.serve_forever()
             path.chmod(mode)
 
     def _prepare_preflight(self, python_reference: str) -> None:
+        """写入 Agent 注册环境、镜像目录、部署环境与验收预算文件。
+
+        Args:
+            python_reference: Python 探针镜像的不可变引用。
+        """
         enrollment = self.work_root / "enrollment"
         shutil.copyfile(self.work_root / "ca.pem", enrollment / "ca.pem")
         shutil.copyfile(self.work_root / "server.pem", enrollment / "agent.pem")
@@ -484,6 +549,7 @@ server.serve_forever()
         )
 
     def _prepare_sink(self) -> None:
+        """创建出口网络并启动受限的 TLS 上传汇聚容器。"""
         network = f"sm-resource-acceptance-egress-{self.maintenance_id}"
         self._docker_completed(
             "network",
@@ -537,6 +603,11 @@ server.serve_forever()
         self._wait_running(name)
 
     def _prepare_workspace_pairs(self, runtime_reference: str) -> None:
+        """为每个工作区创建内部网络、卷、目录初始化容器、出口代理与运行时。
+
+        Args:
+            runtime_reference: 运行时镜像的不可变引用。
+        """
         egress_network = f"sm-resource-acceptance-egress-{self.maintenance_id}"
         spec_hash = hashlib.sha256(self.maintenance_id.encode("ascii")).hexdigest()
         for workspace_id in self.workspace_ids:
@@ -627,6 +698,7 @@ server.serve_forever()
         egress_network: str,
         spec_hash: str,
     ) -> None:
+        """创建并启动带完整资源限额的出口代理容器，并接入出口网络。"""
         source = (
             self.repository_root
             / "plugins"
@@ -706,6 +778,7 @@ server.serve_forever()
         spec_hash: str,
         runtime_reference: str,
     ) -> None:
+        """创建并启动带内存、CPU、ulimit 与设备 IO 限额的运行时容器。"""
         self._docker_completed(
             "create",
             "--name",
@@ -782,6 +855,7 @@ server.serve_forever()
         self._apply_memory_high(name)
 
     def _apply_memory_high(self, runtime_name: str) -> None:
+        """用一次性宿主命名空间容器调用生产控制器写入 memory.high。"""
         target_id = self._docker_text(
             "inspect", "--format", "{{.Id}}", runtime_name
         ).strip()
@@ -836,6 +910,14 @@ server.serve_forever()
         self.created_containers.remove(helper)
 
     def _run_plan(self) -> dict[str, object]:
+        """生成资源执行计划并断言其进入可执行状态。
+
+        Returns:
+            计划字典。
+
+        Raises:
+            AcceptanceE2EError: 计划状态不是可执行时。
+        """
         executable = self.repository_root / "plugins/training-workspace/deploy/workspace-runtime-agent/resource_acceptance.py"
         completed = run(
             (
@@ -855,6 +937,17 @@ server.serve_forever()
         return value
 
     def _run_check(self, identifier: str) -> dict[str, object]:
+        """执行单项资源检查并要求其唯一且通过。
+
+        Args:
+            identifier: 检查项标识（如 R40）。
+
+        Returns:
+            该检查的 JSON 结果。
+
+        Raises:
+            AcceptanceE2EError: 输出非法 JSON，或检查未通过时。
+        """
         executable = (
             self.repository_root
             / "plugins/training-workspace/deploy/workspace-runtime-agent/resource_acceptance_executor.py"
@@ -893,6 +986,11 @@ server.serve_forever()
         return value
 
     def _cleanup(self) -> list[str]:
+        """按维护窗口标签清理容器、网络、卷、临时目录与拉取过的镜像。
+
+        Returns:
+            清理过程中出现的错误描述列表；为空表示清理彻底。
+        """
         errors: list[str] = []
         labelled = self._docker_ids(
             "ps",
@@ -936,6 +1034,14 @@ server.serve_forever()
         return errors
 
     def _snapshot(self, label: str) -> dict[str, object]:
+        """采集容器、网络、卷、镜像、进程与临时目录的清单快照。
+
+        Args:
+            label: 快照标签（before 或 after）。
+
+        Returns:
+            排序后的清单字典。
+        """
         containers = []
         ids = self._docker_ids("ps", "-aq", "--no-trunc")
         if ids:
@@ -1026,6 +1132,15 @@ server.serve_forever()
         before: dict[str, object],
         after: dict[str, object],
     ) -> dict[str, object]:
+        """比对前后快照，判定宿主是否已回到稳定状态。
+
+        Args:
+            before: 执行前快照。
+            after: 执行后快照。
+
+        Returns:
+            含稳定结论与各项比对明细的字典。
+        """
         comparisons = {
             field: before[field] == after[field]
             for field in ("containers", "networks", "volumes", "images", "temp_entries")
@@ -1092,6 +1207,11 @@ server.serve_forever()
         }
 
     def _stable_processes(self, values: object) -> Counter[str]:
+        """统计与本验收无关的稳定进程签名，忽略瞬时与内核线程。
+
+        Raises:
+            AcceptanceE2EError: 进程快照结构非法时。
+        """
         if not isinstance(values, list):
             raise AcceptanceE2EError("process snapshot is invalid")
         result: Counter[str] = Counter()
@@ -1115,6 +1235,11 @@ server.serve_forever()
         return result
 
     def _wait_running(self, name: str) -> None:
+        """等待容器进入运行态，超时则附带日志报错。
+
+        Raises:
+            AcceptanceE2EError: 20 秒内容器仍未运行或已退出时。
+        """
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             inspected = self._docker_completed(
@@ -1127,15 +1252,18 @@ server.serve_forever()
         raise AcceptanceE2EError(f"container did not remain running: {name}: {logs}")
 
     def _docker_ids(self, *args: str) -> tuple[str, ...]:
+        """执行 Docker 清单命令并返回非空行元组。"""
         completed = self._docker_completed(*args, check=False)
         if completed.returncode != 0:
             raise AcceptanceE2EError("Docker inventory command failed")
         return tuple(item for item in completed.stdout.splitlines() if item)
 
     def _docker_json(self, *args: str) -> object:
+        """执行 Docker 命令并把标准输出解析为 JSON。"""
         return self._json_output(self._docker_text(*args), "Docker")
 
     def _docker_text(self, *args: str) -> str:
+        """执行 Docker 命令并返回标准输出文本。"""
         return self._docker_completed(*args).stdout
 
     def _docker_completed(
@@ -1144,16 +1272,23 @@ server.serve_forever()
         check: bool = True,
         timeout: int = 120,
     ) -> subprocess.CompletedProcess[str]:
+        """以本宿主探测到的 docker 可执行文件运行一条命令。"""
         return run((self.docker, *args), timeout=timeout, check=check)
 
     @staticmethod
     def _json_output(value: str, field: str) -> object:
+        """解析 JSON 文本，失败时给出带字段名的错误。"""
         try:
             return json.loads(value)
         except json.JSONDecodeError as error:
             raise AcceptanceE2EError(f"{field} JSON is invalid") from error
 
     def _write_json(self, name: str, value: object) -> None:
+        """把结果写入产物目录，拒绝越界路径与覆盖已有文件。
+
+        Raises:
+            AcceptanceE2EError: 输出路径不在产物目录内或文件已存在时。
+        """
         path = self.artifact_dir / name
         if path.parent != self.artifact_dir or path.exists():
             raise AcceptanceE2EError("artifact output path is invalid")
@@ -1164,6 +1299,11 @@ server.serve_forever()
 
     @staticmethod
     def _write_private(path: Path, value: str, mode: int) -> None:
+        """以独占创建方式写入私有文件，拒绝覆盖与符号链接。
+
+        Raises:
+            AcceptanceE2EError: 文件已存在、是符号链接，或写入不完整时。
+        """
         if path.exists() or path.is_symlink():
             raise AcceptanceE2EError("private E2E file already exists")
         descriptor = os.open(
@@ -1180,6 +1320,14 @@ server.serve_forever()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """命令行入口：解析参数、执行验收并按结果返回退出码。
+
+    Args:
+        argv: 参数序列，缺省读取进程参数。
+
+    Returns:
+        验收通过返回 0，失败返回 1。
+    """
     parser = argparse.ArgumentParser(
         description="Run real x86 Linux R40/R41/R42/R44/R45 acceptance",
     )

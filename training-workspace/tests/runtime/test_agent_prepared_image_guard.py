@@ -1,3 +1,4 @@
+"""预缓存镜像守卫测试：构建缓存上限、缓存失效前置拒绝与拉取策略。"""
 from __future__ import annotations
 from types import SimpleNamespace
 import pytest
@@ -8,10 +9,12 @@ from workspace_runtime_agent.runtime import AgentRuntimePolicy,DockerRuntimePlan
 
 
 def compiler():
+    """构造使用固定镜像引用的生产运行时计划编译器。"""
     return DockerRuntimePlanCompiler(AgentRuntimePolicy(runtime_executable='/usr/bin/docker',image_references=((IMAGE_DIGEST,f'registry/code-server@{IMAGE_DIGEST}'),),network_name='sm-workspace-runtime'))
 
 
 def command():
+    """构造要求使用已缓存镜像的启动命令。"""
     return parse_runtime_start_command({**start_payload(),'require_cached_image':True})
 
 
@@ -19,6 +22,7 @@ def command():
 def test_build_cache_is_bounded_without_changing_tmp_or_persistent_home(
     memory_mib, tmpfs_mib, expected_mib,
 ):
+    """验证构建缓存按内存比例受上限约束，且 tmp 与持久 home 保持不变。"""
     from .test_agent_runtime import runtime_spec_payload
 
     spec = runtime_spec_payload()
@@ -38,6 +42,7 @@ def test_build_cache_is_bounded_without_changing_tmp_or_persistent_home(
 
 @pytest.mark.asyncio
 async def test_eviction_after_panel_prewarm_fails_before_any_user_volume_and_agent_state():
+    """验证缓存被逐出后在触达任何卷或状态之前即失败。"""
     class Guard:
         architecture='x86_64'
         async def cached(self,digest,architecture):
@@ -51,6 +56,7 @@ async def test_eviction_after_panel_prewarm_fails_before_any_user_volume_and_age
 
 
 def test_prepared_command_roundtrip_uses_pull_never_for_all_compiled_containers():
+    """验证预缓存命令往返后所有编译出的容器都禁用镜像拉取。"""
     request=command();assert request.require_cached_image is True
     assert parse_runtime_start_command(request.to_dict()).require_cached_image is True
     mount=WorkspaceVolumeMount(workspace_id=WORKSPACE_ID,volume_ref=f'resource-volume://{WORKSPACE_ID}',host_path=f'/srv/workspaces/{WORKSPACE_ID}',io_device_path='/dev/sda',writer_epoch=7)

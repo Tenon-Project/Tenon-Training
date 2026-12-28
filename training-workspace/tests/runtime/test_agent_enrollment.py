@@ -1,3 +1,4 @@
+"""运行时宿主注册测试：CSR 契约、证书落盘、安全能力门与面板 CA 校验。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -22,6 +23,15 @@ NOW = dt.datetime(2026, 7, 14, 12, 0, tzinfo=dt.UTC)
 
 
 def _sign_agent(csr_pem: str):
+    """用临时自签 CA 为 Agent CSR 签发客户端证书。
+
+    Args:
+        csr_pem: Agent 生成的 CSR PEM 文本。
+
+    Returns:
+        ``(CA 证书, Agent 客户端证书)`` 二元组，Agent 证书带 CLIENT_AUTH 用途
+        并继承 CSR 中的 SAN。
+    """
     ca_key = generate_runtime_pki_key()
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Runtime Test CA")])
     ca = (
@@ -57,6 +67,7 @@ def _sign_agent(csr_pem: str):
 
 
 def test_agent_builds_host_bound_csr_and_active_probe_contract():
+    """验证 CSR 绑定宿主身份与 SPIFFE URI，能力上报使用 runtime.v1 契约。"""
     from workspace_runtime_agent.enrollment import (
         build_enrollment_csr,
         capability_report,
@@ -100,6 +111,7 @@ def test_agent_builds_host_bound_csr_and_active_probe_contract():
 
 
 def test_agent_enrollment_uses_https_and_writes_non_overwriting_secret_bundle(tmp_path):
+    """验证注册走 HTTPS、密钥文件权限 0600、令牌不落盘，且拒绝覆盖与明文连接。"""
     from workspace_runtime_agent.enrollment import enroll_runtime_host
 
     enrollment = {
@@ -114,6 +126,7 @@ def test_agent_enrollment_uses_https_and_writes_non_overwriting_secret_bundle(tm
     calls = []
 
     def exchange(url, payload):
+        """记录调用参数并返回伪造的注册响应，含签发好的证书材料。"""
         calls.append((url, payload))
         ca, certificate = _sign_agent(payload["csr_pem"])
         return {

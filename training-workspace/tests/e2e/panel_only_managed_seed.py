@@ -1,9 +1,8 @@
-"""Seed an isolated Panel-only managed-image acceptance DB (no Runtime Host).
+"""为「仅面板」托管镜像验收准备隔离数据库夹具（不含运行时宿主）。
 
-This cannot validate a real workspace runtime placement. It deliberately seeds
-only existing signed-format legacy metadata to exercise migration and provides
-a pool scope for the *real* builder/host admission and Guard HTTP acceptance.
-No Docker socket, live database, live policy, or production credentials needed.
+该夹具无法验证真实的运行时工作区放置：它只写入既有的签名格式遗留元数据来
+演练迁移流程，并为真实的构建器/宿主准入与 Guard HTTP 验收提供资源池范围。
+整个过程不需要 Docker 套接字、在线数据库、在线策略或生产凭据。
 """
 from __future__ import annotations
 
@@ -14,6 +13,7 @@ from uuid import UUID, uuid4
 
 
 def main():
+    """在隔离夹具数据库中创建管理员、资源池与签名格式模板并落盘 JWT。"""
     if os.environ.get("SM_E2E_SQLITE_PATH") != "/runtime-db/panel.sqlite3":
         raise RuntimeError("isolated Panel fixture required")
     import django
@@ -68,8 +68,8 @@ def main():
             min_protocol_version=1, release_key_id="isolated-signed-metadata-fixture", attestation_hash="d"*64,
             verified_at=timezone.now(), sbom_ref="minio-object://isolated-panel-fixture/code-server-v2.sbom.json",
             signature_ref="resource-release://isolated-panel-fixture/code-server-v2", vulnerability_state="clean", rollout_state="active")
-    # Genuine JWT for the fixture user; write only to the isolated, private
-    # data mount. Do not print the bearer token into Docker or shell logs.
+    # 为夹具用户签发真实 JWT；只写入隔离的私有数据挂载点。
+    # 不得把 Bearer 令牌打印到 Docker 或 shell 日志中。
     token = generate_access_token(user.id, user.userName)
     token_path = Path("/app/data/panel-only-token")
     token_path.write_text(token, encoding="utf-8")

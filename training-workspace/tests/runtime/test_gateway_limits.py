@@ -1,3 +1,4 @@
+"""网关资源限制测试：连接准入维度、待决字节预算、带宽桶与键裁剪。"""
 from __future__ import annotations
 
 import asyncio
@@ -13,14 +14,23 @@ HOST_ID = "123e4567-e89b-12d3-a456-426614174004"
 
 
 class MutableClock:
+    """可手动推进的假时钟，用于确定性验证窗口与限流行为。"""
+
     def __init__(self, value: float = 100.0) -> None:
+        """以给定秒数初始化当前时间。
+
+        Args:
+            value: 初始时间戳（秒）。
+        """
         self.value = value
 
     def __call__(self) -> float:
+        """返回当前假时间。"""
         return self.value
 
 
 def limit_policy():
+    """构造一份数值极小的网关限制策略，便于触发各类限额。"""
     from workspace_runtime_gateway.limits import GatewayLimitPolicy, PlaneLimitPolicy
 
     return GatewayLimitPolicy(
@@ -66,6 +76,17 @@ def identity(
     workspace_id: str = WORKSPACE_ID,
     host_id: str = HOST_ID,
 ):
+    """构造一个连接身份标识。
+
+    Args:
+        stream_id: 流标识。
+        user_id: 最终用户标识。
+        workspace_id: 工作区标识。
+        host_id: 宿主标识。
+
+    Returns:
+        ConnectionIdentity 实例。
+    """
     from workspace_runtime_gateway.limits import ConnectionIdentity
 
     return ConnectionIdentity(
@@ -77,6 +98,7 @@ def identity(
 
 
 def test_limit_policy_rejects_invalid_relationships():
+    """验证限制策略拒绝不自洽的组合（工作区待决字节小于单连接、块大于突发）。"""
     from workspace_runtime_gateway.limits import GatewayLimitPolicy, PlaneLimitPolicy
 
     with pytest.raises(ValueError, match="workspace_pending_bytes"):
@@ -107,6 +129,7 @@ def test_limit_policy_rejects_invalid_relationships():
 
 @pytest.mark.asyncio
 async def test_connection_admission_enforces_workspace_user_host_and_releases():
+    """验证连接准入按工作区上限拒绝并给出重试提示，释放后可幂等回收。"""
     from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
 
     clock = MutableClock()
@@ -130,6 +153,7 @@ async def test_connection_admission_enforces_workspace_user_host_and_releases():
 
 @pytest.mark.asyncio
 async def test_connection_rate_window_is_per_plane_and_expires_deterministically():
+    """验证新建连接速率窗口按平面独立计数，并随时间推移确定性过期。"""
     from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
 
     clock = MutableClock()
@@ -155,6 +179,7 @@ async def test_connection_rate_window_is_per_plane_and_expires_deterministically
 
 @pytest.mark.asyncio
 async def test_data_saturation_does_not_consume_reserved_control_capacity():
+    """验证数据面打满时控制面的预留容量仍可用，快照按平面分别计数。"""
     from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
 
     controller = GatewayAdmissionController(limit_policy(), clock=MutableClock())
@@ -174,6 +199,7 @@ async def test_data_saturation_does_not_consume_reserved_control_capacity():
 
 @pytest.mark.asyncio
 async def test_user_and_host_connection_limits_are_independent_dimensions():
+    """验证用户维度与宿主维度是互相独立的连接限额，各自触发对应错误码。"""
     from workspace_runtime_gateway.limits import (
         AdmissionRejected,
         GatewayAdmissionController,
@@ -230,6 +256,7 @@ async def test_user_and_host_connection_limits_are_independent_dimensions():
 
 
 def test_request_frame_and_chunk_sizes_are_checked_before_buffering():
+    """验证 HTTP 请求、WebSocket 帧与流块大小在缓冲前即校验，负值同样拒绝。"""
     from workspace_runtime_gateway.limits import PayloadLimitExceeded
 
     policy = limit_policy()
@@ -249,6 +276,7 @@ def test_request_frame_and_chunk_sizes_are_checked_before_buffering():
 
 @pytest.mark.asyncio
 async def test_pending_byte_budget_blocks_then_releases_without_leak():
+    """验证待决字节预算耗尽时排队等待，释放后交接且重复释放不产生计数泄漏。"""
     from workspace_runtime_gateway.limits import FairPendingByteLimiter
 
     limiter = FairPendingByteLimiter(limit_policy())
@@ -272,6 +300,7 @@ async def test_pending_byte_budget_blocks_then_releases_without_leak():
 
 @pytest.mark.asyncio
 async def test_pending_queue_is_bounded_and_cancellation_cleans_waiter():
+    """验证等待队列有上限，被取消的等待者从队列中清理干净。"""
     from workspace_runtime_gateway.limits import FairPendingByteLimiter, PendingQueueFull
 
     limiter = FairPendingByteLimiter(limit_policy())
@@ -303,6 +332,7 @@ async def test_pending_queue_is_bounded_and_cancellation_cleans_waiter():
 
 @pytest.mark.asyncio
 async def test_pending_waiters_rotate_fairly_across_streams():
+    """验证多个等待者按流轮转获得预算，同一流不会连续独占。"""
     from workspace_runtime_gateway.limits import FairPendingByteLimiter
 
     limiter = FairPendingByteLimiter(limit_policy())
@@ -310,6 +340,7 @@ async def test_pending_waiters_rotate_fairly_across_streams():
     order: list[str] = []
 
     async def reserve(stream_id: str) -> None:
+        """申请一份待决预算，记录放行顺序后立刻释放。"""
         reservation = await limiter.acquire(identity(stream_id=stream_id), 8, plane="data")
         order.append(stream_id)
         await asyncio.sleep(0)
@@ -330,6 +361,7 @@ async def test_pending_waiters_rotate_fairly_across_streams():
 
 @pytest.mark.asyncio
 async def test_pending_control_budget_is_independent_from_data_budget():
+    """验证控制面与数据面的待决字节预算相互独立，快照按平面分列。"""
     from workspace_runtime_gateway.limits import FairPendingByteLimiter
 
     limiter = FairPendingByteLimiter(limit_policy())
@@ -344,6 +376,7 @@ async def test_pending_control_budget_is_independent_from_data_budget():
 
 @pytest.mark.asyncio
 async def test_pending_connection_and_workspace_keys_are_isolated():
+    """验证待决预算按连接与工作区分别计账，同一流的跨工作区申请互不阻塞。"""
     from workspace_runtime_gateway.limits import FairPendingByteLimiter
 
     limiter = FairPendingByteLimiter(limit_policy())
@@ -368,6 +401,7 @@ async def test_pending_connection_and_workspace_keys_are_isolated():
 
 
 def test_gateway_resource_limits_are_declared_in_security_matrix():
+    """验证安全矩阵已声明网关资源限制的多维度、控制面预留与公平性覆盖。"""
     from scripts.generate_security_matrix import security_matrix
 
     entry = next(
@@ -384,12 +418,14 @@ def test_gateway_resource_limits_are_declared_in_security_matrix():
 
 @pytest.mark.asyncio
 async def test_hierarchical_bandwidth_limiter_applies_host_bps_and_burst():
+    """验证层级带宽限制器按宿主 BPS 计算需要的休眠时长并累计节流时间。"""
     from workspace_runtime_gateway.limits import HierarchicalBandwidthLimiter
 
     clock = MutableClock()
     sleeps: list[float] = []
 
     async def advance(delay: float) -> None:
+        """记录休眠时长并推进假时钟。"""
         sleeps.append(delay)
         clock.value += delay
         await asyncio.sleep(0)
@@ -414,12 +450,14 @@ async def test_hierarchical_bandwidth_limiter_applies_host_bps_and_burst():
 
 @pytest.mark.asyncio
 async def test_bandwidth_directions_and_control_plane_have_separate_buckets():
+    """验证入站、出站与控制面各自使用独立的带宽桶，互不触发节流。"""
     from workspace_runtime_gateway.limits import HierarchicalBandwidthLimiter
 
     clock = MutableClock()
     sleeps: list[float] = []
 
     async def advance(delay: float) -> None:
+        """推进假时钟以模拟休眠。"""
         sleeps.append(delay)
         clock.value += delay
 
@@ -438,6 +476,7 @@ async def test_bandwidth_directions_and_control_plane_have_separate_buckets():
 
 @pytest.mark.asyncio
 async def test_bandwidth_chunk_cannot_exceed_burst():
+    """验证单次块超过突发上限时直接拒绝而不进入排队。"""
     from workspace_runtime_gateway.limits import (
         HierarchicalBandwidthLimiter,
         PayloadLimitExceeded,
@@ -457,6 +496,7 @@ async def test_bandwidth_chunk_cannot_exceed_burst():
 
 @pytest.mark.asyncio
 async def test_idle_admission_rate_keys_are_pruned_after_window():
+    """验证窗口过期后空闲的准入速率键被裁剪，避免无界增长。"""
     from workspace_runtime_gateway.limits import GatewayAdmissionController
 
     clock = MutableClock()
@@ -490,11 +530,13 @@ async def test_idle_admission_rate_keys_are_pruned_after_window():
 
 @pytest.mark.asyncio
 async def test_fully_refilled_bandwidth_buckets_are_pruned():
+    """验证已回满的带宽桶被裁剪，只保留活跃身份的桶。"""
     from workspace_runtime_gateway.limits import HierarchicalBandwidthLimiter
 
     clock = MutableClock()
 
     async def advance(delay: float) -> None:
+        """推进假时钟以模拟时间流逝。"""
         clock.value += delay
 
     limiter = HierarchicalBandwidthLimiter(
@@ -531,6 +573,7 @@ async def test_fully_refilled_bandwidth_buckets_are_pruned():
 
 @pytest.mark.asyncio
 async def test_http_requests_have_bounded_independent_rate_but_share_concurrency():
+    """验证 HTTP 请求有独立的速率上限，但仍与工作区并发额度共享计数。"""
     from dataclasses import replace
     from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
 
@@ -567,6 +610,7 @@ async def test_http_requests_have_bounded_independent_rate_but_share_concurrency
 
 @pytest.mark.asyncio
 async def test_http_request_limits_isolate_workspaces_and_users():
+    """验证 HTTP 请求限额按全局、工作区与用户三层分别隔离计数。"""
     from dataclasses import replace
     from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
 
@@ -576,6 +620,7 @@ async def test_http_request_limits_isolate_workspaces_and_users():
         clock=MutableClock(),
     )
     async def request(workspace_id=WORKSPACE_ID, user_id=42):
+        """以指定工作区与用户身份申请并立即释放一次 HTTP 请求额度。"""
         lease = await controller.acquire(identity(stream_id="http", workspace_id=workspace_id, user_id=user_id),
                                          plane="data", http_request=True)
         await lease.release()

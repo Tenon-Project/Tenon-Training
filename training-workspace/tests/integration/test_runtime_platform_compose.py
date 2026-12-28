@@ -12,10 +12,12 @@ ROOT = REPOSITORY_ROOT
 
 
 def _compose(filename: str) -> dict:
+    """读取并解析指定的 docker compose 文件。"""
     return yaml.safe_load((ROOT / filename).read_text(encoding="utf-8"))
 
 
 def test_runtime_agent_recovery_points_share_the_quota_controlled_workspace_mount():
+    """验证恢复点与工作区挂载共用同一受配额控制的数据根，且 IPC 卷命名可覆盖。"""
     for filename in ("docker-compose.yml", "docker-compose.loongarch.yml"):
         document = _compose(filename)
         service = document["services"]["workspace_runtime_agent"]
@@ -44,6 +46,7 @@ def test_runtime_agent_recovery_points_share_the_quota_controlled_workspace_moun
 
 
 def test_read_only_runtime_agent_has_a_private_writable_runtime_directory():
+    """验证只读的运行时 Agent 仍拥有受限的私有可写 tmpfs 目录。"""
     for filename in ("docker-compose.yml", "docker-compose.loongarch.yml"):
         service = _compose(filename)["services"]["workspace_runtime_agent"]
 

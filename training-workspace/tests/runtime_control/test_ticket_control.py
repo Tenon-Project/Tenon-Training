@@ -1,3 +1,4 @@
+"""运行时票据控制面测试：租约权威性、宿主信息隔离与私钥加载校验。"""
 from __future__ import annotations
 
 import uuid
@@ -17,6 +18,7 @@ from .support import (
 
 @pytest.mark.django_db(transaction=True)
 def test_ticket_control_uses_authoritative_active_lease_and_exposes_no_host():
+    """验证票据绑定权威活跃租约、不泄漏宿主信息，并拒绝越权与过期签发。"""
     from django.utils import timezone
 
     from src.apps.core.runtime_control.control_plane import RuntimeControlService
@@ -93,6 +95,7 @@ def test_ticket_control_uses_authoritative_active_lease_and_exposes_no_host():
 
 
 def test_ticket_private_key_loader_accepts_only_regular_mldsa87_pem(tmp_path):
+    """验证票据私钥加载只接受普通文件形式的 ML-DSA-87 PEM。"""
     from src.apps.core.runtime_control.ticket_control import load_ticket_private_key
 
     private_key = MLDSA87PrivateKey.generate()

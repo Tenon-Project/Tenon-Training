@@ -1,3 +1,8 @@
+"""真实 Docker 集成测试：受限 argv 可运行性、失败重启与进程组/孤儿回收。
+
+仅在 ``WORKSPACE_RUNTIME_DOCKER_INTEGRATION=1`` 时启用，且要求调用方提供本地
+已缓存的镜像，测试自身不拉取也不构建镜像。
+"""
 from __future__ import annotations
 
 import copy
@@ -37,7 +42,14 @@ CODE_SERVER_IMAGE = os.environ.get("WORKSPACE_RUNTIME_CODE_SERVER_TEST_IMAGE", "
 
 
 class IntegrationVolumeController:
+    """集成测试用的卷控制器：在临时目录铺出工作区目录并模拟用量世代。"""
+
     def __init__(self, root) -> None:
+        """以给定根目录初始化控制器与用量世代计数。
+
+        Args:
+            root: 卷根目录。
+        """
         self.root = root
         self.writer_epoch = None
         self.generation = 0
@@ -45,6 +57,15 @@ class IntegrationVolumeController:
         self.pending = None
 
     async def fence_and_mount(self, spec, fencing_epoch):
+        """为工作区建目录并返回带写纪元的路径挂载。
+
+        Args:
+            spec: 运行时启动命令的规格部分。
+            fencing_epoch: 围栏纪元。
+
+        Returns:
+            WorkspaceVolumeMount 实例。
+        """
         from workspace_runtime_agent.runtime import WorkspaceVolumeMount
 
         path = self.root / spec.workspace_id
@@ -59,10 +80,12 @@ class IntegrationVolumeController:
         )
 
     async def release_writer(self, workspace_id, fencing_epoch):
+        """纪元匹配时释放写者标记。"""
         if self.writer_epoch == fencing_epoch:
             self.writer_epoch = None
 
     async def usage(self, workspace_id):
+        """推进用量世代并返回一份全新的用量快照。"""
         del workspace_id
         self.generation += 1
         self.pending = {
@@ -75,12 +98,14 @@ class IntegrationVolumeController:
         return dict(self.pending)
 
     async def pending_usage(self, workspace_id):
+        """返回尚未投递的用量快照；已全部投递时返回 None。"""
         del workspace_id
         if self.pending is None or self.delivered_generation >= self.generation:
             return None
         return dict(self.pending)
 
     async def mark_usage_delivered(self, workspace_id, generation):
+        """标记某世代用量已投递，世代不符或重复标记时返回 False。"""
         del workspace_id
         if generation != self.generation or generation == self.delivered_generation:
             return False
@@ -89,12 +114,31 @@ class IntegrationVolumeController:
 
 
 class IntegrationPlanCompiler:
+    """把启动命令编译为 nginx 容器 argv 的测试用计划编译器。"""
+
     def __init__(self, executable, image_reference, network_prefix) -> None:
+        """记录 docker 可执行文件、镜像引用与网络前缀。
+
+        Args:
+            executable: docker CLI 路径。
+            image_reference: 镜像引用（含 digest）。
+            network_prefix: 工作区网络名前缀。
+        """
         self.executable = executable
         self.image_reference = image_reference
         self.network_prefix = network_prefix
 
     def compile(self, command, mount, *, git_mirror_path=None):
+        """按只读根、降权与非特权约束编译出容器创建 argv。
+
+        Args:
+            command: 运行时启动命令。
+            mount: 工作区卷挂载。
+            git_mirror_path: 忽略；测试不涉及 Git 镜像。
+
+        Returns:
+            RuntimeLaunchPlan 实例。
+        """
         from workspace_runtime_agent.runtime import RuntimeLaunchPlan
 
         del git_mirror_path
@@ -159,6 +203,14 @@ class IntegrationPlanCompiler:
 
 
 def workspace_start_payload(workspace_id):
+    """按工作区标识派生一份独立的启动请求载荷并重算规格哈希。
+
+    Args:
+        workspace_id: 工作区标识。
+
+    Returns:
+        启动请求字典。
+    """
     payload = copy.deepcopy(start_payload())
     payload["request_id"] = str(uuid.uuid4())
     payload["idempotency_key"] = f"docker-start-{workspace_id}"
@@ -177,6 +229,14 @@ def workspace_start_payload(workspace_id):
 
 
 def workspace_stop_payload(start):
+    """按启动载荷派生对应的停止请求载荷。
+
+    Args:
+        start: 已使用的启动请求字典。
+
+    Returns:
+        停止请求字典。
+    """
     payload = stop_payload(
         lease_id=start["lease"]["lease_id"],
         placement_version=start["lease"]["placement_version"],
@@ -187,6 +247,14 @@ def workspace_stop_payload(start):
 
 
 def production_workspace_start_payload(workspace_id):
+    """派生贴近生产形态的启动载荷：code-server 镜像、限额、密钥挂载与 Git 环境变量。
+
+    Args:
+        workspace_id: 工作区标识。
+
+    Returns:
+        启动请求字典，规格哈希已按新规格重算。
+    """
     payload = workspace_start_payload(workspace_id)
     spec = payload["spec"]
     spec["image_digest"] = CODE_SERVER_IMAGE.rsplit("@", 1)[-1]
@@ -247,6 +315,15 @@ def production_workspace_start_payload(workspace_id):
 
 
 def docker(*args, check=True):
+    """以固定超时与管道捕获方式执行 docker 命令。
+
+    Args:
+        *args: docker 命令行参数。
+        check: 是否对非零退出码抛出异常。
+
+    Returns:
+        CompletedProcess 结果，标准输出与标准错误均被捕获。
+    """
     return subprocess.run(
         args,
         check=check,
@@ -260,6 +337,7 @@ def docker(*args, check=True):
 
 @pytest.mark.parametrize("tool,image", [("pip", "python:3.11-slim"), ("npm", "node:24-alpine")])
 def test_offline_package_caches_outside_user_home(tool, image):
+    """验证 pip 与 npm 的离线包缓存在编译参数指定的目录中，不写入用户 home。"""
     from .test_agent_prepared_image_guard import command, compiler
     from workspace_runtime_agent.runtime import WorkspaceVolumeMount
 
@@ -525,6 +603,7 @@ for name in ("PIP_CACHE_DIR", "UV_CACHE_DIR", "NPM_CONFIG_CACHE", "GOCACHE"):
 
 @pytest.mark.asyncio
 async def test_real_docker_failure_restart_process_group_and_orphan_reconcile(tmp_path):
+    """验证真实 Docker 下的幂等重启、强制停止、启动失败回滚与孤儿容器回收。"""
     from workspace_runtime_contracts import (
         parse_runtime_start_command,
         parse_runtime_stop_command,
@@ -558,6 +637,7 @@ async def test_real_docker_failure_restart_process_group_and_orphan_reconcile(tm
     usage_reports = []
 
     async def report_volume_usage(workspace_id, fencing_epoch, usage):
+        """记录用量上报调用，供后续断言次数与世代。"""
         usage_reports.append((workspace_id, fencing_epoch, dict(usage)))
 
     derived_image = None
@@ -596,8 +676,8 @@ async def test_real_docker_failure_restart_process_group_and_orphan_reconcile(tm
         resumed = await restarted_manager.start(healthy_start_command)
         assert resumed.reused is True
         assert resumed.container_id == started.container_id
-        # The Nginx test image has no editor extension, so only an explicitly
-        # forced teardown can certify container removal (not a safe save).
+        # nginx 测试镜像不含编辑器扩展，因此只有显式强制拆除才能证明容器
+        # 被移除（安全保存路径会被阻断）。
         from workspace_runtime_agent.runtime import RuntimeStopSaveBlocked
 
         stop_request = workspace_stop_payload(healthy_start)

@@ -1,3 +1,4 @@
+"""运行时 IPC 通道测试：纪元套接字绑定、消息类型、速率限制与失败恢复。"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -24,9 +25,13 @@ from .test_agent_runtime import (
 
 @pytest.fixture
 def ipc_root():
-    # AF_UNIX has a 104/108-byte path ceiling on the supported hosts.  Keep the
-    # fixture short so the test exercises the broker rather than pytest's long
-    # temporary-directory prefix.
+    """提供一个短路径的临时 IPC 根目录，用例结束后自动清理。
+
+    Yields:
+        本次用例独占的临时目录路径。
+    """
+    # 受支持宿主上 AF_UNIX 的路径上限是 104/108 字节，因此这里刻意用短路径，
+    # 让用例真正走到 broker 逻辑，而不是被 pytest 的长临时目录前缀挡住。
     path = Path("/tmp") / f"smipc-{uuid.uuid4().hex[:12]}"
     try:
         yield path
@@ -43,6 +48,19 @@ def ipc_request(
     lease_id: str = LEASE_ID,
     fencing_epoch: int = 7,
 ) -> dict[str, object]:
+    """构造一条绑定工作区、租约与纪元的 IPC 请求。
+
+    Args:
+        message_type: 消息类型。
+        payload: 消息载荷。
+        nonce: 重放防护 nonce，缺省随机生成。
+        deadline: 截止时间戳（毫秒）。
+        lease_id: 租约标识。
+        fencing_epoch: 围栏纪元。
+
+    Returns:
+        请求字典。
+    """
     return {
         "workspace_id": WORKSPACE_ID,
         "lease_id": lease_id,
@@ -55,6 +73,12 @@ def ipc_request(
 
 
 async def write_message(writer: asyncio.StreamWriter, value: object) -> None:
+    """把对象序列化为单行 JSON 写入流。
+
+    Args:
+        writer: 目标写流。
+        value: 待写入的对象。
+    """
     writer.write(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
         + b"\n"
@@ -63,6 +87,14 @@ async def write_message(writer: asyncio.StreamWriter, value: object) -> None:
 
 
 async def read_message(reader: asyncio.StreamReader) -> dict[str, object]:
+    """从流中读取一行 JSON 并断言其为对象。
+
+    Args:
+        reader: 目标读流。
+
+    Returns:
+        解析后的响应字典。
+    """
     raw = await asyncio.wait_for(reader.readline(), timeout=2)
     assert raw.endswith(b"\n")
     value = json.loads(raw)
@@ -72,11 +104,13 @@ async def read_message(reader: asyncio.StreamReader) -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_runtime_ipc_binds_epoch_socket_and_forwards_bound_activity(ipc_root):
+    """验证按纪元建立 0600 套接字、转发绑定活动事件，并在清理后移除目录。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
 
     events = []
 
     async def handle_event(binding, message_type, payload, nonce, deadline):
+        """记录事件参数并返回受理结果。"""
         events.append((binding, message_type, payload, nonce, deadline))
         return {"accepted": True}
 
@@ -153,6 +187,7 @@ async def test_runtime_ipc_binds_epoch_socket_and_forwards_bound_activity(ipc_ro
 async def test_runtime_ipc_forwards_generic_action_and_rejects_domain_message_type(
     ipc_root,
 ):
+    """验证通用 action 正常转发，插件域消息类型被拒绝且不触达处理器。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
 
     events = []
@@ -204,6 +239,7 @@ async def test_runtime_ipc_forwards_generic_action_and_rejects_domain_message_ty
 
 @pytest.mark.asyncio
 async def test_runtime_ipc_rate_limits_actions_per_workspace_epoch(ipc_root):
+    """验证 action 按工作区与纪元限速，超出配额后返回限流错误码。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
 
     events = []
@@ -247,6 +283,7 @@ async def test_runtime_ipc_rate_limits_actions_per_workspace_epoch(ipc_root):
 
 @pytest.mark.asyncio
 async def test_training_reads_have_independent_bounded_workspace_owner_host_windows(ipc_root):
+    """验证训练读取按工作区、属主与宿主三层独立限速，且不挤占控制类配额。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
     from .test_agent_runtime import runtime_spec_payload
 
@@ -254,6 +291,7 @@ async def test_training_reads_have_independent_bounded_workspace_owner_host_wind
     seen = []
 
     async def handle_event(binding, message_type, payload, nonce, deadline):
+        """记录工作区、消息类型与动作名并返回空列表响应。"""
         seen.append((binding.workspace_id, message_type, payload['name']))
         return {'items': [], 'more': False}
 
@@ -263,6 +301,7 @@ async def test_training_reads_have_independent_bounded_workspace_owner_host_wind
     workspaces=[]
 
     async def prepare(owner):
+        """为指定属主准备一个新工作区并返回其标识、租约与套接字路径。"""
         wid=str(uuid.uuid4())
         lease=str(uuid.uuid4())
         spec=runtime_spec_payload(resource_id=wid, owner_user_id=owner)
@@ -275,6 +314,7 @@ async def test_training_reads_have_independent_bounded_workspace_owner_host_wind
         return wid,lease,mount.host_socket
 
     async def rpc(ctx, name='training_read', kind='environments', page=1, **fields):
+        """向目标套接字发起一次读取类调用并回传响应。"""
         wid,lease,path=ctx
         reader,writer=await asyncio.open_unix_connection(path)
         try:
@@ -289,8 +329,8 @@ async def test_training_reads_have_independent_bounded_workspace_owner_host_wind
 
     try:
         first=await prepare(42)
-        # Startup loads four lists, then changing environment/dataset and switching
-        # views reads versions/revisions/jobs. All are existing read-only actions.
+        # 启动会加载四个列表，随后切换环境/数据集与视图会读取版本/修订/任务。
+        # 这些都是既有的只读动作。
         tabs=('experiments','environments','datasets','capacity','jobs','project_jobs')
         for index in range(60):
             if index % 8 == 6:
@@ -302,12 +342,12 @@ async def test_training_reads_have_independent_bounded_workspace_owner_host_wind
             assert response['ok'] is True
         assert (await rpc(first))['error_code']=='training_read_rate_limited'
 
-        # No read-only request charges the existing 12/60 control budget.
+        # 只读请求不计入既有的 12/60 控制类预算。
         control_names=['submit_training','prepare_snapshot_upload','complete_snapshot_upload']
         for index in range(12):
             assert (await rpc(first,name=control_names[index%3]))['ok'] is True
         assert (await rpc(first,name='submit_training'))['error_code']=='action_rate_limited'
-        # A lookalike read with mutable/extra payload cannot evade control protection.
+        # 伪装成读取但带可写字段或多余载荷的请求无法绕过控制类保护。
         assert (await rpc(first,kind='environments',write=True))['error_code']=='action_rate_limited'
         assert (await rpc(first,kind='submit'))['error_code']=='action_rate_limited'
 
@@ -316,8 +356,8 @@ async def test_training_reads_have_independent_bounded_workspace_owner_host_wind
             assert (await rpc(same_owner))['ok'] is True
         assert (await rpc(same_owner))['error_code']=='training_read_rate_limited'
 
-        # Distinct owners have independent 90/minute budgets but share the
-        # bounded 240/minute host budget. A new workspace/lease does not reset it.
+        # 不同属主各有独立的 90/分钟预算，但共享有界的 240/分钟宿主预算；
+        # 新建工作区或租约不会重置它。
         for owner,count in [(43,60),(44,60),(45,30)]:
             candidate=await prepare(owner)
             for _ in range(count):
@@ -344,8 +384,10 @@ async def test_training_reads_have_independent_bounded_workspace_owner_host_wind
     ('unavailable','runtime_unavailable'),
 ])
 async def test_training_read_returns_only_safe_bounded_runtime_error(ipc_root, failure, expected):
+    """验证参数化的上游失败只映射为安全的错误码，不泄漏内部诊断。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeEventRejected, RuntimeIpcUnavailable
     async def handle_event(*_args):
+        """按用例注入不可用异常或事件拒绝异常。"""
         if failure == 'unavailable':
             raise RuntimeIpcUnavailable('private upstream url and diagnostics')
         raise RuntimeEventRejected(failure)
@@ -369,11 +411,13 @@ async def test_training_read_returns_only_safe_bounded_runtime_error(ipc_root, f
 
 @pytest.mark.asyncio
 async def test_runtime_ipc_recovers_orphaned_socket_but_rejects_live_agent(ipc_root):
+    """验证拒绝重复准备活跃 Agent，但套接字成为孤儿后可被新管理器接管。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcError
 
     command = parse_runtime_start_command(start_payload())
 
     def manager():
+        """构造一个使用相同根目录的 IPC 管理器。"""
         return AgentRuntimeIpcManager(
             root=ipc_root,
             event_handler=lambda *_args: asyncio.sleep(0, result={}),
@@ -399,6 +443,7 @@ async def test_runtime_ipc_recovers_orphaned_socket_but_rejects_live_agent(ipc_r
 
 @pytest.mark.asyncio
 async def test_runtime_ipc_rejects_stale_identity_expired_deadline_and_replay(ipc_root):
+    """验证过期纪元、已过期截止时间与 nonce 重放均被拒绝且不触达处理器。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
 
     calls = []
@@ -459,6 +504,7 @@ async def test_runtime_ipc_rejects_stale_identity_expired_deadline_and_replay(ip
 
 @pytest.mark.asyncio
 async def test_runtime_ipc_prepare_stop_round_trip_uses_registered_extension(ipc_root):
+    """验证 prepare_stop 经已注册扩展完成 nonce 绑定的结果往返。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
 
     manager = AgentRuntimeIpcManager(
@@ -671,6 +717,7 @@ async def test_runtime_ipc_stop_notice_rejects_unknown_ack_nonce(ipc_root):
 
 @pytest.mark.asyncio
 async def test_runtime_ipc_extension_readiness_fails_when_runtime_is_cleaned_up(ipc_root):
+    """验证等待扩展注册期间运行时被清理时，等待方以不可用失败而非挂死。"""
     from workspace_runtime_agent.ipc import (
         AgentRuntimeIpcManager,
         RuntimeIpcUnavailable,
@@ -701,6 +748,7 @@ async def test_runtime_ipc_extension_readiness_fails_when_runtime_is_cleaned_up(
 
 @pytest.mark.asyncio
 async def test_runtime_ipc_rejects_wrong_peer_uid_and_unsafe_root(ipc_root):
+    """验证非规范根目录被拒绝，且对端 UID 不符时连接被直接断开。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcError
 
     with pytest.raises(RuntimeIpcError, match="root"):
@@ -731,8 +779,8 @@ async def test_runtime_ipc_rejects_wrong_peer_uid_and_unsafe_root(ipc_root):
     try:
         rejected = await asyncio.wait_for(reader.read(), timeout=2)
     except ConnectionResetError:
-        # Linux may reset an AF_UNIX connection when the peer is rejected
-        # before the already-buffered request is read; macOS reports EOF.
+        # Linux 可能在读取已缓冲请求之前就拒绝并对 AF_UNIX 连接发 RST；
+        # macOS 则报告 EOF。
         rejected = b""
     assert rejected == b""
     writer.close()
@@ -744,6 +792,7 @@ async def test_runtime_ipc_rejects_wrong_peer_uid_and_unsafe_root(ipc_root):
 
 
 def test_runtime_ipc_source_never_listens_on_tcp():
+    """验证 IPC 源码只用 Unix 套接字，不含任何 TCP 监听或回环地址。"""
     source = (
         plugin_paths_for(__file__).root
         / "python"
@@ -759,6 +808,7 @@ def test_runtime_ipc_source_never_listens_on_tcp():
 
 @pytest.mark.asyncio
 async def test_runtime_ipc_startup_reconcile_removes_stale_socket_epoch(ipc_root):
+    """验证启动对账保留活跃纪元的套接字，只清理无主纪元目录。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
 
     epoch = ipc_root / WORKSPACE_ID / "7"
@@ -780,6 +830,7 @@ async def test_runtime_ipc_startup_reconcile_removes_stale_socket_epoch(ipc_root
 
 
 def test_registered_extension_channel_has_no_idle_read_timeout():
+    """验证已注册扩展通道的读取不设空闲超时，长连接不会被误关。"""
     source = (
         plugin_paths_for(__file__).root
         / "python"
@@ -793,6 +844,7 @@ def test_registered_extension_channel_has_no_idle_read_timeout():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["symlink", "file", "epoch_symlink"])
 async def test_runtime_reconcile_own_namespace_rejects_unsafe_entries(ipc_root, kind):
+    """验证参数化的不安全条目（符号链接、普通文件、纪元子符号链接）被拒且不破坏无关目录。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcError
 
     manager = AgentRuntimeIpcManager(
@@ -821,6 +873,14 @@ async def test_runtime_reconcile_own_namespace_rejects_unsafe_entries(ipc_root, 
 
 @pytest_asyncio.fixture
 async def multi_ipc(ipc_root):
+    """提供一个已准备好的 IPC 管理器与扩展注册辅助，用于多宿主场景。
+
+    Args:
+        ipc_root: 临时 IPC 根目录夹具。
+
+    Yields:
+        ``(管理器, 注册函数)`` 二元组。
+    """
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
 
     ipc = AgentRuntimeIpcManager(
@@ -834,6 +894,16 @@ async def multi_ipc(ipc_root):
     writers = []
 
     async def register(session_id=None, lease_id=LEASE_ID, fencing_epoch=7):
+        """建立一条连接并向管理器注册扩展，返回读写流与响应。
+
+        Args:
+            session_id: 可选的会话标识。
+            lease_id: 注册使用的租约标识。
+            fencing_epoch: 注册使用的围栏纪元。
+
+        Returns:
+            ``(读流, 写流, 注册响应)`` 三元组。
+        """
         reader, writer = await asyncio.open_unix_connection(mount.host_socket)
         writers.append(writer)
         payload = {"protocol_version": 1, "extension_version": "1.2.3"}
@@ -855,6 +925,7 @@ async def multi_ipc(ipc_root):
 
 
 def _stop_request(ipc, timeout=2):
+    """发起一次 prepare_stop 并返回待完成的任务。"""
     return asyncio.create_task(ipc.prepare_stop(
         workspace_id=WORKSPACE_ID, lease_id=LEASE_ID, fencing_epoch=7,
         reason="user_requested", timeout_seconds=timeout,
@@ -862,6 +933,16 @@ def _stop_request(ipc, timeout=2):
 
 
 async def _stop_response(writer, request, *, saved=True, documents=(), failed=False, truncated=False):
+    """按请求回写一条 prepare_stop_result 响应。
+
+    Args:
+        writer: 目标写流。
+        request: 收到的 prepare_stop 请求。
+        saved: 是否已保存完成。
+        documents: 脏文档列表。
+        failed: 脏状态收集是否失败。
+        truncated: 脏文档列表是否被截断。
+    """
     await write_message(writer, {
         **request, "type": "prepare_stop_result",
         "payload": {"saved": saved, "dirty": {
@@ -874,6 +955,7 @@ async def _stop_response(writer, request, *, saved=True, documents=(), failed=Fa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("old_state", ["clean", "dirty", "unknown", "truncated", "rejected"])
 async def test_multiple_extension_hosts_prepare_all_and_preserve_dirty_guard(multi_ipc, old_state):
+    """验证参数化的旧宿主状态下所有扩展都收到 prepare_stop，且脏文档不泄漏。"""
     ipc, register = multi_ipc
     old_reader, old_writer, old_ack = await register(str(uuid.uuid4()))
     new_reader, new_writer, new_ack = await register(str(uuid.uuid4()))
@@ -898,6 +980,7 @@ async def test_multiple_extension_hosts_prepare_all_and_preserve_dirty_guard(mul
 
 @pytest.mark.asyncio
 async def test_multiple_extension_hosts_timeout_and_recover_same_session(multi_ipc):
+    """验证宿主超时后覆盖不全即拒绝，同会话重连补齐后恢复正常。"""
     from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
 
     ipc, register = multi_ipc
@@ -926,6 +1009,7 @@ async def test_multiple_extension_hosts_timeout_and_recover_same_session(multi_i
 
 @pytest.mark.asyncio
 async def test_multiple_extension_hosts_reject_cross_socket_nonce_and_duplicate_live_session(multi_ipc):
+    """验证跨套接字应答、重复会话注册与租约/纪元不符的注册都被拒绝。"""
     from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
 
     ipc, register = multi_ipc
@@ -952,6 +1036,7 @@ async def test_multiple_extension_hosts_reject_cross_socket_nonce_and_duplicate_
 
 @pytest.mark.asyncio
 async def test_extension_join_during_prepare_blocks_incomplete_snapshot(multi_ipc):
+    """验证 prepare 期间新扩展加入时阻止产出不完整的快照。"""
     from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
 
     ipc, register = multi_ipc
@@ -972,6 +1057,7 @@ async def test_extension_join_during_prepare_blocks_incomplete_snapshot(multi_ip
 
 @pytest.mark.asyncio
 async def test_extension_session_cap_does_not_certify_incomplete_coverage(multi_ipc):
+    """验证扩展会话数打满上限时，停止请求仍因覆盖不全被拒绝。"""
     from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
 
     ipc, register = multi_ipc
@@ -986,6 +1072,7 @@ async def test_extension_session_cap_does_not_certify_incomplete_coverage(multi_
 
 @pytest.mark.asyncio
 async def test_stop_notice_broadcasts_to_all_registered_extension_hosts(multi_ipc):
+    """验证停止通知广播到所有已注册扩展宿主，各自使用独立 nonce。"""
     ipc, register = multi_ipc
     registered = [await register(str(uuid.uuid4())) for _ in range(2)]
     assert all(ack["ok"] for _, _, ack in registered)
@@ -1002,6 +1089,7 @@ async def test_stop_notice_broadcasts_to_all_registered_extension_hosts(multi_ip
 
 @pytest.mark.asyncio
 async def test_stop_save_audit_visible_at_warning_and_redacted(multi_ipc, caplog):
+    """验证停止保存审计在 WARNING 级可见，且只记录计数不泄漏路径与原因原文。"""
     import logging
 
     ipc, register = multi_ipc
@@ -1052,6 +1140,7 @@ async def test_stop_save_audit_visible_at_warning_and_redacted(multi_ipc, caplog
 
 @pytest.mark.asyncio
 async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnected_host(ipc_root):
+    """验证只有服务端权威终局证明能让渲染器世代退役，伪造或降级元数据均被拒。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcUnavailable
 
     permitted = True
@@ -1059,10 +1148,12 @@ async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnec
     authority_identity = (100, 200)
 
     async def verify_extension(binding, writer, server_identity, expected):
+        """校验扩展权威身份并返回是否允许该进程标识。"""
         assert binding.lease_id == LEASE_ID and server_identity == (100, 200)
         return permitted_extension and expected in {(12, 300), (13, 400)}
 
     async def verify(binding, writer):
+        """校验服务端权威身份，不允许时返回 None。"""
         assert binding.lease_id == LEASE_ID and binding.fencing_epoch == 7
         return authority_identity if permitted else None
 
@@ -1076,6 +1167,7 @@ async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnec
     writers = []
 
     async def server_event(event, metadata, **additional):
+        """发送一条渲染器生命周期事件并回传响应。"""
         reader, writer = await asyncio.open_unix_connection(mount.host_socket)
         await write_message(writer, ipc_request(message_type="renderer_lifecycle", payload={
             "event":event, **metadata, **additional,
@@ -1086,10 +1178,12 @@ async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnec
         return ack
 
     def generation():
+        """生成一对渲染器标识与世代元数据。"""
         renderer = {"renderer_id":str(uuid.uuid4()), "management_id":str(uuid.uuid4())}
         return renderer, {**renderer, "generation":1, "extension_id":str(uuid.uuid4()), "session_id":str(uuid.uuid4())}
 
     async def register(metadata, legacy=False):
+        """按给定元数据注册扩展会话，legacy 为 True 时降级为仅带 session_id。"""
         reader, writer = await asyncio.open_unix_connection(mount.host_socket)
         writers.append(writer)
         await write_message(writer, ipc_request(message_type="register", payload={
@@ -1099,6 +1193,7 @@ async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnec
         return reader, writer, await read_message(reader)
 
     async def final(reader, writer, metadata):
+        """回报会话最终干净状态并回传响应。"""
         await write_message(writer, ipc_request(message_type="session_final_clean", payload={
             "session_id":metadata["session_id"], "unsaved_file_count":0, "collection_complete":True,
         }))
@@ -1128,7 +1223,7 @@ async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnec
         assert (await server_event("generation_process",new,process_id=13,process_started=400))["ok"]
         new_reader, new_writer, ack = await register(new)
         assert ack["ok"]
-        # Another registered socket cannot acknowledge the old host.
+        # 其他已注册的套接字不能替旧宿主确认。
         fake_reader, fake_writer = await asyncio.open_unix_connection(mount.host_socket)
         await write_message(fake_writer, ipc_request(message_type="session_final_clean", payload={
             "session_id":old["session_id"],"unsaved_file_count":0,"collection_complete":True,
@@ -1141,7 +1236,7 @@ async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnec
         await old_writer.wait_closed()
         await asyncio.sleep(.01)
         assert (await server_event("generation_fenced",old))["ok"]
-        # A clean extension EOF + server EH fence does not prove page terminal.
+        # 扩展侧干净的 EOF 加上服务端 EH 围栏，并不足以证明页面已终局。
         with pytest.raises(RuntimeIpcUnavailable):
             await _stop_request(ipc)
         authority_identity = (101, 201)
@@ -1156,13 +1251,13 @@ async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnec
         request = await read_message(new_reader)
         await _stop_response(new_writer,request)
         assert (await task)["saved"] is True
-        # Retired generation cannot reconnect under old or legacy metadata.
+        # 已退役的世代不能以旧元数据或降级元数据重新接入。
         _, _, retired = await register(old)
         assert not retired["ok"]
         _, _, downgraded = await register(old,legacy=True)
         assert not downgraded["ok"]
-        # All renderer generations actually clean terminal: manager stop may
-        # proceed with no live editor, instead of guessing from empty IPC.
+        # 所有渲染器世代都确实干净终局后，管理器停止才可在没有活跃编辑器的
+        # 情况下继续，而不是从空的 IPC 状态去猜。
         assert (await final(new_reader,new_writer,new))["ok"]
         new_writer.close()
         await new_writer.wait_closed()
@@ -1178,11 +1273,13 @@ async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnec
 
 @pytest.mark.asyncio
 async def test_pending_renderer_authority_verification_cannot_race_prepare_stop(ipc_root):
+    """验证权威校验挂起期间发起停止请求会失败，不会与校验竞态。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcUnavailable
 
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def verify(_binding, _writer):
+        """阻塞在校验中直到被显式放行。"""
         entered.set()
         await release.wait()
         return (100, 200)
@@ -1208,7 +1305,7 @@ async def test_pending_renderer_authority_verification_cannot_race_prepare_stop(
             await _stop_request(ipc)
         release.set()
         assert (await read_message(authority_reader))["ok"]
-        # Server knows a new renderer but its EH hasn't registered yet.
+        # 服务端已知有新渲染器，但其 EH 尚未注册。
         with pytest.raises(RuntimeIpcUnavailable):
             await _stop_request(ipc)
     finally:
@@ -1221,6 +1318,7 @@ async def test_pending_renderer_authority_verification_cannot_race_prepare_stop(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recovery", ["startup_record", "orphan_socket"])
 async def test_recovered_same_epoch_cannot_certify_only_newest_editor(ipc_root, recovery):
+    """验证参数化的同纪元恢复路径下，只有最新编辑器在线时以历史不可用拒绝。"""
     from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcUnavailable
 
     ipc = AgentRuntimeIpcManager(
@@ -1237,7 +1335,7 @@ async def test_recovered_same_epoch_cannot_certify_only_newest_editor(ipc_root, 
             old.bind(str(stale/"control.sock"))
     command = parse_runtime_start_command(start_payload())
     mount = await ipc.prepare(command)
-    # Repeated preparation in the same live Agent never clears recovery state.
+    # 同一活跃 Agent 内重复准备不会清除恢复状态。
     assert await ipc.prepare(command) == mount
     reader, writer = await asyncio.open_unix_connection(mount.host_socket)
     try:

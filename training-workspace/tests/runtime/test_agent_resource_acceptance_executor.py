@@ -1,3 +1,4 @@
+"""资源验收执行器测试：CPU 节流与内存 OOM 证据链、对端隔离与前置校验。"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -17,6 +18,14 @@ WORKSPACE_B = "123e4567-e89b-12d3-a456-426614174081"
 
 
 def _load_module():
+    """按文件路径加载 deploy 目录下的资源验收执行器模块。
+
+    Returns:
+        已执行的 workspace_runtime_resource_acceptance_executor 模块对象。
+
+    Raises:
+        RuntimeError: 模块规格或加载器不可用时。
+    """
     module_name = "workspace_runtime_resource_acceptance_executor"
     module_path = (
         PLUGIN_ROOT / "deploy/workspace-runtime-agent/resource_acceptance_executor.py"
@@ -31,6 +40,7 @@ def _load_module():
 
 
 def _plan() -> dict[str, object]:
+    """构造一份含两个目标工作区与 R40/R41 待执行项的验收计划。"""
     return {
         "schema_version": 1,
         "status": "ready_for_execution",
@@ -138,24 +148,47 @@ def _plan() -> dict[str, object]:
 
 
 class FakeClock:
+    """可手动推进的假时钟。"""
+
     def __init__(self) -> None:
+        """从零点初始化时钟值。"""
         self.value = 0.0
 
     def __call__(self) -> float:
+        """返回当前假时间。"""
         return self.value
 
     def advance(self, seconds: float) -> None:
+        """把时钟向前推进指定秒数。"""
         self.value += seconds
 
 
 class FakeRunner:
+    """按命令形态返回固定输出并推进时钟的假 docker 执行器（CPU 场景）。"""
+
     def __init__(self, executor, clock: FakeClock, *, peer_latency: float = 0.1):
+        """记录执行器、时钟与对端延迟。
+
+        Args:
+            executor: 被测执行器模块，用于构造 CommandResult。
+            clock: 假时钟。
+            peer_latency: 对端探测每次耗时秒数。
+        """
         self._executor = executor
         self._clock = clock
         self._peer_latency = peer_latency
         self.commands: list[tuple[str, ...]] = []
 
     def run(self, argv, *, timeout):
+        """记录命令并按形态分派：后台执行、版本、对端探测与 inspect。
+
+        Args:
+            argv: 待执行的命令行。
+            timeout: 执行超时秒数。
+
+        Returns:
+            CommandResult；未知形态直接断言失败。
+        """
         command = tuple(argv)
         self.commands.append(command)
         if command[1:3] == ("exec", "-d"):
@@ -172,6 +205,7 @@ class FakeRunner:
 
 
 def test_cpu_acceptance_proves_throttling_and_peer_responsiveness():
+    """验证 CPU 验收以节流增量与延迟证据判定通过，且不经 shell 启动负载。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeRunner(executor, clock)
@@ -229,6 +263,7 @@ def test_cpu_acceptance_fails_without_kernel_throttling_or_isolation(
     peer_latency,
     reason,
 ):
+    """验证无内核节流或对端延迟超预算时 CPU 验收判为失败并给出原因。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeRunner(executor, clock, peer_latency=peer_latency)
@@ -254,6 +289,7 @@ def test_cpu_acceptance_fails_without_kernel_throttling_or_isolation(
 
 
 def test_cpu_acceptance_rejects_cgroup_traversal():
+    """验证 cgroup 路径含穿越片段时在执行负载之前就拒绝。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeRunner(executor, clock)
@@ -270,6 +306,8 @@ def test_cpu_acceptance_rejects_cgroup_traversal():
 
 
 class FakeMemoryRunner:
+    """内存场景的假 docker 执行器：可注入信号、对端延迟与残留标记。"""
+
     def __init__(
         self,
         executor,
@@ -279,6 +317,15 @@ class FakeMemoryRunner:
         peer_latency: float = 0.1,
         stale_marker: bool = False,
     ):
+        """记录执行器、时钟与内存探测的可控开关。
+
+        Args:
+            executor: 被测执行器模块。
+            clock: 假时钟。
+            signal: 负载被回收时回报的信号。
+            peer_latency: 对端探测每次耗时秒数。
+            stale_marker: 为 True 时模拟标记文件已存在。
+        """
         self._executor = executor
         self._clock = clock
         self._signal = signal
@@ -287,6 +334,15 @@ class FakeMemoryRunner:
         self.commands: list[tuple[str, ...]] = []
 
     def run(self, argv, *, timeout):
+        """记录命令并按形态分派：后台负载、标记检查、探测结果与 inspect。
+
+        Args:
+            argv: 待执行的命令行。
+            timeout: 执行超时秒数。
+
+        Returns:
+            CommandResult；未知形态直接断言失败。
+        """
         command = tuple(argv)
         self.commands.append(command)
         if command[1:3] == ("exec", "-d"):
@@ -330,6 +386,14 @@ class FakeMemoryRunner:
 
 
 def _memory_reads(*, oom_kill_after: int = 5):
+    """按顺序产出内存检查所需的 cgroup 文件读取值。
+
+    Args:
+        oom_kill_after: 探测后 oom_kill 计数的值。
+
+    Returns:
+        依次返回的文本迭代器，末项之后无限重复探测后取值。
+    """
     after = (
         "low 0\nhigh 2\nmax 3\noom 4\n"
         f"oom_kill {oom_kill_after}\n"
@@ -348,6 +412,7 @@ def _memory_reads(*, oom_kill_after: int = 5):
 
 
 def test_memory_acceptance_proves_kernel_oom_and_peer_isolation():
+    """验证内存验收以 high/oom_kill 增量与信号证据判定通过，且对端保持运行。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeMemoryRunner(executor, clock)
@@ -382,6 +447,7 @@ def test_memory_acceptance_proves_kernel_oom_and_peer_isolation():
 
 
 def test_memory_probe_uses_bounded_parallel_workers_and_reports_no_limit():
+    """验证真实 Node 子进程探针使用固定数量的有界并行 worker 并回报无上限。"""
     executor = _load_module()
     node = shutil.which("node")
     if node is None:
@@ -413,6 +479,7 @@ def test_memory_acceptance_fails_without_cgroup_oom_kill(
     oom_kill_after,
     reason,
 ):
+    """验证信号不符或 oom_kill 无增量时内存验收判为失败并给出原因。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeMemoryRunner(executor, clock, signal=signal)
@@ -432,6 +499,7 @@ def test_memory_acceptance_fails_without_cgroup_oom_kill(
 
 
 def test_memory_acceptance_rejects_a_stale_marker_before_workload():
+    """验证残留标记文件存在时先拒绝，不启动任何后台负载。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeMemoryRunner(executor, clock, stale_marker=True)
@@ -451,12 +519,29 @@ def test_memory_acceptance_rejects_a_stale_marker_before_workload():
 
 
 class FakePidRunner:
+    """PID 场景的假 docker 执行器：可切换是否真的被内核拒绝。"""
+
     def __init__(self, executor, *, denied: bool = True):
+        """记录执行器与拒绝开关。
+
+        Args:
+            executor: 被测执行器模块。
+            denied: 为 True 时探针回报子进程被拒。
+        """
         self._executor = executor
         self._denied = denied
         self.commands: list[tuple[str, ...]] = []
 
     def run(self, argv, *, timeout):
+        """记录命令并按形态分派：inspect、fork 探针与普通 exec。
+
+        Args:
+            argv: 待执行的命令行。
+            timeout: 执行超时秒数。
+
+        Returns:
+            CommandResult；未知形态直接断言失败。
+        """
         command = tuple(argv)
         self.commands.append(command)
         if command[1:3] == ("inspect", "--format"):
@@ -475,6 +560,7 @@ class FakePidRunner:
 
 
 def test_pid_acceptance_proves_cgroup_denial_and_peer_survival():
+    """验证 PID 验收以 pids.events 增量与子进程清理证据判定通过，且不经过 shell。"""
     executor = _load_module()
     runner = FakePidRunner(executor)
     reads = iter(
@@ -509,6 +595,7 @@ def test_pid_acceptance_proves_cgroup_denial_and_peer_survival():
 
 
 def test_pid_acceptance_fails_when_kernel_does_not_record_limit_hit():
+    """验证内核未记录 pids 上限命中时验收判为失败。"""
     executor = _load_module()
     runner = FakePidRunner(executor, denied=False)
     reads = iter(
@@ -531,6 +618,8 @@ def test_pid_acceptance_fails_when_kernel_does_not_record_limit_hit():
 
 
 class FakeIoRunner:
+    """IO 场景的假 docker 执行器：可模拟超额吞吐、对端延迟与残留路径。"""
+
     def __init__(
         self,
         executor,
@@ -540,6 +629,15 @@ class FakeIoRunner:
         peer_latency: float = 0.1,
         stale_path: bool = False,
     ):
+        """记录执行器、时钟与 IO 探测的可控开关。
+
+        Args:
+            executor: 被测执行器模块。
+            clock: 假时钟。
+            overspeed: 为 True 时把耗时减半以模拟超出限速。
+            peer_latency: 对端探测每次耗时秒数。
+            stale_path: 为 True 时模拟探测路径已存在。
+        """
         self._executor = executor
         self._clock = clock
         self._overspeed = overspeed
@@ -549,6 +647,15 @@ class FakeIoRunner:
         self.commands: list[tuple[str, ...]] = []
 
     def run(self, argv, *, timeout):
+        """记录命令并按形态分派：后台负载、对端探测、标记检查与清理。
+
+        Args:
+            argv: 待执行的命令行。
+            timeout: 执行超时秒数。
+
+        Returns:
+            CommandResult；未知形态直接断言失败。
+        """
         command = tuple(argv)
         self.commands.append(command)
         if command[1:3] == ("exec", "-d"):
@@ -597,6 +704,7 @@ class FakeIoRunner:
 
 
 def test_io_acceptance_proves_bps_iops_limits_and_peer_latency():
+    """验证 IO 验收实测出 BPS 与 IOPS 限额、对端延迟达标且临时文件已清理。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeIoRunner(executor, clock)
@@ -625,6 +733,7 @@ def test_io_acceptance_proves_bps_iops_limits_and_peer_latency():
 
 
 def test_io_acceptance_fails_when_measured_throughput_exceeds_limit():
+    """验证实测吞吐超过限速容差时 IO 验收判为失败。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeIoRunner(executor, clock, overspeed=True)
@@ -642,6 +751,7 @@ def test_io_acceptance_fails_when_measured_throughput_exceeds_limit():
 
 
 def test_io_acceptance_rejects_stale_files_before_writing():
+    """验证探测路径已存在时先拒绝，不启动任何写负载。"""
     executor = _load_module()
     clock = FakeClock()
     runner = FakeIoRunner(executor, clock, stale_path=True)
@@ -659,6 +769,7 @@ def test_io_acceptance_rejects_stale_files_before_writing():
 
 
 def test_io_acceptance_rejects_limits_that_need_an_unbounded_bps_block() -> None:
+    """验证 BPS 与 IOPS 限额组合无法用单一块大小时明确拒绝测量。"""
     executor = _load_module()
     plan = _plan()
     plan["targets"][0]["limits"]["io"]["BlkioDeviceWriteBps"]["rate"] = (
@@ -675,12 +786,29 @@ def test_io_acceptance_rejects_limits_that_need_an_unbounded_bps_block() -> None
 
 
 class FakeEgressRunner:
+    """出站场景的假 docker 执行器：可切换拒绝类目标是否可达。"""
+
     def __init__(self, executor, *, allow_denied_target: bool = False):
+        """记录执行器与拒绝可达性开关。
+
+        Args:
+            executor: 被测执行器模块。
+            allow_denied_target: 为 True 时私网控制面探测返回 200。
+        """
         self._executor = executor
         self._allow_denied_target = allow_denied_target
         self.commands: list[tuple[str, ...]] = []
 
     def run(self, argv, *, timeout):
+        """记录命令并按形态分派：出站探针、对端探测与 inspect。
+
+        Args:
+            argv: 待执行的命令行。
+            timeout: 执行超时秒数。
+
+        Returns:
+            CommandResult；未知形态直接断言失败。
+        """
         command = tuple(argv)
         self.commands.append(command)
         if command[1] == "exec" and command[2] == "a" * 64:
@@ -705,6 +833,7 @@ class FakeEgressRunner:
 
 
 def test_egress_acceptance_proves_bps_connection_and_deny_isolation():
+    """验证出站验收实测 BPS、连接数上限，并确认三类拒绝目标全部不可达。"""
     executor = _load_module()
     runner = FakeEgressRunner(executor)
 
@@ -734,6 +863,7 @@ def test_egress_acceptance_proves_bps_connection_and_deny_isolation():
 
 
 def test_egress_acceptance_fails_if_a_denied_category_is_reachable():
+    """验证任一拒绝类目标可达时出站验收判为失败并点名该类别。"""
     executor = _load_module()
     runner = FakeEgressRunner(executor, allow_denied_target=True)
 
@@ -748,12 +878,29 @@ def test_egress_acceptance_fails_if_a_denied_category_is_reachable():
 
 
 class FakeR43Runner:
+    """R43 具名卷场景的假 docker 执行器：可切换写入是否完整。"""
+
     def __init__(self, executor, *, complete_write: bool = True):
+        """记录执行器与写入完整性开关。
+
+        Args:
+            executor: 被测执行器模块。
+            complete_write: 为 False 时回报写入字节数不足。
+        """
         self._executor = executor
         self._complete_write = complete_write
         self.commands: list[tuple[str, ...]] = []
 
     def run(self, argv, *, timeout):
+        """记录命令并按形态分派：卷检查、R43 探针、普通 exec 与 inspect。
+
+        Args:
+            argv: 待执行的命令行。
+            timeout: 执行超时秒数。
+
+        Returns:
+            CommandResult；未知形态直接断言失败。
+        """
         command = tuple(argv)
         self.commands.append(command)
         if command[1:3] == ("volume", "inspect"):
@@ -790,6 +937,7 @@ class FakeR43Runner:
 
 
 def test_r43_proves_bounded_named_volume_behavior_without_claiming_hard_quota():
+    """验证 R43 证明具名卷的有界行为，且明确不宣称文件系统硬配额已生效。"""
     executor = _load_module()
     runner = FakeR43Runner(executor)
 
@@ -821,6 +969,7 @@ def test_r43_proves_bounded_named_volume_behavior_without_claiming_hard_quota():
 
 
 def test_r43_fails_closed_when_bounded_workspace_write_is_incomplete():
+    """验证有界写入不完整时 R43 失败关闭并点名逻辑写入不足。"""
     executor = _load_module()
     runner = FakeR43Runner(executor, complete_write=False)
 
@@ -835,11 +984,13 @@ def test_r43_fails_closed_when_bounded_workspace_write_is_incomplete():
 
 
 def test_r43_rejects_non_default_or_mislabelled_named_volume():
+    """验证卷带设备指向或缺少受管标签时按身份不符拒绝。"""
     executor = _load_module()
     runner = FakeR43Runner(executor)
     original = runner.run
 
     def invalid_volume(argv, *, timeout):
+        """对卷检查返回非法身份，其余命令交回原执行器。"""
         if tuple(argv)[1:3] == ("volume", "inspect"):
             return executor.CommandResult(
                 0,
@@ -860,6 +1011,7 @@ def test_r43_rejects_non_default_or_mislabelled_named_volume():
 
 
 def test_r43_rejects_runtime_workload_error_and_is_exposed_as_a_cli_choice(capsys):
+    """验证 R43 探针回报内部失败时抛错，且 R43 作为 CLI 选项可见。"""
     executor = _load_module()
 
     with pytest.raises(ValueError, match="failed inside the Runtime"):
@@ -875,6 +1027,7 @@ def test_r43_rejects_runtime_workload_error_and_is_exposed_as_a_cli_choice(capsy
 
 
 def test_r43_probe_contains_no_filesystem_hard_quota_success_condition():
+    """验证 R43 探针脚本不含任何以 ENOSPC 判定硬配额成功的条件。"""
     executor = _load_module()
 
     assert "byte_enospc" not in executor._R43_PROBE

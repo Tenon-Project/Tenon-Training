@@ -1,3 +1,9 @@
+"""可移植 E2E Agent 适配层的单元测试。
+
+覆盖数据面辅助函数的身份契约与边界校验、可移植编译器对 IO 限流/挂载/网络
+参数的增删规则、IPC 桥接的令牌与中继行为、能力探测模拟范围，以及浏览器与
+各 E2E 模式的互斥解析。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -12,6 +18,7 @@ import pytest
 
 
 def test_docker_network_exists_requires_an_exact_listed_name(monkeypatch):
+    """验证网络存在性判定按整行精确匹配，不接受前缀命中。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     monkeypatch.setattr(
@@ -25,6 +32,7 @@ def test_docker_network_exists_requires_an_exact_listed_name(monkeypatch):
 
 
 def test_agent_execution_mode_requires_an_explicit_supported_value():
+    """验证 Agent 执行模式缺省为可移植，且只接受显式的受支持取值。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     assert data_plane._resolve_agent_execution_mode({}) == "portable"
@@ -41,6 +49,7 @@ def test_agent_execution_mode_requires_an_explicit_supported_value():
 
 
 def test_direct_data_plane_seed_constructs_neutral_runtime_control_identity():
+    """验证种子构造的运行时控制面身份使用中性资源标识而非工作区字段名。"""
     from . import workspace_panel_seed as seed
 
     workspace_id = "workspace-direct-data-plane"
@@ -55,6 +64,7 @@ def test_direct_data_plane_seed_constructs_neutral_runtime_control_identity():
 
 
 def test_direct_gateway_routes_translate_workspace_to_resource_identity():
+    """验证直连网关路由把工作区标识转换为中性资源标识。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     source = Path(data_plane.__file__).read_text(encoding="utf-8")
@@ -66,6 +76,7 @@ def test_direct_gateway_routes_translate_workspace_to_resource_identity():
 
 
 def test_direct_gateway_ticket_uses_neutral_runtime_control_identity():
+    """验证直连网关票据签发使用中性资源标识字段。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     source = Path(data_plane.__file__).read_text(encoding="utf-8")
@@ -75,6 +86,7 @@ def test_direct_gateway_ticket_uses_neutral_runtime_control_identity():
 
 
 def test_direct_gateway_secret_map_matches_normalized_runtime_spec():
+    """验证密钥映射使用插件密钥引用，且覆盖全部必需的工作区密钥。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     source = Path(data_plane.__file__).read_text(encoding="utf-8")
@@ -92,6 +104,7 @@ def test_direct_gateway_secret_map_matches_normalized_runtime_spec():
 
 
 def test_direct_runtime_payload_satisfies_the_real_code_server_identity_contract():
+    """验证运行时载荷注入了 code-server 要求的 Git 提交者身份环境变量。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     payload = data_plane._runtime_payload(
@@ -109,6 +122,7 @@ def test_direct_runtime_payload_satisfies_the_real_code_server_identity_contract
 
 
 def test_browser_static_gateway_configuration_declares_javascript_mime_types():
+    """验证静态网关配置引入 MIME 类型表并设置安全的默认类型。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     source = Path(data_plane.__file__).read_text(encoding="utf-8")
@@ -117,6 +131,7 @@ def test_browser_static_gateway_configuration_declares_javascript_mime_types():
 
 
 def test_docker_logs_reads_a_bounded_stdout_and_stderr_tail(monkeypatch):
+    """验证日志读取限定尾部行数、合并标准错误，并拒绝非法容器名。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     calls = []
@@ -149,6 +164,7 @@ def test_docker_logs_reads_a_bounded_stdout_and_stderr_tail(monkeypatch):
 
 
 def test_browser_gitea_sso_wait_uses_combined_nginx_logs():
+    """验证 Gitea SSO 等待逻辑同时覆盖面板与插件两条交换路径及其 Nginx 配置。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     source = Path(data_plane.__file__).read_text(encoding="utf-8")
@@ -166,6 +182,7 @@ def test_browser_gitea_sso_wait_uses_combined_nginx_logs():
 
 
 def test_code_server_e2e_image_contract_rejects_a_non_runtime_image():
+    """验证 code-server 镜像契约校验拒绝入口、命令与运行用户被替换的镜像。"""
     from .test_workspace_runtime_data_plane import (
         _require_code_server_e2e_image_contract,
     )
@@ -226,6 +243,7 @@ def test_e2e_ingress_relay_requires_the_actual_embedded_source(monkeypatch: pyte
 
 
 def test_portable_agent_places_ipc_bridge_under_writable_managed_data_root():
+    """验证 IPC 套接字留在容器内卷路径，而桥接令牌落在可写的托管数据根下。"""
     from . import workspace_runtime_portable_agent as portable_agent
 
     source = Path(portable_agent.__file__).read_text(encoding="utf-8")
@@ -243,6 +261,7 @@ def test_portable_agent_places_ipc_bridge_under_writable_managed_data_root():
 
 
 def test_full_panel_seed_enables_explicit_runtime_pool_selection_after_pool_creation():
+    """验证完整面板种子在创建资源池后开启显式的运行时池选择。"""
     from . import workspace_panel_infra_seed as seed
 
     source = Path(seed.__file__).read_text(encoding="utf-8")
@@ -253,6 +272,7 @@ def test_full_panel_seed_enables_explicit_runtime_pool_selection_after_pool_crea
 
 
 def test_browser_flow_does_not_restart_the_scheduler_before_ide_handoff():
+    """验证浏览器流程在 IDE 交接前不会重启调度器。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     source = Path(data_plane.__file__).read_text(encoding="utf-8")
@@ -262,6 +282,7 @@ def test_browser_flow_does_not_restart_the_scheduler_before_ide_handoff():
 
 
 def test_http_json_value_accepts_the_gitea_commit_array(monkeypatch):
+    """验证 HTTP JSON 读取能正确解析数组型响应体。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     class Response:
@@ -289,6 +310,7 @@ def test_http_json_value_accepts_the_gitea_commit_array(monkeypatch):
 
 
 def test_data_plane_failure_diagnostics_preserve_the_original_error(monkeypatch):
+    """验证数据面失败诊断保留原始异常类型与信息，不吞掉根因。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     def unavailable(_port: int, _path: str):
@@ -303,6 +325,7 @@ def test_data_plane_failure_diagnostics_preserve_the_original_error(monkeypatch)
 
 
 def test_e2e_diagnostic_bundle_preserves_all_sections_and_bounds_terminal_notes(tmp_path):
+    """验证诊断包保留全部分节，且单条备注按上限截断。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     path = data_plane._write_e2e_diagnostics(
@@ -318,6 +341,7 @@ def test_e2e_diagnostic_bundle_preserves_all_sections_and_bounds_terminal_notes(
 
 
 def test_portable_data_root_leaves_room_for_a_full_ipc_socket(monkeypatch):
+    """验证可移植数据根的路径深度足以容纳完整的 Unix 套接字路径。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     root = Path("/tmp/sm-00000000")
@@ -337,6 +361,7 @@ def test_portable_data_root_leaves_room_for_a_full_ipc_socket(monkeypatch):
 
 
 def test_data_plane_failure_recovery_mode_uses_real_panel_without_a_browser():
+    """验证故障恢复模式使用真实面板且不启用浏览器。"""
     from .test_workspace_runtime_data_plane import _resolve_data_plane_modes
 
     assert _resolve_data_plane_modes(
@@ -347,6 +372,7 @@ def test_data_plane_failure_recovery_mode_uses_real_panel_without_a_browser():
 
 
 def test_data_plane_stopped_inventory_mode_uses_real_panel_without_a_browser():
+    """验证停止态清单模式使用真实面板且不启用浏览器。"""
     from .test_workspace_runtime_data_plane import _resolve_data_plane_modes
 
     assert _resolve_data_plane_modes(
@@ -357,6 +383,7 @@ def test_data_plane_stopped_inventory_mode_uses_real_panel_without_a_browser():
 
 
 def test_data_plane_full_ui_mode_still_requires_codex_browser():
+    """验证完整 UI 模式仍强制要求内置浏览器。"""
     from .test_workspace_runtime_data_plane import _resolve_data_plane_modes
 
     with pytest.raises(ValueError, match="Codex in-app Browser"):
@@ -370,6 +397,7 @@ def test_data_plane_full_ui_mode_still_requires_codex_browser():
 def test_codex_browser_http_endpoint_uses_the_stable_path_style_localhost_name(
     monkeypatch,
 ):
+    """验证浏览器 HTTP 端点使用稳定的路径式本地主机名并做回环校验。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     resolved = []
@@ -390,6 +418,7 @@ def test_codex_browser_http_endpoint_uses_the_stable_path_style_localhost_name(
 def test_codex_browser_https_endpoint_keeps_the_trusted_certificate_gate(
     monkeypatch,
 ):
+    """验证浏览器 HTTPS 端点仍要求可信公共主机，缺省配置被拒绝。"""
     from . import test_workspace_runtime_data_plane as data_plane
 
     monkeypatch.setattr(
@@ -415,6 +444,7 @@ def test_codex_browser_https_endpoint_keeps_the_trusted_certificate_gate(
 
 
 def test_codex_browser_endpoint_rejects_unknown_schemes():
+    """验证浏览器端点拒绝未知协议方案。"""
     from .test_workspace_runtime_data_plane import _resolve_browser_endpoint
 
     with pytest.raises(ValueError, match="http or https"):
@@ -426,6 +456,7 @@ def test_codex_browser_endpoint_rejects_unknown_schemes():
 
 
 def test_data_plane_browser_and_failure_modes_cannot_be_combined():
+    """验证浏览器模式与故障恢复模式互斥，不可同时开启。"""
     from .test_workspace_runtime_data_plane import _resolve_data_plane_modes
 
     with pytest.raises(ValueError, match="cannot be combined"):
@@ -439,6 +470,7 @@ def test_data_plane_browser_and_failure_modes_cannot_be_combined():
 
 
 def test_data_plane_full_panel_mode_requires_a_valid_scm_provider_id():
+    """验证完整面板模式要求合法的 SCM 提供者标识，含下划线的取值被拒绝。"""
     from .test_workspace_runtime_data_plane import _resolve_scm_provider_id
 
     assert (
@@ -462,6 +494,7 @@ def test_data_plane_full_panel_mode_requires_a_valid_scm_provider_id():
 
 
 def test_portable_e2e_compiler_removes_only_host_unsupported_io_throttles():
+    """验证可移植编译器只剔除四项设备级 IO 限流参数，保留其余参数。"""
     from .workspace_runtime_portable_agent import (
         remove_host_unsupported_io_throttles,
     )
@@ -494,6 +527,7 @@ def test_portable_e2e_compiler_removes_only_host_unsupported_io_throttles():
 
 
 def test_portable_e2e_compiler_rejects_missing_io_throttle_values():
+    """验证 IO 限流参数缺少取值时报错。"""
     from .workspace_runtime_portable_agent import (
         remove_host_unsupported_io_throttles,
     )
@@ -503,6 +537,7 @@ def test_portable_e2e_compiler_rejects_missing_io_throttle_values():
 
 
 def test_portable_e2e_compiler_accepts_production_plan_without_device_throttles():
+    """验证完全不含设备限流参数的生产计划被原样接受。"""
     from .workspace_runtime_portable_agent import (
         remove_host_unsupported_io_throttles,
     )
@@ -513,6 +548,7 @@ def test_portable_e2e_compiler_accepts_production_plan_without_device_throttles(
 
 
 def test_portable_e2e_compiler_inserts_test_options_before_the_image_reference():
+    """验证测试选项插入在镜像引用之前，且非 create 计划被拒绝。"""
     from workspace_runtime_agent.runtime import RuntimePolicyError
 
     from .workspace_runtime_portable_agent import insert_portable_create_options
@@ -537,6 +573,7 @@ def test_portable_e2e_compiler_inserts_test_options_before_the_image_reference()
 def test_portable_e2e_bridges_only_the_exact_temporary_localhost_origin(
     monkeypatch,
 ):
+    """验证仅对精确的临时本地源注入网桥参数，其余情形一律拒绝。"""
     from workspace_runtime_agent.runtime import RuntimePolicyError
 
     from .workspace_runtime_portable_agent import (
@@ -603,6 +640,7 @@ def test_portable_e2e_bridges_only_the_exact_temporary_localhost_origin(
 
 
 def test_portable_ipc_token_uses_the_daemon_visible_data_root(monkeypatch, tmp_path):
+    """验证桥接令牌路径换算为 Docker 守护进程可见的数据根路径。"""
     from workspace_runtime_agent import main as agent_main
 
     from .workspace_runtime_portable_agent import (
@@ -630,6 +668,7 @@ async def test_portable_ipc_bridge_requires_its_token_and_relays_a_bound_request
     monkeypatch,
     tmp_path,
 ):
+    """验证 IPC 桥接拒绝错误令牌，并在令牌正确时中继请求到事件处理器。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from .runtime_test_support import (
         ipc_request,
@@ -714,6 +753,7 @@ async def test_portable_ipc_startup_reconcile_removes_stale_bridge_token(
     monkeypatch,
     tmp_path,
 ):
+    """验证启动时的孤儿回收会删除与有效纪元不匹配的过期桥接令牌。"""
     from .workspace_runtime_portable_agent import PortableDockerDesktopIpcManager
 
     monkeypatch.setenv("WORKSPACE_RUNTIME_PORTABLE_E2E", "1")
@@ -740,6 +780,7 @@ async def test_portable_ipc_startup_reconcile_removes_stale_bridge_token(
 
 
 def test_portable_e2e_compiler_rejects_partial_io_throttle_set():
+    """验证只出现部分 IO 限流参数被视为生产编译器契约违规。"""
     from .workspace_runtime_portable_agent import (
         remove_host_unsupported_io_throttles,
     )
@@ -751,6 +792,7 @@ def test_portable_e2e_compiler_rejects_partial_io_throttle_set():
 
 
 def test_portable_e2e_removes_only_the_unix_socket_ipc_volume_mount():
+    """验证只摘除 Unix 套接字 IPC 卷挂载，其它卷挂载保持不变。"""
     from .workspace_runtime_portable_agent import remove_portable_ipc_volume_mount
 
     image = "registry.test/code-server@sha256:" + "a" * 64
@@ -771,6 +813,7 @@ def test_portable_e2e_removes_only_the_unix_socket_ipc_volume_mount():
 
 
 def test_portable_agent_tunnel_uses_only_workspace_egress_proxy(monkeypatch):
+    """验证可移植 Agent 隧道只使用工作区出口代理作为上游。"""
     from .workspace_runtime_portable_agent import PortableAgentTunnelEndpoint
 
     monkeypatch.setenv("WORKSPACE_RUNTIME_PORTABLE_E2E", "1")
@@ -792,6 +835,7 @@ def test_portable_agent_tunnel_uses_only_workspace_egress_proxy(monkeypatch):
 async def test_portable_reconcile_detaches_only_the_test_agent_during_validation(
     monkeypatch,
 ):
+    """验证回收期间先摘除全部测试 Agent 连接，校验后只为存活绑定接回。"""
     from . import workspace_runtime_portable_agent as portable_agent
 
     workspace_id = "123e4567-e89b-12d3-a456-426614174001"
@@ -841,6 +885,7 @@ async def test_portable_reconcile_detaches_only_the_test_agent_during_validation
 def test_portable_docker_desktop_memory_high_controller_keeps_production_validation(
     monkeypatch,
 ):
+    """验证可移植内存高水位控制器保留生产的参数校验。"""
     from workspace_runtime_agent.runtime import RuntimePolicyError
 
     from . import workspace_runtime_portable_agent as portable_agent
@@ -862,6 +907,7 @@ def test_portable_docker_desktop_memory_high_controller_keeps_production_validat
 
 
 def test_portable_e2e_compiler_matches_production_git_mirror_contract():
+    """验证可移植编译器的签名与生产的 Git 镜像契约保持一致。"""
     from inspect import signature
 
     from .workspace_runtime_portable_agent import PortableDockerRuntimePlanCompiler
@@ -872,6 +918,7 @@ def test_portable_e2e_compiler_matches_production_git_mirror_contract():
 
 
 def test_portable_capability_probe_only_emulates_docker_vm_cgroup_v2():
+    """验证能力探测只模拟 Docker 虚拟机的 cgroup v2，且不改写入参字典。"""
     from .workspace_runtime_portable_agent import emulate_docker_vm_capabilities
 
     checks = {
@@ -894,6 +941,7 @@ def test_portable_capability_probe_only_emulates_docker_vm_cgroup_v2():
 
 
 def test_portable_capability_probe_never_emulates_a_missing_container_runtime():
+    """验证容器运行时缺失时绝不模拟能力，而是直接报错。"""
     from .workspace_runtime_portable_agent import emulate_docker_vm_capabilities
 
     with pytest.raises(RuntimeError, match="container runtime"):
@@ -913,6 +961,7 @@ def test_portable_capability_probe_never_emulates_a_missing_container_runtime():
 
 
 def test_portable_agent_policy_uses_an_explicit_host_docker_cli(monkeypatch, tmp_path):
+    """验证可移植策略使用显式配置的主机 Docker CLI 路径。"""
     from .workspace_runtime_portable_agent import portable_agent_policy
 
     monkeypatch.setenv("WORKSPACE_RUNTIME_PORTABLE_E2E", "1")
@@ -943,6 +992,7 @@ def test_portable_agent_policy_uses_an_explicit_host_docker_cli(monkeypatch, tmp
 def test_portable_agent_policy_rejects_a_different_production_docker_cli(
     monkeypatch, tmp_path
 ):
+    """验证显式 Docker 与生产 Docker 解析结果不一致时拒绝构建策略。"""
     from .workspace_runtime_portable_agent import portable_agent_policy
 
     monkeypatch.setenv("WORKSPACE_RUNTIME_PORTABLE_E2E", "1")
@@ -980,6 +1030,7 @@ def test_portable_agent_policy_rejects_a_different_production_docker_cli(
 
 
 def test_portable_macos_stop_fallback_is_explicit_and_marks_forced_risk(monkeypatch):
+    """验证强制停止降级需显式开关，且只改原因不改宽限与身份。"""
     from .workspace_runtime_portable_agent import (
         portable_forced_stop_command,
     )
@@ -1017,6 +1068,7 @@ def test_portable_macos_stop_fallback_is_explicit_and_marks_forced_risk(monkeypa
 
 
 def test_preview_acceptance_mode_requires_no_browser_and_is_mutually_exclusive():
+    """验证预览验收模式无需浏览器，且与其它模式互斥。"""
     from .test_workspace_runtime_data_plane import _resolve_data_plane_modes
 
     assert _resolve_data_plane_modes({"WORKSPACE_RUNTIME_PREVIEW_E2E": "1"}) == (True, False, False, False)
@@ -1027,6 +1079,7 @@ def test_preview_acceptance_mode_requires_no_browser_and_is_mutually_exclusive()
 
 @pytest.mark.asyncio
 async def test_portable_preview_never_attaches_user_container_to_egress_network(monkeypatch):
+    """验证预览环境的用户容器不会被接入出口网络。"""
     from types import SimpleNamespace
     from . import workspace_runtime_portable_agent as portable
 
@@ -1052,6 +1105,7 @@ async def test_portable_preview_never_attaches_user_container_to_egress_network(
 
 
 def test_preview_follows_gateway_canonical_base_path_redirect():
+    """验证预览跟随网关规范化基址跳转，并拒绝跳出路由的目标。"""
     from .preview_acceptance import _redirect
     prefix = "/panel/plugins/training/p/workspaces/w/code-server"
     origin = "http://localhost"
@@ -1065,13 +1119,14 @@ def test_preview_follows_gateway_canonical_base_path_redirect():
 
 @pytest.mark.asyncio
 async def test_portable_agent_preserves_production_ipc_peer_identity(monkeypatch):
+    """验证可移植入口保留生产 IPC 管理器，并把 IPC 根固定在容器内卷路径。"""
     from workspace_runtime_agent import main as agent_main
     from . import workspace_runtime_portable_agent as portable
 
     monkeypatch.setenv("WORKSPACE_RUNTIME_PORTABLE_E2E", "1")
     manager = agent_main.AgentRuntimeIpcManager
-    # _run substitutes other deliberately portable adapters. Restore all of
-    # them at teardown without replacing IPC or mocking kernel credentials.
+    # _run 会替换其它刻意可移植的适配器。收尾时全部还原，且不替换 IPC 管理器、
+    # 不 mock 内核对端凭据。
     for name in (
         "FindmntIoDeviceResolver", "DockerRuntimePlanCompiler",
         "AgentRuntimeIpcManager", "AgentTunnelEndpoint", "AgentRuntimePolicy",
@@ -1091,10 +1146,11 @@ async def test_portable_agent_preserves_production_ipc_peer_identity(monkeypatch
 
 @pytest.mark.asyncio
 async def test_portable_diagnostic_runner_forwards_renderer_attestation_stdin():
+    """验证诊断执行器把有界标准输入原样转发给子进程。"""
     import sys
     from .workspace_runtime_portable_agent import DiagnosticCommandRunner
 
-    # Real production delegate, no shell and no privileged process.
+    # 使用真实的生产委托执行器，不经 shell、不起特权进程。
     source = b"print('renderer-listener-proof')\n"
     result = await DiagnosticCommandRunner().run(
         (sys.executable, "-I", "-S", "-"),

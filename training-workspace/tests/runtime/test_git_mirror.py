@@ -123,6 +123,7 @@ async def test_local_mirror_cache_reuses_existing_mirror_on_second_call(tmp_path
 
 @pytest.mark.asyncio
 async def test_local_mirror_cache_accepts_branch_and_cleans_write_probe(tmp_path):
+    """验证分支名可作为 commit_sha 解析，且写探测留下的临时引用被清理。"""
     source = tmp_path / "source"
     _create_source_repo(source)
     branch = subprocess.run(

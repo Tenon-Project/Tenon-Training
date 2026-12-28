@@ -1,3 +1,4 @@
+"""网关指标测试：标签有界性、身份字段隔离、启动观测解析与用量去重。"""
 from __future__ import annotations
 
 import copy
@@ -10,6 +11,7 @@ HOST_ID = "123e4567-e89b-12d3-a456-426614174031"
 
 
 def test_gateway_metrics_expose_only_bounded_infrastructure_labels():
+    """验证渲染出的指标只带基础设施标签，不含工作区/用户/仓库身份。"""
     from workspace_runtime_gateway.metrics import GatewayMetrics
 
     metrics = GatewayMetrics()
@@ -120,6 +122,7 @@ def test_gateway_metrics_expose_only_bounded_infrastructure_labels():
 
 
 def test_gateway_metrics_reject_unbounded_or_unknown_label_values():
+    """验证宿主、协议、错误类型、启动阶段与缓存类型等未知或越界标签值被拒绝。"""
     from workspace_runtime_gateway.metrics import GatewayMetrics
 
     metrics = GatewayMetrics()
@@ -158,6 +161,7 @@ def test_gateway_metrics_reject_unbounded_or_unknown_label_values():
 
 
 def test_agent_start_observability_parser_rejects_identity_and_unknown_labels():
+    """验证启动观测按阶段与缓存推导启动模式，并拒绝身份字段与未知观测值。"""
     from workspace_runtime_gateway.metrics import GatewayMetrics
     from workspace_runtime_gateway.upstreams import (
         GatewayHostTunnelConnection,
@@ -274,6 +278,7 @@ def test_agent_start_observability_parser_rejects_identity_and_unknown_labels():
 
 
 def test_volume_usage_generation_deduplicates_across_tunnel_connections():
+    """验证同一用量世代跨连接去重，且冲突重试与过期世代被拒绝。"""
     from workspace_runtime_gateway.metrics import GatewayMetrics
 
     metrics = GatewayMetrics()
@@ -307,6 +312,7 @@ def test_volume_usage_generation_deduplicates_across_tunnel_connections():
 
 @pytest.mark.asyncio
 async def test_gateway_metrics_endpoint_uses_prometheus_text_format(tmp_path):
+    """验证 /metrics 端点以 Prometheus 文本格式返回并带 TYPE 声明。"""
     import aiohttp
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
@@ -331,6 +337,7 @@ async def test_gateway_metrics_endpoint_uses_prometheus_text_format(tmp_path):
 
 
 def test_gateway_observability_and_usage_are_release_gated_by_security_matrix():
+    """验证安全矩阵已把网关可观测性与用量的关键覆盖项列为发布门。"""
     from scripts.generate_security_matrix import security_matrix
 
     entry = next(

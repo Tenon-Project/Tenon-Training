@@ -1,3 +1,8 @@
+"""可移植部署契约测试：校验 compose 编排与 Agent 配置只暴露单一数据根。
+
+覆盖面板本地与远端 Agent 的权限与挂载收敛、遗留路径变量与字段已被移除、
+状态库落在控制根之外，以及网关会话与 Docker CLI 解析约定。
+"""
 from __future__ import annotations
 from src.tests.plugin_modules import REPOSITORY_ROOT
 
@@ -22,6 +27,7 @@ AGENT_IMAGE = (
 
 
 def _compose(path: str) -> dict[str, object]:
+    """读取并解析指定的 docker compose 文件。"""
     return yaml.safe_load((ROOT / path).read_text(encoding="utf-8"))
 
 
@@ -30,6 +36,7 @@ def _compose(path: str) -> dict[str, object]:
     ("docker-compose.yml", "docker-compose.loongarch.yml"),
 )
 def test_panel_local_agent_has_one_data_root_and_no_mount_capability(path):
+    """验证面板本地 Agent 只有单一数据根挂载且不授予挂载类能力。"""
     agent = _compose(path)["services"]["workspace_runtime_agent"]
 
     assert agent["image"] == AGENT_IMAGE
@@ -54,6 +61,7 @@ def test_panel_local_agent_has_one_data_root_and_no_mount_capability(path):
 
 
 def test_remote_agent_has_one_data_root_and_no_legacy_root_variables():
+    """验证远端 Agent 编排不含任何遗留的多根路径变量。"""
     agent = _compose("src/plugins/training/training-workspace/deploy/workspace-runtime-agent/docker-compose.yml")["services"][
         "workspace_runtime_agent"
     ]
@@ -74,6 +82,7 @@ def test_agent_config_exposes_one_data_root_without_legacy_path_fields(
     tmp_path,
     monkeypatch,
 ):
+    """验证遗留路径环境变量被忽略，且配置对象不再暴露对应的旧字段。"""
     from workspace_runtime_agent.main import load_config
 
     digest = "sha256:" + "a" * 64
@@ -124,6 +133,7 @@ def test_agent_config_exposes_one_data_root_without_legacy_path_fields(
 
 
 def test_agent_state_database_is_outside_managed_workspace_state_root():
+    """验证 Agent 状态库落在控制根而非受管工作区状态根下。"""
     source = (RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "main.py").read_text(
         encoding="utf-8"
     )
@@ -133,6 +143,7 @@ def test_agent_state_database_is_outside_managed_workspace_state_root():
 
 
 def test_gateway_default_lifecycle_session_covers_default_workspace_runtime(tmp_path, monkeypatch):
+    """验证未显式配置时网关会话有效期覆盖默认的工作区运行时长。"""
     from workspace_runtime_gateway.main import load_config
 
     for name in (
@@ -153,6 +164,7 @@ def test_gateway_default_lifecycle_session_covers_default_workspace_runtime(tmp_
 
 
 def test_named_volume_manager_uses_the_agent_runtime_docker_policy():
+    """验证具名卷管理器使用策略中的 Docker 可执行文件而非硬编码路径。"""
     source = (RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "main.py").read_text(
         encoding="utf-8"
     )
@@ -165,6 +177,7 @@ def test_named_volume_manager_uses_the_agent_runtime_docker_policy():
 
 
 def test_agent_runtime_resolves_a_nonstandard_docker_cli_path(monkeypatch):
+    """验证 Agent 运行时能解析非标准位置安装的 Docker CLI 路径。"""
     from workspace_runtime_agent import main
 
     monkeypatch.setattr(main.shutil, "which", lambda name: "/opt/docker/bin/docker")

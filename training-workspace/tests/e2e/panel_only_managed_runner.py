@@ -1,8 +1,8 @@
-"""Host-side orchestration of already-started, private Panel-only fixture containers.
+"""在宿主侧编排已启动的私有「仅面板」夹具容器。
 
-No Docker socket enters the Panel/Worker. Docker execution is constrained to
-containers carrying the exact test-scope label and internal test network.
-All application calls are genuine HTTP over the Panel's private loopback.
+Docker 套接字不进入 Panel/Worker 进程：Docker 操作被限定为对携带精确测试
+范围标签且处于内部测试网络中的容器执行，所有应用调用都是经面板私有回环
+发起的真实 HTTP 请求。
 """
 from __future__ import annotations
 
@@ -16,6 +16,22 @@ from managed_builder_acceptance import accept_managed_builder
 
 def run(stage: Path, scope: str, panel: str, worker: str, job_id: str,
         digest: str, repository: str, recipe_hash: str):
+    """校验夹具容器隔离性并驱动托管构建器验收流程。
+
+    Args:
+        stage: 暂存目录路径。
+        scope: 测试范围标识。
+        panel: 面板容器名。
+        worker: Worker 容器名。
+        job_id: 作业标识。
+        digest: 目标镜像摘要。
+        repository: 待构建仓库地址。
+        recipe_hash: 构建配方哈希。
+
+    Raises:
+        RuntimeError: 暂存目录或容器标签、网络、挂载不满足夹具约束，或验收
+            流程失败时。
+    """
     stage = stage.resolve()
     if not (stage.parent == Path("/mnt/Application_Pool/tenon") and stage.name.startswith(".ws-env-panel-only-")
             and (stage/"db/panel.sqlite3").is_file() and scope.startswith("ws-env-panel-only-")):
@@ -40,11 +56,12 @@ def run(stage: Path, scope: str, panel: str, worker: str, job_id: str,
         raise RuntimeError("refusing non-internal/non-fixture network")
 
     def docker(*args, timeout=120, **_ignored):
+        """仅允许对隔离的面板/Worker 容器执行 docker exec。"""
         if len(args)<2 or args[0] != "exec" or args[1] not in permitted:
             raise RuntimeError("runner only permits exec into the isolated Panel/Worker")
         result = subprocess.run(["docker", *args], check=False, capture_output=True, text=True, timeout=timeout)
         if result.returncode:
-            # Command args can contain frozen script source; never print them.
+            # 命令参数可能包含冻结的脚本源码，绝不打印。
             raise RuntimeError(f"isolated exec failed ({result.returncode}): {result.stderr[-4000:]}")
         return result.stdout.strip()
 
@@ -69,10 +86,11 @@ finally: connection.close()
 """
 
     def public_json(port, path, *, host, scheme, method="GET", body=None, headers=None):
+        """在隔离容器内经回环发起真实 HTTP 请求并返回状态、数据与响应头。"""
         if type(path) is not str or not path.startswith("/api/") or "//" in path:
             raise ValueError("isolated API path required")
         payload=json.dumps({"path":path,"method":method,"body":body,"headers":headers or {}})
-        # Bearer credentials travel only over stdin into the isolated container.
+        # Bearer 凭据只经标准输入传入隔离容器，不落在命令行参数里。
         proc=subprocess.run(["docker","exec","-i",panel,"python","-c",transport],input=payload,
                             capture_output=True,text=True,timeout=30)
         if proc.returncode:
@@ -81,6 +99,7 @@ finally: connection.close()
         return status, data, response_headers
 
     def wait_until(predicate, *, timeout, label):
+        """轮询断言函数直到其成立，超时则报错。"""
         end=time.monotonic()+timeout
         while time.monotonic()<end:
             if predicate():
@@ -89,6 +108,7 @@ finally: connection.close()
         raise RuntimeError(f"timeout: {label}")
 
     def ready():
+        """判断面板真实 HTTP 接口是否已就绪且夹具 JWT 权限有效。"""
         try:
             code,data,_=public_json(8000,"/api/plugins/training-workspace/admin/environment/draft",
                                     host="127.0.0.1",scheme="http",headers=authorization)
@@ -112,6 +132,7 @@ finally: connection.close()
 
 
 def main():
+    """解析命令行参数并执行托管构建器验收编排。"""
     parser=argparse.ArgumentParser()
     for name in ("stage","scope","panel","worker","job-id","digest","repository","recipe-hash"):
         parser.add_argument("--"+name,required=True)

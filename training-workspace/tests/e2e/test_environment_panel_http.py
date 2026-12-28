@@ -1,4 +1,4 @@
-"""Real Django plugin route + database + Guard dispatch integration (no Docker)."""
+"""真实 Django 插件路由、数据库与 Guard 派发集成测试（不使用 Docker）。"""
 from __future__ import annotations
 
 import json
@@ -9,6 +9,17 @@ pytestmark = [pytest.mark.e2e, pytest.mark.django_db(transaction=True)]
 
 
 def _enable_plugin(plugin_id):
+    """同步清单、批准权限并启用指定插件，返回已加载的插件对象。
+
+    Args:
+        plugin_id: 插件标识。
+
+    Returns:
+        已加载的插件实例。
+
+    Raises:
+        PermissionNotApprovedError: 权限审批同步后仍无法加载时。
+    """
     from src.apps.plugin.core.manager import plugin_manager, PermissionNotApprovedError
     from src.apps.plugin.permissions import get_manifest_approval_ids
     from src.tests.plugin_modules import resolve_plugin_dir
@@ -31,6 +42,14 @@ def _enable_plugin(plugin_id):
 
 
 def _user(admin):
+    """创建夹具用户并返回用户实例与其 Bearer 认证头。
+
+    Args:
+        admin: 为 True 时授予超级管理员角色。
+
+    Returns:
+        ``(用户, 认证头字典)`` 二元组。
+    """
     from src.apps.permission_manager.models import PermissionGroup, UserGroupMembership
     from src.apps.user_manager.models import User
     from src.util.jwtUtils import generate_access_token
@@ -48,6 +67,7 @@ def _user(admin):
 
 
 def test_environment_live_http_guard_and_role_gate(client, workspace_database, monkeypatch):
+    """验证环境接口的角色门禁、Guard 挑战与确认、部分构建提交及回滚全链路。"""
     from backend.services.environment_legacy import LEGACY_GLOBAL_RESOURCES
     from test_environment import config
     from test_v3_image_rollout import _runtime_defaults
@@ -62,9 +82,8 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
     plugin = _enable_plugin("training-workspace")
     admin, headers = _user(True)
     viewer, viewer_headers = _user(False)
-    # Simulate a pre-existing *already verified* signed release on the isolated
-    # database. Signing/authenticity itself is exercised by separate legacy
-    # release verifier tests, not synthesized as a new managed build here.
+    # 在隔离数据库上模拟一份既有的、*已校验* 的签名发布。签名与真实性本身
+    # 由独立的遗留发布校验器用例覆盖，这里不把它合成为新的托管构建。
     legacy = workspace_database["WorkspaceRuntimeTemplateVersion"].objects.create(
         name="signed-e2e", version=1, image_digest="sha256:"+"a"*64,
         extension_digest="sha256:"+"b"*64, architectures_json=["x86_64"],
@@ -76,7 +95,7 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
     path="/api/plugins/training-workspace/admin/environment/"
     try:
         assert client.get(path+"draft", **viewer_headers).status_code == 403
-        # Trigger normal worker's import entry via its own plugin context.
+        # 通过 Worker 自身的插件上下文触发普通 Worker 的导入入口。
         from importlib import import_module
         legacy_service = import_module("plugins.training-workspace.backend.services.environment_legacy")
         invocation = create_invocation_context(caller_plugin_id="training-workspace",
@@ -95,9 +114,9 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
                             HTTP_IF_MATCH=str(baseline["draft_seq"]), **headers)
         assert response.status_code==200,response.content
         saved=response.json()["data"]
-        # Personal preset's actual MEDIUM build policy requires a real click,
-        # not a password/MFA step-up. For apply/rollback only, the isolated test
-        # uses an explicit fixture override to exercise the same real outbox.
+        # 个人预置的 MEDIUM 构建策略要求真实点击，而非密码/MFA 二次校验。
+        # 仅针对 apply/rollback，本隔离用例使用显式夹具覆盖，以走同一条真实
+        # 外发链路。
         from src.apps.core.guard.services import policy as guard_policy
         from src.apps.core.guard.services import routing as guard_routing
         monkeypatch.setattr(guard_policy, "get_preset", lambda: "personal")
@@ -120,7 +139,7 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
         assert confirmation_row.kind_id == "plugin:training-workspace/environment_build"
         assert not confirmation_row.step_up_required and confirmation_row.mfa_required is False
         assert workspace_database["WorkspaceEnvRequest"].objects.get(key=body["request_id"]).guard_kind == confirmation_row.kind_id
-        # The HTTP API must enforce ownership and request permission independently.
+        # HTTP 接口必须独立地强制资源归属校验与请求权限校验。
         assert client.get(path+"requests/"+body["request_id"], **viewer_headers).status_code == 403
         confirmation=client.post("/api/guard/confirm/"+state["guard_id"], data="{}",
                                  content_type="application/json", **headers)
@@ -133,11 +152,10 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
         build=workspace_database["WorkspaceEnvBuild"].objects.get(request_id=body["request_id"])
         assert build.state=="running" and str(build.base_revision_id)==revision
         assert workspace_database["WorkspaceEnvAttempt"].objects.filter(build_id=build.id).count()==2
-        # Freeze a *fixture* equivalent to a checked managed partial build, then
-        # exercise actual HTTP, Guard, transactions, revision pointer and history.
-        # Live builder/registry verification is independently tested by the host
-        # admission and isolated builder suites; we substitute that sole I/O
-        # boundary here, not the Guard, repository or route.
+        # 冻结一份等价于「已校验的托管部分构建」的夹具，然后走真实的 HTTP、
+        # Guard、事务、版本指针与历史记录。在线构建器/镜像仓库校验由宿主准入
+        # 与隔离构建器用例独立覆盖；这里只替换该 I/O 边界，Guard、仓库与路由
+        # 都保持真实。
         from backend.services.environment import EnvironmentRecipe
         recipe=EnvironmentRecipe.parse(config())
         managed=workspace_database["WorkspaceRuntimeTemplateVersion"].objects.create(
@@ -161,6 +179,7 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
             verify_runtime_image=lambda value:observed.append(value) or {"verified":True,**value},
         ))
         def guarded(action,base,options):
+            """发起一次需 Guard 确认的变更并等待其成功，返回结果版本 ID。"""
             current=client.get(path+"draft",**headers).json()["data"]
             command={"action":action,"base_revision_id":base,"draft_hash":current["draft_hash"],
                      "request_id":str(uuid4()),"options":options}
@@ -187,6 +206,6 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
         assert current["history"][0]["resources"]==LEGACY_GLOBAL_RESOURCES
         assert len(current["targets"])==1 and current["targets"][0]["image_digest"]==legacy.image_digest
     finally:
-        # Only unload the isolated fixture's plugins; never alter a deployed host.
+        # 只卸载隔离夹具的插件，绝不改动已部署的宿主。
         plugin_manager.unload_plugin("training-workspace")
         plugin_manager.unload_plugin("training-core")

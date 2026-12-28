@@ -1,3 +1,4 @@
+"""Runtime Agent 部署前置检查测试：具名卷能力门、金丝雀校验与镜像不可变性。"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -18,6 +19,14 @@ IMAGE_DIGEST = "sha256:" + "b" * 64
 
 
 def _load_preflight_module():
+    """按文件路径加载 deploy 目录下的 preflight.py 模块。
+
+    Returns:
+        已执行的 workspace_runtime_deployment_preflight 模块对象。
+
+    Raises:
+        RuntimeError: 模块规格或加载器不可用时。
+    """
     module_name = "workspace_runtime_deployment_preflight"
     module_path = PLUGIN_ROOT / "deploy/workspace-runtime-agent/preflight.py"
     spec = importlib.util.spec_from_file_location(module_name, module_path)
@@ -33,6 +42,14 @@ PREFLIGHT = _load_preflight_module()
 
 
 def _host_capabilities(**overrides) -> dict[str, object]:
+    """构造一份满足具名卷模式要求的宿主能力字典。
+
+    Args:
+        **overrides: 需要覆盖默认字段的键值。
+
+    Returns:
+        含平台、cgroup 版本与控制器、Docker 与文件系统信息的能力字典。
+    """
     capabilities: dict[str, object] = {
         "platform": "linux",
         "cgroup_version": 2,
@@ -47,6 +64,14 @@ def _host_capabilities(**overrides) -> dict[str, object]:
 
 
 def _managed_volume_canary(**overrides) -> dict[str, object]:
+    """构造一份全部通过的金丝雀检测结果。
+
+    Args:
+        **overrides: 需要覆盖默认字段的键值。
+
+    Returns:
+        含标签校验、布局初始化、跨容器持久化等结论的结果字典。
+    """
     result: dict[str, object] = {
         "schema_version": 2,
         "maintenance_id": "123e4567-e89b-12d3-a456-426614174099",
@@ -64,6 +89,13 @@ def _managed_volume_canary(**overrides) -> dict[str, object]:
 
 
 def _write(path: Path, value: str, mode: int = 0o600) -> None:
+    """写入文本内容并把文件权限设为指定模式。
+
+    Args:
+        path: 目标文件路径。
+        value: 写入的文本内容。
+        mode: 文件权限模式，默认仅属主可读写。
+    """
     path.write_text(value, encoding="utf-8")
     path.chmod(mode)
 
@@ -73,6 +105,15 @@ def _fixture(
     *,
     security_mode: str = "trusted_single_tenant",
 ) -> tuple[Path, Path]:
+    """铺出注册材料、镜像目录、数据根与部署 env 文件。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        security_mode: 部署 env 中声明的安全模式。
+
+    Returns:
+        ``(部署 env 路径, 注册目录路径)`` 二元组。
+    """
     enrollment = tmp_path / "enrollment"
     enrollment.mkdir(mode=0o700)
     _write(enrollment / "ca.pem", "test-ca\n", 0o644)
@@ -132,6 +173,7 @@ def _fixture(
 
 
 def test_runtime_agent_preflight_accepts_only_digest_bound_enrollment(tmp_path):
+    """验证前置检查通过时回传摘要绑定的载荷，且注册目录保持 0700。"""
     deployment, enrollment = _fixture(tmp_path)
     payload = PREFLIGHT.preflight(
         deployment,
@@ -152,6 +194,7 @@ def test_runtime_agent_preflight_accepts_only_digest_bound_enrollment(tmp_path):
 
 
 def test_runtime_agent_preflight_rejects_unsafe_ipc_volume_name(tmp_path):
+    """验证 IPC 卷名含路径穿越片段时被拒绝。"""
     deployment, _enrollment = _fixture(tmp_path)
     deployment.write_text(
         deployment.read_text(encoding="utf-8").replace(
@@ -172,6 +215,7 @@ def test_runtime_agent_preflight_rejects_unsafe_ipc_volume_name(tmp_path):
 def test_named_volume_runtime_agent_preflight_requires_linux_cgroup_v2_not_xfs_quota(
     tmp_path,
 ):
+    """验证具名卷模式要求 Linux 与 cgroup v2（含 pids 控制器），并拒绝 Docker 侧 cgroup v1。"""
     deployment, _enrollment = _fixture(tmp_path)
 
     for capabilities, message in (
@@ -200,6 +244,7 @@ def test_named_volume_runtime_agent_preflight_requires_linux_cgroup_v2_not_xfs_q
 def test_named_volume_runtime_agent_preflight_rejects_hostile_multi_tenant(
     tmp_path,
 ):
+    """验证具名卷模式拒绝敌多租安全模式，且在探测之前就拒绝。"""
     deployment, _enrollment = _fixture(
         tmp_path,
         security_mode="hostile_multi_tenant",
@@ -225,6 +270,7 @@ def test_named_volume_runtime_agent_preflight_rejects_hostile_multi_tenant(
 def test_runtime_agent_preflight_accepts_common_local_filesystem_names(
     tmp_path,
 ):
+    """验证常见本地文件系统名（ext4/btrfs/xfs/f2fs）均被接受并原样回传。"""
     deployment, _enrollment = _fixture(tmp_path)
     for filesystem in ("ext4", "btrfs", "xfs", "f2fs"):
         capabilities = _host_capabilities(workspace_filesystem=filesystem)
@@ -239,6 +285,7 @@ def test_runtime_agent_preflight_accepts_common_local_filesystem_names(
 
 
 def test_runtime_agent_preflight_rejects_incomplete_or_failed_volume_canary(tmp_path):
+    """验证金丝雀结论为失败或缺项时前置检查被拒绝。"""
     deployment, _enrollment = _fixture(tmp_path)
     for canary in (
         _managed_volume_canary(label_verified=False),
@@ -264,6 +311,7 @@ def test_runtime_agent_host_probe_rejects_non_linux_before_mount_or_docker(
     tmp_path,
     monkeypatch,
 ):
+    """验证非 Linux 宿主在挂载与 Docker 探测之前就快速失败。"""
     monkeypatch.setattr(PREFLIGHT.sys, "platform", "darwin")
 
     try:
@@ -275,6 +323,7 @@ def test_runtime_agent_host_probe_rejects_non_linux_before_mount_or_docker(
 
 
 def test_runtime_agent_preflight_rejects_mutable_or_mismatched_agent_image(tmp_path):
+    """验证 CLI 入口拒绝可变标签与与注册材料不一致的 Agent 镜像，退出码为 2。"""
     deployment, _enrollment = _fixture(tmp_path)
     original = deployment.read_text(encoding="utf-8")
 
@@ -312,6 +361,7 @@ def test_runtime_agent_preflight_rejects_mutable_or_mismatched_agent_image(tmp_p
 
 
 def test_remote_runtime_agent_compose_renders_with_enrolled_host_files(tmp_path):
+    """验证 docker compose 能用已注册的宿主材料成功渲染部署编排。"""
     deployment, _enrollment = _fixture(tmp_path)
     result = subprocess.run(
         [

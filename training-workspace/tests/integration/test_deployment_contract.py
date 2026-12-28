@@ -1,3 +1,8 @@
+"""工作区运行时部署契约测试：编排、密钥归属、入口与镜像。
+
+校验 docker compose 与 nginx 配置中网关、Agent、面板与 Nginx 之间的网络与
+密钥隔离，镜像构建的中立性与降权要求，以及运行时入口的元数据严格加载。
+"""
 from __future__ import annotations
 from src.tests.plugin_modules import REPOSITORY_ROOT
 
@@ -20,10 +25,12 @@ ENTRYPOINT = ROOT / "scripts" / "docker-entrypoint.sh"
 
 
 def compose(name: str):
+    """读取并解析指定的 docker compose 文件。"""
     return yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))
 
 
 def test_docker_entrypoint_syncs_explicitly_enabled_panel_local_runtime() -> None:
+    """验证容器入口只在显式开启时同步面板本地运行时。"""
     source = ENTRYPOINT.read_text(encoding="utf-8")
 
     assert "python manage.py prepare_panel" in source
@@ -39,6 +46,7 @@ def test_docker_entrypoint_syncs_explicitly_enabled_panel_local_runtime() -> Non
 def test_panel_local_bootstrap_compose_wires_verified_secret_files(
     filename: str,
 ) -> None:
+    """验证面板本地引导所需的证书与目录文件全部以 secrets 文件形式接入。"""
     source = (ROOT / filename).read_text(encoding="utf-8")
 
     assert (
@@ -66,6 +74,7 @@ def test_panel_local_bootstrap_compose_wires_verified_secret_files(
 def test_compose_mounts_runtime_release_public_keyring_only(
     filename: str,
 ) -> None:
+    """验证编排只挂载运行时发布公钥钥匙圈，不含发布私钥。"""
     source = (ROOT / filename).read_text(encoding="utf-8")
 
     assert (
@@ -84,6 +93,7 @@ def test_compose_mounts_runtime_release_public_keyring_only(
 def test_compose_declares_only_panel_internal_alias_for_runtime_callbacks(
     filename: str,
 ) -> None:
+    """验证运行时回调只使用面板内部别名，且允许主机列表保持收敛。"""
     source = (ROOT / filename).read_text(encoding="utf-8")
 
     assert (
@@ -116,6 +126,7 @@ def test_compose_declares_only_panel_internal_alias_for_runtime_callbacks(
 def test_compose_declares_isolated_gateway_and_explicit_panel_local_agent(
     filename, base_variable, panel_local_gateway_host, gateway_ports
 ):
+    """验证网关网络隔离、必填环境变量与面板本地 Agent 的显式受限编排。"""
     document = compose(filename)
     services = document["services"]
     gateway = services["workspace_runtime_gateway"]
@@ -124,9 +135,8 @@ def test_compose_declares_isolated_gateway_and_explicit_panel_local_agent(
     assert gateway["build"]["dockerfile"] == GATEWAY_DOCKERFILE
     assert gateway["build"]["args"]["BASE_IMAGE"] == base_variable
     assert gateway["command"] == ["python", "-m", "workspace_runtime_gateway.main"]
-    # Panel-local Agent runs in the host network namespace.  Its control
-    # connection must have a loopback-only endpoint even when the optional
-    # public Nginx ingress is not running.
+    # 面板本地 Agent 运行在宿主网络命名空间中。即使可选的公共 Nginx 入口未
+    # 运行，它的控制连接也必须有仅回环的端点。
     assert gateway["ports"] == gateway_ports
     assert set(gateway["networks"]) == {
         "workspace_gateway_edge",
@@ -218,6 +228,7 @@ def test_compose_declares_isolated_gateway_and_explicit_panel_local_agent(
 
 
 def test_workspace_services_do_not_share_private_keys_or_docker_socket():
+    """验证各服务之间的私钥与 Docker 套接字严格不共享。"""
     document = compose("docker-compose.yml")
     services = document["services"]
     gateway = services["workspace_runtime_gateway"]
@@ -278,6 +289,7 @@ def test_workspace_services_do_not_share_private_keys_or_docker_socket():
     "filename", ("docker-compose.yml", "docker-compose.loongarch.yml")
 )
 def test_workspace_management_secret_is_file_backed_and_control_plane_only(filename):
+    """验证管理工作区 HMAC 以文件形式提供，且只授予控制面服务。"""
     document = compose(filename)
     services = document["services"]
 
@@ -294,6 +306,7 @@ def test_workspace_management_secret_is_file_backed_and_control_plane_only(filen
     "filename", ("docker-compose.yml", "docker-compose.loongarch.yml")
 )
 def test_workspace_ticket_signing_key_is_private_to_django(filename):
+    """验证票据签名私钥只授予 Django，网关仅拿到公钥集合。"""
     document = compose(filename)
     services = document["services"]
 
@@ -313,6 +326,7 @@ def test_workspace_ticket_signing_key_is_private_to_django(filename):
 
 
 def test_nginx_workspace_subdomain_only_proxies_gateway_data_plane():
+    """验证工作区子域名只代理网关数据面，不回流面板也不做鉴权子请求。"""
     template = (ROOT / "deploy/nginx/default.conf").read_text(encoding="utf-8")
     assert "server django_app:8000 resolve;" in template
     start = template.index('server_name "~^ws-[0-9a-f]{32}')
@@ -343,6 +357,7 @@ def test_nginx_workspace_subdomain_only_proxies_gateway_data_plane():
     "filename", ("docker-compose.yml", "docker-compose.loongarch.yml")
 )
 def test_nginx_stream_exposes_only_mtls_runtime_control_passthrough(filename):
+    """验证 Nginx 流层只透传双向 TLS 的运行时控制端口，不额外暴露监听。"""
     document = compose(filename)
     nginx = document["services"]["nginx"]
     assert "./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" in nginx["volumes"]
@@ -361,6 +376,7 @@ def test_nginx_stream_exposes_only_mtls_runtime_control_passthrough(filename):
 
 
 def test_remote_runtime_agent_compose_is_host_bound_pinned_and_enrollment_backed():
+    """验证远端 Agent 编排绑定宿主命名空间、镜像钉摘要且由注册材料驱动。"""
     document = compose("src/plugins/training/training-workspace/deploy/workspace-runtime-agent/docker-compose.yml")
     service = document["services"]["workspace_runtime_agent"]
 
@@ -429,6 +445,7 @@ def test_remote_runtime_agent_compose_is_host_bound_pinned_and_enrollment_backed
 
 
 def test_gateway_image_uses_required_base_and_drops_root():
+    """验证网关镜像必须提供基础镜像参数、降权到非 root 且带健康检查。"""
     dockerfile = (RUNTIME_PYTHON_ROOT / "workspace_runtime_gateway" / "Dockerfile").read_text(
         encoding="utf-8"
     )
@@ -442,6 +459,7 @@ def test_gateway_image_uses_required_base_and_drops_root():
 
 
 def test_gateway_image_contains_only_the_host_neutral_runtime_contract_modules():
+    """验证网关镜像只复制宿主中立的运行时契约模块，不夹带宿主应用代码。"""
     dockerfile = (RUNTIME_PYTHON_ROOT / "workspace_runtime_gateway" / "Dockerfile").read_text(
         encoding="utf-8"
     )
@@ -460,6 +478,7 @@ def test_gateway_image_contains_only_the_host_neutral_runtime_contract_modules()
 
 
 def test_agent_image_is_explicit_privileged_host_service_not_workspace_runtime():
+    """验证 Agent 镜像显式声明为特权宿主服务，而非工作区运行时镜像。"""
     dockerfile = (RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "Dockerfile").read_text(
         encoding="utf-8"
     )
@@ -476,6 +495,7 @@ def test_agent_image_is_explicit_privileged_host_service_not_workspace_runtime()
 
 
 def test_agent_image_contains_only_the_host_neutral_runtime_contract_modules():
+    """验证 Agent 镜像只复制宿主中立的运行时契约模块。"""
     dockerfile = (RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "Dockerfile").read_text(
         encoding="utf-8"
     )
@@ -494,11 +514,13 @@ def test_agent_image_contains_only_the_host_neutral_runtime_contract_modules():
 
 
 def test_runtime_services_have_real_module_entrypoints():
+    """验证网关与 Agent 都存在真实的模块入口文件。"""
     assert (RUNTIME_PYTHON_ROOT / "workspace_runtime_gateway" / "main.py").is_file()
     assert (RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "main.py").is_file()
 
 
 def test_panel_local_agent_wires_required_ipc_to_tunnel_and_runtime():
+    """验证面板本地 Agent 把必需的 IPC 接到隧道与运行时并正确关闭。"""
     source = (RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "main.py").read_text(encoding="utf-8")
 
     assert "AgentRuntimeIpcManager(" in source
@@ -509,6 +531,7 @@ def test_panel_local_agent_wires_required_ipc_to_tunnel_and_runtime():
 
 
 def test_runtime_entrypoints_strictly_load_public_metadata(tmp_path):
+    """验证运行时入口严格加载公钥、受信主机与镜像目录，并拒绝可变镜像引用。"""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 

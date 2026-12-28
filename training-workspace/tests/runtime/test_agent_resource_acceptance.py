@@ -1,3 +1,4 @@
+"""运行时资源验收模块测试：预算严格边界与执行计划的隔离/限额校验。"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -16,6 +17,14 @@ WINDOW_ID = "123e4567-e89b-12d3-a456-426614174082"
 
 
 def _load_module():
+    """按文件路径加载 deploy 目录下的 resource_acceptance.py 模块。
+
+    Returns:
+        已执行的 workspace_runtime_resource_acceptance 模块对象。
+
+    Raises:
+        RuntimeError: 模块规格或加载器不可用时。
+    """
     module_name = "workspace_runtime_resource_acceptance"
     module_path = PLUGIN_ROOT / "deploy/workspace-runtime-agent/resource_acceptance.py"
     spec = importlib.util.spec_from_file_location(module_name, module_path)
@@ -28,6 +37,7 @@ def _load_module():
 
 
 def _budget() -> dict[str, object]:
+    """构造一份合规的验收预算：两个隔离工作区、严格上限与三类拒绝探测。"""
     return {
         "schema_version": 1,
         "maintenance_window_id": WINDOW_ID,
@@ -62,6 +72,14 @@ def _budget() -> dict[str, object]:
 
 
 def _runtime_inspection(workspace_id: str) -> dict[str, object]:
+    """构造满足验收要求的运行时容器 inspect 结果（含全部限额与卷挂载）。
+
+    Args:
+        workspace_id: 目标工作区标识，决定卷名与网络名。
+
+    Returns:
+        docker inspect 形状的字典。
+    """
     volume_id = (
         "123e4567-e89b-12d3-a456-426614174090"
         if workspace_id == WORKSPACE_A
@@ -111,6 +129,14 @@ def _runtime_inspection(workspace_id: str) -> dict[str, object]:
 
 
 def _proxy_inspection(workspace_id: str) -> dict[str, object]:
+    """构造出站代理容器的 inspect 结果，含允许主机/端口与带宽限制。
+
+    Args:
+        workspace_id: 目标工作区标识。
+
+    Returns:
+        docker inspect 形状的字典。
+    """
     return {
         "Id": "c" * 64,
         "Config": {
@@ -144,6 +170,14 @@ def _proxy_inspection(workspace_id: str) -> dict[str, object]:
 
 
 def _network_inspection(workspace_id: str) -> dict[str, object]:
+    """构造工作区专属网络（Internal）的 inspect 结果。
+
+    Args:
+        workspace_id: 目标工作区标识。
+
+    Returns:
+        docker network inspect 形状的字典。
+    """
     return {
         "Name": f"sm-workspace-{workspace_id}",
         "Internal": True,
@@ -157,6 +191,7 @@ def _network_inspection(workspace_id: str) -> dict[str, object]:
 def test_acceptance_budget_is_strict_bounded_and_requires_all_deny_categories(
     tmp_path,
 ):
+    """验证预算解析后各上限原样生效，且三类拒绝探测齐全。"""
     acceptance = _load_module()
     budget_file = tmp_path / "acceptance-budget.json"
     budget_file.write_text(json.dumps(_budget()), encoding="utf-8")
@@ -224,6 +259,7 @@ def test_acceptance_budget_rejects_unsafe_or_ambiguous_inputs(
     mutate,
     message,
 ):
+    """验证参数化篡改的预算（未知字段、重复工作区、超限、注入 URL、未确认破坏性）被拒绝。"""
     acceptance = _load_module()
     value = _budget()
     mutate(value)
@@ -235,6 +271,7 @@ def test_acceptance_budget_rejects_unsafe_or_ambiguous_inputs(
 
 
 def test_acceptance_plan_requires_two_isolated_bounded_runtime_pairs(tmp_path):
+    """验证两组隔离且有界的运行时对生成 R40-R45 待执行计划与限额明细。"""
     acceptance = _load_module()
     budget_file = tmp_path / "acceptance-budget.json"
     budget_file.write_text(json.dumps(_budget()), encoding="utf-8")
@@ -302,6 +339,7 @@ def test_acceptance_plan_rejects_unbounded_or_unisolated_runtime(
     value,
     message,
 ):
+    """验证运行时被参数化削弱为特权、无只读根、无 PID/内存/CPU/IO 限额或接 bridge 网络时被拒绝。"""
     acceptance = _load_module()
     budget_file = tmp_path / "acceptance-budget.json"
     budget_file.write_text(json.dumps(_budget()), encoding="utf-8")
@@ -356,6 +394,7 @@ def test_acceptance_plan_rejects_non_default_or_host_bound_workspace_storage(
     tmp_path,
     mount,
 ):
+    """验证工作区存储为宿主绑定挂载、只读卷或非 local 驱动时被拒绝。"""
     acceptance = _load_module()
     budget_file = tmp_path / "acceptance-budget.json"
     budget_file.write_text(json.dumps(_budget()), encoding="utf-8")

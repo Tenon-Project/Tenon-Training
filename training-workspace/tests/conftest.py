@@ -1,3 +1,9 @@
+"""training-workspace 测试夹具与导入路径准备。
+
+把插件根目录、``python/`` 顶层包目录与 tests 根目录加入 ``sys.path``，
+使 tests/runtime 下的用例能按独立顶层包名导入运行时网关、Agent 与推理
+Broker；并提供插件数据模型的注册与逐用例清场夹具。
+"""
 from __future__ import annotations
 
 import sys
@@ -41,6 +47,15 @@ def _load_model_definitions():
 
 @pytest.fixture(scope="session")
 def workspace_database(django_db_setup, django_db_blocker):
+    """注册插件 API v2 数据模型并返回按名称索引的模型映射。
+
+    Args:
+        django_db_setup: Django 会话级数据库初始化夹具。
+        django_db_blocker: 用于临时放开数据库访问阻止的夹具。
+
+    Returns:
+        模型名称到已注册 ORM 模型类的字典。
+    """
     from src.apps.plugin.core.database import PluginModelRegistry, register_api_v2_models
 
     database_models = _load_model_definitions().DATABASE_MODELS
@@ -57,6 +72,7 @@ def workspace_database(django_db_setup, django_db_blocker):
 
 @pytest.fixture(scope="session", autouse=True)
 def _prepare_workspace_models(request):
+    """会话内存在 django_db 用例时预先注册插件数据模型。"""
     if any(item.path.is_relative_to(TEST_ROOT) and item.get_closest_marker("django_db") is not None
            for item in request.session.items):
         request.getfixturevalue("workspace_database")
@@ -64,6 +80,7 @@ def _prepare_workspace_models(request):
 
 @pytest.fixture(autouse=True)
 def _isolate_workspace_models(request):
+    """在数据库用例前后清空工作区相关模型数据，保证用例互相隔离。"""
     if request.node.get_closest_marker("django_db") is None:
         yield
         return

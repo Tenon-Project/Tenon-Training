@@ -1,8 +1,9 @@
-"""Production compiler isolation for the preview Runtime marker."""
+"""预览 Runtime 标记的生产编译器隔离测试：出站全拒、凭据与网络注入拒绝。"""
 from e2e.runtime_test_support import IMAGE_DIGEST, WORKSPACE_ID, runtime_spec_payload, start_payload
 
 
 def test_preview_plan_uses_deny_all_and_never_injects_storage_gateway():
+    """验证预览环境编译出的计划出站全拒、只读，且不注入存储网关与密钥挂载。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_agent.runtime import AgentRuntimePolicy, DockerRuntimePlanCompiler, WorkspaceVolumeMount
 
@@ -35,6 +36,7 @@ def test_preview_plan_uses_deny_all_and_never_injects_storage_gateway():
 
 
 def test_preview_wire_contract_rejects_accidental_credentials_and_network():
+    """验证预览环境的线上契约拒绝误带凭据、放行网络或非法预览标记。"""
     import pytest
     from workspace_runtime_contracts import parse_runtime_start_command
 

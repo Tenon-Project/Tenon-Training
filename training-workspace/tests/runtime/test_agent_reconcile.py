@@ -1,3 +1,4 @@
+"""Agent 启动时对账测试：孤儿运行时/卷/密钥/IPC 清理与健康运行时保留。"""
 from __future__ import annotations
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 
 @pytest.mark.asyncio
 async def test_agent_startup_reconcile_cleans_runtime_volume_secret_ipc_and_state():
+    """验证无存活运行时时候选、运行时、卷、密钥与各类 IPC 依次对账并汇总报告。"""
     from workspace_runtime_agent.reconcile import AgentStartupReconciler
 
     calls = []
@@ -98,6 +100,7 @@ async def test_agent_startup_reconcile_cleans_runtime_volume_secret_ipc_and_stat
 
 @pytest.mark.asyncio
 async def test_agent_startup_reconcile_retains_matching_healthy_runtime():
+    """验证观测到匹配且健康的运行时被保留，并按其纪元放行卷/密钥/IPC。"""
     from workspace_runtime_agent.reconcile import AgentStartupReconciler
     from workspace_runtime_agent.runtime import RuntimeObservation
     from workspace_runtime_agent.state import AgentRuntimeRecord
@@ -197,6 +200,7 @@ async def test_agent_startup_reconcile_retains_matching_healthy_runtime():
 
 @pytest.mark.asyncio
 async def test_startup_reconcile_shared_ipc_root_keeps_unrelated_entries(caplog):
+    """验证共享 IPC 根目录下只清理本 Agent 命名空间，保留无关条目且日志不泄漏路径。"""
     import asyncio
     import logging
     import shutil
@@ -265,8 +269,8 @@ async def test_startup_reconcile_shared_ipc_root_keeps_unrelated_entries(caplog)
             handler=lambda *_: asyncio.sleep(0),
             clock_milliseconds=lambda: 1_752_355_200_000,
         )
-        # The broker scanner must also leave a real live-namespace runtime
-        # control socket alone even if invoked before the runtime scanner.
+        # broker 扫描器即使先于运行时扫描器执行，也必须放过真实存活的运行时
+        # 控制套接字。
         assert await broker_ipcs.reconcile_orphans() == 1
         assert (stale_runtime / "control.sock").exists()
         stale_broker.mkdir()

@@ -1,3 +1,9 @@
+"""TensorBoard 日志采集 Hook 的越权与参数校验测试。
+
+验证调用方插件身份、作业与节点归属、执行句柄一致性以及文件路径合法性
+四道校验缺一不可，全部通过后才向节点派发采集动作。
+"""
+
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -5,6 +11,7 @@ import pytest
 
 
 def test_collect_requires_matching_execution(monkeypatch):
+    """验证采集 Hook 在身份、归属、句柄与路径任一校验失败时均被拒绝。"""
     from backend import hooks
     from backend.services import state_cache
 

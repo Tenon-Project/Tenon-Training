@@ -1,8 +1,7 @@
-"""Opt-in seeded-artifact Preview API/worker/Gateway integration (test only).
+"""需显式开启的已播种制品预览 API / Worker / 网关集成验收（仅测试使用）。
 
-The isolated stack seeds the trusted digest of a local fixture image rather
-than claiming that it went through the live builder's scan. Runtime control,
-lease management, worker dispatch, IDE ticket, and cleanup are real.
+隔离栈写入的是本地夹具镜像的可信摘要，并不声称它经过在线构建器的扫描。
+运行时控制、租约管理、Worker 派发、IDE 票据与清理都是真实链路。
 """
 import http.client
 import json
@@ -15,6 +14,28 @@ from uuid import uuid4
 def accept_preview(*, panel, worker, public_port, public_netloc, public_scheme,
                    data_port, template_id, authorization, docker, public_json,
                    wait_until, cleanup_ids, image_digest, expect_hard_refusal=False):
+    """驱动一次预览环境的创建、启动、票据交换、隔离性校验与删除清理。
+
+    Args:
+        panel: 面板容器名。
+        worker: Worker 容器名。
+        public_port: 面板对外端口。
+        public_netloc: 面板对外主机与端口。
+        public_scheme: 面板对外协议。
+        data_port: 数据面端口。
+        template_id: 作为种子来源的运行时模板版本 ID。
+        authorization: 访问认证头。
+        docker: 受控的 docker 执行函数。
+        public_json: 发起真实 HTTP 请求的函数。
+        wait_until: 轮询等待函数。
+        cleanup_ids: 需要登记清理的资源 ID 列表，原地追加。
+        image_digest: 期望的镜像摘要。
+        expect_hard_refusal: 是否预期因宿主容量不支持而被硬性拒绝。
+
+    Raises:
+        AssertionError: 任一 HTTP 状态、容器隔离性或清理结果不符时。
+        RuntimeError: 预览启动失败或超时未达期望状态时。
+    """
     seed = """
 import django, hashlib, json, uuid
 from django.utils import timezone
@@ -40,6 +61,7 @@ print(str(attempt.id))
     prefix = "/api/plugins/training-workspace/admin/environment/previews"
 
     def api(path, method="GET", body=None):
+        """携带认证头调用预览接口，返回状态码、响应体与响应头。"""
         return public_json(public_port, path, host=public_netloc, scheme=public_scheme,
                            method=method, body=body, headers=authorization)
 
@@ -59,8 +81,9 @@ print(str(attempt.id))
     last_enqueued = [0.0]
 
     def enqueue():
+        """经真实 Worker 宿主入队预览周期任务，并记录入队时刻。"""
         last_enqueued[0] = time.monotonic()
-        # Enqueue the exact periodic task type through the real Worker host.
+        # 通过真实 Worker 宿主入队完全一致的周期任务类型。
         script = (
             "import django;django.setup();"
             "from src.apps.workers.task_queue import TaskQueue;"
@@ -70,6 +93,7 @@ print(str(attempt.id))
         docker("exec", panel, "python", "-c", script)
 
     def reaches(state):
+        """轮询预览状态直至达到目标状态，必要时补投周期任务。"""
         status, result, _ = api(f"{prefix}/{preview_id}")
         assert status == 200, f"preview query failed: HTTP {status}"
         current = result["data"]
@@ -81,11 +105,12 @@ print(str(attempt.id))
 
     enqueue()
     if expect_hard_refusal:
-        # Portable Docker Desktop has no verified hard-capacity placement.
-        # A real API request must be refused and reclaimed, with no runtime
-        # container launched. Do not bypass or fabricate capability proof.
+        # 可移植的 Docker Desktop 没有经过校验的硬容量放置能力。
+        # 真实 API 请求必须被拒绝并回收，且不得启动运行时容器。
+        # 不得绕过校验，也不得伪造能力证明。
         final = {}
         def refused():
+            """轮询预览直至被拒绝并清理完毕，期间不得启动容器。"""
             status, result, _ = api(f"{prefix}/{preview_id}")
             assert status == 200
             current = result["data"]
@@ -124,8 +149,8 @@ print(str(attempt.id))
         cookie = SimpleCookie()
         cookie.load(response.getheader("Set-Cookie"))
         session = cookie["sm_workspace_session"].value
-        # Follow the Gateway's actual 303, including the necessary trailing
-        # slash in base-path mode. Do not invent a first IDE navigation URL.
+        # 跟随网关真实的 303 跳转，包含基址模式下必要的结尾斜杠；
+        # 不得自行臆造首个 IDE 导航地址。
         ide_path = _redirect(origin, exchange_path, response.getheader("Location"), ide_path)
     finally:
         connection.close()
@@ -166,6 +191,20 @@ print(str(attempt.id))
     print(f"PREVIEW_E2E passed: real API/Worker/Gateway/code-server/ticket/isolated-volume cleanup (seeded fixture); resource={rid}")
 
 def _redirect(origin, current_path, location, ide_prefix):
+    """校验重定向目标仍停留在同一源与预览路由内，返回新的请求路径。
+
+    Args:
+        origin: 源地址（协议加主机端口）。
+        current_path: 当前请求路径。
+        location: 响应中的 Location 头。
+        ide_prefix: 预览 IDE 路由前缀。
+
+    Returns:
+        跟随跳转后的请求路径（含查询串）。
+
+    Raises:
+        AssertionError: 缺少 Location、跨源跳转或跳出预览路由时。
+    """
     if not location:
         raise AssertionError("preview redirect missing Location")
     target = urlsplit(urljoin(origin + current_path, location))

@@ -10,10 +10,16 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _manifest() -> dict:
+    """读取插件清单文件。
+
+    Returns:
+        解析后的 plugin.yaml 内容字典。
+    """
     return yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
 
 def test_manifest_declares_only_bounded_v3_cache_namespaces():
+    """验证清单只声明受限的 V3 逻辑缓存命名空间，不暴露物理缓存权限。"""
     manifest = _manifest()
 
     assert manifest["api_version"] == 2
@@ -101,6 +107,7 @@ def test_manifest_declares_only_bounded_v3_cache_namespaces():
 
 
 def test_runner_cache_services_cannot_construct_or_access_physical_keys():
+    """验证缓存服务源码不再直接构造或访问物理缓存键。"""
     sources = [
         (PLUGIN_ROOT / "backend/services/state_cache.py").read_text(encoding="utf-8"),
         (PLUGIN_ROOT / "backend/services/monitor.py").read_text(encoding="utf-8"),
@@ -118,7 +125,7 @@ def test_runner_cache_services_cannot_construct_or_access_physical_keys():
     for source in sources:
         for marker in forbidden:
             assert marker not in source
-        # A capability action (plugin:training-runner-venv:probe) is not a
-        # physical cache key. Continue rejecting actual physical key literals.
+        # 能力动作（plugin:training-runner-venv:probe）不是物理缓存键，
+        # 这里继续拒绝真正的物理键字面量。
         assert not any(isinstance(node, ast.Constant) and isinstance(node.value, str)
                        and node.value.startswith("runner-venv:") for node in ast.walk(ast.parse(source)))

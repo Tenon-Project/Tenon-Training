@@ -1,3 +1,8 @@
+"""浏览器 E2E 的 HTTPS 证书准备与主机名校验辅助。
+
+校验对外主机名合法性与回环解析，按需签发短期自签证书，或在真实浏览器模式
+下从环境变量读取外部证书与私钥并做完整的合法性与匹配性校验。
+"""
 from __future__ import annotations
 
 import datetime as dt
@@ -18,6 +23,18 @@ _DNS_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 def _hostname(value: str) -> str:
+    """规范化并校验单个 DNS 主机名。
+
+    Args:
+        value: 待校验的主机名原文。
+
+    Returns:
+        小写规范化后的主机名。
+
+    Raises:
+        RuntimeError: 主机名为空、含首尾空白、超长、含路径或端口分隔符，
+            或任一标签不符合 DNS 标签规则时。
+    """
     hostname = value.strip().lower()
     if (
         not hostname
@@ -32,6 +49,19 @@ def _hostname(value: str) -> str:
 
 
 def _regular_file(path_value: str, *, label: str, maximum: int) -> Path:
+    """校验给定路径是普通绝对文件且大小在上限内。
+
+    Args:
+        path_value: 文件系统路径原文。
+        label: 出错信息中用于标识该文件的名称。
+        maximum: 允许的最大字节数。
+
+    Returns:
+        校验通过的 Path 对象。
+
+    Raises:
+        RuntimeError: 路径不是绝对路径、不是普通文件、是符号链接或大小越界时。
+    """
     path = Path(path_value)
     if not path.is_absolute() or not path.is_file() or path.is_symlink():
         raise RuntimeError(f"Codex browser E2E {label} file is invalid")
@@ -41,6 +71,18 @@ def _regular_file(path_value: str, *, label: str, maximum: int) -> Path:
 
 
 def _dns_name_matches(pattern: str, hostname: str) -> bool:
+    """判断证书 DNS SAN 模式是否覆盖目标主机名。
+
+    仅接受完全相等或形如 ``*.example.com`` 的单级通配匹配，且通配符只允许
+    出现在最左侧标签，避免匹配到多级子域。
+
+    Args:
+        pattern: 证书中的 DNS SAN 名称模式。
+        hostname: 需要被覆盖的目标主机名。
+
+    Returns:
+        匹配成功返回 True，否则返回 False。
+    """
     candidate = pattern.strip().lower()
     if "*" not in candidate:
         return candidate == hostname
@@ -55,6 +97,14 @@ def _dns_name_matches(pattern: str, hostname: str) -> bool:
 
 
 def _require_loopback_browser_host(hostname: str) -> None:
+    """断言主机名可解析且全部解析结果都指向回环地址。
+
+    Args:
+        hostname: 待校验的主机名。
+
+    Raises:
+        RuntimeError: 主机名非法、无法解析，或解析结果中存在非回环地址时。
+    """
     hostname = _hostname(hostname)
     try:
         addresses = {
@@ -116,6 +166,24 @@ def _resolve_browser_https_certificate(
     use_codex_browser: bool,
     additional_hostnames: tuple[str, ...] = (),
 ) -> tuple[Path, Path]:
+    """准备 nginx 使用的证书与私钥文件，返回两者在目标目录中的路径。
+
+    非真实浏览器模式直接签发覆盖全部主机名的短期自签证书；真实浏览器模式
+    则从环境变量读取外部证书与私钥，并逐项校验其为绝对普通文件、私钥权限
+    收敛、非自签、处于有效期、SAN 覆盖全部主机名且公钥与私钥配对。
+
+    Args:
+        directory: 证书与私钥的输出目录。
+        hostname: 主主机名。
+        use_codex_browser: 是否使用真实浏览器（决定证书来源）。
+        additional_hostnames: 额外需要被 SAN 覆盖的主机名。
+
+    Returns:
+        ``(证书路径, 私钥路径)`` 二元组。
+
+    Raises:
+        RuntimeError: 主机名或 TLS 材料任一校验不通过时。
+    """
     required_hostnames = tuple(
         dict.fromkeys((_hostname(hostname), *(_hostname(value) for value in additional_hostnames)))
     )

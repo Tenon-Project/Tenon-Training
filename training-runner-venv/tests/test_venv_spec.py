@@ -1,3 +1,9 @@
+"""venv 运行规格（venv_spec）构建测试。
+
+覆盖 Python 入口与参数拼装、依赖与 wheelhouse 的哈希与 URL 校验、节点
+payload 序列化、环境变量前缀防篡改、隔离策略与弱隔离审批门控，以及平台
+用户身份的双层隔离派生规则。
+"""
 from __future__ import annotations
 
 import pytest
@@ -6,6 +12,7 @@ from _venv_helpers import make_allocation, make_job_spec
 
 
 def test_spec_builds_python_entrypoint_and_args():
+    """验证规格按 Python 版本推导出 python 入口与训练参数元组。"""
     from backend.services.venv_spec import build_venv_run_spec
     spec = build_venv_run_spec(make_job_spec(), make_allocation())
     assert spec.python_version == "3.11"
@@ -14,6 +21,7 @@ def test_spec_builds_python_entrypoint_and_args():
 
 
 def test_requirements_fields_and_cache_key():
+    """验证依赖清单与 wheelhouse 的 URL、SHA-256 及缓存键前缀正确。"""
     from backend.services.venv_spec import build_venv_run_spec
     spec = build_venv_run_spec(make_job_spec(), make_allocation())
     assert spec.requirements_url.startswith("https://")
@@ -26,6 +34,7 @@ def test_requirements_fields_and_cache_key():
 
 
 def test_node_payload_includes_wheelhouse_for_offline_install():
+    """验证节点 payload 携带离线安装所需的 wheelhouse 与依赖哈希。"""
     from backend.services.venv_spec import build_venv_run_spec
     payload = build_venv_run_spec(make_job_spec(), make_allocation()).to_node_payload()
     assert payload["wheelhouse_url"].startswith("https://")
@@ -34,6 +43,7 @@ def test_node_payload_includes_wheelhouse_for_offline_install():
 
 
 def test_legacy_venv_archive_remains_accepted_when_no_wheelhouse():
+    """验证仅有旧版 venv 归档、缺少 wheelhouse 时规格仍然可用。"""
     from backend.services.venv_spec import build_venv_run_spec
     job = make_job_spec(env_preset_version_spec={
         "kind": "venv",
@@ -54,6 +64,7 @@ def test_legacy_venv_archive_remains_accepted_when_no_wheelhouse():
 
 
 def test_presigned_url_argument_overrides_env_spec():
+    """验证显式传入的预签名依赖 URL 覆盖 EnvPreset 中的取值。"""
     from backend.services.venv_spec import build_venv_run_spec
     spec = build_venv_run_spec(
         make_job_spec(),
@@ -64,6 +75,7 @@ def test_presigned_url_argument_overrides_env_spec():
 
 
 def test_sm_training_job_id_injected_first():
+    """验证作业标识类环境变量按固定顺序注入到运行环境最前面。"""
     from backend.services.venv_spec import (
         ENV_COMPAT_JOB_ID_KEY,
         ENV_JOB_ID_KEY,
@@ -79,6 +91,7 @@ def test_sm_training_job_id_injected_first():
 
 
 def test_user_sm_prefix_override_rejected():
+    """验证用户自定义的 SM_ 前缀变量被丢弃，普通变量正常保留。"""
     from backend.services.venv_spec import build_venv_run_spec
     job = make_job_spec(env_vars=(("SM_TRAINING_JOB_ID", "evil"), ("SM_OTHER", "bad"), ("OK", "1")))
     spec = build_venv_run_spec(job, make_allocation())
@@ -108,6 +121,7 @@ def test_hpo_params_reach_process_and_join_env_allowlist():
 
 
 def test_internal_tracking_system_env_allowed():
+    """验证内部埋点系统环境变量可注入并进入隔离允许列表。"""
     from backend.services.venv_spec import (
         ENV_RUN_ID_KEY,
         ENV_TRACKING_TOKEN_KEY,
@@ -127,6 +141,7 @@ def test_internal_tracking_system_env_allowed():
 
 
 def test_gpu_indices_preserved():
+    """验证分配到的 GPU 索引原样保留并序列化到节点 payload。"""
     from backend.services.venv_spec import build_venv_run_spec
     spec = build_venv_run_spec(make_job_spec(), make_allocation(gpu_indices=(2, 4)))
     assert spec.gpu_indices == (2, 4)
@@ -134,18 +149,21 @@ def test_gpu_indices_preserved():
 
 
 def test_working_dir_is_node_workspace_relative():
+    """验证工作目录按节点工作区相对路径透传。"""
     from backend.services.venv_spec import build_venv_run_spec
     spec = build_venv_run_spec(make_job_spec(working_dir="src"), make_allocation())
     assert spec.working_dir == "src"
 
 
 def test_unsafe_working_dir_rejected():
+    """验证含路径穿越的工作目录被拒绝。"""
     from backend.services.venv_spec import build_venv_run_spec
     with pytest.raises(ValueError):
         build_venv_run_spec(make_job_spec(working_dir="../escape"), make_allocation())
 
 
 def test_missing_requirements_hash_rejected():
+    """验证依赖清单缺少 SHA-256 哈希时构建失败。"""
     from backend.services.venv_spec import build_venv_run_spec
     job = make_job_spec(env_preset_version_spec={"python_version": "3.11", "requirements_url": "https://x/y"})
     with pytest.raises(ValueError, match="requirements_sha256"):
@@ -153,6 +171,7 @@ def test_missing_requirements_hash_rejected():
 
 
 def test_to_node_payload_shape():
+    """验证节点 payload 的字段结构与默认隔离策略取值符合契约。"""
     from backend.services.venv_spec import build_venv_run_spec
     payload = build_venv_run_spec(make_job_spec(), make_allocation()).to_node_payload()
     assert payload["job_id"] == "job-abc-001"
@@ -166,6 +185,7 @@ def test_to_node_payload_shape():
 
 
 def test_custom_isolation_policy_validated_and_serialized():
+    """验证自定义隔离配额被校验，并自动补齐必需的环境变量允许项。"""
     from backend.services.venv_spec import build_venv_run_spec
 
     job = make_job_spec(env_preset_version_spec={
@@ -196,6 +216,7 @@ def test_custom_isolation_policy_validated_and_serialized():
 
 
 def test_allow_insecure_fallback_is_serialized_when_explicitly_enabled():
+    """验证显式开启弱隔离回退时该开关被序列化下发。"""
     from backend.services.venv_spec import build_venv_run_spec
 
     job = make_job_spec(env_preset_version_spec={
@@ -243,6 +264,7 @@ def test_allow_insecure_fallback_without_approval_is_rejected():
 
 
 def test_unrestricted_venv_isolation_mode_rejected():
+    """验证隔离模式为 none（不受限）时被拒绝。"""
     from backend.services.venv_spec import build_venv_run_spec
 
     job = make_job_spec(env_preset_version_spec={

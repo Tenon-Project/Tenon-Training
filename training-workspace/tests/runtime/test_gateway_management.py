@@ -1,3 +1,10 @@
+"""网关签名管理控制面的端到端测试。
+
+覆盖 `/_internal/runtime/*` 下的宿主管理接口：HMAC-SHA256 请求体与时间戳绑定、
+卷生命周期操作按精确宿主实例路由、缺失（absence）对账、宿主实例隔离、
+启动 / 停止 / 停止预告 / 续租、路由发布失败后的真实回滚结果、可观测性身份字段拒绝，
+以及受信宿主存储的落库与证书撤销。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -24,6 +31,14 @@ SECRET = b"g" * 32
 
 @asynccontextmanager
 async def running_app(app: web.Application):
+    """在随机端口上拉起 aiohttp 应用，并 yield 其访问基址。
+
+    Args:
+        app: 待运行的 aiohttp 应用实例。
+
+    Yields:
+        形如 http://127.0.0.1:<port> 的基址字符串。
+    """
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -36,6 +51,17 @@ async def running_app(app: web.Application):
 
 
 def signed_headers(method: str, path: str, body: bytes, *, nonce: str) -> dict[str, str]:
+    """按管理面签名规范构造请求头。
+
+    Args:
+        method: HTTP 方法名。
+        path: 参与规范化的请求路径。
+        body: 原始请求体字节。
+        nonce: 一次性随机串。
+
+    Returns:
+        含时间戳、nonce 与 HMAC-SHA256 签名的请求头字典。
+    """
     timestamp = str(NOW)
     digest = hashlib.sha256(body).hexdigest()
     canonical = f"v1\n{method}\n{path}\n{timestamp}\n{nonce}\n{digest}".encode()
@@ -48,6 +74,14 @@ def signed_headers(method: str, path: str, body: bytes, *, nonce: str) -> dict[s
 
 
 def route_publish(command) -> dict[str, object]:
+    """为给定启动命令构造一条待发布的网关路由记录。
+
+    Args:
+        command: 已解析的运行时启动命令，提供工作区、租约与摘要信息。
+
+    Returns:
+        路由发布载荷字典。
+    """
     return {
         "schema_version": 1,
         "route_id": str(uuid.uuid4()),
@@ -67,6 +101,11 @@ def route_publish(command) -> dict[str, object]:
 
 
 def startup_observability() -> dict[str, object]:
+    """构造 Panel 侧上报的启动可观测性载荷（阶段耗时与总耗时）。
+
+    Returns:
+        含 startup_phases、cache 与 panel_elapsed_seconds 的字典。
+    """
     return {
         "startup_phases": [
             {"phase": "placement", "duration_seconds": 0.01},
@@ -78,6 +117,8 @@ def startup_observability() -> dict[str, object]:
 
 
 class Resolver:
+    """记录调用事件的假上游解析器，用于驱动并断言网关管理链路。"""
+
     def __init__(
         self,
         *,
@@ -87,6 +128,15 @@ class Resolver:
         forced_with_unsaved_risk=False,
         volume_result_override=None,
     ):
+        """初始化事件记录与各失败开关。
+
+        Args:
+            database: 可选的 SQLite 路径，供停止流程核对路由是否仍活跃。
+            fail_start: 置真时启动调用抛错。
+            fail_stop: 置真时停止调用抛错。
+            forced_with_unsaved_risk: 停止返回值，模拟带未保存风险的强制停止。
+            volume_result_override: 卷操作的自定义结果回调，按命令返回字典。
+        """
         self.events = []
         self.database = database
         self.fail_start = fail_start
@@ -99,15 +149,42 @@ class Resolver:
         self.stop_notice_result = True
 
     async def resolve(self, route):
+        """数据解析器入口；管理链路不应走到这里，命中即失败。
+
+        Raises:
+            AssertionError: 被意外调用时抛出，说明数据解析器未被使用。
+        """
         raise AssertionError("data resolver not used")
 
     async def start_runtime(self, **kwargs):
+        """记录启动调用；fail_start 置真时抛出失败。
+
+        Args:
+            **kwargs: 网关转发的启动参数。
+
+        Returns:
+            含 startup_mode 的启动结果字典。
+
+        Raises:
+            RuntimeError: fail_start 为真时抛出。
+        """
         self.events.append(("start", kwargs))
         if self.fail_start:
             raise RuntimeError("start failed")
         return {"startup_mode": "new_cached"}
 
     async def stop_runtime(self, **kwargs):
+        """记录停止调用，附带调用时刻路由是否仍活跃的判定结果。
+
+        Args:
+            **kwargs: 网关转发的停止参数，含 command。
+
+        Returns:
+            forced_with_unsaved_risk 的值，表示是否带未保存风险强制停止。
+
+        Raises:
+            RuntimeError: fail_stop 为真时抛出。
+        """
         route_active = None
         if self.database is not None:
             from workspace_runtime_gateway.routes import GatewayRouteRegistry
@@ -123,12 +200,34 @@ class Resolver:
         return self.forced_with_unsaved_risk
 
     async def notify_stop_imminent(self, **kwargs):
+        """记录停止预告调用，返回尽力而为的送达结果。
+
+        Args:
+            **kwargs: 网关转发的停止预告参数。
+
+        Returns:
+            stop_notice_result 的值，表示宿主是否已确认收到预告。
+
+        Raises:
+            RuntimeError: fail_stop_notice 为真时抛出。
+        """
         self.events.append(("stop_notice", kwargs))
         if self.fail_stop_notice:
             raise RuntimeError("stop notice failed")
         return self.stop_notice_result
 
     async def ensure_runtime_absent(self, **kwargs):
+        """记录缺失对账调用，返回已确认运行时缺席的结果。
+
+        Args:
+            **kwargs: 网关转发的对账参数，含 command。
+
+        Returns:
+            含工作区、最大隔离纪元与 absent=True 的结果字典。
+
+        Raises:
+            RuntimeError: fail_absence 为真时抛出。
+        """
         self.events.append(("absence", kwargs))
         if self.fail_absence:
             raise RuntimeError("absence failed")
@@ -140,11 +239,27 @@ class Resolver:
         }
 
     async def renew_runtime(self, **kwargs):
+        """记录续租调用；fail_renew 置真时抛出失败。
+
+        Args:
+            **kwargs: 网关转发的续租参数。
+
+        Raises:
+            RuntimeError: fail_renew 为真时抛出。
+        """
         self.events.append(("renew", kwargs))
         if self.fail_renew:
             raise RuntimeError("renew failed")
 
     async def volume_operation(self, **kwargs):
+        """按操作类型返回卷生命周期的伪造结果。
+
+        Args:
+            **kwargs: 网关转发的卷操作参数，含 operation 与 command。
+
+        Returns:
+            对应操作的卷结果字典；配置了 volume_result_override 时返回其结果。
+        """
         self.events.append(("volume", kwargs))
         command = kwargs["command"]
         if self.volume_result_override is not None:
@@ -192,10 +307,25 @@ class Resolver:
         }
 
     async def quarantine_host_instance(self, **kwargs):
+        """记录宿主实例隔离调用。
+
+        Args:
+            **kwargs: 网关转发的隔离参数，含 host_id 与 host_instance_id。
+        """
         self.events.append(("quarantine", kwargs))
 
 
 def app(database, resolver, *, trusted_host_store=None):
+    """构造接入真实票据校验与管理签名的网关应用。
+
+    Args:
+        database: SQLite 数据库路径。
+        resolver: 上游解析器实例。
+        trusted_host_store: 可选的受信宿主存储，注入后宿主信任接口可用。
+
+    Returns:
+        已配置好校验器、限额策略与时钟的网关应用实例。
+    """
     from workspace_runtime_gateway.app import create_gateway_app
     from workspace_runtime_gateway.security import GatewayTicketVerifier
 
@@ -214,6 +344,15 @@ def app(database, resolver, *, trusted_host_store=None):
 
 
 def volume_command(operation: str) -> dict[str, object]:
+    """按操作类型构造卷管理命令的完整载荷。
+
+    Args:
+        operation: 操作名，取值 recovery.create、migrate、recovery.restore、
+            recovery.delete、delete 之一。
+
+    Returns:
+        满足对应操作必填字段的命令字典。
+    """
     workspace_id = "123e4567-e89b-12d3-a456-426614174020"
     source_template_id = "123e4567-e89b-12d3-a456-426614174021"
     target_template_id = "123e4567-e89b-12d3-a456-426614174022"
@@ -271,6 +410,7 @@ def volume_command(operation: str) -> dict[str, object]:
 async def test_signed_volume_management_routes_to_exact_host_without_public_route(
     tmp_path,
 ):
+    """签名卷管理请求按精确宿主实例派发，且响应字段集严格等于 Panel 契约。"""
     database = tmp_path / "gateway-volume.sqlite3"
     resolver = Resolver(database=database)
     host_id = "123e4567-e89b-12d3-a456-426614174030"
@@ -411,6 +551,7 @@ async def test_volume_purge_rejects_agent_result_with_duplicate_identity(tmp_pat
 
 @pytest.mark.asyncio
 async def test_signed_absence_reconcile_confirms_agent_then_revokes_route(tmp_path):
+    """缺失对账在宿主确认缺席后撤销路由，并以租约过期为撤销理由留痕。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -467,6 +608,7 @@ async def test_signed_absence_reconcile_confirms_agent_then_revokes_route(tmp_pa
 async def test_signed_host_quarantine_persists_block_revokes_routes_and_closes_tunnel(
     tmp_path,
 ):
+    """宿主隔离持久化封禁标记、撤销其名下全部路由，并把隔离指令转发给宿主。"""
     from workspace_runtime_contracts import (
         parse_runtime_start_command,
     )
@@ -531,6 +673,7 @@ async def test_signed_host_quarantine_persists_block_revokes_routes_and_closes_t
 async def test_signed_absence_reconcile_rejects_command_older_than_active_route(
     tmp_path,
 ):
+    """隔离纪元落后于当前活跃路由的缺失对账被拒绝，不派发也不撤销路由。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -580,6 +723,7 @@ async def test_signed_absence_reconcile_rejects_command_older_than_active_route(
 
 @pytest.mark.asyncio
 async def test_signed_start_publishes_route_and_replay_survives_app_restart(tmp_path):
+    """启动成功即发布路由并落全阶段指标，重启应用后重放同一请求仍判冲突。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -634,7 +778,7 @@ async def test_signed_start_publishes_route_and_replay_survives_app_restart(tmp_
 async def test_signed_start_accepts_workspace_plugin_environment_above_legacy_limit(
     tmp_path,
 ):
-    """Gateway and Panel must share the post-eight-entry generic envelope."""
+    """启动请求携带超过旧八条上限的插件环境时，网关与 Panel 共用放宽后的通用信封。"""
     from workspace_runtime_contracts import parse_runtime_start_command
 
     runtime_spec = start_payload()["spec"]
@@ -688,6 +832,7 @@ async def test_start_timeout_runs_fencing_bound_absence_reconciliation(
     tmp_path,
     fail_absence,
 ):
+    """启动超时后执行受隔离纪元约束的缺失对账，并按对账成败区分错误码。"""
     from workspace_runtime_contracts import parse_runtime_start_command
 
     database = tmp_path / "gateway.sqlite3"
@@ -755,6 +900,7 @@ async def test_start_timeout_runs_fencing_bound_absence_reconciliation(
 
 @pytest.mark.asyncio
 async def test_stop_revokes_route_after_runtime_stop_and_rejects_unsigned(tmp_path):
+    """未签名停止请求被拒；签名请求先停运行时再撤路由，重放幂等且只上报一次结果。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -926,6 +1072,7 @@ async def test_stop_notice_rejects_stale_route_binding_without_dispatch(tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", (False, True))
 async def test_stop_failure_keeps_route_available_for_save_retry(tmp_path, blocked):
+    """停止失败或保存被阻塞时保留原路由，让用户能重试保存后再停止。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -979,6 +1126,7 @@ async def test_stop_failure_keeps_route_available_for_save_retry(tmp_path, block
 
 @pytest.mark.asyncio
 async def test_management_signature_binds_body_and_rejects_stale_timestamp(tmp_path):
+    """管理签名同时绑定请求体与时间戳：过期时间戳或篡改请求体均被拒且不派发。"""
     database = tmp_path / "gateway.sqlite3"
     resolver = Resolver()
     body = b'{}'
@@ -1003,6 +1151,7 @@ async def test_management_signature_binds_body_and_rejects_stale_timestamp(tmp_p
 
 @pytest.mark.asyncio
 async def test_start_binding_mismatch_is_rejected_before_runtime_call(tmp_path):
+    """路由摘要与命令 spec 摘要不一致时在调用运行时前拒绝启动。"""
     from workspace_runtime_contracts import parse_runtime_start_command
 
     database = tmp_path / "gateway.sqlite3"
@@ -1040,6 +1189,7 @@ async def test_start_binding_mismatch_is_rejected_before_runtime_call(tmp_path):
 
 @pytest.mark.asyncio
 async def test_start_observability_rejects_identity_fields_before_runtime_call(tmp_path):
+    """可观测性载荷夹带身份字段时被拒，防止指标标签注入资源标识。"""
     from workspace_runtime_contracts import (
         parse_runtime_start_command,
     )
@@ -1090,6 +1240,7 @@ async def test_route_publish_failure_records_real_runtime_rollback_outcome(
     fail_stop,
     rollback_result,
 ):
+    """路由发布冲突时回滚已启动的运行时，并把回滚的真实成败写入指标。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -1143,6 +1294,7 @@ async def test_route_publish_failure_records_real_runtime_rollback_outcome(
 
 @pytest.mark.asyncio
 async def test_valid_management_request_can_exceed_old_global_16k_limit(tmp_path):
+    """携带大体积密钥的管理请求可超过旧的 16K 全局上限，且密钥按引用正确解码转发。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from .test_agent_runtime import runtime_spec_payload
 
@@ -1191,6 +1343,7 @@ async def test_valid_management_request_can_exceed_old_global_16k_limit(tmp_path
 
 @pytest.mark.asyncio
 async def test_renew_validates_current_route_and_derives_physical_host_server_side(tmp_path):
+    """续租校验当前路由后由服务端自行推导宿主实例，不接受调用方传入宿主。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -1233,6 +1386,7 @@ async def test_renew_validates_current_route_and_derives_physical_host_server_si
 
 @pytest.mark.asyncio
 async def test_renew_rejects_stale_or_caller_supplied_host_before_tunnel_call(tmp_path):
+    """租约不匹配或调用方自带 host_id 的续租请求在触达隧道前被拒。"""
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -1281,6 +1435,7 @@ async def test_renew_rejects_stale_or_caller_supplied_host_before_tunnel_call(tm
 
 
 def test_security_matrix_covers_signed_management_and_live_lease_renewal():
+    """安全矩阵必须登记签名管理面与在租续租的必测覆盖项。"""
     from scripts.generate_security_matrix import security_matrix
 
     entry = next(
@@ -1299,6 +1454,7 @@ def test_security_matrix_covers_signed_management_and_live_lease_renewal():
 
 @pytest.mark.asyncio
 async def test_management_persists_trusted_host_and_revokes_old_certificate(tmp_path):
+    """受信宿主写入存储后跨进程可解析，证书撤销后新实例不再承认该证书。"""
     from workspace_runtime_gateway.control import (
         RuntimeTrustedHostStore,
         TrustedRuntimeHost,
@@ -1371,6 +1527,7 @@ async def test_management_persists_trusted_host_and_revokes_old_certificate(tmp_
 
 
 def test_gateway_static_trust_seed_never_reactivates_revoked_certificate(tmp_path):
+    """静态受信种子重新灌入不会复活已撤销证书，撤销状态持久生效。"""
     from workspace_runtime_gateway.control import (
         RuntimeTrustedHostStore,
         TrustedRuntimeHost,

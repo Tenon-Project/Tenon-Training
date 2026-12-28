@@ -53,6 +53,14 @@ def encrypted_login_body(
     ciphertext = AESGCM(aes_key).encrypt(nonce, password.encode("utf-8"), aad)
 
     def _b64u(raw: bytes) -> str:
+        """把字节串编码为去掉填充符的 URL-safe base64 片段。
+
+        Args:
+            raw: 待编码的原始字节。
+
+        Returns:
+            不含 ``=`` 填充的 URL-safe base64 字符串。
+        """
         return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
     envelope = f"{_KEM_PREFIX}.{key_id}.{_b64u(kem_ciphertext)}.{_b64u(nonce)}.{_b64u(ciphertext)}"

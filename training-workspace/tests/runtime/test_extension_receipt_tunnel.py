@@ -1,3 +1,4 @@
+"""扩展回执经反向隧道上行的测试：路由绑定校验、载荷拒绝与端到端投递。"""
 from __future__ import annotations
 
 import asyncio
@@ -36,6 +37,7 @@ INSTALLATION_ID = "10000000-0000-4000-8000-000000000123"
 
 
 def receipt():
+    """构造一份合法且已应用的扩展回执载荷。"""
     return {"name": "extension_receipt", "input": {"receipt": {
         "schema_version": 1, "state": "applied", "manifest_revision": 4,
         "applied_at": "2026-12-23T15:00:00+00:00",
@@ -45,6 +47,11 @@ def receipt():
 
 
 def endpoint_and_binding():
+    """装配一个带租约看门狗与运行中绑定记录的隧道端点。
+
+    Returns:
+        ``(端点, 绑定注册表, 绑定记录, 事件绑定)`` 四元组。
+    """
     async def ignore(_):
         return None
     watchdog = RuntimeLeaseWatchdog(
@@ -77,6 +84,7 @@ def endpoint_and_binding():
 
 @pytest.mark.asyncio
 async def test_agent_origin_receipt_requires_exact_current_running_route():
+    """验证回执只在绑定与当前运行中路由完全一致时被接受，其余情形一律拒绝。"""
     endpoint, registry, record, binding = endpoint_and_binding()
     assert endpoint._event_binding(binding, event_type="action", payload=receipt()) == binding
     for field, value in [
@@ -93,7 +101,7 @@ async def test_agent_origin_receipt_requires_exact_current_running_route():
     registry.unregister(WORKSPACE_ID, fencing_epoch=7)
     with pytest.raises(RuntimeIpcUnavailable):
         endpoint._event_binding(binding, event_type="action", payload=receipt())
-    # Existing post-stop historical accounting path deliberately remains usable.
+    # 停止后的历史计量路径有意保持可用。
     assert endpoint._event_binding(binding, event_type="volume_usage") == binding
     registry.register(replace(record, state="stopping"))
     with pytest.raises(RuntimeIpcUnavailable):
@@ -113,6 +121,7 @@ async def test_agent_origin_receipt_requires_exact_current_running_route():
     lambda r:r["input"]["receipt"]["extensions"].append(r["input"]["receipt"]["extensions"][0]),
 ])
 def test_agent_origin_receipt_rejects_malformed_payload(alter):
+    """验证被参数化篡改的回执载荷（多余字段、类型错误、非法枚举等）被拒绝。"""
     endpoint, _, _, binding = endpoint_and_binding()
     invalid = receipt()
     alter(invalid)
@@ -122,14 +131,15 @@ def test_agent_origin_receipt_rejects_malformed_payload(alter):
 
 @pytest.mark.asyncio
 async def test_receipt_reaches_real_plugin_handler_via_mtls_and_signed_panel_http(tmp_path):
+    """验证回执经 mTLS 隧道与签名面板 HTTP 抵达真实插件服务，且幂等去重生效。"""
     from backend.services.extension_reconcile import WorkspaceExtensionReconcileService
     from backend.services.runtime_events import WorkspaceRuntimeEventService
     from backend.repositories.runtime_events import WorkspaceRuntimeEventRepository
     from backend.runtime_identity import to_workspace_runtime_identity
     from src.plugin_sdk.data import DataClient
 
-    # The real plugin service is exercised; an isolated one-row repository
-    # replaces only persistence, never the receipt validation/transition code.
+    # 这里跑的是真实插件服务；仅用单行仓库替换持久化，回执校验与状态流转
+    # 代码始终走真实实现。
     class InstallationRepository:
         def __init__(self):
             self.row = {"id": INSTALLATION_ID, "workspace_id": WORKSPACE_ID, "policy_revision": 4,
@@ -152,9 +162,12 @@ async def test_receipt_reaches_real_plugin_handler_via_mtls_and_signed_panel_htt
         resolve_secret=lambda *_a: pytest.fail("receipt must not resolve secrets"),
     )
     def apply(event, action_input):
+        """把动作载荷中的回执转交真实扩展对账服务处理。"""
         assert set(action_input) == {"receipt"}
         return service.apply_receipt(action_input["receipt"], workspace_id=event["workspace_id"])
+
     def lease(wid):
+        """校验工作区标识并返回活跃的租约信息。"""
         assert wid == WORKSPACE_ID
         return {"workspace_id": WORKSPACE_ID, "lease_id": LEASE_ID, "fencing_epoch": 7,
                 "placement_version": 3, "active": True,
@@ -171,6 +184,7 @@ async def test_receipt_reaches_real_plugin_handler_via_mtls_and_signed_panel_htt
     received = []
     nonces = set()
     async def receive(request):
+        """校验请求签名与 nonce 唯一性，并把事件交给事件服务处理。"""
         body = await request.read()
         timestamp = request.headers["X-SM-Control-Timestamp"]
         nonce = request.headers["X-SM-Control-Nonce"]
@@ -207,6 +221,7 @@ async def test_receipt_reaches_real_plugin_handler_via_mtls_and_signed_panel_htt
     accepted=asyncio.get_running_loop().create_future()
     tasks=[]
     async def accept(reader,writer):
+        """接受网关侧连接：校验 Agent 证书、注册路由绑定并启动服务。"""
         peer=x509.load_der_x509_certificate(writer.get_extra_info("ssl_object").getpeercert(binary_form=True))
         assert verifier.verify_agent(pem(peer),trusted).host_instance_id==HOST_INSTANCE_ID
         connection=GatewayHostTunnelConnection(reader=reader,writer=writer,host_id=HOST_ID,
@@ -255,6 +270,7 @@ async def test_receipt_reaches_real_plugin_handler_via_mtls_and_signed_panel_htt
 
 @pytest.mark.asyncio
 async def test_receipt_rechecks_route_after_reconnect_wait():
+    """验证等待重连期间路由被撤销后，回执不会进入隧道而是以 stale 失败。"""
     endpoint, registry, record, binding = endpoint_and_binding()
     task = asyncio.create_task(endpoint.send_runtime_event(
         binding, "action", receipt(), str(uuid4()), int(time.time() * 1000) + 5000,
@@ -264,6 +280,8 @@ async def test_receipt_rechecks_route_after_reconnect_wait():
     registry.unregister(WORKSPACE_ID, fencing_epoch=7)
 
     class NoSend:
+        """任何发送都会让测试失败的假多路复用器。"""
+
         async def send_control(self, _):
             pytest.fail("revoked receipt must never enter the tunnel")
 
