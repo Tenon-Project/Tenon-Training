@@ -472,6 +472,16 @@ def ssh_fingerprint(public_key: str) -> str:
 
 
 def _native_key_call(actor,row,operation):
+    """调用宿主 SCM 提供方同步用户在原生平台的 SSH 公钥。
+
+    Args:
+        actor: 调用身份。
+        row: SSH 公钥记录。
+        operation: ``ensure`` / ``revoke`` / ``status`` 之一。
+
+    Returns:
+        宿主返回的同步结果字典。
+    """
     from .. import _get_plugin
     fields=_record_fields(row)
     payload={"actor":{"user_id":_require_actor(actor)},"key_id":_record_id(row),
@@ -482,6 +492,22 @@ def _native_key_call(actor,row,operation):
 
 
 def sync_ssh_key(actor: ActorContext,*,key_id: str):
+    """把单条 SSH 公钥记录同步到原生平台并推进同步状态机。
+
+    ``pending``/``conflict`` 先 CAS 抢占为 ``syncing`` 再发起 ensure，
+    避免并发重复创建；``syncing`` 只查询 status。宿主结果未知时保持
+    原状态不重试，防止在途操作被重复创建或误删。
+
+    Args:
+        actor: 调用身份。
+        key_id: 公钥记录 ID。
+
+    Returns:
+        同步后的公钥摘要。
+
+    Raises:
+        NotFound: 公钥不存在或不属于当前用户。
+    """
     user=_require_actor(actor)
     store=_key_store()
     row=store.get(key=RecordKey(str(key_id)),select=_KEY_FIELDS)
@@ -490,8 +516,8 @@ def sync_ssh_key(actor: ActorContext,*,key_id: str):
     state=str(_record_fields(row).get("sync_state") or "pending")
     if state in {"active","external","revoking"}:
         return _key_payload(_record_fields(row),record_id=str(key_id))
-    # One durable claim before any external key creation. Other retries
-    # may read back, but cannot perform a concurrent native create.
+    # 任何外部密钥创建之前先落一条持久声明；其它重试只允许读回，
+    # 不允许并发执行原生创建。
     if state in {"pending", "conflict"}:
         try:
             row=store.update(RecordKey(str(key_id)),UpdateRecord({"sync_state":"syncing"}),
@@ -507,8 +533,8 @@ def sync_ssh_key(actor: ActorContext,*,key_id: str):
     try:
         result=_native_key_call(actor,row,operation)
     except Exception:
-        # Preserve an unknown remote outcome rather than retrying a create
-        # or deleting a key whose native operation may still be in flight.
+        # 远端结果未知时保持原状态，不重试创建，也不删除可能仍在
+        # 途的原生密钥。
         return _key_payload(_record_fields(row),record_id=str(key_id))
     if result == {"conflict": True}:
         updated = store.update(RecordKey(str(key_id)), UpdateRecord({"sync_state": "conflict"}), expected_version=row.version, select=_KEY_FIELDS)

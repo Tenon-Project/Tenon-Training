@@ -1,4 +1,4 @@
-"""Experiment application service backed exclusively by declared SDK data access."""
+"""实验应用服务：完全基于声明式 SDK 数据访问的实验管理。"""
 
 from __future__ import annotations
 
@@ -31,11 +31,13 @@ MAX_POINTS_PER_SERIES = 1000
 
 
 def _require_actor(actor: ActorContext) -> None:
+    """校验调用身份非匿名。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError("未授权")
 
 
 def _data(value=None):
+    """返回给定数据源或插件默认数据客户端。"""
     if value is not None:
         return value
     from .. import _get_plugin
@@ -44,6 +46,7 @@ def _data(value=None):
 
 
 def _dto(record: ExperimentRecord) -> ExperimentDTO:
+    """把实验持久记录转换为 DTO。"""
     return ExperimentDTO(
         id=record.id, project_id=record.project_id, name=record.name,
         description=record.description, created_by_id=record.created_by_id,
@@ -53,6 +56,7 @@ def _dto(record: ExperimentRecord) -> ExperimentDTO:
 
 
 def _require_member(data, actor: ActorContext, project_id: str) -> None:
+    """校验调用者是项目成员；超管放行。"""
     if actor.is_superuser:
         return
     try:
@@ -62,6 +66,7 @@ def _require_member(data, actor: ActorContext, project_id: str) -> None:
 
 
 def _require_admin(data, actor: ActorContext, project_id: str) -> None:
+    """校验调用者是项目管理员；超管放行。"""
     if actor.is_superuser:
         return
     try:
@@ -71,6 +76,7 @@ def _require_admin(data, actor: ActorContext, project_id: str) -> None:
 
 
 def _public_data_error(error: Exception) -> None:
+    """把 SDK 数据层冲突/校验异常映射为插件 ValidationError 后重抛。"""
     if isinstance(error, PluginConflictError):
         raise ValidationError(str(error)) from error
     if isinstance(error, PluginValidationError):
@@ -89,6 +95,26 @@ def create_experiment(
     git_commit_sha: str = "",
     data=None,
 ) -> ExperimentDTO:
+    """创建实验并按幂等键收敛重复请求。
+
+    Args:
+        actor: 调用身份，须为项目成员。
+        project_id: 项目标识符。
+        name: 实验名称。
+        idempotency_key: 幂等键。
+        description: 可选描述。
+        git_repo: 可选关联仓库地址。
+        git_commit_sha: 可选关联提交 SHA。
+        data: 可选数据源。
+
+    Returns:
+        实验 DTO；重复请求返回同一实验。
+
+    Raises:
+        ValidationError: 名称、幂等键非法或幂等键被不同请求使用。
+        NotFound: 项目不存在。
+        IDORError: 非项目成员。
+    """
     _require_actor(actor)
     normalized_name = str(name or "").strip()
     if not normalized_name:
@@ -132,6 +158,7 @@ def list_experiments(
     include_running_jobs: bool = False,
     data=None,
 ) -> ExperimentPage:
+    """分页列出项目实验；可选附带每个实验的运行中任务数。"""
     _require_actor(actor)
     client = _data(data)
     _require_member(client, actor, project_id)
@@ -156,6 +183,7 @@ def list_experiments(
 
 
 def _get_record(actor: ActorContext, experiment_id: str, *, data=None) -> ExperimentRecord:
+    """解析实验记录并校验项目成员身份。"""
     _require_actor(actor)
     client = _data(data)
     record = ExperimentRepository(client).get(str(experiment_id))
@@ -166,17 +194,21 @@ def _get_record(actor: ActorContext, experiment_id: str, *, data=None) -> Experi
 
 
 def get_experiment(actor: ActorContext, experiment_id: str, *, data=None) -> ExperimentDTO:
+    """按 ID 读取实验并返回 DTO。"""
     return _dto(_get_record(actor, experiment_id, data=data))
 
 
 @dataclass(frozen=True, slots=True)
 class TrackingExperimentContext:
+    """Tracking 侧使用的最小实验上下文（ID、项目与名称）。"""
+
     id: str
     project_id: str
     name: str
 
 
 def get_tracking_context(actor: ActorContext, experiment_id: str, *, data=None) -> TrackingExperimentContext:
+    """读取实验的 Tracking 上下文并写审计。"""
     record = _get_record(actor, experiment_id, data=data)
     context = TrackingExperimentContext(str(record.id), str(record.project_id), record.name)
     _get_plugin().write_audit(
@@ -187,6 +219,7 @@ def get_tracking_context(actor: ActorContext, experiment_id: str, *, data=None) 
 
 
 def _bounded_points(value: int | None) -> int:
+    """校验每序列最大采样点数在 10 到上限之间。"""
     try:
         points = int(value or DEFAULT_MAX_POINTS_PER_SERIES)
     except (TypeError, ValueError) as exc:
@@ -197,6 +230,7 @@ def _bounded_points(value: int | None) -> int:
 
 
 def _decimal_or_none(value) -> Optional[Decimal]:
+    """把值解析为 Decimal；无法解析时返回 None。"""
     if value in (None, ""):
         return None
     try:
@@ -206,12 +240,14 @@ def _decimal_or_none(value) -> Optional[Decimal]:
 
 
 def _seconds_between(start, end) -> Optional[int]:
+    """计算两个时间点之间的秒数；任一端缺失时返回 None。"""
     if not start or not end:
         return None
     return max(0, int((end - start).total_seconds()))
 
 
 def _downsample(points: list[dict], max_points: int) -> list[dict]:
+    """等间隔降采样指标序列到指定点数，保留首尾与去重索引。"""
     if len(points) <= max_points:
         return points
     last_index = len(points) - 1
@@ -226,6 +262,7 @@ def _downsample(points: list[dict], max_points: int) -> list[dict]:
 
 
 def _metric_direction(name: str) -> str:
+    """按指标名推断优化方向：损失/错误类为 minimize，其余为 maximize。"""
     key = str(name or "").lower()
     if any(token in key for token in ("loss", "error", "wer", "cer", "perplexity", "ppl")):
         return "minimize"
@@ -233,6 +270,7 @@ def _metric_direction(name: str) -> str:
 
 
 def _latest_metric_values(metrics_by_job: dict[str, dict[str, list[dict]]]) -> dict[str, dict[str, str]]:
+    """取每个任务每个指标序列的最后一个点作为最新值。"""
     return {
         job_id: {name: str(points[-1]["value"]) for name, points in by_name.items() if points}
         for job_id, by_name in metrics_by_job.items()
@@ -240,6 +278,7 @@ def _latest_metric_values(metrics_by_job: dict[str, dict[str, list[dict]]]) -> d
 
 
 def _rankings(latest_metrics: dict[str, dict[str, str]], jobs: list[AnalysisJobRecord]) -> dict:
+    """按各指标最新值生成排名，并附 GPU 时长升序榜。"""
     metric_names = sorted({name for values in latest_metrics.values() for name in values})
     by_metric = {}
     for name in metric_names:
@@ -265,6 +304,7 @@ def _diffs(
     *,
     params_by_job: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[dict]:
+    """对比任务间配置与超参差异，只返回取值不一致的字段。"""
     fields = (
         ("entrypoint", lambda job: job.entrypoint),
         ("args", lambda job: list(job.args)),
@@ -303,6 +343,24 @@ def experiment_analysis(
     max_points_per_series: int = DEFAULT_MAX_POINTS_PER_SERIES,
     data=None,
 ) -> dict:
+    """聚合实验对比分析：任务摘要、指标序列、差异、排名与检查点推荐。
+
+    Args:
+        actor: 调用身份，须为项目成员。
+        experiment_id: 实验 ID。
+        job_ids: 可选的对比任务 ID 列表（最多 MAX_COMPARE_JOBS 个）。
+        metric_names: 可选的指标名过滤。
+        max_points_per_series: 每序列最大采样点数。
+        data: 可选数据源。
+
+    Returns:
+        含实验信息、任务摘要、指标序列、差异、排名、检查点推荐与
+        异常列表的分析字典。
+
+    Raises:
+        IDORError: 请求的任务不属于该实验。
+        ValidationError: 任务数或采样点数超限。
+    """
     exp = _get_record(actor, experiment_id, data=data)
     client = _data(data)
     max_points = _bounded_points(max_points_per_series)
@@ -388,6 +446,22 @@ def delete_experiment(
     approval_token: str = "",
     data=None,
 ) -> dict:
+    """经审批门删除实验。
+
+    Args:
+        actor: 调用身份，须为项目管理员。
+        experiment_id: 实验 ID。
+        approval_token: 可选的审批幂等令牌。
+        data: 可选数据源。
+
+    Returns:
+        含 ``deleted``、``state`` 与 ``approval_id`` 的结果字典。
+
+    Raises:
+        NotFound: 实验不存在。
+        IDORError: 非项目管理员。
+        ApprovalRejected: 删除请求被审批拒绝。
+    """
     exp = _get_record(actor, experiment_id, data=data)
     client = _data(data)
     _require_admin(client, actor, exp.project_id)

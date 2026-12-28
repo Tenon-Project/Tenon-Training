@@ -1,4 +1,4 @@
-"""Bounded verified runner artifact parts. No direct URLs or raw-byte DB payloads."""
+"""有界、经校验的 Runner 受保护产物分块；不暴露直链或原始字节的 DB 载荷。"""
 
 from __future__ import annotations
 
@@ -34,38 +34,58 @@ _TRANSFER = re.compile(r"[a-f0-9]{32}")
 
 
 def hash_bytes(data):
+    """计算字节的 SHA-256 十六进制摘要。"""
     return hashlib.sha256(data).hexdigest()
 
 
 def canonical_json(value):
+    """序列化为规范 JSON：键排序、紧凑分隔、ASCII 且禁 NaN。"""
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("ascii")
 
 
 def transfer_text(value):
+    """校验并返回规范格式的受保护传输标识。"""
     if type(value) is not str or _TRANSFER.fullmatch(value) is None:
         raise ValidationError("invalid guarded transfer")
     return value
 
 
 def _prefix(job, handle, transfer, index):
+    """构造受保护产物的公共键前缀；校验 handle 与序号边界。"""
     if type(handle) is not str or HANDLE.fullmatch(handle) is None:
         raise ValidationError("invalid guarded dispatch")
     return f"guarded/jobs/{uuid_text(job)}/executions/{handle}/artifacts/{transfer_text(transfer)}/{bounded_int(index, upper=MAX_OUTPUTS - 1):03d}/"
 
 
 def artifact_chunk_key(job, handle, transfer, index, offset, digest):
+    """构造产物分块对象键（偏移 20 位零填充 + 摘要）。"""
     return f"{_prefix(job, handle, transfer, index)}{bounded_int(offset, upper=ARTIFACT_LIMIT - 1):020d}-{digest_text(digest)}.bin"
 
 
 def artifact_manifest_key(
     job, handle, transfer, index, full_digest, full_size, digest, size
 ):
+    """构造产物清单对象键（含整包摘要/大小与清单摘要/大小）。"""
     return f"{_prefix(job, handle, transfer, index)}manifest-{digest_text(full_digest)}-{bounded_int(full_size, upper=ARTIFACT_LIMIT)}-{digest_text(digest)}-{bounded_int(size, lower=1, upper=CHUNK_LIMIT)}.json"
 
 
 def parse_artifact_key(key):
+    """解析受保护产物对象键并做规范形式回验。
+
+    只接受分块或清单两类键，且必须与构造函数产出逐字符一致，防止
+    非规范键绕过校验。
+
+    Args:
+        key: 对象键。
+
+    Returns:
+        ``(job, handle, transfer, index, kind, offset, digest, size)`` 八元组。
+
+    Raises:
+        ValidationError: 键格式非法或规范回验失败。
+    """
     match = _PREFIX.fullmatch(key) if type(key) is str else None
     if match is None:
         raise ValidationError("invalid guarded artifact key")
@@ -90,6 +110,7 @@ def parse_artifact_key(key):
 
 
 def decode_chunk(body_b64, digest):
+    """解码并校验 base64 产物分块：限长、规范编码且摘要匹配。"""
     if type(body_b64) is not str or len(body_b64) > ((CHUNK_LIMIT + 2) // 3) * 4:
         raise ValidationError("artifact chunk exceeds transfer limit")
     try:
@@ -121,6 +142,30 @@ def intent_payload(
     kind,
     offset=None,
 ):
+    """构造受保护产物写入意图载荷；键与身份字段逐项核对。
+
+    Args:
+        job: 任务 UUID。
+        project: 项目 UUID。
+        experiment: 实验 UUID。
+        attempt: 执行尝试 UUID。
+        handle: 执行 handle。
+        node: 节点 UUID。
+        transfer: 传输标识。
+        index: 产物序号。
+        key: 对象键。
+        digest: 内容摘要。
+        size: 内容大小。
+        kind: 对象类型（``chunk`` / ``manifest``）。
+        offset: 分块偏移（清单类型时为 None）。
+
+    Returns:
+        意图载荷字典。
+
+    Raises:
+        Forbidden: 键身份与字段不匹配。
+        ValidationError: UUID 或序号非法。
+    """
     job, project, experiment, attempt, node = map(
         uuid_text, (job, project, experiment, attempt, node)
     )
@@ -151,6 +196,19 @@ def intent_payload(
 
 
 def validate_intent(row, *, job, project):
+    """校验 outbox 意图行的字段、归属与事件类型并返回载荷。
+
+    Args:
+        row: outbox 意图记录。
+        job: 任务 UUID。
+        project: 项目 UUID。
+
+    Returns:
+        意图载荷字典。
+
+    Raises:
+        Forbidden: 意图字段、归属或状态非法。
+    """
     p = row.fields["payload_json"]
     if (
         type(p) is not dict
@@ -201,6 +259,7 @@ def validate_intent(row, *, job, project):
 
 
 def _identity(p):
+    """按身份字段计算意图的幂等键。"""
     return "artifact-guarded:" + hash_bytes(
         "\0".join(
             map(
@@ -219,6 +278,7 @@ def _identity(p):
 
 
 def _row(repo, p):
+    """按幂等键读取既有意图行并校验与当前载荷精确一致。"""
     result = repo.list(
         DataQuery(
             filters=(DataFilter("idempotency_key", "eq", _identity(p)),),
@@ -238,6 +298,22 @@ def _row(repo, p):
 
 
 def rows_for_job(data, job, project):
+    """分页扫描任务全部意图行并逐行校验归属。
+
+    扫描完整性以总数恒定为准；不完整或越界时抛冲突，防止基于
+    残缺数据做清理判定。
+
+    Args:
+        data: 数据客户端。
+        job: 任务 UUID。
+        project: 项目 UUID。
+
+    Returns:
+        ``(行, 意图载荷)`` 元组列表。
+
+    Raises:
+        Conflict: 扫描不完整或超出上限。
+    """
     repo = data.repository("JobOutboxEvent")
     result = []
     expected = None
@@ -269,6 +345,20 @@ def rows_for_job(data, job, project):
 
 
 def output_rows(data, p):
+    """列出同一传输（attempt+transfer+index）内的全部意图行。
+
+    传输范围内实验、执行 handle 或节点漂移时抛 Forbidden。
+
+    Args:
+        data: 数据客户端。
+        p: 基准意图载荷。
+
+    Returns:
+        ``(行, 意图载荷)`` 元组列表。
+
+    Raises:
+        Forbidden: 传输范围漂移。
+    """
     result = []
     for row, claim in rows_for_job(data, p["job_id"], p["project_id"]):
         if (claim["attempt_id"], claim["transfer_id"], claim["index"]) == (
@@ -286,6 +376,10 @@ def output_rows(data, p):
 
 
 def _contiguous(parts, *, allow_pending=False):
+    """校验分块链从 0 起连续、大小有界且总和不超上限，返回总偏移。
+
+    非末块必须是固定分块大小；默认要求全部分块已提交。
+    """
     offset = 0
     for p in sorted(parts, key=lambda x: x["offset"]):
         if (
@@ -303,7 +397,19 @@ def _contiguous(parts, *, allow_pending=False):
 
 
 def reserve(transaction, p, *, cursor=None):
-    """Caller holds exact Job+Attempt CAS fence, before any storage side effect."""
+    """在存储副作用之前登记写入意图（调用方已持有 Job+Attempt CAS 栅栏）。
+
+    Args:
+        transaction: 当前事务。
+        p: 意图载荷。
+        cursor: 可选续传游标（``next_offset`` / ``last_size``）。
+
+    Returns:
+        既有或新建的意图记录。
+
+    Raises:
+        Conflict: 意图已退役、偏移不连续或分块大小不符。
+    """
     repo = transaction.repository("JobOutboxEvent")
     existing = _row(repo, p)
     if existing is not None:
@@ -342,6 +448,18 @@ def reserve(transaction, p, *, cursor=None):
 
 
 def commit(transaction, p):
+    """把意图状态从 pending 提交为 committed（CAS 更新）。
+
+    Args:
+        transaction: 当前事务。
+        p: 意图载荷。
+
+    Returns:
+        本次是否发生状态翻转；已提交时返回 False。
+
+    Raises:
+        Conflict: 意图已不存在或已退役。
+    """
     repo = transaction.repository("JobOutboxEvent")
     row = _row(repo, p)
     if row is None or row.fields["payload_json"]["status"] == "retired":
@@ -359,6 +477,17 @@ def commit(transaction, p):
 
 
 def write_verified(storage, p, raw):
+    """把内容写入不可变存储并确认提交回执。
+
+    Args:
+        storage: 不可变对象存储客户端。
+        p: 意图载荷。
+        raw: 内容字节。
+
+    Raises:
+        ValidationError: 内容与声明的摘要或大小不符。
+        Conflict: 存储未确认提交。
+    """
     if (
         type(raw) is not bytes
         or len(raw) != p["size"]
@@ -376,7 +505,24 @@ def write_verified(storage, p, raw):
 
 
 def build_manifest(data, storage, base, *, full_digest, full_size):
-    """Verify actual immutable bytes from exact committed receipts, no whole-file allocation."""
+    """按已提交意图逐块回读校验并构建产物清单载荷。
+
+    从存储回读每个分块并核对摘要，累计整包摘要后与声明值比对；
+    不做整文件内存分配。
+
+    Args:
+        data: 数据客户端。
+        storage: 不可变对象存储客户端。
+        base: 基准意图载荷。
+        full_digest: 整包 SHA-256。
+        full_size: 整包字节数。
+
+    Returns:
+        ``(清单意图载荷, 清单规范字节)`` 二元组。
+
+    Raises:
+        Conflict: 分块不连续、回读校验或整包摘要失败。
+    """
     digest_text(full_digest)
     bounded_int(full_size, upper=ARTIFACT_LIMIT)
     parts = sorted(
@@ -451,6 +597,23 @@ def build_manifest(data, storage, base, *, full_digest, full_size):
 
 
 def manifest_from_key(storage, key, *, job, project, full_digest, full_size):
+    """按键读取并全面校验产物清单（身份、规范形式与分块链）。
+
+    Args:
+        storage: 不可变对象存储客户端。
+        key: 清单对象键。
+        job: 任务 UUID。
+        project: 项目 UUID。
+        full_digest: 整包 SHA-256。
+        full_size: 整包字节数。
+
+    Returns:
+        已校验的清单字典。
+
+    Raises:
+        Forbidden: 键身份或清单 schema/身份不匹配。
+        Conflict: 对象校验或分块偏移非法。
+    """
     j, h, t, i, k, o, d, n = parse_artifact_key(key)
     if (j, k) != (job, "manifest") or n is None:
         raise Forbidden("guarded artifact manifest ownership mismatch")
@@ -516,6 +679,22 @@ def manifest_from_key(storage, key, *, job, project, full_digest, full_size):
 
 
 def iter_artifact(storage, key, *, job, project, full_digest, full_size):
+    """按清单逐块产出已校验的产物字节，最后核对整包摘要。
+
+    Args:
+        storage: 不可变对象存储客户端。
+        key: 清单对象键。
+        job: 任务 UUID。
+        project: 项目 UUID。
+        full_digest: 整包 SHA-256。
+        full_size: 整包字节数。
+
+    Yields:
+        逐块产出的字节块。
+
+    Raises:
+        Conflict: 分块或整包摘要校验失败。
+    """
     m = manifest_from_key(
         storage,
         key,
@@ -551,7 +730,27 @@ def iter_artifact(storage, key, *, job, project, full_digest, full_size):
 
 def purge_guarded_artifacts_for_job(transaction, *, project_id, job_id, state, version,
                                     deleting_job_ids: frozenset[str] = frozenset()):
-    """Same transaction CAS + independent reference proof + durable exact tombstones."""
+    """清理已结束任务的受保护产物：同事务 CAS + 独立引用证明 + 持久精确墓碑。
+
+    校验任务状态与版本、尝试清理状态、意图归属与登记一致性后，对无
+    引用证明的产物组登记墓碑并退役意图；有引用（检查点保留等）的组
+    原样保留。
+
+    Args:
+        transaction: 当前事务。
+        project_id: 项目 UUID。
+        job_id: 任务 UUID。
+        state: 任务终态。
+        version: 任务 CAS 版本号。
+        deleting_job_ids: 同批删除的任务集合。
+
+    Returns:
+        更新后的任务版本号。
+
+    Raises:
+        Conflict: 任务非终态、CAS 冲突或清理未就绪。
+        Forbidden: 实验、键或登记归属不匹配。
+    """
     from .job_deletion import protected_reference, _rows
     from ..repositories.reliable_output_retention import _enqueue_tombstone, _TERMINAL
     from src.plugin_sdk.time import system_now
@@ -669,9 +868,9 @@ def purge_guarded_artifacts_for_job(transaction, *, project_id, job_id, state, v
         )
         if any(str(r.fields["project_id"]) != project or str(r.fields["job_id"]) != job for r in checkpoints):
             raise Conflict("检查点与受保护产物归属不一致")
-        # All reference creation paths must CAS this exact artifact row in
-        # their own transaction. Mark-deleted CAS below fences a concurrent
-        # reference writer, rolling back intents if it wins the race.
+        # 所有创建引用的路径都必须在自己的事务里 CAS 这条产物行。
+        # 下方的 mark-deleted CAS 会栅栏并发引用写入方：若它先赢得
+        # 竞争，本事务的意图登记将随回滚一并失效。
         if protected_reference(
             transaction,
             project_id=project,

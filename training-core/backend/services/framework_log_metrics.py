@@ -1,8 +1,7 @@
-"""Conservative metrics extracted from actual complete framework console records.
+"""从完整框架控制台记录中保守提取指标。
 
-No inference from partial progress, setup messages, or missing step information.
-Source anchors are the absolute end offsets of complete observable records, making
-reconstruction from immutable log chunks deterministic across ingestion retries.
+不从部分进度、安装消息或缺步信息推断。来源锚点是完整可观察记录的
+绝对结束偏移，使跨摄取重试从不可变日志块重建指标是确定性的。
 """
 from __future__ import annotations
 
@@ -32,11 +31,14 @@ _MAX_LINES = 128
 
 @dataclass(frozen=True, slots=True)
 class ObservedMetric:
+    """观察到的指标：日志锚点偏移与待落库的指标草稿。"""
+
     anchor: int
     draft: LogMetricDraft
 
 
 def _number(raw: str) -> Decimal | None:
+    """解析数值文本：限长 48 字符并约束量级，超界返回 None。"""
     if len(raw) > 48 or not _NUM_RE.fullmatch(raw):
         return None
     try:
@@ -47,6 +49,7 @@ def _number(raw: str) -> Decimal | None:
 
 
 def _step(raw: str) -> int | None:
+    """解析步数文本：去逗号、限 int64 范围，超界返回 None。"""
     raw = raw.replace(",", "")
     if not _STEP_RE.fullmatch(raw):
         return None
@@ -55,7 +58,18 @@ def _step(raw: str) -> int | None:
 
 
 def parse_framework_metrics(data: bytes, *, start_offset: int = 0) -> tuple[ObservedMetric, ...]:
-    """Parse a contiguous stdout window; omit the first line if its start is unknown."""
+    """解析一段连续的 stdout 窗口；起始偏移未知时丢弃第一行。
+
+    支持 Stable-Baselines3 表格、Gymnasium 评估行与 Ultralytics
+    YOLO 训练/验证行；上下文不完整或数值越界时保守跳过。
+
+    Args:
+        data: 日志字节块。
+        start_offset: 该块在完整日志流中的起始绝对偏移。
+
+    Returns:
+        观察到的指标元组，锚点为各完整记录的结束偏移。
+    """
     result: list[ObservedMetric] = []
     section = ""
     table: dict[str, str] | None = None
@@ -118,7 +132,7 @@ def parse_framework_metrics(data: bytes, *, start_offset: int = 0) -> tuple[Obse
                 add(anchor, step, "eval/mean_reward", match.group(2))
             eval_step = None
             continue
-        # A following checkpoint/training event invalidates incomplete eval context.
+        # 后续的检查点/训练事件使未完成的评估上下文失效。
         if text.startswith(("[Checkpoint]", "[Training]", "[Evaluation]")):
             eval_step = None
 
@@ -131,8 +145,8 @@ def parse_framework_metrics(data: bytes, *, start_offset: int = 0) -> tuple[Obse
             continue
         if yolo_losses and words and (match := _EPOCH.fullmatch(words[0])):
             epoch, epochs = map(int, match.groups())
-            # Every progress update uses the same columns, but only a proven
-            # completed epoch is eligible. Do not parse partial batch losses.
+            # 进度更新使用相同列布局，但只有可证明完成的 epoch 才可
+            # 采信。不解析部分批次的损失值。
             if (not 1 <= epoch <= epochs or "100%" not in text or
                     len(words) < 4 + len(yolo_losses) or not _GPU_MEMORY.fullmatch(words[1])):
                 continue

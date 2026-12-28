@@ -1,4 +1,4 @@
-"""Bounded, all-or-error export of authorized job and late execution logs."""
+"""有界、全有或全错的授权任务日志与迟到执行日志导出。"""
 from __future__ import annotations
 
 import hashlib
@@ -25,16 +25,22 @@ _UNAVAILABLE = "日志暂不可完整导出，请稍后重试"
 
 
 def _too_large():
+    """构造超限错误（413）。"""
     return TrainingCoreError(_TOO_LARGE, code="training.log.export_too_large", http_status=413)
 
 
 def _unavailable():
+    """构造日志暂不可完整导出的上游不可用错误。"""
     return UpstreamUnavailable(_UNAVAILABLE, code="training.log.export_unavailable")
 
 
 def _legacy_digest(key: str, job_id: str, stream: str) -> str | None:
-    # Older offset-only log keys never recorded a content digest. Their
-    # exact canonical job/stream path and persisted byte size are still required.
+    """从旧式对象键推导可信摘要；旧键无摘要时返回 None。
+
+    仅认规范的任务/日志流路径；其它键一律视为归属不匹配。
+    """
+    # 旧式纯偏移日志键从未记录内容摘要；其精确的规范任务/日志流
+    # 路径与持久化字节大小仍然必须校验。
     base = re.escape(f"jobs/{job_id}/")
     original = re.fullmatch(base + r"logs/" + re.escape(stream) + r"/[0-9]{1,20}\.bin", key)
     if original:
@@ -49,6 +55,7 @@ def _legacy_digest(key: str, job_id: str, stream: str) -> str | None:
 
 
 def _validate_global(row, job_id: str, stream: str) -> str | None:
+    """校验任务全局日志行的流、大小与对象键身份，返回可信摘要。"""
     if row.level not in ("stdout", "stderr") or (stream != "all" and row.level != stream):
         raise IDORError("日志导出日志流不匹配")
     if type(row.byte_size) is not int or row.byte_size < 0:
@@ -68,6 +75,31 @@ def _validate_global(row, job_id: str, stream: str) -> str | None:
 
 def export_complete_logs(data, repository, dependencies, authorize, read_chunk, actor, job_id: str,
                          *, stream: str, max_bytes: int = MAX_LOG_EXPORT_BYTES) -> bytes:
+    """完整导出任务的授权日志：先全量校验元数据，再批量读取对象。
+
+    先扫描任务全局序列与历史执行补录回执，全部通过预算、归属与
+    身份校验后才读存储；任何一步失败即整体失败，绝不返回部分附件。
+
+    Args:
+        data: 数据客户端。
+        repository: 任务日志仓储。
+        dependencies: 外部依赖（不可变批量读等）。
+        authorize: 授权回调 ``authorize(actor, project_id)``。
+        read_chunk: 普通对象读取回调。
+        actor: 调用身份。
+        job_id: 任务 ID。
+        stream: ``all`` / ``stdout`` / ``stderr``。
+        max_bytes: 单次导出字节上限。
+
+    Returns:
+        完整日志字节。
+
+    Raises:
+        ValidationError: 流或上限参数非法。
+        TrainingCoreError: 超过单次导出上限。
+        UpstreamUnavailable: 日志暂不可完整导出。
+        IDORError: 归属或身份不匹配。
+    """
     if stream not in ("all", "stdout", "stderr"):
         raise ValidationError("日志流参数无效")
     if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_LOG_EXPORT_BYTES:
@@ -101,8 +133,8 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
         if total_size > max_bytes or object_count > MAX_LOG_EXPORT_CHUNKS:
             raise _too_large()
 
-    # Take the committed job-global sequence high-water mark. Concurrent
-    # append is outside this request's snapshot; old sequences stay ordered.
+    # 取已提交任务全局序列的高水位；并发追加不在本请求快照内，
+    # 旧序列保持有序。
     tail, _ = repository.history(job_id, level=stream, limit=1, project_id=project_id)
     check_budget()
     if tail:
@@ -130,8 +162,8 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
                 after = row.seq
             check_budget()
 
-    # Late frames from a completed prior attempt intentionally have no
-    # job-global sequence; supplement them exactly once, in execution groups.
+    # 上一次执行迟到落盘的帧故意没有任务全局序列；按执行分组
+    # 恰好补录一次。
     from .reliable_logs import ReliableLogStore, ReliableOutputScope
 
     reauthorize()
@@ -214,8 +246,8 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
                 previous, seen = seq, seen + 1
             page_no += 1
 
-    # All metadata, scope and cap checks completed before reading storage.
-    # Never return a successful partial attachment on error or revocation.
+    # 全部元数据、范围与上限检查都在读取存储之前完成。
+    # 出错或授权撤销时绝不返回成功的部分附件。
     output = bytearray()
     for batch_start in range(0, len(plan), _EXPORT_READ_BATCH):
         reauthorize()

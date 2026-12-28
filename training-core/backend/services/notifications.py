@@ -1,4 +1,4 @@
-"""Training notification preferences, webhooks, and event fanout."""
+"""训练通知偏好、Webhook 与事件扇出：告警生成、投递与扫描任务入口。"""
 from __future__ import annotations
 
 import uuid as uuid_mod
@@ -46,10 +46,12 @@ NEAR_EXHAUST_RATIO = Decimal('0.1')
 
 
 def _utcnow() -> datetime:
+    """返回当前 UTC 时间。"""
     return datetime.now(timezone.utc)
 
 
 def _normalize_channels(channels) -> list[str]:
+    """归一化通知渠道列表：去重、保序、缺省 site。"""
     values = ['site'] if channels in (None, '') else list(channels)
     out = []
     for item in values:
@@ -62,6 +64,7 @@ def _normalize_channels(channels) -> list[str]:
 
 
 def _normalize_alert_types(alert_types) -> list[str]:
+    """归一化告警类型列表：校验白名单并去重保序。"""
     if alert_types in (None, ''):
         return []
     out = []
@@ -75,6 +78,7 @@ def _normalize_alert_types(alert_types) -> list[str]:
 
 
 def _validate_webhook_url(url: str) -> str:
+    """经宿主能力校验 Webhook URL；不可用或非法时抛 ValidationError。"""
     value = str(url or '').strip()
     plugin = _resolve_plugin()
     if plugin is None:
@@ -86,6 +90,7 @@ def _validate_webhook_url(url: str) -> str:
 
 
 def _preference_to_response(row) -> dict:
+    """把通知偏好行转换为 API 响应字典。"""
     return {
         'id': _C.to_uuid_str(row.id),
         'project_id': _C.to_uuid_str(row.project_id),
@@ -100,6 +105,7 @@ def _preference_to_response(row) -> dict:
 
 
 def _webhook_to_response(row) -> dict:
+    """把 Webhook 行转换为 API 响应字典。"""
     return {
         'id': _C.to_uuid_str(row.id),
         'project_id': _C.to_uuid_str(row.project_id),
@@ -118,6 +124,7 @@ def _webhook_to_response(row) -> dict:
 
 
 def _alert_to_response(row) -> dict:
+    """把告警行转换为 API 响应字典。"""
     return {
         'id': _C.to_uuid_str(row.id),
         'project_id': _C.to_uuid_str(row.project_id),
@@ -143,6 +150,7 @@ update_my_preferences = _operations.update_my_preferences
 
 
 def _validate_quiet_hours(value: dict) -> None:
+    """校验免打扰时段字段：仅允许 start/end 且为 HH:MM 格式。"""
     if not isinstance(value, dict):
         raise ValidationError('quiet_hours 必须是 JSON 对象')
     allowed = {'start', 'end'}
@@ -163,6 +171,7 @@ delete_webhook = _operations.delete_webhook
 
 
 def notify_node_offline(node_uuid: str) -> None:
+    """节点离线时为节点上每个活跃任务生成 GPU 设备状态变更告警。"""
     for project_id, job_id, name in _operations.repo().active_jobs_on_node(node_uuid):
         on_training_event('training.scheduler.gpu_device.state_changed', {
             'project_id': project_id, 'job_id': job_id, 'job_name': name,
@@ -171,6 +180,15 @@ def notify_node_offline(node_uuid: str) -> None:
 
 
 def on_training_event(event_type: str, event_data) -> dict:
+    """训练域事件入口：把事件映射为告警后按偏好分发。
+
+    Args:
+        event_type: 事件类型。
+        event_data: 事件载荷。
+
+    Returns:
+        含 notified / webhooks_enqueued / skipped 的计数结果。
+    """
     payload = _hydrate_job_display_name(_event_payload(event_data))
     alert = _alert_from_event(event_type, payload)
     if alert is None:
@@ -183,6 +201,16 @@ def on_training_event(event_type: str, event_data) -> dict:
 
 
 def _dispatch_alert(alert: dict, *, entity_id: str, resolved: bool = False) -> dict:
+    """分发单条告警：按类型决定去重/恢复语义，再走站内与 Webhook 通道。
+
+    Args:
+        alert: 告警字典。
+        entity_id: 告警实体键（去重维度）。
+        resolved: 是否为恢复事件。
+
+    Returns:
+        含 notified / webhooks_enqueued / skipped / resolved 的计数结果。
+    """
     if resolved:
         if not _resolve_alert_state(alert, entity_id=entity_id):
             return {'notified': 0, 'webhooks_enqueued': 0, 'skipped': True, 'resolved': False}
@@ -202,7 +230,7 @@ def _dispatch_alert(alert: dict, *, entity_id: str, resolved: bool = False) -> d
 
 
 def _record_alert_once(alert: dict, *, entity_id: str) -> bool:
-    """Persist an immutable alert occurrence and return whether it is new."""
+    """持久化不可变的单次告警事实；返回是否为新记录。"""
     repository = _operations.repo()
     current = repository.alert_fact(
         str(alert['project_id']), str(alert['alert_type']), str(entity_id),
@@ -235,6 +263,7 @@ def _record_alert_once(alert: dict, *, entity_id: str) -> bool:
 
 
 def _record_alert_active(alert: dict, *, entity_id: str) -> None:
+    """记录可恢复告警：不存在则创建，存在则刷新 last_seen_at。"""
     repository = _operations.repo()
     now = _utcnow()
     values = {
@@ -272,6 +301,7 @@ def _record_alert_active(alert: dict, *, entity_id: str) -> None:
 
 
 def _resolve_alert_state(alert: dict, *, entity_id: str) -> bool:
+    """把活跃告警置为已解决；返回是否实际发生状态变更。"""
     repository = _operations.repo()
     now = _utcnow()
     current = repository.alert_fact(
@@ -291,6 +321,7 @@ def _resolve_alert_state(alert: dict, *, entity_id: str) -> bool:
 
 
 def _uuid_or_none(value):
+    """尽力解析 UUID；空或非法时返回 None。"""
     text = str(value or '').strip()
     if not text:
         return None
@@ -309,11 +340,17 @@ def _budget_source_user_id(project: object) -> Optional[int]:
 
 
 def scan_budget_alerts(*, limit: int = 500) -> dict:
-    """Scan project/user budget facts and fan out threshold alerts.
+    """扫描项目/用户预算事实并扇出阈值告警。
 
-    This is intended to run from a worker/scheduler task. It performs read-only
-    DB scans and delegates delivery through the same project notification
-    preference/Webhook path used by job lifecycle events.
+    设计为在 worker/scheduler 任务中运行：只读扫描数据库，投递走
+    与任务生命周期事件相同的项目通知偏好 / Webhook 通道。
+
+    Args:
+        limit: 单轮扫描的项目数上限。
+
+    Returns:
+        含 scanned_projects / alerts_emitted / notified /
+        webhooks_enqueued / repaired_user_pool_fields 的计数结果。
     """
     repaired_user_pool_fields = 0
     repository = _operations.repo()
@@ -359,6 +396,7 @@ def scan_budget_alerts(*, limit: int = 500) -> dict:
 
 
 def scan_budget_alerts_handler(payload: Mapping[str, object]) -> dict:
+    """调度任务入口：解析 limit（夹在 1..2000）后执行预算扫描。"""
     try:
         limit = int(dict(payload or {}).get('limit') or 500)
     except (TypeError, ValueError):
@@ -373,10 +411,20 @@ def scan_job_stall_alerts(
     metric_stall_seconds: int = 1800,
     min_runtime_seconds: int = 300,
 ) -> dict:
-    """Scan running jobs for observability stalls and fan out alerts.
+    """扫描运行中任务的可观测性停滞并扇出告警。
 
-    The scan is read-only. Delivery, preference filtering, webhook fanout, and
-    rate limiting all go through the existing notification path.
+    扫描只读；投递、偏好过滤、Webhook 扇出与限速全部走既有
+    通知通道。
+
+    Args:
+        limit: 单轮扫描的任务数上限。
+        no_log_seconds: 判定无日志的秒数阈值。
+        metric_stall_seconds: 判定指标停滞的秒数阈值。
+        min_runtime_seconds: 只检查运行超过该秒数的任务。
+
+    Returns:
+        含 scanned_jobs / alerts_emitted / notified /
+        webhooks_enqueued 的计数结果。
     """
     now = _utcnow()
     min_started_before = now - timedelta(seconds=max(60, int(min_runtime_seconds)))
@@ -421,6 +469,7 @@ def scan_job_stall_alerts(
 
 
 def scan_job_stall_alerts_handler(payload: Mapping[str, object]) -> dict:
+    """调度任务入口：解析并夹取扫描阈值后执行任务停滞扫描。"""
     raw = dict(payload or {})
     def _bounded_int(key: str, default: int, minimum: int, maximum: int) -> int:
         try:
@@ -443,7 +492,7 @@ def scan_retry_exhaustion_alerts(
     max_retry_attempts: int = 3,
     terminal_states: tuple[str, ...] = ('failed', 'cancelled', 'preempted'),
 ) -> dict:
-    """Scan terminal retry jobs whose retry chain reached the configured cap."""
+    """扫描重试链已达上限的终态任务并扇出重试耗尽告警。"""
     threshold = max(1, int(max_retry_attempts))
     states = tuple(str(s) for s in terminal_states if str(s or '').strip())
     jobs = _operations.repo().retry_exhausted_jobs(
@@ -468,6 +517,7 @@ def scan_retry_exhaustion_alerts(
 
 
 def scan_retry_exhaustion_alerts_handler(payload: Mapping[str, object]) -> dict:
+    """调度任务入口：解析并夹取扫描参数后执行重试耗尽扫描。"""
     raw = dict(payload or {})
 
     def _bounded_int(key: str, default: int, minimum: int, maximum: int) -> int:
@@ -484,6 +534,7 @@ def scan_retry_exhaustion_alerts_handler(payload: Mapping[str, object]) -> dict:
 
 
 def _budget_project_alert(project) -> Optional[dict]:
+    """按项目预算池用量构造超额或即将耗尽告警；未触发返回 None。"""
     total = _C.to_decimal(project.pool_total_gpu_hours)
     used = _C.to_decimal(project.pool_used_gpu_hours)
     reserved = _C.to_decimal(project.pool_reserved_gpu_hours)
@@ -527,6 +578,7 @@ def _budget_project_alert(project) -> Optional[dict]:
 
 
 def _seconds_since(now, value) -> Optional[int]:
+    """计算距基准时间的非负秒数；输入缺失或不可解析时返回 None。"""
     if not value:
         return None
     try:
@@ -536,6 +588,7 @@ def _seconds_since(now, value) -> Optional[int]:
 
 
 def _job_no_logs_alert(job, *, now, latest_log_at) -> dict:
+    """构造任务长时间无日志的告警字典。"""
     since = _seconds_since(now, latest_log_at or job.started_at)
     content = f"训练任务 {job.id} 已运行 {since or 0} 秒，未检测到新的日志分片。"
     return {
@@ -559,6 +612,7 @@ def _job_no_logs_alert(job, *, now, latest_log_at) -> dict:
 
 
 def _job_metrics_stalled_alert(job, *, now, latest_metric_at) -> dict:
+    """构造任务训练指标长期未变化的告警字典。"""
     since = _seconds_since(now, latest_metric_at or job.started_at)
     content = f"训练任务 {job.id} 已运行 {since or 0} 秒，未检测到新的训练指标。"
     return {
@@ -582,6 +636,7 @@ def _job_metrics_stalled_alert(job, *, now, latest_metric_at) -> dict:
 
 
 def _retry_exhausted_alert(job, *, max_retry_attempts: int) -> dict:
+    """构造任务重试耗尽的告警字典。"""
     content = (
         f"训练任务 {job.id} 已达到重试上限 {max_retry_attempts} 次，"
         f"当前状态为 {job.state}。"
@@ -609,6 +664,7 @@ def _retry_exhausted_alert(job, *, max_retry_attempts: int) -> dict:
 
 
 def _budget_user_alert(project, user_pool) -> Optional[dict]:
+    """按预算源用户的月度额度构造超额或即将耗尽告警；未触发返回 None。"""
     budget_source_user_id = _budget_source_user_id(project)
     if budget_source_user_id is None:
         return None
@@ -658,6 +714,7 @@ def _budget_user_alert(project, user_pool) -> Optional[dict]:
 
 
 def _event_payload(event_data) -> dict:
+    """把事件载荷归一化为字典；兼容 Mapping 与携带 data 属性的事件对象。"""
     if isinstance(event_data, Mapping):
         return dict(event_data)
     payload = event_data.data
@@ -667,6 +724,7 @@ def _event_payload(event_data) -> dict:
 
 
 def _hydrate_job_display_name(payload: Mapping[str, object]) -> dict:
+    """补全任务显示名：优先载荷内 job_name，其次 entrypoint，最后回查仓库。"""
     enriched = dict(payload)
     if str(enriched.get('job_name') or '').strip():
         return enriched
@@ -686,6 +744,7 @@ def _hydrate_job_display_name(payload: Mapping[str, object]) -> dict:
 
 
 def _format_gpu_hours(value: object, *, default: str = '?') -> str:
+    """把 GPU·小时数值格式化为去掉尾零的定点文本；非法时返回默认值。"""
     if value in (None, ''):
         return default
     try:
@@ -697,12 +756,23 @@ def _format_gpu_hours(value: object, *, default: str = '?') -> str:
 
 
 def _job_display_reference(payload: Mapping[str, object]) -> str:
+    """生成任务显示引用：名称加 UUID；缺名时用「未命名任务」。"""
     job_name = str(payload.get('job_name') or '').strip() or '未命名任务'
     job_id = str(payload.get('job_id') or '').strip()
     return f'{job_name}（UUID：{job_id}）' if job_id else job_name
 
 
 def _alert_from_event(event_type: str, payload: Mapping[str, object]) -> Optional[dict]:
+    """把训练域事件映射为告警字典；不识别或信息不全时返回 None。
+
+    Args:
+        event_type: 事件类型。
+        payload: 事件载荷。
+
+    Returns:
+        告警字典（含 alert_type/title/content/level/payload），
+        或 None 表示无需通知。
+    """
     project_id = str(payload.get('project_id') or '')
     job_id = str(payload.get('job_id') or '')
     if not project_id or not job_id:
@@ -791,6 +861,7 @@ def _alert_from_event(event_type: str, payload: Mapping[str, object]) -> Optiona
 
 
 def _alert_content(alert_type: str, payload: Mapping[str, object]) -> str:
+    """按告警类型从载荷拼装中文告警正文。"""
     parts = [f'训练任务 {_job_display_reference(payload)}']
     if alert_type == 'job.submitted':
         parts.append(f"已提交，预估 {_format_gpu_hours(payload.get('estimated_gpu_hours'))} GPU·小时。")
@@ -900,6 +971,7 @@ def _alert_link_url(alert: Mapping[str, object]) -> str:
 
 
 def _send_site_notifications(alert: dict, *, entity_id: str) -> int:
+    """向项目成员按偏好发送站内通知；返回实际送达人数。"""
     plugin = _resolve_plugin()
     if plugin is None:
         return 0
@@ -959,6 +1031,7 @@ def _send_site_notifications(alert: dict, *, entity_id: str) -> int:
 
 
 def _preference_allows(pref, alert_type: str, channel: str) -> bool:
+    """判断偏好是否允许该告警走指定渠道；pref 为 None 时仅放行 site。"""
     if pref is None:
         return channel == 'site'
     if not bool(pref.enabled):
@@ -977,6 +1050,7 @@ def _preference_allows(pref, alert_type: str, channel: str) -> bool:
 
 
 def _parse_hhmm(value: str, field_name: str) -> time:
+    """解析 HH:MM 文本为 time 对象；非法时抛 ValidationError。"""
     try:
         hour_s, minute_s = value.split(':', 1)
         hour = int(hour_s)
@@ -989,6 +1063,7 @@ def _parse_hhmm(value: str, field_name: str) -> time:
 
 
 def _within_quiet_hours(value: Mapping[str, object]) -> bool:
+    """判断本地当前时间是否处于免打扰时段（支持跨午夜区间）。"""
     start_raw = value.get('start') if isinstance(value, Mapping) else None
     end_raw = value.get('end') if isinstance(value, Mapping) else None
     if not start_raw or not end_raw:
@@ -1002,6 +1077,7 @@ def _within_quiet_hours(value: Mapping[str, object]) -> bool:
 
 
 def _rate_limit_acquire(channel: str, project_id: str, user_id: int | str, alert_type: str, entity_id: str, ttl: int) -> bool:
+    """按渠道/项目/收件人/告警/实体维度做 TTL 限速；缓存不可用时放行。"""
     from src.plugin_sdk.cache_namespace import CacheKey
     from src.plugin_sdk.runtime import get_context
 
@@ -1029,6 +1105,7 @@ def _rate_limit_acquire(channel: str, project_id: str, user_id: int | str, alert
 
 
 def _enqueue_webhooks(alert: dict, *, entity_id: str) -> int:
+    """把告警入队到项目全部启用的 Webhook；返回入队数。"""
     webhooks = _operations.repo().webhooks(str(alert['project_id']), enabled=True)
     if not webhooks:
         return 0
@@ -1066,6 +1143,14 @@ def _enqueue_webhooks(alert: dict, *, entity_id: str) -> int:
 
 
 def deliver_webhook_handler(payload: Mapping[str, object]) -> dict:
+    """Webhook 投递任务入口：经宿主能力发送，失败时记录并安排重试。
+
+    Args:
+        payload: 含 webhook_id / project_id / 告警字段的投递载荷。
+
+    Returns:
+        含 delivered / status 等键的结果；跳过时含 skipped。
+    """
     webhook_id = str(payload.get('webhook_id') or '')
     project_id = str(payload.get('project_id') or '')
     attempt = _bounded_attempt(payload.get('attempt'), default=1)
@@ -1122,6 +1207,7 @@ def deliver_webhook_handler(payload: Mapping[str, object]) -> dict:
 
 
 def _record_webhook_delivery_failure(webhook, payload: Mapping[str, object], *, status: int, error: str, attempt: int, max_attempts: int) -> dict:
+    """记录 Webhook 投递失败；未耗尽则重新入队重试，耗尽则写入 DLQ。"""
     next_attempt = attempt + 1
     exhausted = attempt >= max_attempts
     update = {
@@ -1193,6 +1279,7 @@ def _record_webhook_delivery_failure(webhook, payload: Mapping[str, object], *, 
 
 
 def _bounded_attempt(value, *, default: int) -> int:
+    """解析投递尝试次数并夹取到 1..10；非法时取默认值。"""
     try:
         raw = int(value or default)
     except (TypeError, ValueError):
@@ -1201,6 +1288,7 @@ def _bounded_attempt(value, *, default: int) -> int:
 
 
 def _resolve_plugin():
+    """尽力获取当前插件实例；不可用时返回 None。"""
     try:
         from .. import _get_plugin
         return _get_plugin()
@@ -1209,6 +1297,7 @@ def _resolve_plugin():
 
 
 def _json_list(value, *, default=None) -> list:
+    """把 JSON 字符串或集合解析为列表；非法或空时返回默认值。"""
     if value in (None, ''):
         return list(default or [])
     if isinstance(value, str):
@@ -1222,6 +1311,7 @@ def _json_list(value, *, default=None) -> list:
 
 
 def _json_dict(value, *, default=None) -> dict:
+    """把 JSON 字符串或 Mapping 解析为字典；非法或空时返回默认值。"""
     if value in (None, ''):
         return dict(default or {})
     if isinstance(value, str):

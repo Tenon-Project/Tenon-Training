@@ -25,9 +25,9 @@ from ._auth import _current_caller_plugin_id, actor_required
 
 DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE = 'training_core.dataset_external_import_gc'
 _LEASE_TTL_SECONDS = 30 * 60
-# CVAT downloads can legitimately start within 30 minutes but need hours to
-# extract and store. The signed download token remains short-lived; only the
-# authenticated, receipt-bound database finalization window is extended.
+# CVAT 下载可能在 30 分钟内合法开始，但解压与存储需要数小时。
+# 签名下载令牌保持短时效；只延长经过认证、与回执绑定的数据库
+# 最终化窗口。
 _CVAT_FINALIZE_TTL_SECONDS = 6 * 60 * 60
 # 归档导入尺寸守卫采用 1 TiB 天花板：CVAT 等大项目含镜像导出归档实测可达 50 GiB 级，
 # 过小默认值会把合法大归档在下载阶段截断报 archive_download_size_exceeded。
@@ -39,16 +39,19 @@ _MAX_DERIVED_REPLACEMENT_MATCHES = 100_000
 
 
 def _data():
+    """读取插件数据客户端。"""
     from .. import _get_plugin
 
     return _get_plugin().ctx.data
 
 
 def _repository() -> ExternalTreeImportRepository:
+    """构造外部树导入仓储实例。"""
     return ExternalTreeImportRepository(_data())
 
 
 def _require_member(actor: ActorContext, project_id: str) -> None:
+    """校验项目作用域与项目成员身份。"""
     from ..invocation_scope import require_project_scope
     require_project_scope(project_id)
     access = ProjectAccessRepository(_data())
@@ -63,10 +66,12 @@ def _require_member(actor: ActorContext, project_id: str) -> None:
 
 
 def _utcnow() -> datetime:
+    """返回当前 UTC 时间。"""
     return datetime.now(timezone.utc)
 
 
 def _strict_payload(payload: Mapping[str, object], *, required: set[str], optional: set[str] = set()) -> dict:
+    """严格校验 payload：未知字段与缺失必填字段都直接拒绝。"""
     if not isinstance(payload, Mapping):
         raise ValidationError('payload 必须是对象')
     unknown = set(payload) - required - optional
@@ -79,6 +84,7 @@ def _strict_payload(payload: Mapping[str, object], *, required: set[str], option
 
 
 def _normalize_hashes(values) -> tuple[str, ...]:
+    """归一化 SHA-256 哈希列表：校验格式并按序去重。"""
     if values is None:
         return ()
     if not isinstance(values, (list, tuple)):
@@ -98,6 +104,7 @@ def assert_external_import_caller(
     *,
     expected_caller_plugin_id: str,
 ) -> None:
+    """断言 actor 的服务调用方与期望插件一致。"""
     if actor is None or not actor.service_caller_plugin_id:
         raise PermissionError('external_import_caller_denied')
     if actor.service_caller_plugin_id != str(expected_caller_plugin_id or '').strip():
@@ -105,6 +112,7 @@ def assert_external_import_caller(
 
 
 def _require_trusted_caller(expected_caller_plugin_id: str) -> str:
+    """校验当前可信 plugin_api 调用方并返回其插件 ID。"""
     trusted_caller = _current_caller_plugin_id()
     if not trusted_caller:
         raise CrossPluginAuthzError(
@@ -122,6 +130,7 @@ def _require_trusted_caller(expected_caller_plugin_id: str) -> str:
 def normalize_import_entries(
     entries: Iterable[Mapping[str, object] | ExternalTreeImportEntry],
 ) -> tuple[ExternalTreeImportEntry, ...]:
+    """把导入条目归一为 ExternalTreeImportEntry 元组并按路径排序去重。"""
     normalized: list[ExternalTreeImportEntry] = []
     seen_paths: set[str] = set()
     for raw in tuple(entries or ()):
@@ -273,6 +282,7 @@ def _decode_derived_text(value: object, field: str, *, allow_empty: bool) -> byt
 
 
 def compute_tree_content_hash(entries: Iterable[ExternalTreeImportEntry]) -> str:
+    """对文件树条目计算内容哈希（按路径排序，摘要含路径、blob 哈希与大小）。"""
     digest = hashlib.sha256()
     for entry in sorted(tuple(entries), key=lambda item: item.path):
         digest.update(entry.path.encode('utf-8'))
@@ -285,6 +295,7 @@ def compute_tree_content_hash(entries: Iterable[ExternalTreeImportEntry]) -> str
 
 
 def _issue_external_archive_lease(**kwargs) -> dict[str, object]:
+    """向宿主签发外部归档下载 lease 并归一返回字段。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -328,6 +339,7 @@ def _write_import_manifest(
     entries: tuple[ExternalTreeImportEntry, ...],
     total_size_bytes: int,
 ) -> str:
+    """写入外部树导入清单对象并返回其对象键。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -349,6 +361,7 @@ def _write_import_manifest(
 
 
 def _enqueue_gc(lease_id: str, blob_hashes: Iterable[str] = ()) -> None:
+    """投递外部导入 CAS 垃圾回收任务；投递失败只记日志。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -374,6 +387,23 @@ def start_external_tree_import(
     actor: ActorContext,
     request: ExternalTreeImportStart,
 ) -> dict[str, object]:
+    """发起外部文件树导入：建 lease 记录并向宿主签发下载凭证。
+
+    更新目标（target_dataset_id）时校验数据集名称未变化。CVAT 出口
+    使用更长的最终化窗口，其余出口与下载令牌同 TTL。
+
+    Args:
+        actor: 调用身份，须为项目成员且与 actor_user_id 一致。
+        request: 类型化的导入请求。
+
+    Returns:
+        含 ``lease_id``、下载令牌 ``lease`` 与 ``expires_at`` 的字典。
+
+    Raises:
+        IDORError: 未授权、actor 不一致或非项目成员。
+        Conflict: 更新目标名称已变化。
+        ValidationError: 宿主返回的 lease 与请求不一致。
+    """
     if actor is None or bool(actor.is_anonymous):
         raise IDORError('未授权')
     if not isinstance(request, ExternalTreeImportStart):
@@ -434,6 +464,7 @@ def start_external_tree_import(
 
 
 def _load_lease_for_actor(lease_id: str, actor: ActorContext):
+    """读取 lease 并校验调用者为发起用户或超管。"""
     lease = _repository().get_lease(lease_id)
     if lease is None:
         raise NotFound('外部导入 lease 不存在')
@@ -444,6 +475,7 @@ def _load_lease_for_actor(lease_id: str, actor: ActorContext):
 
 
 def _verify_import_result(lease, data):
+    """经宿主核验外部归档回执与条目摘要，返回原始条目与新建哈希。"""
     from .. import _get_plugin
     plugin = _get_plugin()
     if plugin is None:
@@ -467,6 +499,25 @@ def finalize_external_tree_import(
     *,
     caller_plugin_id: str = '',
 ):
+    """完成外部树导入：核验回执、物化派生条目并固化数据集版本。
+
+    条目必须属于本次导入（原始条目或派生自本次导入的源文件）；
+    content_hash 与 total_size_bytes 必须与文件树一致。失败时把
+    lease 置为 aborted 并投递 GC。
+
+    Args:
+        actor: 调用身份，须为 lease 发起用户。
+        payload: 含 lease_id、回执与条目数据的严格 payload。
+        caller_plugin_id: 可选的期望调用方插件 ID。
+
+    Returns:
+        固化后的 DatasetVersion 记录。
+
+    Raises:
+        IDORError: 未授权或跨用户访问。
+        Conflict: lease 状态不允许 finalize 或已过期。
+        ValidationError: 回执无效、哈希/大小不一致或条目越界。
+    """
     if actor is None or bool(actor.is_anonymous):
         raise IDORError('未授权')
     data = _strict_payload(
@@ -567,6 +618,23 @@ def abort_external_tree_import(
     original_entries=(),
     receipt: str = '',
 ) -> dict[str, object]:
+    """终止外部导入：标记 lease 为 aborted 并投递 CAS 回收。
+
+    Args:
+        actor: 调用身份，须为 lease 发起用户。
+        lease_id: lease ID。
+        caller_plugin_id: 可选的期望调用方插件 ID。
+        created_blob_hashes: 可选的已创建 blob 哈希（终止前会核验回执）。
+        original_entries: 可选的原始条目（配合回执核验）。
+        receipt: 可选的宿主回执。
+
+    Returns:
+        含 ``lease_id`` 与 ``status`` 的结果字典。
+
+    Raises:
+        NotFound: lease 不存在。
+        ValidationError: 回执核验失败。
+    """
     if actor is None or bool(actor.is_anonymous):
         raise IDORError('未授权')
     candidate_hashes = _normalize_hashes(created_blob_hashes)
@@ -587,6 +655,7 @@ def abort_external_tree_import(
 
 
 def dataset_external_import_gc_handler(payload=None) -> dict[str, int]:
+    """worker 任务入口：回收未被引用的外部导入 CAS 对象。"""
     payload = dict(payload or {})
     lease_id = str(payload.get('lease_id') or '').strip()
     direct_hashes = _normalize_hashes(payload.get('blob_hashes') or ())
@@ -627,7 +696,7 @@ def dataset_external_import_gc_handler(payload=None) -> dict[str, int]:
 
 @actor_required(allow_observer=False)
 def api_external_tree_import_source(actor, payload: Mapping[str, object]) -> dict[str, object] | None:
-    """Verify precise provider-origin provenance, not arbitrary version metadata."""
+    """核验精确的 provider 来源归属，而不是任意的版本元数据。"""
     caller = _require_trusted_caller('training-cvat')
     data = _strict_payload(payload, required={'project_id', 'dataset_id', 'version_id', 'source_uri'},
                            optional={'branch_id', 'bootstrap_main'})
@@ -652,6 +721,7 @@ def api_external_tree_import_source(actor, payload: Mapping[str, object]) -> dic
 
 @actor_required(allow_observer=False)
 def api_external_tree_import_start(actor, payload: Mapping[str, object]) -> dict[str, object]:
+    """API 入口：校验可信调用方后发起外部树导入。"""
     data = _strict_payload(
         payload,
         required={
@@ -679,6 +749,7 @@ def api_external_tree_import_start(actor, payload: Mapping[str, object]) -> dict
 
 @actor_required(allow_observer=False)
 def api_external_tree_import_finalize(actor, payload: Mapping[str, object]) -> dict[str, object]:
+    """API 入口：校验可信调用方后完成外部树导入。"""
     if not isinstance(payload, Mapping):
         raise ValidationError('payload 必须是对象')
     lease_id = str(payload.get('lease_id') or '').strip()
@@ -693,12 +764,12 @@ def api_external_tree_import_finalize(actor, payload: Mapping[str, object]) -> d
 
 @actor_required(allow_observer=False)
 def api_external_tree_import_inspect(actor, payload: Mapping[str, object]) -> dict[str, object]:
-    """Read one scoped lease, atomically expiring it if due; never expose its token or import data."""
+    """读取单个授权范围内的 lease，到期时原子过期；绝不暴露令牌或导入数据。"""
     data = _strict_payload(payload, required={'lease_id'})
     lease = _load_lease_for_actor(str(data['lease_id']), actor)
     _require_trusted_caller(lease.caller_plugin_id)
-    # Persist expiry with the same lease CAS used by finalization. A projection
-    # of an expired-looking issued row is not sufficient authorization to retry.
+    # 过期持久化与 finalize 使用同一 lease CAS。看似已过期的 issued
+    # 行投影本身不构成重试的授权。
     lease = _repository().expire_lease_if_due(lease.id, now=_utcnow())
     status = lease.status
     version = None
@@ -713,6 +784,7 @@ def api_external_tree_import_inspect(actor, payload: Mapping[str, object]) -> di
 
 @actor_required(allow_observer=False)
 def api_external_tree_import_abort(actor, payload: Mapping[str, object]) -> dict[str, object]:
+    """API 入口：校验可信调用方后终止外部树导入。"""
     data = _strict_payload(
         payload,
         required={'lease_id'},

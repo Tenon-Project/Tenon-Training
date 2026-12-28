@@ -5,6 +5,16 @@ from collections.abc import Iterable, Mapping
 
 
 def _normalize_user_summary(user_id: int, raw: object) -> dict[str, object]:
+    """把宿主用户摘要规范化为插件内部展示结构。
+
+    Args:
+        user_id: 用户 ID。
+        raw: 宿主返回的原始摘要（可能为 None 或字段不全）。
+
+    Returns:
+        含 ``username`` / ``real_name`` / ``display_name`` / ``email`` /
+        ``avatar`` 的规范化字典。
+    """
     source: Mapping[str, object] = raw if isinstance(raw, Mapping) else {}
     username = str(source.get('userName') or source.get('username') or '').strip()
     real_name = str(source.get('realName') or source.get('real_name') or '').strip()
@@ -68,7 +78,17 @@ def user_summary_map(user_ids: Iterable[int]) -> dict[int, dict[str, object]]:
 
 
 def commit_author_summary_map(user_ids: Iterable[int]) -> dict[int, dict[str, str]]:
-    """Return the host's authorized username or explicit display name, never an email fallback."""
+    """返回宿主授权的用户名或显式显示名，绝不回退到邮箱。
+
+    用于代码提交作者展示：没有用户名且显示名缺失或形似邮箱时跳过该
+    用户，避免把内部邮箱暴露到公共界面。
+
+    Args:
+        user_ids: 待解析的用户 ID 集合。
+
+    Returns:
+        ``user_id -> {username, avatar}`` 映射。
+    """
     from .. import get_user_summaries
 
     requested = sorted({int(value) for value in user_ids if value is not None})

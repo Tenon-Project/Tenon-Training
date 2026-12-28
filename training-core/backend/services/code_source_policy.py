@@ -1,3 +1,4 @@
+"""源码归档的网络出口档位策略：按仓库归属区分平台托管与用户提供。"""
 from __future__ import annotations
 
 from urllib.parse import urlsplit

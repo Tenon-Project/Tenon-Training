@@ -1,3 +1,5 @@
+"""编辑器仓库绑定：解析项目当前可用的在线编辑 Git 仓库。"""
+
 from __future__ import annotations
 
 from urllib.parse import urlsplit
@@ -19,6 +21,24 @@ from .scm_membership import ScmMembershipQuery, _membership_snapshot
 
 @caller_required('training-workspace')
 def editor_binding(payload: object) -> dict[str, object]:
+    """为 training-workspace 解析项目编辑器仓库绑定。
+
+    校验调用者为项目写成员且项目未归档；候选仓库必须唯一、active、
+    由平台托管并与所选 external_id 一致。缺失 web_url 的历史记录从
+    受管绑定回补，不接受用户传入的浏览地址。
+
+    Args:
+        payload: 含 ``project_id`` 与可选 ``repository_id`` 的字典。
+
+    Returns:
+        含仓库 URL、web_url、默认分支与成员版本的绑定字典。
+
+    Raises:
+        ValidationError: 字段非法、远端地址无效或绑定不符约束。
+        IDORError: 无有效调用身份或非项目写成员。
+        NotFound: 编辑器仓库不存在。
+        Conflict: 候选仓库不唯一、项目已归档或成员关系变化。
+    """
     if type(payload) is not dict or set(payload) - {'project_id', 'repository_id'} or 'project_id' not in payload:
         raise ValidationError(code='training.repository.invalid_fields')
     project_id = canonical_id(payload['project_id'])
@@ -49,9 +69,9 @@ def editor_binding(payload: object) -> dict[str, object]:
     if validate_git_url(repository.url, allow_loopback_ssh=True) != repository.url:
         raise ValidationError(code='training.repository.invalid_remote')
     if not repository.web_url:
-        # The native provisioning path used to omit the provider's web URL.
-        # Recover it only from the exact active managed binding, never by
-        # converting the SSH URL or accepting a web URL from the user.
+        # 原生开通路径过去不写 provider 的网页地址：
+        # 只从精确匹配的 active 受管绑定回补，绝不按 SSH URL 换算，
+        # 也绝不接受用户传入的 web URL。
         binding = plugin.host_call_scm_provider('training.repository.get', {
             'actor': {'user_id': user_id}, 'project_id': project_id,
             'code_repository_id': repository.external_id,
@@ -88,6 +108,7 @@ def editor_binding(payload: object) -> dict[str, object]:
 
 
 def api_editor_binding(payload: object) -> dict[str, object]:
+    """API 入口：把内部异常映射为 SDK 异常类型后透传绑定结果。"""
     try:
         return editor_binding(payload)
     except TrainingCoreError as error:

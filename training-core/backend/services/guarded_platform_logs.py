@@ -1,7 +1,7 @@
-"""Protected preparation and trusted collection logs, with durable write intents.
+"""受保护的准备与可信采集日志：以持久化写入意图保证幂等投递。
 
-Nonformal platform logs must never be sent through the old unconditional object
-bucket. They have their own exact sources, not formal process frame cursors.
+非正式平台日志绝不能经旧式无条件对象桶发送。它们有各自的精确
+来源锚点，而不是正式进程帧游标。
 """
 from __future__ import annotations
 from collections.abc import Mapping
@@ -24,9 +24,20 @@ def _one(repo,identity):
 
 
 class GuardedPlatformLogStore:
-    def __init__(self,data,logs,deps):self.data=data;self.logs=logs;self.deps=deps
+    """平台日志的受保护写入存储：意图登记、不可变写与 outbox 推送。
+
+    每次写入先在事务内登记幂等的写入意图（含内容摘要与偏移），随后
+    经保护存储完成不可变写入与回读校验，最后提交意图并登记 outbox
+    推送事件；全程以 CAS 版本号防并发冲突。
+    """
+
+    def __init__(self,data,logs,deps):
+        """注入数据客户端、日志摄入服务与外部依赖。"""
+        self.data=data;self.logs=logs;self.deps=deps
+
     @staticmethod
     def _job(tx,job_id,handle,runner_kind):
+        """按 ID 读取任务并校验执行 handle 与 runner 类型匹配。"""
         row=tx.repository('TrainingJob').get(key=RecordKey(job_id),select=(
             'project_id','submitted_by_user_id','runner_exec_handle','runner_kind'))
         if row is None:raise NotFound('训练任务不存在')
@@ -35,6 +46,28 @@ class GuardedPlatformLogStore:
         return row
 
     def _claim(self,*,job_id,handle,runner_kind,source,stream,offset,body):
+        """登记或重放平台日志写入意图（事务内 CAS 幂等）。
+
+        首次调用时推进任务 handle 并创建意图记录；重放时核对内容
+        一致，偏移相同但内容不同则抛冲突。
+
+        Args:
+            job_id: 任务 ID。
+            handle: 执行 handle。
+            runner_kind: runner 类型。
+            source: 日志来源（如 ``prep``）。
+            stream: 日志流标识。
+            offset: 日志偏移。
+            body: 日志内容字节。
+
+        Returns:
+            写入意图的 outbox 记录。
+
+        Raises:
+            Conflict: 同偏移内容不一致或意图不唯一。
+            NotFound: 任务不存在。
+            IDORError: 任务归属或意图身份不匹配。
+        """
         digest=_sha(body); key=platform_log_key(job_id,handle,source,stream,digest,offset)
         identity=_key('guarded-platform-log',job_id,handle,source,stream,offset)
         with self.data.transaction() as tx:
@@ -61,6 +94,7 @@ class GuardedPlatformLogStore:
 
     @staticmethod
     def _validate_row(row,job,project):
+        """校验意图记录的归属与载荷完整性。"""
         f=row.fields
         if (str(f['aggregate_id'])!=job or str(f['project_id'])!=project or f['event_type']!=PLATFORM_LOG_INTENT_EVENT
                 or f['published'] is not True):raise IDORError('平台日志写入意图归属不匹配')
@@ -69,10 +103,28 @@ class GuardedPlatformLogStore:
 
     @staticmethod
     def _result(payload,created,lines):
+        """组装写入意图的对外结果字典。"""
         return {'object_key':payload['key'],'byte_size':payload['size'],'lines_count':lines,
             'ingest':{'created':created,'metrics_created':0,'log_chunk_id':payload['chunk_id'],'seq':payload['log_sequence']}}
 
     def _finalize(self,row_id,payload,lines,*,body:bytes|None=None):
+        """提交写入意图：摄入日志、更新状态并登记 outbox 推送事件。
+
+        已提交的意图直接返回既有结果；首次提交时经事务摄入日志并
+        以 CAS 更新意图状态，同时创建待发布的推送事件。
+
+        Args:
+            row_id: 意图记录 ID。
+            payload: 意图载荷。
+            lines: 日志行数。
+            body: 日志内容字节（用于热日志摄入）。
+
+        Returns:
+            ``(结果字典, 推送事件 ID 或 None)`` 二元组。
+
+        Raises:
+            Conflict: 意图已失效或已改变。
+        """
         with self.data.transaction() as tx:
             job=self._job(tx,payload['job_id'],payload['handle'],payload['runner_kind'])
             repo=tx.repository('JobOutboxEvent'); row=repo.get(key=RecordKey(row_id),select=_FIELDS)
@@ -93,6 +145,26 @@ class GuardedPlatformLogStore:
             return self._result(f,result.created,lines),str(event.key.id)
 
     def store(self,*,job_id,handle,runner_kind,source,stream,offset,body):
+        """写入一条受保护的平台日志（登记意图→不可变写→提交）。
+
+        Docker 准备日志只允许已认可的固定阶段内容；写入意图并发冲突
+        时重试三次；保护存储不可用或校验失败均抛冲突。
+
+        Args:
+            job_id: 任务 ID。
+            handle: 执行 handle。
+            runner_kind: runner 类型。
+            source: 日志来源。
+            stream: 日志流标识。
+            offset: 日志偏移。
+            body: 日志内容字节。
+
+        Returns:
+            写入结果字典（含 ``created`` 标记）。
+
+        Raises:
+            Conflict: 内容不受认可、意图并发冲突或校验失败。
+        """
         from .log_ingest_v3 import _line_count
         if source == 'prep' and runner_kind == 'docker':
             allowed = DOCKER_PREPARATION_STAGES.get((stream, offset), ())
@@ -126,6 +198,18 @@ class GuardedPlatformLogStore:
         return result
 
     def push(self,intent_id):
+        """按意图 ID 读取受保护对象并推送到实时日志通道。
+
+        校验意图归属与任务执行身份后读取不可变对象并校验摘要；任务
+        已切换执行身份时静默跳过，推送成功后登记可观测性任务。
+
+        Args:
+            intent_id: 推送写入意图 ID。
+
+        Raises:
+            Conflict: 意图不存在、未提交或对象校验失败。
+            IDORError: 任务归属不匹配。
+        """
         row=self.data.repository('JobOutboxEvent').get(key=RecordKey(str(intent_id)),select=_FIELDS)
         if row is None:raise Conflict('平台日志推送写入意图不存在')
         job_id=str(row.fields['aggregate_id']);project=str(row.fields['project_id']);p=self._validate_row(row,job_id,project)

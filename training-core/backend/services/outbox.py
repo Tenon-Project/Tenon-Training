@@ -1,4 +1,4 @@
-"""Declared-data Outbox publisher and administration entry points."""
+"""声明式数据层 Outbox 发布器与管理入口。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ DEFAULT_MAX_ATTEMPTS = 5
 
 
 def _plugin():
+    """返回当前插件实例；不可用时抛 RuntimeError。"""
     from .. import _get_plugin
 
     value = _get_plugin()
@@ -22,6 +23,7 @@ def _plugin():
 
 
 def _response(record: OutboxPublishRecord) -> dict[str, object]:
+    """把 Outbox 记录转换为 API 响应字典。"""
     return {
         "id": record.id,
         "aggregate_id": record.aggregate_id,
@@ -47,6 +49,7 @@ def publish_outbox_event(
     *,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> dict[str, int]:
+    """发布指定 Outbox 事件并返回计数结果。"""
     return outbox_publisher_service_v3(_plugin()).publish_event(
         event_id,
         max_attempts=max_attempts,
@@ -54,10 +57,12 @@ def publish_outbox_event(
 
 
 def publish_outbox_events_handler(payload: Mapping[str, object]) -> dict[str, int]:
+    """调度任务入口：委托 V3 处理器批量排空 Outbox 事件。"""
     return publish_outbox_events_handler_v3(_plugin(), payload)
 
 
 def replay_dead_letter_event(actor: ActorContext, event_id: str) -> dict[str, object]:
+    """管理入口：系统管理员重放死信事件并返回事件详情。"""
     record = outbox_publisher_service_v3(_plugin()).replay_dead_letter(actor, event_id)
     return {"event": _response(record), "replayed": True}
 

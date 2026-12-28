@@ -1,4 +1,4 @@
-"""Read-only execution milestone times; absent evidence remains null."""
+"""只读的执行里程碑时间；缺失证据时保持 null。"""
 from __future__ import annotations
 
 from src.plugin_sdk.optional_member import read_optional_member
@@ -11,6 +11,7 @@ _KEYS = ("queued", "scheduling", "initializing", "running", "completed")
 
 
 def _time(value):
+    """把值解析为带时区的 datetime；无法解析或无时区时返回 None。"""
     if isinstance(value, str):
         try:
             value = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -20,11 +21,13 @@ def _time(value):
 
 
 def _within(value, lower=None, upper=None):
+    """解析时间并限定在 [lower, upper] 闭区间内；越界返回 None。"""
     value = _time(value)
     return value if value and (lower is None or value >= lower) and (upper is None or value <= upper) else None
 
 
 def _selected_attempt(job, data):
+    """按任务的当前执行 handle 定位唯一尝试记录；不唯一或归属不符返回 None。"""
     handle = str(read_optional_member(job, lambda member: member.runner_exec_handle, '') or "")
     if not handle:
         return None
@@ -47,6 +50,7 @@ def _selected_attempt(job, data):
 
 
 def _events(job, data, event_type):
+    """读取任务指定类型的观测事件并过滤归属，按时间升序返回 (时间, 载荷)。"""
     facts = []
     for event in JobObservabilityRepository(data).events(str(job.id), event_type=event_type):
         payload = event.payload_json
@@ -59,12 +63,11 @@ def _events(job, data, event_type):
 
 
 def lifecycle_timestamps(job, *, data, phase=None):
-    """Phase times scoped to the current task and selected attempt/reservations.
+    """计算限定在当前任务与所选尝试/预留范围内的各阶段时间。
 
-    A later requeue invalidates earlier schedule/initialization evidence. GPU
-    initialization begins when the last of the exact selected resources was
-    reserved. CPU reservations have no created timestamp: a committed dispatch
-    is the first durable initialization milestone, not an invented reservation.
+    更晚的重新入队会使更早的调度/初始化证据失效。GPU 初始化以所选
+    资源中最后一个完成预留的时刻为起点。CPU 预留没有创建时间戳：
+    已提交的派发是第一个持久初始化里程碑，而不是臆造的预留。
     """
     result = dict.fromkeys(_KEYS)
     submitted = _time(read_optional_member(job, lambda member: member.submitted_at, None))
@@ -117,8 +120,8 @@ def lifecycle_timestamps(job, *, data, phase=None):
         except Exception:
             pass
         return {key: value.isoformat() if value else None for key, value in result.items()}
-    # Unbound transition events cannot prove current scheduling if the latest
-    # attempt has no independently retained requeue boundary.
+    # 未绑定到当前调度的转换事件，在最新尝试没有独立保留的
+    # 重新入队边界时，不能证明当前调度。
     if current_queue is not None:
         scheduling = [at for at, item in transitions if at >= current_queue
                       and item.get("old_state") == "queued" and item.get("new_state") == "allocating"]
@@ -147,7 +150,7 @@ def lifecycle_timestamps(job, *, data, phase=None):
         result["scheduling"] = _within(queue_entry.state_changed_at, current_queue)
     lower = result["scheduling"] or current_queue
     handle = str(read_optional_member(job, lambda member: member.runner_exec_handle, '') or "")
-    # Exact selected IDs only; no scan of every job allocation or node-wide facts.
+    # 只认精确选中的 ID；不扫描每个任务的分配或全节点事实。
     assigned = set(map(str, read_optional_member(job, lambda member: member.assigned_gpu_alloc_ids, ()) or ()))
     attempt_ids = set(map(str, fields.get("assigned_gpu_alloc_ids_json") or ()))
     ids = assigned or attempt_ids
@@ -173,15 +176,15 @@ def lifecycle_timestamps(job, *, data, phase=None):
             gpu_times = []
     proven_init = _within(durable.get("initializing"), proven_schedule or lower or submitted, finished)
     if proven_schedule is not None and proven_init is not None and not binding_mismatch:
-        # Reactivated GPU rows keep the old auto_now_add reserved_at; the
-        # current generation's transaction marker is authoritative instead.
+        # 重新激活的 GPU 行保留旧的 auto_now_add reserved_at；以当前
+        # 代次的事务标记为准。
         result["initializing"] = proven_init
     elif gpu_times and len(gpu_times) == len(ids):
         result["initializing"] = max(gpu_times)
     elif (queue_entry is not None and queue_entry.state == "ready" and public == "initializing"
           and not ids and not binding_mismatch):
-        # CPU-only current ready entry records exact resource selection; no
-        # reservation creation timestamp exists on NodeComputeReservation.
+        # CPU-only 的当前 ready 条目记录了精确的资源选择；
+        # NodeComputeReservation 上没有预留创建时间戳。
         result["initializing"] = _within(queue_entry.state_changed_at, lower or submitted)
     elif handle and attempt and not binding_mismatch:
         try:
@@ -205,7 +208,7 @@ def lifecycle_timestamps(job, *, data, phase=None):
         running = _within(fields.get("started_at"), lower or submitted, finished)
         if running is None and state == "running" and current_queue is not None:
             running = _within(read_optional_member(job, lambda member: member.started_at, None), lower or submitted, finished)
-        # Legacy exact attempts can have synthetic start == finish or no start.
+        # 历史精确尝试可能出现合成 start == finish 或没有 start。
         if running and finished and running == finished and state != "completed":
             running = None
     elif not older_binding and not requeues and (not isinstance(attempt_no, int) or attempt_no <= 1):

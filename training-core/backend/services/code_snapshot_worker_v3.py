@@ -1,4 +1,4 @@
-"""SDK V3 CodeSnapshot worker orchestration with out-of-transaction side effects."""
+"""SDK V3 代码快照 worker 编排，副作用全部在数据库事务之外执行。"""
 
 from __future__ import annotations
 
@@ -22,11 +22,14 @@ CODE_SNAPSHOT_CLAIM_TIMEOUT = timedelta(minutes=10)
 
 
 def _safe_error(value: object) -> str:
+    """清洗异常文本：抹掉 URL 凭据并截断到 500 字符，避免敏感信息外泄。"""
     return re.sub(r"https?://[^\s]+", "[REDACTED_URL]", str(value or ""))[:500]
 
 
 @dataclass(frozen=True, slots=True)
 class SourceArchive:
+    """源码归档产物：对象存储键、内容哈希、大小与提交元数据。"""
+
     object_key: str
     content_hash: str
     size_bytes: int
@@ -38,6 +41,8 @@ class SourceArchive:
 
 @dataclass(frozen=True, slots=True)
 class CredentialBinding:
+    """凭据绑定：命名空间、密钥、认领令牌及其生命周期上下文。"""
+
     namespace: str
     key: str
     claim_token: str
@@ -49,6 +54,8 @@ class CredentialBinding:
 
 @dataclass(frozen=True, slots=True)
 class CodeSnapshotWorkerDependencies:
+    """代码快照 worker 的可注入依赖集合，构造时校验可调用性。"""
+
     create_git_archive: object
     storage_head_size: object
     storage_sha256: object
@@ -59,6 +66,7 @@ class CodeSnapshotWorkerDependencies:
     finish_managed_source: object = None
 
     def __post_init__(self) -> None:
+        """校验所有依赖项必须可调用，否则抛出 TypeError。"""
         for value in (
             self.create_git_archive, self.storage_head_size, self.storage_sha256,
             self.storage_delete, self.resolve_credential, self.revoke_credential,
@@ -71,9 +79,20 @@ class CodeSnapshotWorkerDependencies:
 
 
 class CodeSnapshotWorkerV3Service:
+    """代码快照物化服务：认领任务、产出归档并落库，处理超时回收与凭据清理。"""
+
     __slots__ = ("__dependencies", "__repository")
 
     def __init__(self, data: DataClient, dependencies: CodeSnapshotWorkerDependencies) -> None:
+        """构造服务实例并校验依赖类型。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+            dependencies: 物化所需的外部依赖集合。
+
+        Raises:
+            TypeError: data 或 dependencies 类型不符时抛出。
+        """
         if type(data) is not DataClient or type(dependencies) is not CodeSnapshotWorkerDependencies:
             raise TypeError("CodeSnapshotWorkerV3Service 依赖无效")
         self.__repository = CodeSnapshotMaterializationRepository(data)
@@ -83,6 +102,21 @@ class CodeSnapshotWorkerV3Service:
         self, payload: Mapping[str, object], *, now: datetime,
         claim_timeout: timedelta = CODE_SNAPSHOT_CLAIM_TIMEOUT,
     ) -> dict[str, object]:
+        """物化一份代码快照。
+
+        流程：认领快照（超时窗口内防并发）→ 按来源（git 归档 / 上传包校验）
+        产出对象 → 落库完成 → 绑定提交投影。失败时标记快照失败并清理中间产物；
+        已被取代（superseded）的镜像删除新产对象。
+
+        Args:
+            payload: 任务负载，必须且仅包含 ``snapshot_id``。
+            now: 当前时间，用于认领窗口计算。
+            claim_timeout: 认领超时窗口，默认 10 分钟。
+
+        Returns:
+            包含 ``status``、``snapshot_id`` 及哈希、对象键、大小等字段的
+            处理结果字典。
+        """
         if type(payload) is not dict or set(payload) != {"snapshot_id"}:
             return {"status": "failed", "error_message": "payload 必须仅包含 snapshot_id"}
         snapshot_id = str(payload["snapshot_id"] or "").strip()

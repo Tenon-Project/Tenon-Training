@@ -52,6 +52,7 @@ HPO_CONTROLLER_TICK_TASK_TYPE = 'training_core.hpo_controller_tick'
 
 
 def _repository() -> HpoRepository:
+    """返回 HPO 声明式仓储。"""
     return HpoRepository(_get_plugin().ctx.data)
 
 
@@ -106,6 +107,7 @@ def _authorize_project(actor: ActorContext, project_id: object) -> bool:
 
 
 def _strict_int(value: object, field: str, *, minimum: int, maximum: int) -> int:
+    """严格整数校验：类型必须是 int 且落在闭区间内。"""
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValidationError(f'{field} 必须在 {minimum} 到 {maximum} 之间')
     return value
@@ -491,6 +493,7 @@ def list_trials(actor: ActorContext, project_id: str, study_id: str) -> list[dic
 
 
 def _study_record(value: object) -> HpoStudyRecord:
+    """把 Study 对象归一为 HpoStudyRecord；缺失时抛 NotFound。"""
     if isinstance(value, HpoStudyRecord):
         return value
     record = _repository().study_by_id(str(value.id))
@@ -500,6 +503,7 @@ def _study_record(value: object) -> HpoStudyRecord:
 
 
 def _trial_record(value: object) -> HpoTrialRecord:
+    """把 Trial 对象归一为 HpoTrialRecord；缺失时抛 NotFound。"""
     if isinstance(value, HpoTrialRecord):
         return value
     record = _repository().trial(str(value.id))
@@ -509,6 +513,7 @@ def _trial_record(value: object) -> HpoTrialRecord:
 
 
 def hpo_controller_tick_handler(*args, **kwargs) -> dict[str, Any]:
+    """worker 任务入口：驱动 HPO 控制器周期 tick。"""
     from . import hpo_controller as controller
     return controller.controller_tick(_process_study_tick)
 
@@ -516,6 +521,7 @@ def hpo_controller_tick_handler(*args, **kwargs) -> dict[str, Any]:
 def _process_study_tick(
     study: object, HpoTrial: type | None = None, HpoSearcherSnapshot: type | None = None,
 ) -> dict[str, Any]:
+    """控制器回调：推进单个 Study 的一个 tick。"""
     from . import hpo_controller as controller
     return controller.process_study_tick(_study_record(study))
 
@@ -525,6 +531,7 @@ def _execute_actions(
     actions: list[CreateTrialAction | StopTrialAction | ShutdownAction],
     space: dict[str, object], rng: _random.Random, HpoTrial: type | None = None,
 ) -> None:
+    """控制器回调：执行搜索器产出的动作序列。"""
     from . import hpo_controller as controller
     controller.execute_actions(_study_record(study), searcher, actions, space, rng)
 
@@ -532,6 +539,7 @@ def _execute_actions(
 def _create_trial_job(
     study: object, params: dict[str, Any], trial_no: int, HpoTrial: type | None = None,
 ) -> HpoTrialRecord | None:
+    """控制器回调：按参数创建 Trial 任务记录（不提交）。"""
     from . import hpo_controller as controller
     return controller.create_trial_job(_study_record(study), params, trial_no)
 
@@ -539,6 +547,7 @@ def _create_trial_job(
 def _create_and_submit_trial_job(
     study: object, params: dict[str, object], trial_no: int, HpoTrial: type | None = None,
 ) -> HpoTrialRecord | None:
+    """控制器回调：创建并提交 Trial 任务记录。"""
     from . import hpo_controller as controller
     return controller.create_and_submit_trial_job(_study_record(study), params, trial_no)
 
@@ -546,11 +555,13 @@ def _create_and_submit_trial_job(
 def _submit_trial_job(
     study: object, trial: object, HpoTrial: type | None = None,
 ) -> None:
+    """控制器回调：把 Trial 关联的任务提交进调度器。"""
     from . import hpo_controller as controller
     controller.submit_trial_job(_study_record(study), _trial_record(trial))
 
 
 def _check_budget_exceeded(study: object, HpoTrial: type | None = None) -> bool:
+    """控制器回调：检查 Study 是否已超出 GPU 小时预算。"""
     from . import hpo_controller as controller
     return controller.check_budget_exceeded(_study_record(study))
 

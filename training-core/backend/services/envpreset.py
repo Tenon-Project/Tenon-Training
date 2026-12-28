@@ -1,3 +1,4 @@
+"""环境预设服务：管理训练任务的容器镜像与 venv 环境预设版本。"""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -30,6 +31,7 @@ _ENV_PRESET_ENV_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
 
 def _data(value=None):
+    """返回给定数据源或插件默认数据客户端。"""
     if value is not None:
         return value
     from .. import _get_plugin
@@ -37,11 +39,13 @@ def _data(value=None):
 
 
 def _require_actor(actor: ActorContext) -> None:
+    """校验调用身份非匿名。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
 
 
 def _require_member(data, actor: ActorContext, project_id: str) -> None:
+    """校验调用者是项目成员；超管与服务 actor 放行。"""
     if actor.is_superuser or actor.is_service_actor:
         return
     try:
@@ -51,6 +55,7 @@ def _require_member(data, actor: ActorContext, project_id: str) -> None:
 
 
 def _require_admin(data, actor: ActorContext, project_id: str) -> None:
+    """校验调用者是项目管理员；超管放行。"""
     if actor.is_superuser:
         return
     try:
@@ -60,6 +65,7 @@ def _require_admin(data, actor: ActorContext, project_id: str) -> None:
 
 
 def _dto(record: EnvPresetVersionRecord) -> EnvPresetVersionDTO:
+    """把环境预设版本记录转换为 DTO。"""
     return EnvPresetVersionDTO(
         id=record.id, preset_id=record.preset_id, project_id=record.project_id,
         version=record.version, kind=record.kind, spec_json=dict(record.spec_json),
@@ -119,6 +125,7 @@ def list_catalog_container_images(
 
 
 def _validate_spec_json(data, actor: ActorContext, project_id: str, kind: str, value: Optional[dict]) -> dict:
+    """校验并归一化环境预设 spec_json；venv 预设额外校验架构与隔离配置。"""
     if value is None:
         spec = {}
     elif isinstance(value, dict):
@@ -214,6 +221,7 @@ def _validate_spec_json(data, actor: ActorContext, project_id: str, kind: str, v
 
 
 def _validate_create(actor: ActorContext, *, name: str = '', kind: str) -> None:
+    """校验创建入参：身份、名称与 Runner 类型合法。"""
     _require_actor(actor)
     if name and not name.strip():
         raise ValidationError('name 不能为空')
@@ -222,6 +230,7 @@ def _validate_create(actor: ActorContext, *, name: str = '', kind: str) -> None:
 
 
 def _raise_data_error(error: Exception) -> None:
+    """把 SDK 数据层异常映射为插件异常类型后重抛。"""
     if isinstance(error, PluginConflictError):
         raise Conflict(str(error)) from error
     if isinstance(error, PluginValidationError):
@@ -233,6 +242,25 @@ def create_env_preset(
     actor: ActorContext, *, project_id: str, name: str, idempotency_key: str,
     kind: str = RunnerKind.DOCKER, spec_json: Optional[dict] = None, data=None,
 ) -> EnvPresetVersionDTO:
+    """创建环境预设及其首个版本。
+
+    Args:
+        actor: 调用身份，须为项目成员。
+        project_id: 项目标识符。
+        name: 预设名称。
+        idempotency_key: 幂等键。
+        kind: Runner 类型（docker / venv）。
+        spec_json: 可选的规格对象。
+        data: 可选数据源。
+
+    Returns:
+        首个版本的 DTO。
+
+    Raises:
+        ValidationError: 名称、幂等键或 spec 非法。
+        NotFound: 项目不存在。
+        IDORError: 非项目成员。
+    """
     _validate_create(actor, name=name, kind=kind)
     if not str(name or '').strip():
         raise ValidationError('name 不能为空')
@@ -259,6 +287,23 @@ def create_env_preset_version(
     actor: ActorContext, *, preset_id: str, kind: str, spec_json: dict,
     idempotency_key: str, data=None,
 ) -> EnvPresetVersionDTO:
+    """为既有环境预设创建新的不可变版本。
+
+    Args:
+        actor: 调用身份，须为预设所属项目成员。
+        preset_id: 预设 ID。
+        kind: Runner 类型。
+        spec_json: 规格对象。
+        idempotency_key: 幂等键。
+        data: 可选数据源。
+
+    Returns:
+        新版本 DTO。
+
+    Raises:
+        NotFound: 预设不存在。
+        ValidationError: 幂等键或 spec 非法。
+    """
     _validate_create(actor, kind=kind)
     if not str(idempotency_key or '').strip():
         raise ValidationError('缺少 Idempotency-Key')
@@ -361,6 +406,7 @@ def request_env_preset_version(
 def env_preset_modify_token(
     preset_id: str, idempotency_key: str, requester_user_id: int,
 ) -> str:
+    """按预设、幂等键与申请人派生稳定的审批幂等令牌。"""
     return (
         'modify-envpreset:'
         + hashlib.sha256(
@@ -381,6 +427,7 @@ def list_presets(
     status: str = '',
     data=None,
 ) -> EnvPresetPage:
+    """分页列出项目的环境预设，附带最新版本、版本数与任务数。"""
     _require_actor(actor)
     client = _data(data)
     _require_member(client, actor, project_id)
@@ -430,6 +477,7 @@ def list_preset_versions(
 
 
 def _resolve_record(actor: ActorContext, version_id: str, *, data=None) -> EnvPresetVersionRecord:
+    """解析环境预设版本记录并校验项目成员身份。"""
     _require_actor(actor)
     client = _data(data)
     record = EnvPresetRepository(client).get_version(version_id)
@@ -440,10 +488,12 @@ def _resolve_record(actor: ActorContext, version_id: str, *, data=None) -> EnvPr
 
 
 def resolve_version(actor: ActorContext, version_id: str, *, data=None) -> EnvPresetVersionDTO:
+    """按 ID 解析环境预设版本并返回 DTO。"""
     return _dto(_resolve_record(actor, version_id, data=data))
 
 
 def resolve_version_for_runner(actor: ActorContext, version_id: str, *, data=None) -> EnvPresetVersionDTO:
+    """为 Runner 解析版本：docker 缺镜像时补项目默认镜像，venv 补 wheelhouse。"""
     client = _data(data)
     record = _resolve_record(actor, version_id, data=client)
     spec = dict(record.spec_json)
@@ -467,6 +517,7 @@ def resolve_version_for_runner(actor: ActorContext, version_id: str, *, data=Non
 
 
 def _gate_decision(*, operation, resource_id, requester_user_id, reason, token, ctx):
+    """请求审批门决策并归一化为 (outcome, payload) 二元组。"""
     from .approval_gate import STATUS_PENDING, request_approval
     decision = request_approval(
         operation=operation, resource_id=str(resource_id), requester_user_id=requester_user_id,
@@ -484,6 +535,22 @@ def _gate_decision(*, operation, resource_id, requester_user_id, reason, token, 
 
 
 def delete_env_preset(actor: ActorContext, preset_id: str, *, approval_token: str = '', data=None) -> dict:
+    """经审批门删除环境预设。
+
+    Args:
+        actor: 调用身份，须为项目管理员。
+        preset_id: 预设 ID。
+        approval_token: 可选的审批幂等令牌。
+        data: 可选数据源。
+
+    Returns:
+        含 ``deleted``、``state`` 与 ``approval_id`` 的结果字典。
+
+    Raises:
+        NotFound: 预设不存在。
+        IDORError: 非项目管理员。
+        ApprovalRejected: 删除请求被审批拒绝。
+    """
     _require_actor(actor)
     client = _data(data)
     repository = EnvPresetRepository(client)
@@ -513,6 +580,22 @@ def delete_env_preset(actor: ActorContext, preset_id: str, *, approval_token: st
 def delete_env_preset_version(
     actor: ActorContext, version_id: str, *, approval_token: str = '', data=None,
 ) -> dict:
+    """经审批门删除环境预设的单个版本。
+
+    Args:
+        actor: 调用身份，须为项目管理员。
+        version_id: 版本 ID。
+        approval_token: 可选的审批幂等令牌。
+        data: 可选数据源。
+
+    Returns:
+        含 ``deleted``、``state`` 与 ``approval_id`` 的结果字典。
+
+    Raises:
+        NotFound: 版本不存在。
+        IDORError: 非项目管理员。
+        ApprovalRejected: 删除请求被审批拒绝。
+    """
     _require_actor(actor)
     client = _data(data)
     repository = EnvPresetRepository(client)

@@ -1,4 +1,4 @@
-"""Single-file Git editor for project members, independent of workspaces."""
+"""面向项目成员的 Git 单文件在线编辑器，独立于工作区运行。"""
 
 from __future__ import annotations
 
@@ -48,7 +48,19 @@ _COMMIT_INSTRUCTIONS = (
 
 
 def _bounded_diff(path: str, original: str, updated: str) -> str | None:
-    """Return an actual unified diff within a strict input/complexity budget."""
+    """在严格的输入与复杂度预算内返回真实的统一 diff。
+
+    只截取变更区域前后各 2 行上下文；超出 400 行或 8KiB 预算时返回
+    None，由调用方降级为保守的提交标题。
+
+    Args:
+        path: 文件路径，用于 diff 头。
+        original: 原始内容。
+        updated: 更新后内容。
+
+    Returns:
+        带起始行号标注的统一 diff 文本；超出预算时返回 None。
+    """
     old_lines, new_lines = original.splitlines(keepends=True), updated.splitlines(keepends=True)
     prefix = 0
     common = min(len(old_lines), len(new_lines))
@@ -65,7 +77,7 @@ def _bounded_diff(path: str, original: str, updated: str) -> str | None:
         return None
     if sum(len(line.encode("utf-8")) for line in old_part + new_part) > _DIFF_MAX_BYTES:
         return None
-    # Slices retain real changed lines; annotate their original starting line.
+    # 切片保留真实变更行；在此标注其原始起始行号。
     chunks = difflib.unified_diff(
         old_part, new_part, fromfile=f"a/{path}", tofile=f"b/{path}", n=2,
     )
@@ -82,8 +94,30 @@ def _automatic_message(
     plugin, actor, *, project_id: str, repository_id: str,
     branch: str, base: str, path: str, content: str,
 ) -> str:
+    """提交信息为空时自动生成简洁提交标题，失败时回退到保守文案。
+
+    生成流程：校验分支头未变 → 读取基线文件确认可编辑 → 生成受限 diff →
+    敏感内容检测 → 调用宿主 LLM 单轮生成。diff 或响应永不写日志。
+
+    Args:
+        plugin: training-core 插件实例。
+        actor: 调用身份。
+        project_id: 项目标识符。
+        repository_id: 仓库公开 ID。
+        branch: 分支名。
+        base: 基线提交 SHA。
+        path: 文件路径。
+        content: 更新后内容。
+
+    Returns:
+        提交标题；任何降级场景返回按文件名构造的兜底标题。
+
+    Raises:
+        Conflict: 分支头已移动。
+        ValidationError: 文件不可编辑或内容无变化。
+    """
     fallback = "Update " + path.rsplit("/", 1)[-1][:493]
-    # Full ref prevents a same-name tag from being interpreted as a branch.
+    # 完整 ref 前缀可避免同名 tag 被误解释为分支。
     ref = f"refs/heads/{branch}"
     if len(ref) > 255:
         Log.debug("[training-core/code-editor] commit name fallback: ref_length")
@@ -131,7 +165,7 @@ def _automatic_message(
     if len(prompt.encode("utf-8")) > _DIFF_MAX_BYTES:
         Log.debug("[training-core/code-editor] commit name fallback: diff_limit")
         return fallback
-    # Existing single-turn, no-tool host LLM service. Never log diff or response.
+    # 复用现有单轮、无工具宿主 LLM 服务；diff 与响应永不写日志。
     generation_started = time.monotonic()
     try:
         result = plugin.ctx.llm.text(
@@ -154,6 +188,23 @@ def _automatic_message(
 
 
 def commit_file(actor, *, repository_id: str, payload: dict) -> dict:
+    """提交单个文件的编辑：签发短期 SSH 凭据、直写 Git 并写审计。
+
+    Args:
+        actor: 调用身份。
+        repository_id: 仓库公开 ID。
+        payload: 含 ``project_id``、``branch``、``path``、``base_commit``、
+            ``content``、``message`` 的字符串字段字典。
+
+    Returns:
+        含 ``commit``、``branch``、``path`` 的提交结果字典。
+
+    Raises:
+        ValidationError: 字段、路径、内容或提交信息非法。
+        Forbidden: 无代码编辑权限。
+        Conflict: 分支或仓库在编辑期间变化。
+        UpstreamUnavailable: 提交结果未确认。
+    """
     fields = {"project_id", "branch", "path", "base_commit", "content", "message"}
     if set(payload) != fields or any(
         type(value) is not str for value in payload.values()
@@ -184,6 +235,7 @@ def commit_file(actor, *, repository_id: str, payload: dict) -> dict:
     plugin = _get_plugin()
 
     def check_access():
+        """复核调用者权限并返回当前仓库行。"""
         authorize(plugin, actor, project_id, manage=False)
         from .project_deletion_saga import assert_no_pending_intent
         assert_no_pending_intent(plugin.ctx.data, project_id)
@@ -207,7 +259,7 @@ def commit_file(actor, *, repository_id: str, payload: dict) -> dict:
             plugin, actor, project_id=project_id, repository_id=repository_id,
             branch=branch, base=base, path=path, content=content,
         )
-        # Generation may take time; revalidate current project/repository before issuing a key.
+        # 标题生成可能耗时，签发密钥前须复核当前项目/仓库。
         current = check_access()
         if code_refs._remote_repository_id(current) != external_id or current.url != row.url:
             raise Conflict("Repository changed since editing")
@@ -279,7 +331,7 @@ def commit_file(actor, *, repository_id: str, payload: dict) -> dict:
             },
             expires_at=datetime.fromtimestamp(expiry, timezone.utc),
         )
-        # Recheck current authorization after upstream issuance; Gitea checks ACL again at push.
+        # 上游签发后再次复核授权；Gitea 在推送时还会做 ACL 复查。
         current = check_access()
         if (
             code_refs._remote_repository_id(current) != external_id
@@ -355,6 +407,26 @@ def commit_file(actor, *, repository_id: str, payload: dict) -> dict:
 
 
 def commit_files(actor, *, repository_id: str, payload: dict) -> dict:
+    """批量提交新增文件：校验路径与限额后签发凭据并一次性入库。
+
+    支持向目标分支批量添加最多 20 个文件（单文件 1MiB、合计 4MiB），
+    拒绝 LFS 指针、文件与目录路径冲突。
+
+    Args:
+        actor: 调用身份。
+        repository_id: 仓库公开 ID。
+        payload: 含 ``project_id``、``branch``、``base_commit``、``files``、
+            ``message`` 及可选 ``description``、``target_branch`` 的字典。
+
+    Returns:
+        含 ``commit``、``branch``、``paths`` 的提交结果字典。
+
+    Raises:
+        ValidationError: 字段、路径、大小或编码非法。
+        Forbidden: 缺少上传能力审批或代码编辑权限。
+        Conflict: 分支或路径在编辑期间变化。
+        UpstreamUnavailable: 提交结果未确认。
+    """
     required = {"project_id", "branch", "base_commit", "files", "message"}
     if (type(payload) is not dict or not required <= set(payload) or set(payload) - required - {"description", "target_branch"}
         or any(type(payload[k]) is not str for k in set(payload) - {"files"})):
@@ -399,6 +471,7 @@ def commit_files(actor, *, repository_id: str, payload: dict) -> dict:
         raise Forbidden('Repository file upload capability is not approved')
 
     def check_access():
+        """复核上传能力、项目权限与仓库行。"""
         if 'plugin.source.add.commit' not in read_optional_member(plugin.ctx, lambda member: member.explicit_permissions, ()):
             raise Forbidden('Repository file upload capability is not approved')
         authorize(plugin, actor, project_id, manage=False)
@@ -491,7 +564,7 @@ def commit_files(actor, *, repository_id: str, payload: dict) -> dict:
             },
             expires_at=datetime.fromtimestamp(expiry, timezone.utc),
         )
-        # Recheck current authorization after upstream issuance; Gitea checks ACL again at push.
+        # 上游签发后再次复核授权；Gitea 在推送时还会做 ACL 复查。
         current = check_access()
         if (
             code_refs._remote_repository_id(current) != external_id

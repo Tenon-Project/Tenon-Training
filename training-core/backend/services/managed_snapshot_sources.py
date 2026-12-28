@@ -1,3 +1,4 @@
+"""托管代码快照源的生命周期：规格签发、原生准备、凭据绑定与到期清理。"""
 import time
 from datetime import datetime, timezone
 
@@ -22,6 +23,7 @@ _SPEC_FIELDS = {'snapshot_id', 'snapshot_version', 'cleanup'}
 
 
 def _facts(plugin, snapshot_id: str, snapshot_version: int):
+    """读取快照与其远端仓库的当前事实；状态或归属不符时抛 Conflict。"""
     repository = CodeDeliveryRepository(plugin.ctx.data)
     snapshot = repository.snapshot(snapshot_id)
     remote = repository.repository_by_internal(snapshot.repository_id) if snapshot and snapshot.repository_id else None
@@ -32,6 +34,7 @@ def _facts(plugin, snapshot_id: str, snapshot_version: int):
 
 
 def _claim_facts(plugin, claim):
+    """按声明（claim）校验快照事实与仓库 URL/ref 的一致性。"""
     snapshot, remote = _facts(plugin, claim.snapshot_id, claim.version)
     if (snapshot.project_id, remote.url, snapshot.ref or remote.default_branch) != (
         claim.project_id, claim.repository_url, claim.ref,
@@ -41,6 +44,22 @@ def _claim_facts(plugin, claim):
 
 
 def source_spec(payload: object) -> dict[str, object]:
+    """返回快照源当前规格，供 training-workspace 续作核对。
+
+    仅 training-workspace 可调；非清理路径要求调用者是源声明用户、
+    项目在其委托范围内、快照未过期且项目成员资格未变。
+
+    Args:
+        payload: 含 ``snapshot_id`` / ``snapshot_version`` / ``cleanup``。
+
+    Returns:
+        快照源规格字典。
+
+    Raises:
+        PluginPermissionError: 调用方或状态校验失败。
+        PluginValidationError: 字段非法。
+        PluginConflictError: 状态在检查期间变化。
+    """
     if get_caller_plugin_id() != 'training-workspace':
         raise PluginPermissionError('training.workspace_continuation_forbidden')
     if type(payload) is not dict or set(payload) != _SPEC_FIELDS or type(payload['cleanup']) is not bool:
@@ -77,6 +96,7 @@ def source_spec(payload: object) -> dict[str, object]:
 
 
 def api_source_spec(payload: object) -> dict[str, object]:
+    """API 入口：把插件公开异常映射为 SDK 错误类型后重抛。"""
     try:
         return source_spec(payload)
     except TrainingCoreError as error:
@@ -87,6 +107,21 @@ def api_source_spec(payload: object) -> dict[str, object]:
 
 
 def native_prepare(payload):
+    """training-core 委托入口：为快照源执行原生准备并置为 ready。
+
+    要求调用方为 training-core 且携带委托标识；委托范围必须精确
+    等于源的声明用户与项目。
+
+    Args:
+        payload: 含 ``snapshot_id`` / ``snapshot_version`` 的字典。
+
+    Returns:
+        含 ``snapshot_id`` 与 ``state`` 的结果字典。
+
+    Raises:
+        PluginPermissionError: 缺少委托或范围不符。
+        PluginValidationError: 字段非法。
+    """
     from .native_snapshot_keys import prepare
     try:
         if get_caller_plugin_id() != 'training-core' or not get_invocation_delegation_id():
@@ -112,6 +147,21 @@ def native_prepare(payload):
 
 
 def resolve(plugin, claim) -> CredentialBinding:
+    """为声明解析快照源凭据绑定：签发短期委托并完成原生准备。
+
+    以委托调用方式触发 native_prepare，回执与状态双重确认后才返回
+    凭据绑定；任何不一致抛 Conflict。
+
+    Args:
+        plugin: 插件实例。
+        claim: 快照声明（含 snapshot_id 与 version）。
+
+    Returns:
+        供 worker 使用的 CredentialBinding。
+
+    Raises:
+        Conflict: 回执或状态不一致。
+    """
     snapshot, remote = _claim_facts(plugin, claim)
     store = ManagedSnapshotSources(plugin.ctx.data)
     source = store.prepare(snapshot, remote, now=datetime.now(timezone.utc))
@@ -131,6 +181,7 @@ def resolve(plugin, claim) -> CredentialBinding:
 
 
 def finish(plugin, claim) -> None:
+    """任务收尾：清理声明对应的快照源；未完成的交给周期任务重试。"""
     store = ManagedSnapshotSources(plugin.ctx.data)
     source = store.cleanup(claim.snapshot_id, snapshot_version=claim.version)
     if source is not None and source.state != 'completed':
@@ -138,6 +189,23 @@ def finish(plugin, claim) -> None:
 
 
 def _cleanup_one(plugin, store, source):
+    """清理单个快照源：删除声明 Secret、吊销原生密钥并推进状态。
+
+    任一侧失败时保留 cleanup 状态等待下轮重试；两侧都确认后才置
+    为 completed。
+
+    Args:
+        plugin: 插件实例。
+        store: 快照源存储。
+        source: 当前快照源记录。
+
+    Returns:
+        推进后的快照源记录。
+
+    Raises:
+        Conflict: 源已消失。
+        RuntimeError: 清理未完整完成。
+    """
     source = store.cleanup(source.id)
     if source is None:
         raise Conflict(code='training.code_snapshot_failed')
@@ -169,6 +237,20 @@ def _cleanup_one(plugin, store, source):
 
 
 def reconcile(plugin, payload: object) -> dict[str, int]:
+    """周期任务入口：清理全部到期的快照源。
+
+    单源失败不阻断整轮；失败条目留在 cleanup 状态由下一轮重试。
+
+    Args:
+        plugin: 插件实例。
+        payload: 必须为空字典。
+
+    Returns:
+        含 ``completed`` 计数的字典。
+
+    Raises:
+        ValueError: 载荷非空。
+    """
     if type(payload) is not dict or payload:
         raise ValueError('snapshot cleanup accepts an empty payload')
     store = ManagedSnapshotSources(plugin.ctx.data)

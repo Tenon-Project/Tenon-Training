@@ -1,4 +1,4 @@
-"""Bounded chunked immutable archive bundle and verified reconstruction."""
+"""有界分块的不可变可靠归档：构建写入计划与逐块校验重建。"""
 from __future__ import annotations
 import hashlib
 import json
@@ -15,6 +15,25 @@ def _wire(value): return json.dumps(value,ensure_ascii=True,sort_keys=True,separ
 
 
 def build_archive_plan(*,job,project,experiment,claim_id,claim_version,data):
+    """构建可靠归档的分块写入计划与清单。
+
+    把整包数据切分为有界分块，计算各块与整包的 SHA-256，生成清单与
+    全部待写对象；返回清单键、意图与写入元组供上层落库。
+
+    Args:
+        job: 任务 ID。
+        project: 项目 ID。
+        experiment: 实验 ID。
+        claim_id: 认领 ID。
+        claim_version: 认领版本号。
+        data: 整包数据字节。
+
+    Returns:
+        ``(manifest_key, intent, writes)`` 三元组。
+
+    Raises:
+        Conflict: 数据超过有界保护存储上限。
+    """
     if type(data) is not bytes or not 1<=len(data)<=ARCHIVE_TOTAL_LIMIT:
         raise Conflict('可靠归档压缩包超过有界保护存储上限')
     digest=_hash(data); parts=[]; writes=[]
@@ -34,6 +53,27 @@ def build_archive_plan(*,job,project,experiment,claim_id,claim_version,data):
 
 
 def restore_archive_bundle(*,key,job,project,experiment,digest,size,read):
+    """按键读取并逐块校验，重建完整归档包。
+
+    先读取并校验清单对象，再逐块读取校验各分块，最后核对总长度与
+    整包摘要，任何一步不符即抛错。
+
+    Args:
+        key: 清单对象键。
+        job: 任务 ID。
+        project: 项目 ID。
+        experiment: 实验 ID。
+        digest: 整包 SHA-256。
+        size: 整包字节数。
+        read: 读取回调 ``read(key, digest, size) -> bytes``。
+
+    Returns:
+        完整归档包字节。
+
+    Raises:
+        IDORError: 读取身份与键不匹配。
+        Conflict: 清单或分块校验失败。
+    """
     j,e,b,claim_version,kind,_index,md,msize=parse_archive_key(key)
     if (j,e,b,kind)!=(job,experiment,digest,'manifest') or type(size) is not int or not 1<=size<=ARCHIVE_TOTAL_LIMIT:
         raise IDORError('保护归档读取身份不匹配')

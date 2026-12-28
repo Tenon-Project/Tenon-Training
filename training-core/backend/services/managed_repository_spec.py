@@ -1,3 +1,4 @@
+"""托管代码仓库开通规格：供 training-workspace 续作时核对当前事实。"""
 from __future__ import annotations
 
 from src.plugin_sdk.runtime import get_actor_user_id, get_invocation_project_ids
@@ -14,6 +15,21 @@ from ._auth import caller_required
 
 @caller_required('training-workspace')
 def provisioning_spec(payload: object) -> dict[str, object]:
+    """返回开通操作当前的事实规格，供 workspace 续作核对。
+
+    仅 training-workspace 可调；操作必须仍在 running/syncing 且
+    generation/claim_version 未变，执行用户须为项目管理员（或全局
+    超管旁路）。返回前后各做一次事实复核，防 TOCTOU。
+
+    Args:
+        payload: 含 ``operation_id`` / ``generation`` / ``claim_version``。
+
+    Returns:
+        开通规格字典（含成员策略与远端状态）。
+
+    Raises:
+        ValidationError / NotFound / IDORError / Conflict: 校验失败。
+    """
     if type(payload) is not dict or set(payload) != {'operation_id', 'generation', 'claim_version'}:
         raise ValidationError(code='training.repository.invalid_fields')
     operation_id = canonical_id(payload['operation_id'])
@@ -42,6 +58,7 @@ def provisioning_spec(payload: object) -> dict[str, object]:
 
 
 def api_provisioning_spec(payload: object) -> dict[str, object]:
+    """API 入口：把插件公开异常映射为 SDK 错误类型后重抛。"""
     from src.plugin_sdk.errors import PluginConflictError, PluginNotFoundError, PluginPermissionError, PluginUnavailableError, PluginValidationError
     from ..exceptions import TrainingCoreError
 

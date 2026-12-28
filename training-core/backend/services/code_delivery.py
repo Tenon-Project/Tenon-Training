@@ -61,10 +61,12 @@ CODE_UPLOAD_CLEANUP_TASK_TYPE = 'training_core.cleanup_code_uploads'
 
 
 def _repository() -> CodeDeliveryRepository:
+    """构造代码交付仓储实例。"""
     return CodeDeliveryRepository(_get_plugin().ctx.data)
 
 
 def _data():
+    """读取插件数据客户端。"""
     return _get_plugin().ctx.data
 
 
@@ -190,6 +192,7 @@ def _response_upload(row: object) -> dict[str, object]:
 
 
 def _snapshot_repository_public_id(repository_id: object) -> str | None:
+    """按内部仓库 ID 解析公开 ID；仓库不存在或无仓库时返回 None。"""
     if repository_id in (None, ''):
         return None
     repository = _repository().repository_by_internal(str(repository_id))
@@ -371,6 +374,18 @@ def _require_snapshot_membership(actor: ActorContext, project_id: str) -> None:
 
 
 def default_training_snapshot(actor: ActorContext, project_id: str) -> str | None:
+    """取项目默认代码镜像：唯一可浏览托管仓库默认分支的最新提交镜像。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目标识符。
+
+    Returns:
+        就绪镜像的公开 ID；项目没有托管仓库时返回 None。
+
+    Raises:
+        ValidationError: 可浏览托管仓库不唯一、默认分支无提交时抛出。
+    """
     from .code_refs import list_commits
 
     managed = [row for row in list_repositories(actor, project_id=project_id) if row['managed']]
@@ -392,6 +407,7 @@ def default_training_snapshot(actor: ActorContext, project_id: str) -> str | Non
 
 
 def _ready_training_code(snapshot: dict[str, object]) -> str:
+    """校验镜像状态可训练：就绪返回镜像 ID，准备中或不可用抛错。"""
     if snapshot['status'] in {'pending', 'running'}:
         raise ValidationError('正在准备项目代码', code='training.code.preparing', http_status=409)
     if snapshot['status'] != 'ready':
@@ -400,7 +416,20 @@ def _ready_training_code(snapshot: dict[str, object]) -> str:
 
 
 def selected_training_snapshot(actor: ActorContext, project_id: str, source: dict[str, str]) -> str:
-    """Bind a user-selected Git commit; materialization remains internal."""
+    """绑定用户选定的 Git 提交；物化过程保持内部不可见。
+
+    Args:
+        actor: 调用身份，必须是项目写成员。
+        project_id: 项目标识符。
+        source: 选择来源，含 ``repository_id`` 与 ``commit_sha``。
+
+    Returns:
+        就绪镜像的公开 ID。
+
+    Raises:
+        NotFound: 仓库不存在、停用或不属于当前项目。
+        ValidationError: 提交已不可用或镜像尚未就绪。
+    """
     from .code_refs import commit_sha, list_commits
 
     repository_id = source['repository_id']
@@ -502,6 +531,22 @@ def api_create_git_snapshot(
     credential_delegation: str = '',
     credential_delegation_key: str = '',
 ) -> dict[str, object]:
+    """按完整提交 SHA 创建 Git 快照，必要时绑定凭据委托后物化。
+
+    Args:
+        actor: 调用身份，必须是项目写成员。
+        repository_id: 代码仓库公开 ID。
+        ref: 完整 Git commit SHA（40 或 64 位小写十六进制）。
+        credential_delegation: 可选的凭据委托令牌。
+        credential_delegation_key: 委托目标密钥，须与 delegation 同时提供。
+
+    Returns:
+        镜像响应字典。
+
+    Raises:
+        ValidationError: 参数格式或委托约束不满足。
+        NotFound: 仓库或镜像不存在。
+    """
     commit = str(ref or '').strip().lower()
     if not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit):
         raise ValidationError('ref 必须是完整 Git commit SHA')
@@ -626,6 +671,19 @@ def api_get_code_snapshot(
     *,
     snapshot_id: str,
 ) -> dict[str, object]:
+    """按 UUID 读取单个代码镜像的元数据。
+
+    Args:
+        actor: 调用身份，须通过项目成员与工作区续期校验。
+        snapshot_id: 镜像公开 UUID。
+
+    Returns:
+        镜像响应字典。
+
+    Raises:
+        ValidationError: snapshot_id 不是规范 UUID。
+        NotFound: 镜像不存在。
+    """
     try:
         normalized_snapshot_id = str(uuid_mod.UUID(str(snapshot_id)))
     except (AttributeError, TypeError, ValueError) as exc:
@@ -747,6 +805,22 @@ def api_prepare_upload_package(
     size_bytes: int,
     content_hash: str = '',
 ) -> dict[str, object]:
+    """签发代码包直传地址的 API 入口，强制返回绝对 URL。
+
+    Args:
+        actor: 调用身份，须通过工作区续期校验。
+        project_id: 项目标识符。
+        source_filename: 源文件名。
+        size_bytes: 包大小（字节）。
+        content_hash: 可选的 SHA-256 预声明值。
+
+    Returns:
+        含 ``presigned_put_url`` 的上传包响应字典。
+
+    Raises:
+        ValidationError: 参数非法或地址签发失败。
+        Conflict: 在途上传超过用户或项目限额。
+    """
     from .workspace_continuation import require_workspace_continuation
     require_workspace_continuation(actor, project_id, write=True)
     return prepare_upload_package(
@@ -815,6 +889,21 @@ def api_complete_upload_package(
     project_id: str,
     upload_id: str,
 ) -> dict[str, object]:
+    """确认上传完成的 API 入口，校验上传包归属当前项目。
+
+    Args:
+        actor: 调用身份，须通过工作区续期校验。
+        project_id: 项目标识符。
+        upload_id: 上传包公开 ID。
+
+    Returns:
+        上传包与镜像的合并响应字典。
+
+    Raises:
+        NotFound: 上传包不存在。
+        IDORError: 上传包不属于当前项目。
+        Conflict: 上传包状态异常。
+    """
     from .workspace_continuation import require_workspace_continuation
     require_workspace_continuation(actor, project_id, write=True)
     _project_or_404(project_id)
@@ -888,6 +977,16 @@ def resolve_snapshot_for_runner(snapshot_id: str) -> dict[str, str]:
     该入口自行构造 service actor 绕过项目成员校验，因此必须先由可信调用
     上下文限定调用方，否则任何获得该 API 权限的插件都能凭 snapshot_id
     取走任意项目的代码镜像归档。
+
+    Args:
+        snapshot_id: 镜像公开 UUID。
+
+    Returns:
+        镜像描述符与预签名 GET 地址。
+
+    Raises:
+        NotFound: 镜像不存在或尚未就绪。
+        ValidationError: 下载地址签发失败或为空。
     """
     snapshot = _repository().snapshot(snapshot_id)
     if snapshot is None or snapshot.status != _SNAPSHOT_READY:

@@ -1,4 +1,4 @@
-"""Read verified protected artifacts without exposing backing keys or direct URLs."""
+"""读取已校验的受保护产物，不暴露底层对象键与直链地址。"""
 from __future__ import annotations
 import base64
 import re
@@ -9,10 +9,23 @@ from .guarded_artifacts import (CHUNK_LIMIT, PROTOCOL, artifact_chunk_key, hash_
 
 
 def is_guarded(key):
+    """判断对象键是否属于受保护产物前缀。"""
     return isinstance(key, str) and key.startswith('guarded/')
 
 
 def manifest(storage, artifact):
+    """读取并校验产物清单，要求对象键为受保护前缀。
+
+    Args:
+        storage: 不可变对象存储客户端。
+        artifact: 产物记录。
+
+    Returns:
+        已校验的清单字典。
+
+    Raises:
+        Forbidden: 对象键不是受保护清单。
+    """
     if not is_guarded(artifact.object_key):
         raise Forbidden('产物不是受保护的清单')
     return manifest_from_key(storage, artifact.object_key, job=str(artifact.job_id),
@@ -20,6 +33,23 @@ def manifest(storage, artifact):
 
 
 def verified_chunk(storage, artifact, offset):
+    """按分块偏移读取受保护产物分块并逐块校验。
+
+    偏移必须是分块大小的整数倍；空产物只允许偏移 0。返回 base64
+    编码的分块及续读游标，供 Runner 逐块拉取。
+
+    Args:
+        storage: 不可变对象存储客户端。
+        artifact: 产物记录。
+        offset: 分块起始偏移。
+
+    Returns:
+        含 ``body_b64``、``next_offset`` 与 ``eof`` 的分块字典。
+
+    Raises:
+        ValidationError: 偏移非法或超出范围。
+        Conflict: 分块位置或校验失败。
+    """
     m=manifest(storage, artifact)
     if type(offset) is not int or offset < 0 or offset % CHUNK_LIMIT:
         raise ValidationError('输入产物偏移无效')
@@ -42,6 +72,18 @@ def verified_chunk(storage, artifact, offset):
 
 
 def download_path(kind, resource_id):
+    """构造受保护产物的下载 API 路径。
+
+    Args:
+        kind: 资源类型（``artifacts`` 或 ``model-versions``）。
+        resource_id: 资源 UUID。
+
+    Returns:
+        插件下载端点路径。
+
+    Raises:
+        ValueError: 资源类型不受支持。
+    """
     from uuid import UUID
     resource=str(UUID(str(resource_id)))
     if kind not in ('artifacts','model-versions'):
@@ -50,8 +92,8 @@ def download_path(kind, resource_id):
 
 
 def _verified_stream(storage, artifact):
-    # Hold at most one lookahead chunk; validate combined digest before releasing
-    # the final bytes, including empty artifacts. All parts individually verified.
+    # 最多保留一个前瞻分块；放行末尾字节前先完成整包摘要校验，
+    # 空产物同样处理。各分块均已独立校验。
     source=iter(iter_artifact(storage, artifact.object_key,job=str(artifact.job_id),project=str(artifact.project_id),
                             full_digest=artifact.sha256,full_size=artifact.size_bytes))
     previous=next(source,None)
@@ -64,6 +106,7 @@ def _verified_stream(storage, artifact):
 
 
 def _range(value, total):
+    """解析单段 ``bytes=`` Range 头为闭区间 ``(start, end)``。"""
     match=re.fullmatch(r'bytes=([0-9]{0,20})-([0-9]{0,20})',value)
     if not match or total<=0 or not any(match.groups()):
         raise ValueError('invalid range')
@@ -78,6 +121,7 @@ def _range(value, total):
 
 
 def _range_stream(storage,artifact,m,start,end):
+    """逐分块读取并产出 ``[start, end]`` 闭区间对应的字节片段。"""
     for part in m['parts'][start//CHUNK_LIMIT:end//CHUNK_LIMIT+1]:
         offset=part['offset']
         key=artifact_chunk_key(str(artifact.job_id),m['exec_handle_id'],m['transfer_id'],m['index'],offset,part['sha256'])
@@ -88,7 +132,20 @@ def _range_stream(storage,artifact,m,start,end):
 
 
 def response(storage, artifact, request):
-    m=manifest(storage, artifact)  # validate identity before HTTP headers
+    """构造受保护产物的 HTTP 下载响应。
+
+    先校验产物清单身份再设置响应头；支持 If-Range/Range 断点续传，
+    非法范围返回 416，并附带防嗅探、防缓存等安全响应头。
+
+    Args:
+        storage: 不可变对象存储客户端。
+        artifact: 产物记录。
+        request: 传入的 HTTP 请求。
+
+    Returns:
+        带安全头的流式下载响应。
+    """
+    m=manifest(storage, artifact)  # 先校验身份再设置 HTTP 响应头
     etag='"'+artifact.sha256+'"'
     range_header=request.headers.get('Range')
     name=str(artifact.name or 'artifact').replace('\\','/').rsplit('/',1)[-1]

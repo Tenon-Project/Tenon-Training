@@ -21,6 +21,7 @@ _ALLOWED_KINDS = frozenset({"resource", "job_metric", "run_metric", "state", "ti
 
 
 def _plugin():
+    """返回当前插件实例；未绑定时抛 RuntimeError 由调用方降级。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -30,6 +31,7 @@ def _plugin():
 
 
 def _canonical_job_id(job_id: str) -> str:
+    """把任务 ID 归一为规范 UUID 文本；无法解析时原样返回。"""
     raw = str(job_id or "").strip()
     if not raw:
         return ""
@@ -40,10 +42,12 @@ def _canonical_job_id(job_id: str) -> str:
 
 
 def _stream_id(job_id: str) -> str:
+    """构造任务遥测实时流的流标识。"""
     return f"jobs/{_canonical_job_id(job_id)}/telemetry"
 
 
 def _ensure_stream(plugin: object, job_id: str, owner_user_id: int) -> str:
+    """确保任务的共享遥测流已打开；已存在时忽略冲突。"""
     canonical_id = _canonical_job_id(job_id)
     value = _stream_id(canonical_id)
     try:
@@ -66,7 +70,19 @@ def _ensure_stream(plugin: object, job_id: str, owner_user_id: int) -> str:
 
 
 def issue_job_telemetry_stream_ticket(actor: ActorContext, job_id: str) -> dict[str, object]:
-    """为有权读取该任务的项目成员、超管或内部服务签发短期 SSE 订阅票据。"""
+    """为有权读取该任务的项目成员、超管或内部服务签发短期 SSE 订阅票据。
+
+    Args:
+        actor: 调用身份。
+        job_id: 任务 ID。
+
+    Returns:
+        含 ``url`` / ``expires_at`` / ``stream_id`` 的票据字典。
+
+    Raises:
+        NotFound: 任务不存在。
+        IDORError: 非项目成员且非超管。
+    """
     is_service = _assert_actor_authorized(actor)
     plugin = _plugin()
     job = JobQueryRepository(plugin.ctx.data).get(str(job_id))
@@ -99,7 +115,17 @@ def issue_job_telemetry_stream_ticket(actor: ActorContext, job_id: str) -> dict[
 
 
 def authorize_live_telemetry_subscription(job_id: str) -> dict[str, bool]:
-    """Host-only live ACL recheck for a previously consumed telemetry ticket."""
+    """宿主侧对已消费遥测票据的实时 ACL 复核。
+
+    仅接受 system 调用方；复核权限、任务存在性与项目成员身份，任何
+    异常都返回拒绝，不回传原因细节。
+
+    Args:
+        job_id: 任务 ID。
+
+    Returns:
+        含 ``allowed`` 布尔的字典。
+    """
     from src.plugin_sdk.runtime import get_actor_user_id
     if _current_caller_plugin_id() != "system":
         return {"allowed": False}
@@ -130,7 +156,17 @@ def publish_job_telemetry_update(
     kind: TelemetryKind,
     ts_ms: int | None = None,
 ) -> None:
-    """在数据提交后推送一条轻量的遥测更新通知；失败不影响主写入链路。"""
+    """在数据提交后推送一条轻量的遥测更新通知；失败不影响主写入链路。
+
+    Args:
+        job_id: 任务 ID。
+        owner_user_id: 流归属用户 ID。
+        kind: 遥测事件类型。
+        ts_ms: 事件时间戳（毫秒）；缺省取当前时间。
+
+    Raises:
+        ValidationError: 事件类型非法。
+    """
     if kind not in _ALLOWED_KINDS:
         raise ValidationError(f"非法遥测事件类型: {kind}")
     canonical_id = _canonical_job_id(job_id)
@@ -138,8 +174,8 @@ def publish_job_telemetry_update(
         return
     try:
         plugin = _plugin()
-        # Only a real ticket request registers a shared stream. The
-        # originating event actor is not an authenticated stream owner.
+        # 只有真实票据请求才会注册共享流；产生事件的 actor 并非
+        # 已认证的流归属者。
         plugin.host_push_realtime_event(
             _stream_id(canonical_id),
             "training.telemetry.updated",
@@ -163,7 +199,18 @@ def publish_outbox_job_telemetry(
     failure_count: int = 0,
     dead_lettered: bool = False,
 ) -> None:
-    """将已提交的 Outbox 领域事件映射为任务独立 SSE 流的轻量刷新通知。"""
+    """将已提交的 Outbox 领域事件映射为任务独立 SSE 流的轻量刷新通知。
+
+    技术类事件在未失败且未进死信时跳过；按事件前缀映射到对应遥测
+    类型后推送，任务归属只认 payload.job_id，防止实体 ID 冒充。
+
+    Args:
+        event_type: Outbox 事件类型。
+        payload: 事件载荷。
+        aggregate_id: 聚合根 ID（兜底任务来源）。
+        failure_count: 已失败次数。
+        dead_lettered: 是否已进入死信。
+    """
     if event_type in TECHNICAL_EVENT_TYPES and failure_count == 0 and not dead_lettered:
         return
     if event_type.startswith("training.job.timeline.") or event_type.startswith("training.job.diagnosis."):

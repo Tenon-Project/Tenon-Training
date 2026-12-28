@@ -1,4 +1,4 @@
-"""Read-only public execution phase: separate scheduler protocol state from user-visible progress."""
+"""只读公开的执行阶段投影：把调度器协议状态与用户可见进度分离。"""
 from __future__ import annotations
 
 from src.plugin_sdk.optional_member import read_optional_member
@@ -11,6 +11,7 @@ INITIAL_STATES = frozenset({'queued', 'allocating', 'dispatching'})
 
 
 def _as_datetime(value):
+    """把时间值解析为 datetime；无法解析时返回 None。"""
     if isinstance(value, datetime):
         return value
     if isinstance(value, str) and value:
@@ -22,7 +23,15 @@ def _as_datetime(value):
 
 
 def confirmed_run_start(job, data=None):
-    """Use current attempt evidence; legacy terminal fallback timestamps are not proof."""
+    """使用当前尝试的证据确认实际启动时间；旧终态回退时间戳不算证据。
+
+    Args:
+        job: 训练作业记录。
+        data: 可选数据源，用于查询尝试级记录。
+
+    Returns:
+        实际启动时间；无可靠证据时返回 None。
+    """
     state = str(read_optional_member(job, lambda member: member.state, '') or '')
     started = _as_datetime(read_optional_member(job, lambda member: member.started_at, None))
     finished = _as_datetime(read_optional_member(job, lambda member: member.finished_at, None))
@@ -49,11 +58,11 @@ def confirmed_run_start(job, data=None):
                     if attempt_start is not None and (finished is None or attempt_start <= finished):
                         return attempt_start
         except Exception:
-            # Old deployments may not have a retained attempt; fail closed below.
+            # 旧部署可能没有保留尝试记录；下方按 fail-closed 处理。
             pass
-    # Successful completion or a real exit code with strictly distinct actual
-    # timestamps is useful for old records predating attempt-level start times.
-    # An old failed dispatch synthesized start == finish; that is not running.
+    # 对早于尝试级启动时间的旧记录：成功完成或带真实退出码且
+    # 起止时间严格可分的终态可作为启动证据。
+    # 旧失败派发曾合成 start == finish，那不是运行过。
     if state == 'completed':
         return started if started and (finished is None or started < finished) else None
     if handle and read_optional_member(job, lambda member: member.exit_code, None) is not None and started and finished and started < finished:
@@ -62,12 +71,13 @@ def confirmed_run_start(job, data=None):
 
 
 def _has_live_allocation(job, repository):
+    """判断作业是否存在仍存活的资源分配（GPU 预留或 CPU 计算节点）。"""
     request = read_optional_member(job, lambda member: member.gpu_request_json, {}) or {}
     handle = bool(read_optional_member(job, lambda member: member.runner_exec_handle, None))
     bound_nodes = tuple(read_optional_member(job, lambda member: member.assigned_node_uuids, ()) or ())
     if request.get('kind') == 'cpu' or request.get('vendor') == 'cpu':
-        # CPU-only tasks with no explicit compute quota still have a confirmed
-        # node selection once the Core ensure transaction binds the handle.
+        # 纯 CPU 任务即使没有显式算力配额，只要 Core ensure 事务
+        # 绑定了 handle 与节点，也算已确认选点。
         return bool((handle and bound_nodes) or repository.reserved_compute_nodes(str(job.id)))
     ids = set(read_optional_member(job, lambda member: member.assigned_gpu_alloc_ids, ()) or ())
     for allocation in repository.list_job_gpu_allocations(str(job.id)):
@@ -79,10 +89,18 @@ def _has_live_allocation(job, repository):
 
 
 def execution_phase_projection(job, *, data=None, lookup=True):
-    """Authoritative additive projection; never mutate the scheduler's raw state.
+    """权威的追加式投影；绝不改动调度器的原始状态。
 
-    execution_phase is the current user-facing status; execution_stage is the last
-    reached lifecycle position (needed for failed/cancelled terminal markers).
+    execution_phase 是当前用户可见状态；execution_stage 是最近到达的
+    生命周期位置（失败/取消终态标记需要）。
+
+    Args:
+        job: 训练作业记录。
+        data: 可选数据源，用于队列条目与退出证明查询。
+        lookup: 是否执行需要数据源的扩展查询。
+
+    Returns:
+        含 ``execution_phase``、``execution_stage`` 与实际起止时间的字典。
     """
     state = str(job.state)
     actual_start = confirmed_run_start(job, data if lookup else None)
@@ -111,8 +129,8 @@ def execution_phase_projection(job, *, data=None, lookup=True):
     if state == 'running':
         phase = 'running' if actual_start else 'initializing'
     elif state == 'dispatching':
-        # A committed Core dispatch proves resource selection; actual running is
-        # a separate trusted runner state transition.
+        # Core 已提交的派发证明资源已选定；实际运行是
+        # Runner 侧独立的可信状态迁移。
         phase = 'initializing'
     elif state in {'queued', 'allocating'}:
         phase = 'queued' if state == 'queued' else 'scheduling'
@@ -122,18 +140,18 @@ def execution_phase_projection(job, *, data=None, lookup=True):
                 repository = SchedulerDataRepository(data)
                 entry = repository.get_queue_entry_by_job(str(job.id))
                 if (entry is not None and entry.state == 'waiting') or (state == 'queued' and (entry is None or entry.state not in {'allocating', 'ready', 'dispatched'})):
-                    # A requeued entry is waiting for a new dispatch epoch; an
-                    # older bound handle or leaked reservation is not readiness.
+                    # 重排队列条目在等待新的派发纪元；旧的绑定 handle
+                    # 或泄漏的预留不代表就绪。
                     return {'execution_phase': 'queued', 'execution_stage': 'queued', 'actual_started_at': None}
                 phase = 'scheduling'
                 if _has_live_allocation(job, repository):
                     phase = 'initializing'
             except Exception:
-                # A read failure never promotes scheduling to running or reveals
-                # another task's allocations. Committed dispatch is handled above.
+                # 读取失败绝不把调度升级为运行，也不暴露其他任务的
+                # 分配；已提交的派发在上方已处理。
                 pass
         elif state == 'allocating' and read_optional_member(job, lambda member: member.runner_exec_handle, None) and read_optional_member(job, lambda member: member.assigned_node_uuids, ()):
-            # Cheap list-only projection: Core bound assignment already proved.
+            # 廉价的纯列表投影：Core 绑定的分配已经证明就绪。
             phase = 'initializing'
     stage = phase if phase in {'queued', 'scheduling', 'initializing', 'running'} else 'queued'
     return {'execution_phase': phase, 'execution_stage': stage,

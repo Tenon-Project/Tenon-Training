@@ -1,4 +1,4 @@
-"""Declared-data operations for the model registry service facade."""
+"""模型注册表服务门面的声明式数据操作实现。"""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ _PROMOTION_TERMINAL_CONFLICT_MESSAGES = {
 
 
 def repo() -> ModelRegistryRepository:
+    """返回模型注册表声明式仓储。"""
     return ModelRegistryRepository(facade._get_plugin().ctx.data)
 
 
@@ -115,6 +116,7 @@ def _promotion_decision(
 
 
 def visible_model(actor: ActorContext, project_id: str, model_id: str):
+    """校验项目访问权后读取注册模型；不存在时抛 NotFound。"""
     facade._authorize_project(actor, project_id)
     value = repo().model(model_id, project_id)
     if value is None:
@@ -123,6 +125,7 @@ def visible_model(actor: ActorContext, project_id: str, model_id: str):
 
 
 def visible_version(actor: ActorContext, project_id: str, version_id: str):
+    """校验项目访问权后读取模型版本；不存在时抛 NotFound。"""
     facade._authorize_project(actor, project_id)
     value = repo().version(version_id, project_id)
     if value is None:
@@ -131,6 +134,7 @@ def visible_version(actor: ActorContext, project_id: str, version_id: str):
 
 
 def resolve_model_project_id(actor: ActorContext, model_id: str) -> str:
+    """由模型 ID 解析项目并校验访问权；不存在时抛 NotFound。"""
     value = repo().model(model_id)
     if value is None:
         raise NotFound('注册模型不存在')
@@ -139,6 +143,7 @@ def resolve_model_project_id(actor: ActorContext, model_id: str) -> str:
 
 
 def resolve_version_project_id(actor: ActorContext, version_id: str) -> str:
+    """由版本 ID 解析项目并校验访问权；不存在时抛 NotFound。"""
     value = repo().version(version_id)
     if value is None:
         raise NotFound('模型版本不存在')
@@ -147,6 +152,7 @@ def resolve_version_project_id(actor: ActorContext, version_id: str) -> str:
 
 
 def resolve_promotion_project_id(actor: ActorContext, request_id: str) -> str:
+    """由晋级请求 ID 解析项目并校验访问权；不存在时抛 NotFound。"""
     value = repo().promotion(request_id)
     if value is None:
         raise NotFound('晋级请求不存在')
@@ -158,6 +164,7 @@ def create_registered_model(
     actor: ActorContext, project_id: str, *, name: str, description: str = '',
     visibility: str = 'project',
 ):
+    """创建项目级注册模型；名称项目内唯一。"""
     facade._authorize_project(actor, project_id)
     name_clean = facade._validate_name(name)
     if len(description) > facade.MAX_DESCRIPTION_LENGTH:
@@ -181,6 +188,7 @@ def create_registered_model(
 def list_registered_models(
     actor: ActorContext, project_id: str, *, include_archived: bool = False,
 ):
+    """列出项目注册模型，附各模型最新版本摘要与所有者显示名。"""
     facade._authorize_project(actor, project_id)
     repository = repo()
     models = repository.models(project_id, include_archived=include_archived)
@@ -205,6 +213,7 @@ def list_registered_models(
 
 
 def get_registered_model(actor: ActorContext, project_id: str, model_id: str):
+    """读取单个注册模型。"""
     return facade._registered_model_to_response(visible_model(actor, project_id, model_id))
 
 
@@ -213,6 +222,7 @@ def update_registered_model(
     visibility: str | None = None, archived: bool | None = None,
     expected_updated_at: str | None = None,
 ):
+    """更新注册模型的描述、可见性或归档标记；支持乐观并发令牌。"""
     row = visible_model(actor, project_id, model_id)
     facade._assert_expected_updated_at(row, expected_updated_at)
     changes = {}
@@ -243,6 +253,7 @@ def delete_registered_model(
     actor: ActorContext, project_id: str, model_id: str,
     *, expected_updated_at: str | None = None,
 ) -> None:
+    """删除注册模型及其整棵子树（版本、别名、签名、卡片等）。"""
     row = visible_model(actor, project_id, model_id)
     facade._assert_expected_updated_at(row, expected_updated_at)
     try:
@@ -267,6 +278,7 @@ def _source_identifier(value: object, field: str) -> str | None:
 
 
 def _same_reference(left: object, right: object) -> bool:
+    """按 UUID 语义比较两个引用；无法解析时退回字符串比较。"""
     try:
         return uuid.UUID(str(left)) == uuid.UUID(str(right))
     except (AttributeError, TypeError, ValueError):
@@ -369,6 +381,7 @@ def create_model_version(
     source_job_id=None, source_artifact_id=None, source_model_version_id=None,
     status='draft', stage='none', description='', object_key='', lineage=None,
 ):
+    """创建模型版本：校验血缘引用与对象键后写入，版本号自增。"""
     facade._authorize_project(actor, project_id)
     facade._validate_status(status)
     facade._validate_stage(stage)
@@ -406,6 +419,7 @@ def create_model_version(
 
 
 def list_model_versions(actor, project_id, model_id, *, stage=None, status=None):
+    """列出模型版本，可按 stage / status 过滤。"""
     visible_model(actor, project_id, model_id)
     if stage is not None:
         facade._validate_stage(stage)
@@ -417,6 +431,7 @@ def list_model_versions(actor, project_id, model_id, *, stage=None, status=None)
 
 
 def get_model_version(actor, project_id, version_id):
+    """读取模型版本详情，附对象存储状态与血缘上下文。"""
     row = visible_version(actor, project_id, version_id)
     from .artifacts import probe_stored_object_status
     safe_key = _version_object_key(project_id, row.source_job_id, row.source_artifact_id, row.object_key)
@@ -430,6 +445,23 @@ def get_model_version(actor, project_id, version_id):
 
 
 def get_model_version_download_url(actor, project_id, version_id, *, expires_seconds=900):
+    """签发模型版本下载地址。
+
+    受保护产物走流式下载路径（不暴露直链）；普通对象返回预签名 URL。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        version_id: 版本 ID。
+        expires_seconds: 预签名有效期。
+
+    Returns:
+        含 ``download_url`` / ``object_key`` / ``expires_seconds`` 的字典。
+
+    Raises:
+        Conflict: 版本未绑定可下载对象。
+        IDORError: 保护产物来源不匹配。
+    """
     row = visible_version(actor, project_id, version_id)
     from .artifacts import _artifact_storage, _validate_download_expires, require_stored_object
     expires = _validate_download_expires(expires_seconds)
@@ -458,6 +490,7 @@ def transition_stage(
     actor, project_id, version_id, *, to_stage, reason='', approval_token='',
     expected_updated_at=None,
 ):
+    """转换版本 stage；高风险转换（staging→prod、prod→archived）走审批。"""
     row = visible_version(actor, project_id, version_id)
     facade._assert_expected_updated_at(row, expected_updated_at)
     target = facade._validate_stage(to_stage)
@@ -478,6 +511,7 @@ def transition_stage(
 
 
 def _promotion_values(actor, version, from_stage, to_stage, key, state, reason, approval_id):
+    """组装晋级请求行的持久化字段字典。"""
     return {
         'version_id': version.id, 'registered_model_id': version.registered_model_id,
         'project_id': version.project_id, 'from_stage': from_stage, 'to_stage': to_stage,
@@ -488,6 +522,26 @@ def _promotion_values(actor, version, from_stage, to_stage, key, state, reason, 
 
 
 def high_risk_transition(actor, version, to_stage, reason, approval_token):
+    """高风险 stage 转换：创建/复用晋级请求并联动审批门控。
+
+    按 approval_token 幂等：既有 pending 请求继续走审批决议；已终态
+    （rejected/expired）且未携带新令牌时抛 Conflict，引导确认后重提。
+
+    Args:
+        actor: 调用身份。
+        version: 模型版本记录。
+        to_stage: 目标 stage。
+        reason: 转换原因。
+        approval_token: 审批幂等令牌。
+
+    Returns:
+        版本或晋级请求的响应字典。
+
+    Raises:
+        Conflict: 幂等键冲突、请求终态或审批状态不一致。
+        NotFound: 模型版本不存在。
+        IDORError: 审批被拒绝。
+    """
     from .approval_gate import STATUS_PENDING, request_approval
     key = approval_token or f'promotion:{version.id}:{version.stage}->{to_stage}'
     existing = repo().promotion_by_token(version.id, key)
@@ -561,6 +615,7 @@ def high_risk_transition(actor, version, to_stage, reason, approval_token):
 
 
 def list_aliases(actor, project_id, model_id):
+    """列出模型的全部别名。"""
     visible_model(actor, project_id, model_id)
     return [facade._alias_to_response(row) for row in repo().aliases(model_id, project_id)]
 
@@ -568,6 +623,7 @@ def list_aliases(actor, project_id, model_id):
 def set_alias(
     actor, project_id, model_id, *, alias, version_id, expected_updated_at=None,
 ):
+    """设置别名指向的版本；已存在时校验乐观并发令牌。"""
     facade._authorize_project(actor, project_id)
     alias_clean = facade._validate_alias(alias)
     version_id = _source_identifier(version_id, 'version_id')
@@ -594,6 +650,7 @@ def set_alias(
 
 
 def delete_alias(actor, project_id, model_id, alias, *, expected_updated_at=None):
+    """删除模型别名。"""
     facade._authorize_project(actor, project_id)
     row = repo().alias(model_id, project_id, alias)
     if row is None:
@@ -606,6 +663,7 @@ def delete_alias(actor, project_id, model_id, alias, *, expected_updated_at=None
 
 
 def get_signature(actor, project_id, version_id):
+    """读取模型版本签名；未设置时返回 None。"""
     facade._authorize_project(actor, project_id)
     row = repo().signature(version_id, project_id)
     return None if row is None else facade._signature_to_response(row)
@@ -615,6 +673,7 @@ def set_signature(
     actor, project_id, version_id, *, inputs=None, outputs=None, params=None,
     examples_artifact_id=None, expected_updated_at=None,
 ):
+    """设置或更新模型版本签名（输入/输出/参数与示例产物）。"""
     facade._authorize_project(actor, project_id)
     visible_version(actor, project_id, version_id)
     validated_inputs, validated_outputs, validated_params = facade._validate_signature_fields(
@@ -642,6 +701,7 @@ def set_signature(
 
 
 def get_model_card(actor, project_id, version_id):
+    """读取模型卡片；未设置时返回 None。"""
     facade._authorize_project(actor, project_id)
     row = repo().card(version_id, project_id)
     return None if row is None else facade._card_to_response(row)
@@ -651,6 +711,7 @@ def set_model_card(
     actor, project_id, version_id, *, body_md='', risks=None, intended_use=None,
     limitations=None, expected_updated_at=None,
 ):
+    """设置或更新模型卡片（Markdown 正文、风险、用途与限制）。"""
     facade._authorize_project(actor, project_id)
     visible_version(actor, project_id, version_id)
     if len(body_md) > facade.MAX_BODY_MD_LENGTH:
@@ -673,6 +734,7 @@ def set_model_card(
 
 
 def list_promotion_requests(actor, project_id, *, version_id=None, state=None):
+    """列出晋级请求，可按版本与状态过滤。"""
     facade._authorize_project(actor, project_id)
     if state is not None and state not in facade.PROMOTION_STATES:
         raise ValidationError(f'illegal state: {state!r}')
@@ -682,6 +744,7 @@ def list_promotion_requests(actor, project_id, *, version_id=None, state=None):
 
 
 def get_promotion_request(actor, project_id, request_id):
+    """读取单个晋级请求。"""
     facade._authorize_project(actor, project_id)
     row = repo().promotion(request_id, project_id)
     if row is None:
@@ -693,6 +756,7 @@ def approve_promotion_request(
     actor, project_id, request_id, *, expected_updated_at=None,
     step_up_token: str = '', step_up_method: str = 'totp',
 ):
+    """批准晋级请求：经 Guard 审批决议后执行版本晋级。"""
     facade._authorize_project(actor, project_id)
     row = repo().promotion(request_id, project_id)
     if row is None:
@@ -722,6 +786,7 @@ def reject_promotion_request(
     actor, project_id, request_id, *, reason='', expected_updated_at=None,
     step_up_token: str = '', step_up_method: str = 'totp',
 ):
+    """拒绝晋级请求：经 Guard 审批决议后记录拒绝原因。"""
     facade._authorize_project(actor, project_id)
     row = repo().promotion(request_id, project_id)
     if row is None:

@@ -92,7 +92,7 @@ def _store(data=None):
 
 @contextmanager
 def _admission_store(project_id: str):
-    """Serialize new import admission with project deletion."""
+    """在项目删除串行化范围内返回导入作业仓储。"""
     from .job_deletion import touch_project_scope
     with dataset_service._data().transaction() as transaction:
         touch_project_scope(transaction, project_id=str(project_id))
@@ -270,6 +270,7 @@ def _http(plugin):
 
 
 def _job_for_key(project_id: str, provider: str, key: str):
+    """按幂等键查询最近一条导入作业记录。"""
     rows = _store().list(DataQuery(
         filters=(
             DataFilter('project_id', 'eq', project_id),
@@ -294,6 +295,7 @@ def _job_payload(fields: dict[str, object], *, record_id: str = '') -> dict[str,
         响应字典。
     """
     def _iso(value: object) -> str | None:
+        """把时间对象格式化为 ISO 字符串；非时间值返回 None。"""
         return value.isoformat() if has_optional_member(value, lambda member: member.isoformat) else None
 
     return {
@@ -328,6 +330,7 @@ def _job_payload(fields: dict[str, object], *, record_id: str = '') -> dict[str,
 
 
 def _scope_dataset_version(actor, project_id: str, dataset_id: str, version_id: str):
+    """校验数据集版本归属并返回 (dataset, version) 记录。"""
     _require_member(actor, project_id)
     repository = dataset_service._repository()
     dataset = repository.get('Dataset', dataset_id)
@@ -339,6 +342,7 @@ def _scope_dataset_version(actor, project_id: str, dataset_id: str, version_id: 
 
 
 def _source_record_matches(row, dataset_id: str, version) -> bool:
+    """判断导入作业记录是否与目标数据集版本的来源 URI 匹配。"""
     fields = _fields(row)
     if (not row or fields.get('state') != _STATE_COMPLETED
             or str(fields.get('dataset_id') or '') != dataset_id):
@@ -357,6 +361,17 @@ def _source_record_matches(row, dataset_id: str, version) -> bool:
 
 
 def get_import_source(actor: ActorContext, *, project_id: str, dataset_id: str, version_id: str) -> dict | None:
+    """读取数据集版本的外部导入来源信息（含更新能力判定）。
+
+    Args:
+        actor: 调用身份，须为项目成员。
+        project_id: 项目 ID。
+        dataset_id: 数据集 ID。
+        version_id: 数据集版本 ID。
+
+    Returns:
+        来源描述字典；版本没有可验证导入来源时返回 None。
+    """
     dataset, version = _scope_dataset_version(actor, project_id, dataset_id, version_id)
     rows = _store().list(DataQuery(
         filters=(DataFilter('project_id', 'eq', project_id), DataFilter('dataset_id', 'eq', dataset_id),
@@ -365,8 +380,8 @@ def get_import_source(actor: ActorContext, *, project_id: str, dataset_id: str, 
     )).records
     row = next((item for item in rows if _source_record_matches(item, dataset_id, version)), None)
     if row is None:
-        # Legacy imports did not persist version IDs. Verify the actual manifest's
-        # import session and the completed job rather than trusting a user-editable URI.
+        # 旧版导入未持久化版本 ID：不信任用户可改的 URI，
+        # 改为核对实际清单的导入会话与已完成作业。
         if not str(version.source_uri or '').startswith(('hf://datasets/', 'modelscope://datasets/')):
             return None
         try:
@@ -384,7 +399,7 @@ def get_import_source(actor: ActorContext, *, project_id: str, dataset_id: str, 
         except (ValueError, TypeError, AttributeError, PluginNotFoundError, OSError):
             return None
         except Exception:
-            # Older manifests may be unavailable; never manufacture attribution.
+            # 旧清单可能已不可读；绝不伪造来源归属。
             return None
     fields = _fields(row)
     provider = str(fields['provider'])
@@ -412,6 +427,7 @@ def get_import_source(actor: ActorContext, *, project_id: str, dataset_id: str, 
 
 
 def _validate_update_target(project_id: str, dataset_id: str, branch_id: str, version_id: str, *, data=None):
+    """校验导入更新目标：数据集未归档且分支头仍是所选版本。"""
     repository = dataset_service._repository(data)
     dataset = repository.get('Dataset', dataset_id)
     version = repository.get('DatasetVersion', version_id)
@@ -441,6 +457,29 @@ def _validate_update_target(project_id: str, dataset_id: str, branch_id: str, ve
 def update_import(actor: ActorContext, *, project_id: str, dataset_id: str, version_id: str,
                   branch_id: str, provider: str, repo_id: str, revision: str = '',
                   dataset_name: str = '', version_label: str = '') -> dict:
+    """按原导入来源对既有数据集版本发起更新导入。
+
+    更新必须复用原来源的 provider 与仓库标识，目标须是当前分支头。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        dataset_id: 目标数据集 ID。
+        version_id: 目标版本 ID。
+        branch_id: 目标分支 ID。
+        provider: ``hf`` 或 ``modelscope``。
+        repo_id: 远端仓库标识。
+        revision: 修订（空串用默认分支）。
+        dataset_name: 数据集名（须与现名一致）。
+        version_label: 新版本显示标签。
+
+    Returns:
+        导入作业结果字典。
+
+    Raises:
+        ValidationError: 来源不可验证、来源不匹配或名称变更。
+        Conflict: 数据集已归档、分支锁定或头已移动。
+    """
     source = get_import_source(actor, project_id=project_id, dataset_id=dataset_id, version_id=version_id)
     if source is None:
         raise ValidationError('该版本没有可验证的外部导入来源')
@@ -531,9 +570,9 @@ def start_import(
                                target_branch_id, source_version_id, version_label, tree.resolved_revision, tree_descriptor])
     key = 'dataset-import-v2:' + hashlib.sha256(identity.encode('utf-8')).hexdigest()
     existing = _job_for_key(str(project_id), source.provider, key)
-    # Moving branches without a resolved immutable commit can change while the
-    # listing metadata does not. Permit an explicit new check after no change,
-    # while concurrent clicks still share the same deterministic pending job.
+    # 未解析出不可变提交的移动分支可能在清单元数据不变时内容已变化。
+    # 允许在「无变化」结果后显式发起新检查；并发点击仍共享同一确定性
+    # pending 作业。
     if target_dataset_id and not re.fullmatch(r'[0-9a-fA-F]{40,64}', tree.resolved_revision or ''):
         for _ in range(100):
             if not existing or _fields(existing).get('result_status') != 'no_change':
@@ -816,10 +855,11 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
                                if bootstrap_main else target_branch_id)
 
         def complete_attempt(data):
+            """版本创建前置写钩子：串行化校验并引导 main 分支。"""
             nonlocal completion_version
             if target_dataset_id:
-                # Serialize unbranched imports on the dataset row (branched
-                # imports use the branch's optimistic HEAD update).
+                # 无分支导入在数据集行上串行化（有分支导入走分支的乐观
+                # HEAD 更新）。
                 if not target_branch_id:
                     repository = dataset_service._repository(data)
                     target = repository.get('Dataset', target_dataset_id)
@@ -840,6 +880,7 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
             completion_version = _update_job(job_id, job_version, {'state': _STATE_RUNNING}, data=data)
 
         def bind_created_version(data, created):
+            """版本创建后置写钩子：把作业收敛到 completed 并绑定新版本。"""
             changes = {**completed, 'dataset_version_id': str(created.id), 'result_status': 'created'}
             if bootstrap_main:
                 changes['target_branch_id'] = effective_branch_id
@@ -919,12 +960,14 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
 
 
 def _require_attempt(job_id: str, version: int) -> None:
+    """校验作业仍处于本次执行版本且状态为 running，否则抛取消。"""
     row = _store().get(key=RecordKey(job_id), select=('state', 'version'))
     if row is None or row.version != version or row.fields['state'] != _STATE_RUNNING:
         raise ImportCancelled('导入已取消或已重新提交')
 
 
 def _mark_running(job_id: str, project_id: str, attempt: int) -> int | None:
+    """把排队作业原子置为 running；返回 None 表示该尝试已被取代。"""
     row = _store().get(key=RecordKey(job_id), select=('state', 'version', 'project_id'))
     if row is None or str(row.fields['project_id']) != project_id:
         return None
@@ -939,6 +982,7 @@ def _mark_running(job_id: str, project_id: str, attempt: int) -> int | None:
 
 
 def _update_job(job_id: str, version: int, changes: dict[str, object], *, data=None) -> int:
+    """按乐观版本更新作业行，返回新版本号；冲突或不存在时抛取消。"""
     try:
         updated = _store(data).update(
             RecordKey(job_id), UpdateRecord(changes),
@@ -950,6 +994,7 @@ def _update_job(job_id: str, version: int, changes: dict[str, object], *, data=N
 
 
 def _cleanup_cancelled_attempt(job_id: str, version: int, dataset_id: str) -> None:
+    """清理被取消尝试创建的关联与空数据集容器。"""
     with dataset_service._data().transaction() as data:
         row = _store(data).get(key=RecordKey(job_id), select=('state', 'version'))
         if row is None or row.fields['state'] != _STATE_CANCELLED or row.version != version + 1:
@@ -1108,6 +1153,22 @@ def _discard_import_objects(plugin, keys) -> None:
 def _create_dataset_container(
     data, project_id: str, name: str, provider: str, repo_id: str, job_id: str,
 ) -> tuple[str, bool]:
+    """按名称复用或新建导入目标数据集容器。
+
+    Args:
+        data: 事务数据源。
+        project_id: 项目 ID。
+        name: 数据集名称。
+        provider: 数据来源。
+        repo_id: 远端仓库标识。
+        job_id: 当前导入作业 ID。
+
+    Returns:
+        (数据集 ID, 是否本次新建) 元组。
+
+    Raises:
+        ValidationError: 同名数据集存在但来源不符。
+    """
     existing = _dataset_id_by_name(project_id, name, data=data)
     if existing:
         linked = _store(data).list(DataQuery(
@@ -1227,6 +1288,7 @@ def cancel_import(actor: ActorContext, *, project_id: str, job_id: str) -> dict[
 
 
 def assert_import_modifiable(actor: ActorContext, *, project_id: str, job_id: str, provider: str | None = None) -> None:
+    """校验导入作业可被修改：仅 failed/cancelled 终态，且来源不可变更。"""
     _require_member(actor, str(project_id))
     row = _store().get(key=RecordKey(job_id), select=_IMPORT_FIELDS)
     if row is None or str(row.fields.get('project_id') or '') != str(project_id):
@@ -1238,7 +1300,21 @@ def assert_import_modifiable(actor: ActorContext, *, project_id: str, job_id: st
 
 
 def modify_import(actor: ActorContext, *, project_id: str, job_id: str, **parameters) -> dict[str, object]:
-    """Submit edited parameters using the normal import pipeline, retain the old record."""
+    """以常规导入管线提交修改后的参数，保留旧作业记录。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        job_id: 原作业 ID。
+        parameters: 修改后的导入参数。
+
+    Returns:
+        新导入作业结果；旧作业标记 ``superseded_by_id`` 指向新作业。
+
+    Raises:
+        Conflict: 作业不在可修改终态。
+        ValidationError: 试图变更数据来源。
+    """
     assert_import_modifiable(actor, project_id=project_id, job_id=job_id, provider=str(parameters.get('provider') or ''))
     old = _fields(_store().get(key=RecordKey(job_id), select=_IMPORT_FIELDS))
     if old.get('target_dataset_id'):
@@ -1270,7 +1346,7 @@ def modify_import(actor: ActorContext, *, project_id: str, job_id: str, **parame
 
 
 def dismiss_import(actor: ActorContext, *, project_id: str, job_id: str) -> dict[str, object]:
-    """Hide a terminal import card while preserving the job and dataset records."""
+    """隐藏终态导入卡片，但保留作业与数据集记录。"""
     _require_member(actor, str(project_id))
     store = _store()
     for _ in range(3):

@@ -1,4 +1,4 @@
-"""Experiment report composition and live SDK V3 persistence facade."""
+"""实验报告编排与 SDK V3 实时持久化门面。"""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ SUPPORTED_FORMATS = frozenset({"markdown"})
 
 
 def _emit_report_audit(action: str, actor: ActorContext, content: str) -> None:
+    """写入实验报告操作审计日志；写入失败只记告警不阻断主流程。"""
     try:
         from .. import _get_plugin
 
@@ -33,6 +34,7 @@ def _emit_report_audit(action: str, actor: ActorContext, content: str) -> None:
 
 
 def _response(record: ExperimentReportRecord) -> dict[str, object]:
+    """把报告持久记录序列化为 API 响应字典。"""
     return {
         "id": record.id,
         "project_id": record.project_id,
@@ -49,6 +51,7 @@ def _response(record: ExperimentReportRecord) -> dict[str, object]:
 
 
 def _raise_public(error: Exception) -> None:
+    """把底层异常映射为插件公开异常类型后重抛。"""
     if isinstance(error, PermissionError):
         raise IDORError(str(error)) from error
     if isinstance(error, (TypeError, ValueError, PluginConflictError, PluginValidationError)):
@@ -63,6 +66,7 @@ def _format_markdown_report(
     comparison: dict[str, Any] | None,
     generated_by: int,
 ) -> str:
+    """把实验信息与对比数据渲染为 Markdown 报告文本。"""
     lines = [
         f"# {title}",
         "",
@@ -130,6 +134,7 @@ def _format_markdown_report(
 
 
 def _require_access(data, actor: ActorContext, project_id: str) -> None:
+    """校验调用者可访问项目：超管只要求项目存在，其余须为成员。"""
     if actor.is_superuser:
         if not ProjectAccessRepository(data).exists(project_id):
             raise NotFound("项目不存在")
@@ -156,6 +161,34 @@ def generate_experiment_report(
     object_key: str = "",
     report_format: str = "markdown",
 ) -> dict[str, object]:
+    """按幂等键生成并持久化实验报告。
+
+    快照记录请求事实、实验/分析/对比数据与 Markdown 文本；幂等键
+    重放时核对请求事实一致才返回同一报告。
+
+    Args:
+        data: 插件数据客户端。
+        actor: 调用身份，须为项目成员。
+        project_id: 项目标识符。
+        idempotency_key: 幂等键。
+        title: 报告标题。
+        experiment_id: 可选实验 ID（提供时生成实验分析）。
+        job_ids: 可选对比任务 ID。
+        run_ids: 可选对比 Run ID。
+        metric_names: 可选指标名过滤。
+        param_keys: 可选超参键过滤。
+        max_points: 每序列最大采样点数。
+        object_key: 可选外部对象键。
+        report_format: 报告格式（目前仅 markdown）。
+
+    Returns:
+        报告响应字典。
+
+    Raises:
+        ValidationError: 幂等键被不同请求使用或参数非法。
+        IDORError: 非项目成员或实验跨项目。
+        NotFound: 项目不存在。
+    """
     # 统一归一到 UUID 规范形式：幂等事实、授权检查、对比与落库都使用同一表示，
     # 避免同一请求以无连字符/大写形式重放时误判为“不同报告请求”。
     project_id = canonical_uuid_text(str(project_id or "").strip())
@@ -283,6 +316,7 @@ def list_experiment_reports(
     limit: int = 50,
     page: int = 1,
 ) -> list[dict[str, object]]:
+    """分页列出项目的实验报告，可按实验过滤。"""
     try:
         result_page = ExperimentReportV3Service(data).list_for_project(
             actor_user_id=actor.user_id,
@@ -298,6 +332,7 @@ def list_experiment_reports(
 
 
 def list_report_catalog(data, actor: ActorContext, project_id: str, *, experiment_id: str | None = None, limit: int = 200, page: int = 1) -> dict[str, object]:
+    """分页列出报告目录（仅摘要字段，不含快照正文）。"""
     try:
         catalog = ExperimentReportV3Service(data).catalog_for_project(
             actor_user_id=actor.user_id, actor_is_superuser=actor.is_superuser,
@@ -318,6 +353,7 @@ def list_report_catalog(data, actor: ActorContext, project_id: str, *, experimen
 def get_experiment_report(
     data, actor: ActorContext, project_id: str, report_id: str,
 ) -> dict[str, object]:
+    """按项目归属读取单个实验报告的完整内容。"""
     try:
         record = ExperimentReportV3Service(data).get_for_project(
             actor_user_id=actor.user_id,
@@ -335,6 +371,7 @@ def get_experiment_report(
 def delete_experiment_report(
     data, actor: ActorContext, project_id: str, report_id: str,
 ) -> None:
+    """删除实验报告并写审计；删除后推送实验报告列表刷新事件。"""
     existing_experiment_id = ""
     try:
         existing = ExperimentReportV3Service(data).get(

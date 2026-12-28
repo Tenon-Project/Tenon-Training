@@ -1,9 +1,8 @@
-"""Permanent terminal-job deletion and scoped durable artifact reclamation.
+"""永久终态任务删除与受控范围的持久产物回收。
 
-The database transaction removes the job and user-visible task records and
-writes storage cleanup facts. The outbox consumes those facts *before* marking
-published, so object-store failures are retryable. Unknown ownership and shared
-or independently registered assets are preserved, not guessed.
+数据库事务移除任务与用户可见的任务记录并写入存储清理事实。Outbox
+在标记 published *之前*消费这些事实，因此对象存储失败可重试。归属
+不明、共享或独立登记的资产一律保留，不做猜测。
 """
 
 from __future__ import annotations
@@ -66,6 +65,7 @@ _MAX_ROWS = 20_000
 
 
 def _uuid(value: object) -> str:
+    """尽力把值解析为规范 UUID 文本；失败返回空串。"""
     try:
         return str(UUID(str(value)))
     except (ValueError, TypeError, AttributeError):
@@ -73,6 +73,7 @@ def _uuid(value: object) -> str:
 
 
 def _rows(data, model: str, *, filters=(), fields=(), page_size=500, limit=_MAX_ROWS):
+    """分页扫描模型全部行；总数超限或扫描无法完成时抛 Conflict。"""
     repository = data.repository(model)
     result = []
     for page_number in range(1, limit + 2):
@@ -85,8 +86,7 @@ def _rows(data, model: str, *, filters=(), fields=(), page_size=500, limit=_MAX_
             )
         )
         if page.total > limit:
-            # The deletion caller must not interpret a truncated reference scan
-            # as proof of exclusive ownership.
+            # 删除调用方不得把被截断的引用扫描当作独占所有权的证明。
             raise Conflict("关联资源数量超过安全删除检查上限")
         result.extend(page.records)
         if not page.records or len(result) >= page.total:
@@ -95,6 +95,7 @@ def _rows(data, model: str, *, filters=(), fields=(), page_size=500, limit=_MAX_
 
 
 def _exists(data, model, *filters, select):
+    """判断模型在给定条件下是否存在至少一行。"""
     return bool(
         data.repository(model)
         .list(DataQuery(filters=filters, select=select, page_size=1))
@@ -105,6 +106,18 @@ def _exists(data, model, *filters, select):
 def owned_key(
     key: object, *, project_id: str, job_id: str, experiment_id: str, kind: str
 ) -> bool:
+    """判断对象键是否归属当前任务/项目的指定类型命名空间。
+
+    Args:
+        key: 对象键。
+        project_id: 项目 ID。
+        job_id: 任务 ID。
+        experiment_id: 实验 ID。
+        kind: ``artifact`` / ``log`` / ``tensorboard`` / ``archive`` 等。
+
+    Returns:
+        归属成立返回 True；键非法或不归属返回 False。
+    """
     if (
         type(key) is not str
         or not key
@@ -140,7 +153,7 @@ def owned_key(
 
 
 def reserved_job_key(key: object) -> tuple[str, str] | None:
-    """Return an explicit owned artifacts/<project>/<job> namespace, if any."""
+    """返回显式 ``artifacts/<project>/<job>`` 命名空间的 (项目, 任务)，否则 None。"""
     if type(key) is not str:
         return None
     parts = key.split("/")
@@ -155,8 +168,9 @@ def reserved_job_key(key: object) -> tuple[str, str] | None:
 
 
 def scoped_reference_keys(value: object) -> tuple[str, ...]:
-    """Recognize job-owned keys in raw references or qualified object-store URIs.
-    No network or URL dereference. Preserve uncertain historical references.
+    """从原始引用或对象存储 URI 中识别任务专属键。
+
+    不做网络或 URL 解引用；不确定的历史引用原样保留。
     """
     if not isinstance(value, str) or len(value) > 4096:
         return ()
@@ -203,6 +217,7 @@ def scoped_reference_keys(value: object) -> tuple[str, ...]:
 
 
 def scoped_owner_job(key: object) -> str | None:
+    """从引用中推导其归属的任务 UUID；无法推导时返回 None。"""
     for candidate in scoped_reference_keys(key):
         parts = candidate.split("/")
         return _uuid(
@@ -212,6 +227,7 @@ def scoped_owner_job(key: object) -> str | None:
 
 
 def _reference_strings(value: object, *, depth=0):
+    """深度遍历嵌套结构，产出其中全部字符串；深度超限抛 Conflict。"""
     if depth > 64:
         raise Conflict("对象引用嵌套超过安全检查上限")
     if isinstance(value, Mapping):
@@ -225,7 +241,11 @@ def _reference_strings(value: object, *, depth=0):
 
 
 def touch_cache_references(transaction, project_id: str, *values: object) -> None:
-    """Fence nested cache references, including s3://... and UUID references."""
+    """栅栏嵌套缓存引用，覆盖 s3:// 形式与 UUID 引用。
+
+    对每个识别出的任务专属键与产物 ID 触碰产物版本，使并发删除与
+    本写入互相排斥。
+    """
     repo = transaction.repository("TrainingArtifact")
     identifiers = set()
     examined = 0
@@ -261,6 +281,7 @@ def touch_cache_references(transaction, project_id: str, *values: object) -> Non
 def assert_experiment_scope(
     data, *, project_id: str, experiment_id: str | None
 ) -> None:
+    """校验实验存在且属于当前项目。"""
     if experiment_id:
         row = data.repository("Experiment").get(
             key=RecordKey(str(experiment_id)), select=("project_id",)
@@ -277,12 +298,11 @@ def touch_project_scope(
     expected_version: int | None = None,
     deletion_approval_id: str = "",
 ) -> int:
-    """Serialize independent scope creations with project/experiment deletion.
+    """用项目版本 CAS 串行化独立的范围创建与项目/实验删除。
 
-    Experiment's current declared model has no update operation; its owning
-    project version is the common lock for all scope writers. Check experiment
-    existence *after* acquiring that lock. Do not acquire project after job or
-    artifact locks, avoiding reverse ordering with deletion.
+    实验的当前声明模型没有更新操作；其所属项目的版本是所有范围
+    写入方的公共锁。取得该锁之后再检查实验存在性。不要在任务或
+    产物锁之后再取项目锁，避免与删除路径形成反向加锁顺序。
     """
     projects = data.repository("Project")
     row = projects.get(key=RecordKey(str(project_id)), select=("membership_version",))
@@ -303,7 +323,7 @@ def touch_project_scope(
 
 
 def touch_job(data, job_id: str, project_id: str, *, dispatch_source: str | None = None) -> None:
-    """Serialize new owned-data writes against the permanent job delete CAS."""
+    """用任务版本 CAS 串行化新的归属数据写入与任务永久删除。"""
     repository = data.repository("TrainingJob")
     row = repository.get(key=RecordKey(job_id), select=("project_id", "state", "runner_exec_handle") if dispatch_source is not None else ("project_id", "state"))
     if row is None or str(row.fields["project_id"]) != project_id:
@@ -331,12 +351,11 @@ def reserve_external_write(
     kind: str,
     experiment_id: str = "",
 ) -> str:
-    """Commit a job-scoped external write claim before using an external port.
+    """在使用外部端口前提交一条任务范围的写入声明。
 
-    The host's data transaction explicitly forbids object-storage calls. A
-    pending claim is a durable fence (not a time-limited guess); if the external
-    request or the final metadata transaction has an uncertain outcome, it must
-    remain pending and block destructive deletion until investigated.
+    宿主的数据事务明确禁止对象存储调用。待确认声明是持久栅栏（不是
+    有时限的猜测）；若外部请求或最终元数据事务结果不确定，必须保持
+    待确认并阻断破坏性删除，直到完成调查。
     """
     if kind not in _WRITE_KINDS or not owned_key(
         object_key,
@@ -378,6 +397,20 @@ def reserve_external_write(
 
 
 def _write_claim(repository, claim_id: str, job_id: str, project_id: str):
+    """读取外部写入声明并校验归属与对象有效性。
+
+    Args:
+        repository: outbox 仓储。
+        claim_id: 声明记录 ID。
+        job_id: 任务 ID。
+        project_id: 项目 ID。
+
+    Returns:
+        ``(声明记录, 载荷字典)`` 二元组。
+
+    Raises:
+        Conflict: 声明不存在、归属或对象无效。
+    """
     claim = repository.get(
         key=RecordKey(claim_id),
         select=("aggregate_id", "project_id", "event_type", "payload_json"),
@@ -407,10 +440,10 @@ def _write_claim(repository, claim_id: str, job_id: str, project_id: str):
 
 
 def begin_external_write(data, claim_id: str, *, job_id: str, project_id: str) -> None:
-    """The last durable fence before an external side effect.
+    """外部副作用前的最后一道持久栅栏：把声明从 reserved 翻转为 pending。
 
-    A reserved but never-started operation is provably cancellable. A started
-    operation is not recoverable by age or missing object alone.
+    已保留但从未启动的操作可被证明可取消；已启动的操作不能仅凭
+    时间流逝或对象缺失就判定可回收。
     """
     with data.transaction() as transaction:
         touch_job(transaction, job_id, project_id)
@@ -431,6 +464,18 @@ def begin_external_write(data, claim_id: str, *, job_id: str, project_id: str) -
 def close_external_write(
     transaction, claim_id: str, *, job_id: str, project_id: str, issued=False
 ):
+    """关闭外部写入声明：预签发类记为 issued 并算出安全时间，普通类记 closed。
+
+    Args:
+        transaction: 当前事务。
+        claim_id: 声明记录 ID。
+        job_id: 任务 ID。
+        project_id: 项目 ID。
+        issued: 是否为预签发类写入。
+
+    Raises:
+        Conflict: 声明状态或关闭方式不匹配。
+    """
     repository = transaction.repository("JobOutboxEvent")
     claim, payload = _write_claim(repository, claim_id, job_id, project_id)
     if claim.fields["event_type"] in (EXTERNAL_WRITE_CLOSED, EXTERNAL_WRITE_ISSUED):
@@ -462,8 +507,10 @@ def close_external_write(
 
 
 def cancel_unstarted_writes(transaction, *, job_id: str, project_id: str) -> None:
-    """Requires the caller's lock/CAS on TrainingJob before cancelling.
-    No external call can cross a cancelled claim because begin uses that lock.
+    """取消任务全部未启动的外部写入声明。
+
+    要求调用方已持有 TrainingJob 的锁/CAS。已取消的声明不会有外部
+    调用跨过，因为 begin 使用同一把锁。
     """
     repo = transaction.repository("JobOutboxEvent")
     for row in _rows(
@@ -489,10 +536,10 @@ def cancel_unstarted_writes(transaction, *, job_id: str, project_id: str) -> Non
 
 
 def touch_artifact_reference(data, artifact_id: str, project_id: str) -> None:
-    """Reference writers touch the artifact version in their own transaction.
+    """引用写入方在自己的事务里触碰产物版本。
 
-    A concurrent deletion must either see the committed reference or conflict
-    on the artifact version, rolling back all tombstones and GC intents.
+    并发删除要么看到已提交的引用，要么在产物版本上冲突并回滚全部
+    墓碑与 GC 意图。
     """
     repository = data.repository("TrainingArtifact")
     row = repository.get(
@@ -516,6 +563,7 @@ def touch_artifact_reference(data, artifact_id: str, project_id: str) -> None:
 
 
 def touch_guarded_object_reference(data, artifact_id, project_id, object_key):
+    """触碰受保护对象键对应的产物版本；键必须与来源产物精确一致。"""
     if not isinstance(object_key, str) or not object_key.startswith("guarded/"):
         return
     row = data.repository("TrainingArtifact").get(
@@ -534,6 +582,7 @@ def touch_guarded_object_reference(data, artifact_id, project_id, object_key):
 def touch_submission_references(
     data, values: Mapping[str, object], project_id: str
 ) -> None:
+    """触碰任务提交引用的产物版本：复现包输入、恢复检查点与受保护缓存。"""
     bundle = values.get("repro_bundle_json") or {}
     ids = {
         str(item["artifact_id"])
@@ -562,6 +611,7 @@ def touch_submission_references(
 
 
 def _matches(value: object, references: set[str]) -> bool:
+    """递归判断嵌套值是否引用了给定的键或 ID 集合。"""
     if isinstance(value, Mapping):
         return any(_matches(item, references) for item in value.values())
     if isinstance(value, (tuple, list)):
@@ -583,11 +633,11 @@ def protected_reference(
     checkpoint_ids=(),
     deleting_job_ids: frozenset[str] = frozenset(),
 ) -> bool:
-    """Check independent references, not just another row with the same name.
+    """检查独立引用，而不只是同名行。
 
-    A registered model may reference a key directly (even without artifact_id),
-    while shared tracking runs, resume jobs and pipelines may reference an ID.
-    Incomplete/over-limit scans raise; callers then preserve rather than delete.
+    已注册模型可能直接引用对象键（即使没有 artifact_id），共享的
+    Tracking 运行、续训任务与流水线可能引用 ID。扫描不完整或超限
+    时抛错，调用方随后选择保留而不是删除。
     """
     related = _rows(
         data,
@@ -610,8 +660,8 @@ def protected_reference(
         *artifact_ids,
         *(str(value) for value in checkpoint_ids),
     } - {""}
-    # Legacy model versions always bind a training artifact; normal model registration
-    # validates project scope. Current registered models can also hold a raw object key.
+    # 历史模型版本总是绑定训练产物；正常模型注册会校验项目范围。
+    # 当前已注册模型也可能持有原始对象键。
     for row in _rows(data, "ModelVersion", fields=("artifact_id",)):
         if str(row.fields.get("artifact_id") or "") in artifact_ids:
             return True
@@ -639,11 +689,10 @@ def protected_reference(
             filters=(DataFilter("artifact_id", "eq", art_id),),
             fields=("run_id",),
         ):
-            # Tracking is an independent retention domain: source and job_id are
-            # user-writable and raw samples are mirrored to external telemetry.
-            # Even a same-job run can be independently registered or shared.
-            # Do not remove a referenced artifact until that domain can prove
-            # exclusive ownership and atomically close all asynchronous writers.
+            # Tracking 是独立的保留域：source 与 job_id 用户可写，
+            # 原始样本会镜像到外部遥测。即使同任务的 run 也可能被
+            # 独立注册或共享。在该域证明独占所有权并原子关闭全部
+            # 异步写入方之前，不移除被引用的产物。
             return True
 
     for art_id in artifact_ids:
@@ -691,8 +740,8 @@ def protected_reference(
         fields=("job_id",),
         page_size=200,
     ):
-        # TensorBoard event files have their own retained Tracking/telemetry
-        # lifecycle, including same-job references.
+        # TensorBoard 事件文件有自己保留的 Tracking/遥测生命周期，
+        # 包括同任务内的引用。
         return True
     return False
 
@@ -701,10 +750,10 @@ def assert_scope_independent_assets(
     data, *, project_id: str, experiment_id: str | None = None, include_assets: bool = False,
     approved_workspace_scope: tuple = (),
 ):
-    """Do not destroy a parent scope needed by independent durable resources.
+    """不销毁独立持久资源所需的父级范围。
 
-    Individual job deletion may retain an independent run or model in its
-    existing project/experiment. Parent removal must not make them inaccessible.
+    单任务删除可以让独立 run 或模型保留在既有项目/实验中；父级
+    移除不能使它们变得不可访问。
     """
     project = DataFilter("project_id", "eq", project_id)
     if experiment_id is None:
@@ -750,7 +799,7 @@ def assert_scope_independent_assets(
 
 
 def assert_project_quiescent(data, project_id: str, *, approved_workspace_scope: tuple = ()) -> None:
-    """Reject active imports and unreclaimed storage before deleting a project."""
+    """删除项目前拒绝活跃的导入与未回收的存储。"""
     project = DataFilter("project_id", "eq", project_id)
     workspace_owners = {item["id"]: item["owner_user_id"] for item in approved_workspace_scope}
     for model in ("StorageReservation", "StorageAllocation"):
@@ -785,7 +834,7 @@ def assert_project_quiescent(data, project_id: str, *, approved_workspace_scope:
             raise Conflict("项目训练执行或产物清理尚未完成，请等待任务回收")
         if fields["state"] not in TERMINAL | {"killed"}:
             parent = job_map.get(str(fields["job_id"]))
-            # Historical never-dispatched attempts own no execution or storage.
+            # 历史从未派发的尝试不拥有任何执行或存储。
             if not (fields["state"] == "running" and parent is not None
                     and parent.fields["state"] in TERMINAL
                     and parent.fields["actual_gpu_hours"] is not None
@@ -814,6 +863,7 @@ def assert_project_quiescent(data, project_id: str, *, approved_workspace_scope:
 
 
 def delete_project_assets(data, project_id: str):
+    """级联删除项目的全部派生资产行，返回各模型删除计数。"""
     project = DataFilter("project_id", "eq", project_id)
 
     def remove(model, owner, field, size=100):
@@ -848,6 +898,10 @@ def delete_project_assets(data, project_id: str):
 
 
 def retire_project_artifacts(data, project_id: str, job_ids: frozenset[str]):
+    """标记删除项目内指定任务集合的产物行及其检查点。
+
+    遇到独立/共享产物或受保护引用时抛 Conflict，阻止范围删除。
+    """
     artifacts = data.repository("TrainingArtifact")
     for row in _rows(
         data, "TrainingArtifact",
@@ -878,6 +932,7 @@ def retire_project_artifacts(data, project_id: str, job_ids: frozenset[str]):
 def assert_scope_no_retained_artifacts(
     data, *, project_id: str, experiment_id: str | None = None
 ):
+    """断言范围内没有未删除的训练产物行。"""
     for item in _rows(
         data,
         "TrainingArtifact",
@@ -901,15 +956,19 @@ def assert_reclaimed(
     actual_gpu_hours=None,
     reserved_gpu_hours=0,
 ) -> None:
+    """断言任务的全部资源与执行已可信回收，否则抛 Conflict。
+
+    覆盖：终态与用量结算、外部写入声明、调度队列、存储/GPU/CPU/
+    分布式租约、训练尝试清理、运行环境回收证明。
+    """
     if state not in TERMINAL:
         raise Conflict("只能永久删除已结束任务")
     if actual_gpu_hours is None and (
         runner_handle or float(reserved_gpu_hours or 0) > 0
     ):
         raise Conflict("任务用量尚未完成终态结算")
-    # Historical direct presigned URLs cannot be individually revoked, and
-    # expiry alone does not prove previously admitted PUT/compose terminated.
-    # Keep specific uncertain job-owned external writes blocked.
+    # 历史直签 URL 无法单独吊销，仅凭过期也不证明此前放行的
+    # PUT/compose 已终止。具体的不确定任务专属外部写入保持阻断。
     for claim in _rows(
         data,
         "JobOutboxEvent",
@@ -924,8 +983,8 @@ def assert_reclaimed(
         if str(claim.fields["project_id"]) != project_id:
             raise Conflict("任务外部写入归属无效")
         payload = claim.fields["payload_json"]
-        # An explicit independent TensorBoard/Tracking reference is retained,
-        # not inferred from arbitrary caller-supplied source/job labels.
+        # 显式的独立 TensorBoard/Tracking 引用是保留项，不从调用方
+        # 提供的任意 source/job 标签推断。
         if payload.get("kind") == "tensorboard_presign" and _exists(
             data,
             "TensorBoardEventFile",
@@ -1036,8 +1095,8 @@ def assert_reclaimed(
     ):
         raise Conflict("历史任务存在未能证明终止的直接产物上传")
 
-    # Require actual cleanup success for every concrete execution. A historical
-    # missing receipt is not evidence of reclamation.
+    # 每个具体执行都要求实际清理成功；历史回执缺失不能作为
+    # 已回收的证据。
     handles = {
         str(row.fields["runner_exec_handle"]): row
         for row in attempts
@@ -1095,8 +1154,8 @@ def assert_reclaimed(
                 and latest.fields["payload_json"].get("verified_source_plugin")
                 == "training-runner-" + attempt.fields["runner_kind"]
             )
-            # A V5b gated collection that settled and cleared its authenticated
-            # cleanup flag plus a matching legacy receipt is historical corroboration.
+            # V5b 门控采集已结算并清除了已认证的清理标记，且与
+            # 匹配的旧式回执一致，可作为历史佐证。
             delivery = attempt.fields.get("artifact_delivery_json") or {}
             corroborated = (
                 latest is not None
@@ -1126,6 +1185,7 @@ def _cleanup_intent(
     artifact_id="",
     claim_id="",
 ):
+    """为任务专属对象登记存储清理 GC 意图；键不归属时返回 False。"""
     if not owned_key(
         object_key,
         project_id=project_id,
@@ -1162,8 +1222,8 @@ def _cleanup_intent(
 
 
 def assert_no_unverified_job_owned_legacy(data, job_id, project_id):
-    # Do not treat generic legacy rows as proof safe for destruction. They
-    # include historical direct URL and delayed host writes without fencing.
+    # 不把泛化的历史行当作可安全销毁的证明。它们包括无栅栏的
+    # 历史直链与延迟宿主写入。
     for artifact in _rows(
         data,
         "TrainingArtifact",
@@ -1176,7 +1236,7 @@ def assert_no_unverified_job_owned_legacy(data, job_id, project_id):
             continue
         if artifact.fields["source"] == "runner":
             raise Conflict("历史 Runner 产物无可信外部写入终止证明")
-        # SDK/registered/independent Tracking assets retained, never destroyed.
+        # SDK/注册/独立 Tracking 资产保留，绝不销毁。
     for model, key_field in (
         ("TrainingJobLogChunk", "object_key"),
         ("ExperimentArchive", "bundle_object_key"),
@@ -1194,7 +1254,7 @@ def assert_no_unverified_job_owned_legacy(data, job_id, project_id):
 def delete_job_rows(
     transaction, job, *, project_id, experiment_id, actor_user_id, approval_id
 ):
-    """Single job permanent logical deletion, guarded byte destruction asynchronously."""
+    """单任务永久逻辑删除；字节销毁由 outbox 异步执行。"""
     from ..repositories.reliable_output_retention import purge_reliable_output_for_job
     from .guarded_artifacts import purge_guarded_artifacts_for_job
 
@@ -1294,6 +1354,7 @@ def delete_job_rows(
 
 
 def consume_storage_cleanup(plugin, record):
+    """历史对象清理入口：需要可信外部写入终止凭证，不执行通用删除。"""
     raise Conflict("历史对象清理保持待确认，需可信外部写入终止凭证，不执行通用删除")
 
 
@@ -1310,12 +1371,18 @@ _JOB_FIELDS = (
 
 
 def _plugin():
+    """返回当前插件实例。"""
     from .. import _get_plugin
 
     return _get_plugin()
 
 
 def _authorize(actor: ActorContext, project_id: str, *, data) -> bool:
+    """校验调用者的任务删除权限；超管路径返回 True。
+
+    Raises:
+        Forbidden: 匿名、服务身份、缺删除权限或需要项目管理员。
+    """
     if actor.is_anonymous or actor.is_service_actor:
         raise Forbidden("需要明确的任务删除权限")
     check = _plugin().ctx.users.check_permission(
@@ -1326,7 +1393,7 @@ def _authorize(actor: ActorContext, project_id: str, *, data) -> bool:
     if not ProjectAuthorizationRepository(data).is_admin(
         project_id, user_id=actor.user_id
     ):
-        # A saved superuser bit in an approval is not current authority.
+        # 审批里保存的超管标记不是当前权限。
         try:
             profile = _plugin().ctx.users.get_current_profile()
         except Exception:
@@ -1338,11 +1405,22 @@ def _authorize(actor: ActorContext, project_id: str, *, data) -> bool:
 
 
 def _require_delete_count_capability(data) -> None:
+    """要求已批准的精确关联计数权限，防止删除路径被降级绕过。"""
     if data.repository("ProfilerTraceSummary").has_restricted_named_query("profiler_artifact_reference_count") is not True:
         raise Forbidden("任务删除缺少已批准的精确关联计数权限")
 
 
 def job_delete_eligibility(actor: ActorContext, job_id: str, *, data=None) -> tuple[bool, str]:
+    """评估当前身份能否永久删除该任务。
+
+    Args:
+        actor: 调用身份。
+        job_id: 任务 ID。
+        data: 数据客户端；缺省取插件实例。
+
+    Returns:
+        ``(是否可删, 不可删原因)``；不可删时原因为空串或提示。
+    """
     data = data or _plugin().ctx.data
     try:
         job = data.repository("TrainingJob").get(key=RecordKey(job_id), select=_JOB_FIELDS)
@@ -1352,7 +1430,7 @@ def job_delete_eligibility(actor: ActorContext, job_id: str, *, data=None) -> tu
         _authorize(actor, project_id, data=data)
         _require_delete_count_capability(data)
     except Exception:
-        # Do not expose details to callers who lack the user/host capability.
+        # 不向缺少用户/宿主能力的调用方暴露细节。
         return False, ""
     try:
         assert_reclaimed(
@@ -1370,10 +1448,12 @@ def job_delete_eligibility(actor: ActorContext, job_id: str, *, data=None) -> tu
 
 
 def can_delete_job(actor: ActorContext, job_id: str, *, data=None) -> bool:
+    """当前身份是否可永久删除该任务。"""
     return job_delete_eligibility(actor, job_id, data=data)[0]
 
 
 def _storage_pending(data, job_id, project_id):
+    """判断任务是否还有未发布的受保护清理墓碑事件。"""
     from ..repositories.reliable_output_retention import GUARDED_PURGE_EVENT
 
     return _exists(
@@ -1388,9 +1468,8 @@ def _storage_pending(data, job_id, project_id):
 
 
 def _approved_delete(actor, job_id, project_id, approval_id, *, data):
-    # Host user permission/profile capabilities are intentionally forbidden
-    # inside data transactions. Check current permission before entering and
-    # transactionally recheck project membership below.
+    # 宿主用户权限/profile 能力被有意禁止在数据事务内调用。进入
+    # 事务前先检查当前权限，进入后在事务内复核项目成员身份。
     current_superuser = _authorize(actor, project_id, data=data)
     _require_delete_count_capability(data)
     with data.transaction() as transaction:
@@ -1424,9 +1503,8 @@ def _approved_delete(actor, job_id, project_id, approval_id, *, data):
             raise NotFound("训练任务不存在")
         if str(job.fields["project_id"]) != project_id:
             raise Forbidden("任务与审批项目不一致")
-        # Project membership edits advance this same project version. Read
-        # membership and then CAS the project row to fence concurrent role or
-        # owner changes in the declared-data transaction.
+        # 项目成员编辑会推进同一项目版本。先读成员资格再 CAS 项目
+        # 行，在声明式数据事务内栅栏并发的角色或归属变更。
         projects = transaction.repository("Project")
         project = projects.get(
             key=RecordKey(project_id), select=("membership_version",)
@@ -1463,6 +1541,16 @@ def _approved_delete(actor, job_id, project_id, approval_id, *, data):
 def request_job_delete(
     actor: ActorContext, job_id: str, *, approval_token: str = ""
 ) -> dict:
+    """申请永久删除训练任务：先走审批门控，再执行删除。
+
+    Args:
+        actor: 调用身份。
+        job_id: 任务 ID。
+        approval_token: 审批幂等令牌；缺省按任务派生。
+
+    Returns:
+        删除结果字典；待审批时含 ``approval_id``。
+    """
     data = _plugin().ctx.data
     job = data.repository("TrainingJob").get(key=RecordKey(job_id), select=_JOB_FIELDS)
     if job is None:

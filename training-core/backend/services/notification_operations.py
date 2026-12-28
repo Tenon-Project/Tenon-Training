@@ -1,4 +1,4 @@
-"""Declared-data notification preference, webhook, and alert operations."""
+"""声明式数据层的通知偏好、Webhook 与告警操作。"""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from . import notifications as facade
 
 
 def _data():
+    """返回当前插件的数据层；插件上下文不可用时抛 RuntimeError。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -25,10 +26,12 @@ def _data():
 
 
 def repo() -> NotificationRepository:
+    """构造通知仓库实例。"""
     return NotificationRepository(_data())
 
 
 def _project_access(actor: ActorContext, project_id: str, *, admin: bool = False):
+    """校验调用者对项目（可选管理员级）的访问；返回项目记录。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     repository = ProjectManagementRepository(_data())
@@ -53,6 +56,7 @@ def list_alerts(
     alert_type: str | None = None, level: str | None = None, search: str = "",
     page: int = 1, page_size: int = 50,
 ) -> dict:
+    """分页列出项目告警，支持状态、类型、级别过滤与关键词搜索。"""
     _project_access(actor, project_id)
     rows, total = repo().alerts_page(
         project_id, status=status, alert_type=alert_type, level=level, search=search,
@@ -65,11 +69,13 @@ def list_alerts(
 
 
 def summarize_alerts(actor: ActorContext, project_id: str) -> dict:
+    """返回项目告警的状态计数汇总。"""
     _project_access(actor, project_id)
     return repo().alert_counts(project_id)
 
 
 def resolve_alert(actor: ActorContext, project_id: str, alert_id: str) -> dict:
+    """管理员解决指定告警；已解决时幂等返回，CAS 冲突提示重试。"""
     _project_access(actor, project_id, admin=True)
     repository = repo()
     row = repository.alert(project_id, alert_id)
@@ -88,6 +94,7 @@ def resolve_alert(actor: ActorContext, project_id: str, alert_id: str) -> dict:
 
 
 def get_my_preferences(actor: ActorContext, project_id: str) -> dict:
+    """读取当前用户在项目的通知偏好；不存在时惰性创建。"""
     _project_access(actor, project_id)
     try:
         row = repo().ensure_preference(project_id, actor.user_id)
@@ -101,6 +108,7 @@ def update_my_preferences(
     channels=None, alert_types=None, quiet_hours: dict | None = None,
     muted_until=None, rate_limit_seconds: int | None = None,
 ) -> dict:
+    """更新当前用户的通知偏好；仅写入提供的字段，CAS 冲突提示重试。"""
     _project_access(actor, project_id)
     repository = repo()
     current = repository.ensure_preference(project_id, actor.user_id)
@@ -129,6 +137,7 @@ def update_my_preferences(
 
 
 def list_webhooks(actor: ActorContext, project_id: str) -> dict:
+    """管理员列出项目全部 Webhook。"""
     _project_access(actor, project_id, admin=True)
     items = [facade._webhook_to_response(row) for row in repo().webhooks(project_id)]
     return {'items': items, 'total': len(items)}
@@ -138,6 +147,7 @@ def create_webhook(
     actor: ActorContext, project_id: str, *, name: str, url: str,
     events=None, enabled: bool = True, idempotency_key: str = '',
 ) -> dict:
+    """管理员创建 Webhook；URL 校验，Idempotency-Key 派生幂等键防重。"""
     project = _project_access(actor, project_id, admin=True)
     if not isinstance(idempotency_key, str) or len(idempotency_key) > 64 or any(
         not (character.isascii() and (character.isalnum() or character in '._:-'))
@@ -164,6 +174,7 @@ def update_webhook(
     name: str | None = None, url: str | None = None, events=None,
     enabled: bool | None = None,
 ) -> dict:
+    """管理员更新 Webhook；无变化时跳过写入，CAS 冲突提示重试。"""
     _project_access(actor, project_id, admin=True)
     repository = repo()
     current = repository.webhook(project_id, webhook_id)
@@ -196,6 +207,7 @@ def update_webhook(
 
 
 def delete_webhook(actor: ActorContext, project_id: str, webhook_id: str) -> dict:
+    """管理员删除 Webhook；不存在时幂等返回未删除。"""
     _project_access(actor, project_id, admin=True)
     repository = repo()
     current = repository.webhook(project_id, webhook_id)

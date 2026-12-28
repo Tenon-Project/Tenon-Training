@@ -1,4 +1,4 @@
-"""Native SCM lifecycle for the Training Core project owner."""
+"""Training Core 项目所有者的原生 SCM 仓库生命周期：开通、成员同步与事件联动。"""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ PROJECT_TASK = "training_core.native_scm_project_sync"
 
 
 def _current(plugin, actor_id, project_id, request):
+    """读取当前开通操作记录并校验归属、代次与版本，同时返回成员策略。"""
     record = ManagedRepositoryRepository(plugin.ctx.data).get(request["operation_id"])
     if (
         record is None
@@ -37,6 +38,22 @@ def _current(plugin, actor_id, project_id, request):
 
 
 def native_operation(payload):
+    """training-core 委托入口：执行原生仓库开通或同步。
+
+    要求调用方为 training-core 且携带委托标识；委托范围必须精确
+    等于操作的执行用户与项目。
+
+    Args:
+        payload: 含 ``operation`` / ``operation_id`` / ``generation`` /
+            ``claim_version`` 的字典。
+
+    Returns:
+        对应操作的结果字典。
+
+    Raises:
+        Forbidden: 缺少委托或委托范围不符。
+        ValidationError: 字段或返回不合法。
+    """
     from src.plugin_sdk.errors import (
         PluginConflictError,
         PluginNotFoundError,
@@ -101,6 +118,20 @@ def native_operation(payload):
 
 
 def sync_identity(plugin, project_id, user_id, actor_id):
+    """把单个用户的成员身份同步到原生 SCM 提供方。
+
+    以当前成员快照为基础发起变更；响应必须被忽略（已同步）或推进
+    版本号，否则视为不一致。
+
+    Args:
+        plugin: 插件实例。
+        project_id: 项目 ID。
+        user_id: 目标用户 ID。
+        actor_id: 操作者用户 ID。
+
+    Raises:
+        ValidationError: 同步响应不合法。
+    """
     current = _membership_snapshot(
         ScmMembershipQuery(project_id, user_id), managed=True
     )
@@ -122,6 +153,24 @@ def sync_identity(plugin, project_id, user_id, actor_id):
 
 
 def call(plugin, actor_id, project_id, api, payload):
+    """执行原生 SCM 操作：capabilities 查询、仓库开通或成员同步核对。
+
+    开通路径创建远端仓库并校验回执归属；同步路径拉取目录与成员
+    进度，为未同步成员入队幂等同步任务，并复核定就绪状态。
+
+    Args:
+        plugin: 插件实例。
+        actor_id: 执行用户 ID。
+        project_id: 项目 ID。
+        api: ``capabilities`` / ``provision`` / ``synchronize``。
+        payload: 含操作标识的字典。
+
+    Returns:
+        对应操作的结果字典。
+
+    Raises:
+        Conflict / ValidationError: 操作状态或返回不合法。
+    """
     if api == "capabilities":
         return plugin.host_call_scm_provider(
             "repository.capabilities", {"project_id": project_id}
@@ -271,6 +320,20 @@ def call(plugin, actor_id, project_id, api, payload):
 
 
 def member_worker(plugin, payload):
+    """worker 入口：同步单个项目成员的 SCM 身份。
+
+    尚无托管仓库时返回 unbound，开通流程会同步完整策略。
+
+    Args:
+        plugin: 插件实例。
+        payload: 含 ``project_id`` / ``user_id`` / ``actor_user_id``。
+
+    Returns:
+        含 ``status`` 的结果字典。
+
+    Raises:
+        ValidationError: 载荷字段非法。
+    """
     if type(payload) is not dict or set(payload) != {
         "project_id",
         "user_id",
@@ -282,12 +345,13 @@ def member_worker(plugin, payload):
     try:
         sync_identity(plugin, project_id, user_id, actor_id)
     except NotFound:
-        # No managed repository yet; the provisioning workflow syncs the full policy.
+        # 尚无托管仓库；开通流程会同步完整策略。
         return {"status": "unbound"}
     return {"status": "queued"}
 
 
 def project_worker(plugin, payload):
+    """worker 入口：项目删除后逐成员入队 SCM 侧清理任务。"""
     if type(payload) is not dict or set(payload) != {"project_id", "actor_user_id"}:
         raise ValidationError("Project sync payload differs")
     project_id, actor_id = (
@@ -320,6 +384,18 @@ def project_worker(plugin, payload):
 
 
 def membership_event(event):
+    """事件入口：把项目删除与成员变更事件映射为 SCM 同步任务。
+
+    仅接受 training-core 发布的可信事件；成员事件按当前成员版本
+    派生幂等键，避免重复同步。
+
+    Args:
+        event: 插件事件对象。
+
+    Raises:
+        Forbidden: 事件来源不可信。
+        ValidationError: 事件名或字段非法。
+    """
     if type(event) is not PluginEvent or event.source_plugin != "training-core":
         raise Forbidden("Trusted Training Core event required")
     data = event.data

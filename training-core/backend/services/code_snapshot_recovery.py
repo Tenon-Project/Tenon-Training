@@ -1,3 +1,4 @@
+"""代码快照恢复：重投超时物化任务并补建托管仓库的首个默认分支快照。"""
 from src.plugin_sdk.errors import PluginConflictError
 from src.plugin_sdk.logger import Log
 from src.plugin_sdk.time import system_now
@@ -11,7 +12,22 @@ CODE_SNAPSHOT_RECOVERY_TASK_TYPE = 'training_core.recover_code_snapshots'
 
 
 def reconcile_code_snapshots(payload: dict[str, object] | None = None) -> dict[str, int]:
-    """恢复超时物化任务，并补建托管仓库的首个默认分支快照。"""
+    """恢复超时物化任务，并补建托管仓库的首个默认分支快照。
+
+    遍历超过认领超时窗口的过期快照候选并重新入队物化任务；
+    另对托管仓库首个快照失败的候选补建。以幂等键去重，
+    认领冲突（已被其他 worker 领取）的候选直接跳过。
+
+    Args:
+        payload: 可选负载，仅允许 ``limit`` 键控制单轮处理上限（1-100，默认 100）。
+
+    Returns:
+        包含 ``claimed``（认领数）、``enqueued``（入队成功数）与
+        ``failed``（入队失败数）的统计字典。
+
+    Raises:
+        ValidationError: 负载类型非法或 limit 超出 1-100 范围时抛出。
+    """
     value = {} if payload is None else payload
     if type(value) is not dict or set(value) - {'limit'}:
         raise ValidationError('代码镜像恢复参数无效')

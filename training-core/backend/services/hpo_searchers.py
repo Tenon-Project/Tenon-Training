@@ -246,6 +246,7 @@ class BaseSearcher:
         direction: str = 'minimize',
         seed: int = 0,
     ) -> None:
+        """初始化搜索器：绑定 Optuna 采样/裁剪器并准备空搜索空间。"""
         self.max_trials = max_trials
         self.max_concurrent = max_concurrent
         self.direction = direction
@@ -481,11 +482,13 @@ class RandomSearcher(BaseSearcher):
     strategy = 'random'
 
     def initial_trials(self, space: dict[str, HparamSpec], rng: _random.Random) -> list[Action]:
+        """绑定搜索空间并按并发上限产出首批创建动作。"""
         self._bind_space(space)
         count = min(self.max_trials, self.max_concurrent)
         return [self._ask_action() for _index in range(count)]
 
     def on_trial_completed(self, trial_id: str, metric_value: float, step: int) -> list[Action]:
+        """回报终值后按剩余预算继续采样。"""
         self._tell_trial(trial_id, value=metric_value)
         self.pending_trials = max(0, self.pending_trials - 1)
         if self.created_trials < self.max_trials:
@@ -493,14 +496,17 @@ class RandomSearcher(BaseSearcher):
         return []
 
     def on_trial_failed(self, trial_id: str, failure_type: str) -> list[Action]:
+        """回报失败后按剩余预算继续采样。"""
         super().on_trial_failed(trial_id, failure_type)
         return [self._ask_action()] if not self.force_done and self.created_trials < self.max_trials else []
 
     def snapshot(self) -> dict[str, Any]:
+        """序列化随机搜索器状态（与基类一致）。"""
         return super().snapshot()
 
     @classmethod
     def restore(cls, state: dict[str, Any]) -> 'RandomSearcher':
+        """从快照重建随机搜索器。"""
         s = cls(
             max_trials=state['max_trials'],
             max_concurrent=state['max_concurrent'],
@@ -524,6 +530,7 @@ class GridSearcher(BaseSearcher):
         direction: str = 'minimize',
         seed: int = 0,
     ) -> None:
+        """初始化网格搜索器并准备空剩余组合列表。"""
         super().__init__(
             max_trials=max_trials,
             max_concurrent=max_concurrent,
@@ -554,12 +561,14 @@ class GridSearcher(BaseSearcher):
         return action
 
     def initial_trials(self, space: dict[str, HparamSpec], rng: _random.Random) -> list[Action]:
+        """首次调用时展开全部网格点，再按并发上限产出创建动作。"""
         if not self.remaining:
             self.set_grid(space)
         count = min(len(self.remaining), self.max_concurrent)
         return [self._ask_grid_action() for _index in range(count)]
 
     def on_trial_completed(self, trial_id: str, metric_value: float, step: int) -> list[Action]:
+        """回报终值后继续枚举剩余网格点。"""
         self._tell_trial(trial_id, value=metric_value)
         self.pending_trials = max(0, self.pending_trials - 1)
         if self.remaining:
@@ -567,16 +576,19 @@ class GridSearcher(BaseSearcher):
         return []
 
     def on_trial_failed(self, trial_id: str, failure_type: str) -> list[Action]:
+        """回报失败后继续枚举剩余网格点。"""
         super().on_trial_failed(trial_id, failure_type)
         return [self._ask_grid_action()] if not self.force_done and self.remaining else []
 
     def snapshot(self) -> dict[str, Any]:
+        """序列化网格搜索器状态，附加剩余组合列表。"""
         s = super().snapshot()
         s['remaining'] = self.remaining
         return s
 
     @classmethod
     def restore(cls, state: dict[str, Any]) -> 'GridSearcher':
+        """从快照重建网格搜索器并恢复剩余组合。"""
         s = cls(
             max_trials=state['max_trials'],
             max_concurrent=state['max_concurrent'],
@@ -615,6 +627,7 @@ class AshaSearcher(BaseSearcher):
         direction: str = 'minimize',
         seed: int = 0,
     ) -> None:
+        """初始化 ASHA 搜索器：绑定 TPE 采样与 SuccessiveHalving 裁剪器。"""
         super().__init__(
             max_trials=max_trials,
             max_concurrent=max_concurrent,
@@ -638,11 +651,13 @@ class AshaSearcher(BaseSearcher):
             self.rungs.append({'units_needed': units_needed, 'metrics': []})
 
     def initial_trials(self, space: dict[str, HparamSpec], rng: _random.Random) -> list[Action]:
+        """绑定搜索空间并按并发上限产出首批创建动作。"""
         self._bind_space(space)
         count = min(self.max_trials, self.max_concurrent)
         return [self._ask_action() for _index in range(count)]
 
     def on_trial_created(self, trial_id: str) -> list[Action]:
+        """新 trial 登记初始 rung。"""
         super().on_trial_created(trial_id)
         self.trial_rungs[trial_id] = 0
         return []
@@ -700,12 +715,14 @@ class AshaSearcher(BaseSearcher):
         return insert_idx
 
     def on_trial_failed(self, trial_id: str, failure_type: str) -> list[Action]:
+        """回报失败后按剩余预算继续采样。"""
         super().on_trial_failed(trial_id, failure_type)
         if self.created_trials < self.max_trials:
             return [self._ask_action()]
         return []
 
     def on_trial_cancelled(self, trial_id: str) -> list[Action]:
+        """回报取消后按剩余预算继续采样。"""
         super().on_trial_cancelled(trial_id)
         if self.created_trials < self.max_trials:
             return [self._ask_action()]
@@ -718,6 +735,7 @@ class AshaSearcher(BaseSearcher):
         return self.created_trials >= self.max_trials and self.pending_trials == 0
 
     def snapshot(self) -> dict[str, Any]:
+        """序列化 ASHA 搜索器状态，附加 rung 配置与进度。"""
         s = super().snapshot()
         s.update({
             'num_rungs': self.num_rungs,
@@ -730,6 +748,7 @@ class AshaSearcher(BaseSearcher):
 
     @classmethod
     def restore(cls, state: dict[str, Any]) -> 'AshaSearcher':
+        """从快照重建 ASHA 搜索器并恢复 rung 进度。"""
         s = cls(
             max_trials=state['max_trials'],
             max_concurrent=state['max_concurrent'],

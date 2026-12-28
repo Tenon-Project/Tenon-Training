@@ -1,3 +1,4 @@
+"""托管代码仓库的统一授权：调用身份、账号状态、权限与成员/管理员判定。"""
 from __future__ import annotations
 
 from src.plugin_sdk.runtime import get_actor_user_id, get_invocation_project_ids
@@ -11,6 +12,25 @@ from ..repositories.project_authorization import ProjectAuthorizationRepository
 
 
 def authorize(plugin, actor: ActorContext, project_id: str, *, manage: bool) -> bool:
+    """校验调用者可对项目管理仓库；返回是否走了超管旁路。
+
+    依次校验：调用身份一致性、调用项目范围、项目存在、账号激活、
+    宿主权限，再判定项目管理员/成员；两者皆否时仅接受当前超管。
+
+    Args:
+        plugin: 插件实例。
+        actor: 调用身份（服务身份一律拒绝）。
+        project_id: 项目 ID。
+        manage: 是否要求管理权限。
+
+    Returns:
+        True 表示以超管身份放行；False 表示按项目角色放行。
+
+    Raises:
+        IDORError: 身份、范围或权限校验失败。
+        NotFound: 项目不存在。
+        UpstreamUnavailable: 宿主用户服务不可用。
+    """
     canonical_id(project_id)
     if type(actor) is not ActorContext or actor._is_service:
         raise IDORError()

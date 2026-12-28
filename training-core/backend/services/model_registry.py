@@ -407,6 +407,7 @@ reject_promotion_request = _operations.reject_promotion_request
 
 
 def _do_high_risk_transition(actor, version_row, from_stage, to_stage, reason, approval_token):
+    """重新读取版本行后执行高风险 stage 转换（走审批门控）。"""
     del from_stage
     version = _operations.repo().version(str(version_row.id))
     if version is None:

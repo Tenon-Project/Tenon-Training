@@ -1,3 +1,4 @@
+"""分布式（Gang）任务执行登记：成员派发、网络预检与终态回执。"""
 from hashlib import sha256
 from re import fullmatch
 from time import time
@@ -16,17 +17,20 @@ ACTIVE_STATES = frozenset({"allocating", "dispatching", "running"})
 
 
 def _uuid(value):
+    """校验规范 UUID 文本并原样返回。"""
     if type(value) is not str or str(UUID(value)) != value:
         raise ValidationError("分布式任务标识无效")
     return value
 
 
 def _root_handle(gang_id):
+    """由 gang ID 派生根派发 handle。"""
     digest = sha256(f"training-scheduler:gang:{gang_id}".encode("ascii")).hexdigest()
     return f"dispatch-{digest}"
 
 
 def _matches_job(record, job):
+    """判断成员记录与作业派发的身份、runner 与节点约束是否匹配。"""
     return (
         job is not None and str(job.id) == str(record.fields["job_id"])
         and job.runner_kind == "docker" and job.runner_exec_handle == record.fields["root_handle"]
@@ -35,6 +39,23 @@ def _matches_job(record, job):
 
 
 def ensure_members(payload):
+    """登记分布式成员并签发 Runner 派发/网络委托凭证。
+
+    仅训练调度器核心进程可调用。成员集合必须与作业的节点约束完全
+    一致，派发标识唯一；登记幂等，重放时校验字段一致。
+
+    Args:
+        payload: 含 ``job_id``、``gang_id`` 与 ``members``（node_uuid +
+            dispatch_id 列表，2-8 个）的字典。
+
+    Returns:
+        各成员派发委托引用与网络预检委托引用。
+
+    Raises:
+        Forbidden: 调用方不是训练调度器。
+        ValidationError: 字段、UUID 或派发标识非法。
+        Conflict: 成员与任务派发不匹配或重放冲突。
+    """
     from ..dtos import is_core_process_caller
     if not is_core_process_caller(get_caller_plugin_id()):
         raise Forbidden("只有训练调度器可登记分布式成员")
@@ -102,6 +123,7 @@ def ensure_members(payload):
 
 
 def _member(repository, job_id, handle):
+    """按作业与 handle 查找成员记录。"""
     page = repository.list(DataQuery(
         filters=(DataFilter("job_id", "eq", job_id), DataFilter("handle", "eq", handle)),
         page_size=1,
@@ -110,6 +132,7 @@ def _member(repository, job_id, handle):
 
 
 def _job_members(data, job):
+    """读取作业的全部成员记录并过滤匹配当前派发的行。"""
     result = data.repository(MODEL).list(DataQuery(
         filters=(DataFilter("job_id", "eq", str(job.id)),), page_size=500,
     ))
@@ -117,6 +140,22 @@ def _job_members(data, job):
 
 
 def network_members(*, job_id, gang_id):
+    """供 Docker Runner 读取分布式网络预检的节点范围。
+
+    调用方必须是该作业的提交用户，且作业处于活跃状态并绑定当前
+    gang 根 handle；成员节点集合必须与派发计划一致。
+
+    Args:
+        job_id: 作业 UUID。
+        gang_id: gang UUID。
+
+    Returns:
+        排序后的节点 UUID 列表。
+
+    Raises:
+        Forbidden: 调用方不是 Docker Runner 或身份校验失败。
+        Conflict: 网络范围未登记。
+    """
     if get_caller_plugin_id() != RUNNER:
         raise Forbidden("只有 Docker Runner 可读取分布式网络范围")
     data = get_context().data
@@ -132,6 +171,21 @@ def network_members(*, job_id, gang_id):
 
 
 def record_network(*, job_id, gang_id, report):
+    """记录分布式网络预检结果并持久化到 leader 成员行。
+
+    仅训练调度器核心进程可调用。校验链路方向完整、数值合法后写入；
+    ``ever_ready`` 与 ``cleanup_owner`` 跨轮次累积保留。
+
+    Args:
+        job_id: 作业 UUID。
+        gang_id: gang UUID。
+        report: 含 ``ready``、``links``、``port``、``owner_node`` 的预检结果。
+
+    Raises:
+        Forbidden: 调用方不是训练调度器。
+        ValidationError: 预检结果字段、链路或所有者非法。
+        Conflict: 预检结果与当前任务不匹配。
+    """
     from ..dtos import is_core_process_caller
     if not is_core_process_caller(get_caller_plugin_id()):
         raise Forbidden("只有训练调度器可记录分布式网络结果")
@@ -179,16 +233,34 @@ def record_network(*, job_id, gang_id, report):
 
 
 def _read_network_report(data, job):
+    """读取作业成员中已持久化的最新网络报告。"""
     return next((row.fields["network_report_json"] for row in _job_members(data, job)
                  if row.fields["network_report_json"]), None)
 
 
 def job_network_report(data, job):
+    """投影作业网络报告的对外摘要字段。"""
     report = _read_network_report(data, job)
     return {key: report[key] for key in ("ready", "links", "port", "checked_at_ms")} if report else None
 
 
 def register(data, job, *, handle, resource_id, node_uuid):
+    """登记成员容器资源绑定并置为 running。
+
+    Args:
+        data: 数据客户端。
+        job: 作业记录。
+        handle: 成员派发 handle。
+        resource_id: Runner 侧容器资源标识。
+        node_uuid: 执行节点 UUID。
+
+    Returns:
+        含 ``runner_resource_id`` 的回执字典。
+
+    Raises:
+        NotFound: 成员不存在。
+        Conflict: 回执与派发计划不匹配或容器绑定冲突。
+    """
     with data.transaction() as transaction:
         repository = transaction.repository(MODEL)
         row = _member(repository, str(job.id), handle)
@@ -209,6 +281,7 @@ def register(data, job, *, handle, resource_id, node_uuid):
 
 
 def _payload(row, job):
+    """把成员记录投影为 Runner 侧载荷；与作业不匹配时返回 None。"""
     fields = row.fields
     if not _matches_job(row, job):
         return None
@@ -223,6 +296,7 @@ def _payload(row, job):
 
 
 def get(data, *, job_id, handle):
+    """按作业与 handle 读取成员详情，附网络清理负责节点。"""
     row = _member(data.repository(MODEL), job_id, handle)
     job = JobQueryRepository(data).get(job_id)
     result = _payload(row, job) if row else None
@@ -236,6 +310,7 @@ def get(data, *, job_id, handle):
 
 
 def list_active(data, *, page, page_size):
+    """分页列出处于 running 的成员及其载荷。"""
     result = data.repository(MODEL).list(DataQuery(
         filters=(DataFilter("state", "eq", "running"),),
         ordering=(DataSort("id"),), page=page, page_size=page_size,
@@ -249,6 +324,7 @@ def list_active(data, *, page, page_size):
 
 
 def mark_terminal(data, *, job_id, handle, resource_id):
+    """把成员标记为 terminal；仅 Docker Runner 且资源标识匹配时生效。"""
     if get_caller_plugin_id() != RUNNER:
         raise Forbidden("只有 Docker Runner 可结束分布式成员")
     repository = data.repository(MODEL)

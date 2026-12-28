@@ -1,4 +1,4 @@
-"""Core-owned short-lived, read-only snapshot Git credentials."""
+"""Core 持有的短时只读快照 Git 凭据：签发、核验与吊销。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from .scm_membership import ScmMembershipQuery, _membership_snapshot
 
 
 def identity(source):
+    """构造快照密钥在 SCM 提供方的身份作用域字典。"""
     return {
         "actor": {"user_id": source.actor_user_id},
         "project_id": source.project_id,
@@ -28,6 +29,7 @@ def identity(source):
 
 
 def check_actor(plugin, source):
+    """校验快照声明用户的读取权限与项目状态；不满足时抛 Forbidden。"""
     member = _membership_snapshot(
         ScmMembershipQuery(source.project_id, source.actor_user_id), managed=True
     )
@@ -52,6 +54,25 @@ def check_actor(plugin, source):
 
 
 def prepare(plugin, source, remote):
+    """为快照源准备只读 SSH 密钥并在 SCM 侧确保激活。
+
+    密钥缺失时生成 Ed25519 密钥对并认领 Secret（冲突时复用既有）；
+    随后核验 Secret 描述、元数据归属与密钥材料，最后调用 SCM 确保
+    公钥以只读权限激活。
+
+    Args:
+        plugin: 插件实例。
+        source: 快照源记录。
+        remote: 远端仓库记录。
+
+    Returns:
+        ``(已解析 Secret, grant_id, 公钥指纹)`` 三元组。
+
+    Raises:
+        Forbidden: 声明用户权限或项目状态不满足。
+        ValidationError: SCM 策略响应不合法。
+        Conflict: Secret 或密钥材料核验失败。
+    """
     check_actor(plugin, source)
     scope = identity(source)
     policy = plugin.host_call_scm_provider(
@@ -152,7 +173,7 @@ def prepare(plugin, source, remote):
         or material["known_hosts"] != policy["ssh_known_hosts"]
     ):
         raise Conflict(code="training.code_snapshot_failed")
-    # Derive the public key from the actual retained private material, including old delegations.
+    # 从实际保留的私钥材料推导公钥，旧委托的 Secret 同样适用。
     pair = serialization.load_ssh_private_key(
         material["private_key"].encode(), password=None
     )
@@ -195,6 +216,18 @@ def prepare(plugin, source, remote):
 
 
 def cleanup(plugin, source):
+    """吊销快照源的只读 SSH 密钥；幂等，已不存在时直接视为已吊销。
+
+    Args:
+        plugin: 插件实例。
+        source: 快照源记录。
+
+    Returns:
+        含 ``snapshot_id`` 与 ``revoked`` 的字典。
+
+    Raises:
+        Conflict: SCM 状态响应不合法。
+    """
     scope = identity(source)
     try:
         status = plugin.host_call_scm_provider("training.snapshot.key.status", scope)

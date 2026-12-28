@@ -159,6 +159,20 @@ def generate_job_name_handler(payload: Mapping[str, object]) -> dict[str, object
 
 
 def apply_job_name_handler(payload: Mapping[str, object]) -> dict[str, object]:
+    """worker 入口：把生成的任务名回写到任务记录。
+
+    任务名已被用户改写或任务已消失时静默跳过；写入暂不可用时按
+    30 秒间隔重试至上限（120 次），超时后放弃并保持占位名。
+
+    Args:
+        payload: 含 ``job_id`` / ``name`` / ``attempt`` 的 worker 载荷。
+
+    Returns:
+        执行结果摘要，供 worker 日志记录。
+
+    Raises:
+        ValueError: 回写参数非法。
+    """
     from .job_naming_context import apply_generated_name
 
     job_id, name, attempt = payload.get('job_id'), payload.get('name'), payload.get('attempt')

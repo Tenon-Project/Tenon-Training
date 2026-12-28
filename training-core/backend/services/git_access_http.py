@@ -1,4 +1,9 @@
-"""Project-scoped platform Git token authentication for the trusted SCM proxy."""
+"""可信 SCM 代理的项目级平台 Git 令牌鉴权入口。
+
+用户以 ``tenon-git:<token>`` 的 Basic 凭据直连平台 Git 代理；本模块把
+令牌解析、仓库归属、成员权限与原生平台访问逐层校验后才放行，防止用
+平台令牌跨项目访问或绕过原生仓库 ACL。
+"""
 from __future__ import annotations
 
 import base64
@@ -15,6 +20,17 @@ _SEGMENT=re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,250}\Z")
 
 
 def password(authorization):
+    """从 Authorization 头解析平台 Git 令牌的明文 secret。
+
+    Args:
+        authorization: HTTP ``Authorization`` 头的原始值。
+
+    Returns:
+        冒号分隔凭据中的明文令牌。
+
+    Raises:
+        PermissionError: 头格式、长度或用户名不符合约定。
+    """
     if not isinstance(authorization,str) or len(authorization)>1024:
         raise PermissionError("Git token credential is invalid")
     parts=authorization.split(None,1)
@@ -31,12 +47,26 @@ def password(authorization):
 
 
 def clone_target(value):
+    """把 Git 仓库 URL 归一为 ``(authority, path)`` 绑定标识。
+
+    仅接受无凭据、无查询、无片段的规范 HTTPS 地址；authority 含显式
+    端口，路径必须以 ``.git`` 结尾且各段为受限字符。
+
+    Args:
+        value: Git 仓库 URL。
+
+    Returns:
+        ``(netloc, path)`` 二元组。
+
+    Raises:
+        ValueError: URL 结构或片段非法。
+    """
     parsed=urlsplit(value)
     if (parsed.scheme!="https" or not parsed.hostname or parsed.username is not None
             or parsed.password is not None or parsed.query or parsed.fragment
             or parsed.netloc.lower()!=parsed.netloc):
         raise ValueError("Git repository identity is invalid")
-    # Explicit authority including external port is part of the binding.
+    # 显式 authority（含外部端口）也是绑定的一部分。
     if parsed.port==0 or ".." in parsed.hostname or any(c.isspace() for c in parsed.netloc):
         raise ValueError("Git repository authority is invalid")
     path=parsed.path
@@ -49,6 +79,22 @@ def clone_target(value):
 
 
 def operation(authority,uri,method):
+    """把代理收到的 Git 请求映射为 ``(target, read/write)`` 操作。
+
+    仅识别 upload-pack / receive-pack 两类端点；其余（含 LFS 控制元数据）
+    一律拒绝，不隐含授予写权限。
+
+    Args:
+        authority: 代理 authority（host[:port]）。
+        uri: 请求路径与查询串。
+        method: HTTP 方法。
+
+    Returns:
+        ``(clone 目标, "read"/"write")`` 二元组。
+
+    Raises:
+        ValueError: URI 非法或操作不受支持。
+    """
     if (not isinstance(uri,str) or len(uri)>2048 or any(c.isspace() for c in uri) or "#" in uri):
         raise ValueError("Git operation is invalid")
     path,_,query=uri.partition("?")
@@ -62,11 +108,28 @@ def operation(authority,uri,method):
     if method=="POST" and not query:
         if endpoint=="git-upload-pack":return target,"read"
         if endpoint=="git-receive-pack":return target,"write"
-    # LFS control metadata is handled separately; never grant implicit writes.
+    # LFS 控制元数据另行处理；绝不据此隐含授予写权限。
     raise ValueError("Unsupported Git token operation")
 
 
 def authorize(secret,*,authority,uri,method):
+    """校验平台 Git 令牌对一次代理请求的完整访问权。
+
+    依次验证令牌有效性、操作映射、scope、项目成员身份、仓库唯一归属
+    与原生平台 ACL；外部 ACL 调用可能较慢，返回前复核令牌与成员状态。
+
+    Args:
+        secret: 明文平台 Git 令牌。
+        authority: 代理 authority（host[:port]）。
+        uri: 请求路径与查询串。
+        method: HTTP 方法。
+
+    Returns:
+        令牌绑定的用户 ID。
+
+    Raises:
+        PermissionError: 令牌、scope、成员、仓库归属或原生 ACL 校验失败。
+    """
     claims=git_credentials.verify_token(secret)
     if claims is None:
         raise PermissionError("Git token is invalid or expired")
@@ -109,7 +172,7 @@ def authorize(secret,*,authority,uri,method):
     })
     if native!={"authorized":True}:
         raise PermissionError("Native repository access denied")
-    # Recheck token and membership after potentially slow external ACL calls.
+    # 外部 ACL 调用可能较慢，返回前复核令牌与成员状态。
     current_project = data.repository("Project").get(key=RecordKey(project), select=("archived",))
     if (current_project is None or current_project.fields["archived"] is not False or git_credentials.verify_token(secret)!=claims or not access.is_member(project,user_id=user)
             or required=="write" and not access.can_edit_code(project,user_id=user)):

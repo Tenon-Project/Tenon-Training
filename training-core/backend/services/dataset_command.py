@@ -1,4 +1,4 @@
-"""Dataset command references: selected immutable version binding, never shell evaluation."""
+"""数据集命令引用：绑定所选不可变版本，绝不进行 shell 求值。"""
 from __future__ import annotations
 
 import re
@@ -17,6 +17,7 @@ _PUBLIC_START = "{dataset"
 
 
 def has_dataset_reference(entrypoint: str, args) -> bool:
+    """判断入口命令或参数中是否出现数据集占位符标记。"""
     tokens = (entrypoint, *args)
     if any(_PUBLIC_START in value or _INTERNAL in value for value in tokens):
         return True
@@ -29,6 +30,7 @@ def has_dataset_reference(entrypoint: str, args) -> bool:
 
 
 def _invalid() -> ValidationError:
+    """构造数据集占位符校验失败的统一异常。"""
     return ValidationError(
         "数据集命令变量无效：请插入本任务已选择的数据集版本，必要时使用引号保护路径",
         code="training.invalid_dataset_placeholder",
@@ -36,6 +38,7 @@ def _invalid() -> ValidationError:
 
 
 def _valid_suffix(suffix: str) -> bool:
+    """校验占位符后缀路径段安全：禁止穿越、控制字符与特殊符号。"""
     if not suffix:
         return True
     return suffix.startswith("/") and all(
@@ -47,10 +50,21 @@ def _valid_suffix(suffix: str) -> bool:
 
 
 def bind_dataset_command(entrypoint: str, args, selected_versions):
-    """Return dispatcher-only command with bound IDs; original saved command is unchanged.
+    """返回仅面向派发器的已绑定命令；原始保存命令保持不变。
 
-    The reserved internal marker is rejected in submitted commands. Only exact
-    selected records, already authorized by the project's repository, can bind.
+    提交命令中的保留内部标记会被拒绝。只有项目仓库已授权的精确
+    已选版本记录才能绑定，未选的占位符一律校验失败。
+
+    Args:
+        entrypoint: 入口命令字符串。
+        args: 命令参数元组。
+        selected_versions: 已选数据集版本记录集合。
+
+    Returns:
+        绑定版本 ID 后的命令与参数字典元组；无引用时原样返回。
+
+    Raises:
+        ValidationError: 占位符非法、版本未选或结果超长。
     """
     args = tuple(args)
     if not has_dataset_reference(entrypoint, args):
@@ -88,7 +102,7 @@ def bind_dataset_command(entrypoint: str, args, selected_versions):
             raise _invalid() from exc
         if not label or len(label) > 100:
             raise _invalid()
-        # Canonical encoding except percent hex case. No aliases or double decoding.
+        # 除百分号十六进制大小写外做规范编码；不做别名或二次解码。
         canonical = quote(label, safe="-._~")
         normalize = lambda text: re.sub(r"%[0-9a-fA-F]{2}", lambda m: m.group(0).upper(), text)
         if normalize(encoded) != normalize(canonical):
@@ -102,7 +116,7 @@ def bind_dataset_command(entrypoint: str, args, selected_versions):
     bound_args = tuple(bind(token) for token in args)
     if len(bound_command) > 500:
         raise _invalid()
-    # Ensure raw marker is not lost by shell lexical escaping (backslash fragments).
+    # 确认原始标记未被 shell 词法转义丢失（反斜杠拆分片段）。
     if _PUBLIC_START in bound_command or any(_PUBLIC_START in token for token in bound_args):
         raise _invalid()
     return bound_command, bound_args

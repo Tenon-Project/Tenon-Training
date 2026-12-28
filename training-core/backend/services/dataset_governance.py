@@ -93,6 +93,7 @@ def _get_plugin():
 
 
 def _data():
+    """读取插件数据客户端；插件上下文不可用时抛 RuntimeError。"""
     plugin = _get_plugin()
     if plugin is None:
         raise RuntimeError('training-core 插件上下文不可用')
@@ -100,10 +101,12 @@ def _data():
 
 
 def _repository(source=None) -> GovernanceRepository:
+    """构造治理仓储实例；可传入事务数据源。"""
     return GovernanceRepository(source or _data())
 
 
 def _require_project_member(actor: ActorContext, project_id: str) -> None:
+    """校验调用者是项目成员（项目属主视同成员）。"""
     projects = ProjectManagementRepository(_data())
     project = projects.project(project_id)
     if project is None:
@@ -129,6 +132,7 @@ def _resolve_version_with_access(actor: ActorContext, version_id: str):
 
 
 def require_version_dataset(actor: ActorContext, dataset_id: str, version_id: str) -> None:
+    """校验数据集版本确实归属于给定数据集。"""
     version, _ = _resolve_version_with_access(actor, version_id)
     if canonical_uuid_text(str(version.dataset_id)) != canonical_uuid_text(dataset_id):
         raise NotFound('Dataset 版本不存在')
@@ -326,7 +330,7 @@ def build_profile(actor: ActorContext, version_id: str) -> Dict[str, Any]:
 
 
 def dataset_profile_build_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """worker handler: 构建数据集版本画像。
+    """worker 任务入口：构建数据集版本画像。
 
     读取 DatasetFile 元数据做文件级统计，对结构化文件（CSV/JSON/Parquet）
     下载样本数据用 pandas 推断列名/类型/统计，对图片文件用 PIL 推断尺寸。
@@ -766,7 +770,7 @@ def _ensure_profile_build_started(version_id: str) -> None:
 
 
 def dataset_schema_infer_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """worker handler: 推断数据集版本 Schema。
+    """worker 任务入口：推断数据集版本 Schema。
 
     已有 completed profile 时直接从中同步（columns 为空的空画像行会被
     跳过——历史降级链路的产物，不应让 schema 永远为空）；profile 未就绪
@@ -1112,7 +1116,7 @@ def run_quality_check(actor: ActorContext, version_id: str) -> Dict[str, Any]:
 
 
 def dataset_quality_check_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """worker handler: 执行数据集版本质量检查。
+    """worker 任务入口：执行数据集版本质量检查。
 
     遍历数据集的所有 enabled 规则，比对 profile/数据，写 DatasetQualityResult。
 
@@ -1479,7 +1483,7 @@ def _upsert_lineage_edge(
 
 
 def materialize_lineage_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """worker handler: 物化血缘边。
+    """worker 任务入口：物化血缘边。
 
     从 TrackingInputDataset、TrackingArtifactRef、RegisteredModelVersion.source_run_id
     等已有关系物化 TrainingLineageEdge。

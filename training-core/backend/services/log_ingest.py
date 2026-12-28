@@ -1,4 +1,4 @@
-"""Declared-data training log entry points."""
+"""声明式数据层的训练日志入口：Runner 日志摄入、恢复偏移与读取导出。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from .workers_live_v3 import log_ingest_service_v3
 
 
 def _plugin():
+    """返回当前插件实例；未绑定时抛 RuntimeError 由调用方降级。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -34,6 +35,7 @@ def _plugin():
 
 
 def _event_payload(event_or_payload: object) -> dict[str, object]:
+    """把事件对象或载荷字典归一为普通字典。"""
     if isinstance(event_or_payload, Mapping):
         return dict(event_or_payload)
     if type(event_or_payload) is PluginEvent and isinstance(event_or_payload.data, Mapping):
@@ -42,11 +44,24 @@ def _event_payload(event_or_payload: object) -> dict[str, object]:
 
 
 def ingest_runner_log_chunk(event_or_payload: object) -> dict[str, object]:
+    """摄入一条 Runner 日志块事件；委托 V3 服务。"""
     return log_ingest_service_v3(_plugin()).ingest_event(_event_payload(event_or_payload))
 
 
 @caller_required("training-runner-docker", "training-runner-venv")
 def api_runner_log_resume_offsets(job_id: str, *, exec_handle_id: str) -> dict[str, int]:
+    """供 Runner 断点续传读取各日志流的恢复偏移。
+
+    Args:
+        job_id: 任务 ID。
+        exec_handle_id: 执行 handle。
+
+    Returns:
+        ``{"stdout": 偏移, "stderr": 偏移}`` 字典。
+
+    Raises:
+        ValidationError: 任务或执行句柄非法。
+    """
     if (type(job_id) is not str or not job_id.strip() or len(job_id) > 64
             or type(exec_handle_id) is not str or not exec_handle_id.strip() or len(exec_handle_id) > 200):
         raise ValidationError("日志恢复任务或执行句柄非法")
@@ -71,6 +86,7 @@ def api_store_runner_log_chunk(
     exec_handle_id: str,
     preparation: bool = False,
 ) -> dict[str, object]:
+    """供 Runner 存储一条日志块；按调用方插件判定 runner 类型。"""
     return log_ingest_service_v3(_plugin()).store(
         str(job_id),
         stream=stream,
@@ -83,6 +99,7 @@ def api_store_runner_log_chunk(
 
 
 def issue_job_log_stream_ticket(actor: ActorContext, job_id: str, *, stream: str = 'stdout') -> dict[str, object]:
+    """为有权用户签发任务日志 SSE 订阅票据。"""
     return log_ingest_service_v3(_plugin()).ticket(actor, str(job_id), stream=stream)
 
 
@@ -97,6 +114,7 @@ def read_job_log_history(
     before_seq: int | None = None,
     after_seq: int | None = None,
 ) -> dict[str, object]:
+    """分页读取任务日志历史；可按执行 handle 与序列边界过滤。"""
     return log_ingest_service_v3(_plugin()).history(
         actor,
         str(job_id),
@@ -116,6 +134,7 @@ def export_job_logs_stream(
     stream: str = "all",
     max_bytes: int = MAX_LOG_EXPORT_BYTES,
 ):
+    """流式导出任务的完整授权日志。"""
     return log_ingest_service_v3(_plugin()).export_stream(
         actor,
         str(job_id),
@@ -125,6 +144,7 @@ def export_job_logs_stream(
 
 
 def on_runner_log_chunk(event_or_payload: object) -> dict[str, object]:
+    """事件总线入口：摄入日志块；业务性失败降级为忽略，不让 worker 重试。"""
     try:
         return ingest_runner_log_chunk(event_or_payload)
     except (TrainingCoreError, TypeError, ValueError) as exc:

@@ -1,4 +1,4 @@
-"""Append immutable dataset versions when editing existing regular UTF-8 files."""
+"""编辑既有普通 UTF-8 文件时追加不可变数据集版本。"""
 from __future__ import annotations
 
 import hashlib
@@ -27,6 +27,7 @@ _HASH = re.compile(r'^[a-f0-9]{64}$')
 
 
 def _safe_path(path: str) -> str:
+    """校验路径已是规范相对路径并返回归一化结果。"""
     normalized = ds._normalize_dataset_upload_path(path)
     if normalized != path:
         raise ValidationError('文件路径必须是原始规范相对路径')
@@ -34,6 +35,7 @@ def _safe_path(path: str) -> str:
 
 
 def _text_bytes(content: str) -> bytes:
+    """校验内容为可编辑的 UTF-8 普通文本并返回其字节表示。"""
     if not isinstance(content, str):
         raise ValidationError('内容必须为 UTF-8 文本')
     try:
@@ -48,6 +50,7 @@ def _text_bytes(content: str) -> bytes:
 
 
 def _validate_head(repository, dataset_id: str, version_id: str, branch_id: str):
+    """校验目标版本仍是分支头（或未选分支时为最新主线版本）。"""
     dataset = repository.get('Dataset', dataset_id)
     version = repository.get('DatasetVersion', version_id)
     if dataset is None or version is None or version.dataset_id != dataset_id or version.project_id != dataset.project_id:
@@ -73,6 +76,7 @@ def _validate_head(repository, dataset_id: str, version_id: str, branch_id: str)
 
 
 def _read_storage(storage, key: str, maximum: int) -> bytes:
+    """从对象存储读取内容并强制大小上限。"""
     try:
         payload = storage.read(key, max_bytes=maximum)
     except Exception as exc:
@@ -83,6 +87,7 @@ def _read_storage(storage, key: str, maximum: int) -> bytes:
 
 
 def _tree_digest(entries, *, external: bool = False) -> str:
+    """对文件树条目计算内容哈希，外部树按路径排序后摘要。"""
     digest = hashlib.sha256()
     for entry in entries:
         digest.update(entry['path'].encode('utf-8'))
@@ -97,13 +102,30 @@ def _tree_digest(entries, *, external: bool = False) -> str:
 
 
 def _verified_source_tree(storage, repository, version) -> list[dict]:
-    """Prove the full tree against its immutable manifest, not merely a partial file index."""
+    """对照不可变清单证明整棵文件树完整，而非仅部分文件索引。
+
+    合并版本的空清单按其完整树做内容寻址；清单缺失或损坏时拒绝
+    在线编辑。返回的每个条目含路径、blob 哈希、大小与 CAS 对象键。
+
+    Args:
+        storage: SDK 对象存储客户端。
+        repository: 数据集仓储。
+        version: 待复制的数据集版本记录。
+
+    Returns:
+        已验证的文件条目字典列表。
+
+    Raises:
+        Conflict: 清单缺失、损坏或与版本不匹配。
+        ValidationError: 文件数或类型超出在线编辑限制。
+        UpstreamUnavailable: 存储读取失败。
+    """
     key = ds._storage_relative_key(version.manifest_object_key)
     external = key == f'manifests/external/{version.content_hash}.json'
     directory = key.startswith(f'upload-manifests/{version.project_id}/{version.dataset_id}/') and key.endswith('/dataset-manifest.json')
     if not (directory or external):
-        # An archive with an index truncated by the worker cannot safely be copied.
-        # Empty-manifest merged versions are content-addressed by their complete tree.
+        # worker 截断索引的归档无法安全复制。
+        # 空清单的合并版本由完整树做内容寻址。
         if key:
             raise Conflict('此版本没有可验证的完整文件清单，不能安全在线编辑')
         manifest_files = None
@@ -181,7 +203,31 @@ def edit_dataset_file(
     actor: ActorContext, *, dataset_id: str, version_id: str, branch_id: str,
     path: str, content: str, version: str,
 ) -> DatasetVersionDTO:
-    """Write one file as a new, independently indexed immutable dataset version."""
+    """把单个文件的编辑写入新的、独立索引的不可变数据集版本。
+
+    流程：校验项目权限与分支头 → 证明源版本文件树完整 → 校验新内容为
+    UTF-8 文本且有变化 → 写入 CAS → 同步落库文件行与引用计数 →
+    创建新版本与审计。
+
+    Args:
+        actor: 调用身份，须为项目开发者及以上角色。
+        dataset_id: 数据集 ID。
+        version_id: 编辑基线版本 ID。
+        branch_id: 目标分支 ID，空表示主线引导。
+        path: 相对文件路径。
+        content: 新的文件内容（UTF-8 文本）。
+        version: 新版本名称。
+
+    Returns:
+        新版本的 DTO。
+
+    Raises:
+        IDORError: 未授权或非项目成员。
+        NotFound: 数据集、版本、分支或文件不存在。
+        Conflict: 分支头移动、CAS 校验失败或内容无变化。
+        ValidationError: 路径、内容或版本名非法。
+        UpstreamUnavailable: 存储暂不可用。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     repository = ds._repository()
@@ -229,7 +275,7 @@ def edit_dataset_file(
         if existing is None:
             storage.write(new_key, new_data, content_type='application/octet-stream')
         else:
-            # CAS keys are immutable, never overwrite a pre-existing object.
+            # CAS 键不可变，绝不覆盖已存在对象。
             if ds._metadata_size_value(existing) != len(new_data):
                 raise Conflict('CAS 对象大小不匹配')
         if hashlib.sha256(_read_storage(storage, new_key, _MAX_TEXT_BYTES)).hexdigest() != new_hash:
@@ -242,7 +288,7 @@ def edit_dataset_file(
     target.update(blob_hash=new_hash, size_bytes=len(new_data), object_key=new_key)
     manifest = ds._write_directory_manifest(plugin, project_id=dataset.project_id, dataset_id=dataset_id,
                                             version=version, expected_session=f'edit-{uuid.uuid4()}', manifest_files=entries)
-    # File rows and reference counts commit synchronously with version and branch.
+    # 文件行与引用计数随版本和分支同步提交。
     bootstrap_main = not branch_id
     effective_branch = branch_id or str(uuid.uuid5(uuid.NAMESPACE_URL, 'training-core:dataset-main:' + dataset_id))
 
