@@ -1448,7 +1448,7 @@ def deliver_prepared_single_entries(
             try:
                 on_core_ensured(prepared.job_id)
             except Exception as exc:
-                Log.warning("[training-scheduler] reservation notification failed: {}", type(exc).__name__)
+                Log.warning(f"[training-scheduler] reservation notification failed: {type(exc).__name__}")
         runner_intent = _rebuild_intent(intent)
         try:
             current_envelope, payload = _envelope_payload(

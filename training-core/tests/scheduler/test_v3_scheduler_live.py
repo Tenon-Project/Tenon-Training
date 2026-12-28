@@ -12,7 +12,8 @@ from test_v3_scheduler_host_adapter import _job_payload
 pytestmark = pytest.mark.unit
 
 
-def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch) -> None:
+@pytest.mark.parametrize("notification_fails", (False, True))
+def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch, notification_fails: bool) -> None:
     from backend.scheduler.services.scheduler_live_v3 import run_scheduler_tick_v3
 
     from backend.repositories.dispatch_ledger import EVENT
@@ -67,6 +68,8 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch) -> None
         # This observes the transactionally committed projection, not a
         # speculative scheduling or running phase.
         queue_notifications.append((current_entry.state, persisted.fields["state"]))
+        if notification_fails and len(queue_notifications) == 1:
+            raise RuntimeError("simulated SSE transport failure")
 
     monkeypatch.setattr(
         "backend.services.queue_realtime_stream.publish_queue_job_updates",
