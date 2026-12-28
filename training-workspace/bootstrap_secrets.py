@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Generate the one-time trust material for the Workspace Runtime stack.
+"""生成 Workspace Runtime 栈的一次性信任材料。
 
-The generated directory is intentionally non-rotating and non-overwriting.  A
-future certificate rotation command must publish a new trust set explicitly;
-silently replacing only part of this directory could split the Gateway, Agent,
-and Panel trust domains.
+生成目录刻意不做轮转、也不覆盖既有文件。未来的证书轮转命令必须显式发布一套
+新的信任集合；只替换本目录中的一部分，会把 Gateway、Agent 与 Panel 的信任域
+割裂开。
 """
 
 from __future__ import annotations
@@ -44,6 +43,7 @@ _IMAGE_REFERENCE: Final = re.compile(
 )
 _KEY_ID: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
+# 信任材料的完整产出清单；落盘前后都会与该集合比对，防止漏写或越写。
 _OUTPUT_FILES: Final = (
     "ca.pem",
     "ca.key",
@@ -62,6 +62,18 @@ _OUTPUT_FILES: Final = (
 
 
 def _canonical_uuid(value: str, field: str) -> str:
+    """校验字段值是规范形式的 UUID 字符串。
+
+    Args:
+        value: 待校验的值。
+        field: 字段名，用于错误信息定位。
+
+    Returns:
+        规范形式的 UUID 字符串。
+
+    Raises:
+        ValueError: 值非字符串、不是 UUID 或未采用规范形式时抛出。
+    """
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a canonical UUID")
     try:
@@ -83,6 +95,20 @@ def _validate_inputs(
     image_reference: str,
     ticket_key_id: str,
 ) -> None:
+    """校验引导所需的宿主身份、镜像摘要与密钥标识。
+
+    Args:
+        host_id: 宿主标识，须是规范 UUID。
+        host_instance_id: 宿主实例标识，须是规范 UUID。
+        gateway_server_name: Gateway 的 DNS 风格服务名。
+        agent_digest: Runtime Agent 的不可变 sha256 摘要。
+        image_digest: 运行时镜像的不可变 sha256 摘要。
+        image_reference: 绑定到 image_digest 的镜像仓库引用。
+        ticket_key_id: 票据公钥的标识。
+
+    Raises:
+        ValueError: 任一入参的形状或取值不符合信任材料生成前提时抛出。
+    """
     _canonical_uuid(host_id, "host_id")
     _canonical_uuid(host_instance_id, "host_instance_id")
     if (
@@ -108,6 +134,18 @@ def _validate_inputs(
 
 
 def _prepare_output_directory(output_dir: Path) -> tuple[Path, bool]:
+    """准备存放信任材料的输出目录，拒绝符号链接与非空目录。
+
+    Args:
+        output_dir: 期望的输出目录路径。
+
+    Returns:
+        二元组 (目录路径, 是否由本次调用新建)。
+
+    Raises:
+        ValueError: 目标路径是符号链接或不是常规目录时抛出。
+        FileExistsError: 目录已存在且非空时抛出，避免覆盖既有信任材料。
+    """
     target = Path(output_dir).expanduser()
     if target.is_symlink():
         raise ValueError("output_dir cannot be a symbolic link")
@@ -131,6 +169,7 @@ def _prepare_output_directory(output_dir: Path) -> tuple[Path, bool]:
 
 
 def _private_key_pem(key) -> bytes:
+    """把私钥序列化为未加密的 PKCS8 PEM 字节。"""
     return key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
@@ -139,12 +178,21 @@ def _private_key_pem(key) -> bytes:
 
 
 def _certificate_pem(certificate: x509.Certificate) -> bytes:
+    """把证书序列化为 PEM 字节。"""
     return certificate.public_bytes(serialization.Encoding.PEM)
 
 
 def _build_ca(
     *, now: datetime
 ):
+    """生成自签名的运行时 CA 密钥与证书，有效期十年。
+
+    Args:
+        now: 基准时间，证书生效时间提前五分钟以容忍时钟漂移。
+
+    Returns:
+        二元组 (CA 私钥, CA 证书)。
+    """
     key = generate_runtime_pki_key()
     subject = x509.Name(
         [x509.NameAttribute(NameOID.COMMON_NAME, "Workspace Runtime CA")]
@@ -190,6 +238,19 @@ def _build_leaf(
     extended_key_usage: x509.ObjectIdentifier,
     now: datetime,
 ):
+    """由 CA 签发一张短期叶子证书，有效期三十天。
+
+    Args:
+        ca_key: 用于签名的 CA 私钥。
+        ca_certificate: CA 证书，提供使用者与颁发者信息。
+        common_name: 叶子证书的通用名。
+        subject_alternative_name: 叶子证书的主题备用名。
+        extended_key_usage: 限定用途的扩展密钥用法标识。
+        now: 基准时间，证书生效时间提前五分钟以容忍时钟漂移。
+
+    Returns:
+        二元组 (叶子私钥, 叶子证书)。
+    """
     key = generate_runtime_pki_key()
     certificate = (
         x509.CertificateBuilder()
@@ -236,12 +297,24 @@ def _build_leaf(
 
 
 def _json_bytes(value: object) -> bytes:
+    """把值序列化为键排序、带尾换行的 UTF-8 JSON 字节。"""
     return (
         json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
 
 
 def _exclusive_write(path: Path, value: bytes, mode: int) -> None:
+    """以排他方式写入文件并落盘，失败时清理残留文件。
+
+    Args:
+        path: 目标文件路径，必须尚不存在。
+        value: 待写入的字节内容。
+        mode: 文件权限模式。
+
+    Raises:
+        FileExistsError: 目标文件已存在时抛出。
+        OSError: 写入或权限设置失败时抛出；抛出前会尽力删除半成品文件。
+    """
     descriptor = os.open(
         path,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL,
@@ -276,8 +349,31 @@ def bootstrap(
     image_reference: str,
     ticket_key_id: str,
 ) -> dict[str, str]:
-    """Create a complete, isolated Runtime trust set without overwriting files."""
+    """在不覆盖任何文件的前提下生成一套完整的运行时信任材料。
 
+    依次校验入参、准备输出目录、签发 CA 与 Gateway / Agent 叶子证书、生成
+    ML-DSA-87 票据密钥，随后以排他写方式落盘全部信任文件与环境变量清单。
+    任一步失败都会回滚本次已写入的文件与新建的目录。
+
+    Args:
+        output_dir: 信任材料输出目录。
+        host_id: 宿主标识，须是规范 UUID。
+        host_instance_id: 宿主实例标识，须是规范 UUID。
+        gateway_server_name: Gateway 的服务名，同时作为证书通用名与 SAN。
+        agent_digest: Runtime Agent 的不可变 sha256 摘要。
+        image_digest: 运行时镜像的不可变 sha256 摘要。
+        image_reference: 绑定到 image_digest 的镜像仓库引用。
+        ticket_key_id: 票据公钥的标识。
+
+    Returns:
+        环境变量名到取值的映射，可直接写入 workspace-runtime.env。
+
+    Raises:
+        ValueError: 入参校验失败或输出目录不可用时抛出。
+        FileExistsError: 输出目录非空或某个信任文件已存在时抛出。
+        OSError: 文件写入或目录同步失败时抛出。
+        RuntimeError: 待写入文件集合与声明的产出清单不一致时抛出。
+    """
     _validate_inputs(
         host_id=host_id,
         host_instance_id=host_instance_id,
@@ -424,6 +520,7 @@ def bootstrap(
 
 
 def _parser() -> argparse.ArgumentParser:
+    """构造命令行参数解析器，定义信任材料生成的输入项与默认值。"""
     parser = argparse.ArgumentParser(
         description="Generate a non-overwriting Workspace Runtime trust set."
     )
@@ -445,6 +542,14 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令行入口：解析参数、生成信任材料并把结果以 JSON 输出。
+
+    Args:
+        argv: 命令行参数列表，缺省时读取进程参数。
+
+    Returns:
+        成功返回 0；入参或文件系统错误以退出码 73 结束进程。
+    """
     parser = _parser()
     arguments = parser.parse_args(argv)
     host_id = arguments.host_id or str(uuid.uuid4())

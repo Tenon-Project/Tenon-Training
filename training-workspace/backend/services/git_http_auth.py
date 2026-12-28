@@ -18,13 +18,27 @@ from .git_http_protocol import USERNAME, GitOperation, clone_target, git_operati
 class GitHttpIdentity:
     """通过工作区权限验证、可由可信网关传递的用户身份。"""
 
+    # 最终用户 ID。
     user_id: int
+    # 所属项目标识；未绑定项目时为空串。
     project_id: str = ""
+    # 命中的代码仓库标识；未绑定仓库时为空串。
     repository_id: str = ""
 
 
 def workspace_password(authorization: str) -> str | None:
-    """识别专用 Basic credential；其他 Git 原生认证方式保留原语义。"""
+    """识别专用 Basic credential；其他 Git 原生认证方式保留原语义。
+
+    Args:
+        authorization: HTTP 请求的 Authorization 头原文。
+
+    Returns:
+        命中专用用户名时返回解密出的密码；不属于专用凭据形态时返回 None，
+        交由 Git 原生认证流程处理。
+
+    Raises:
+        PermissionError: 专用凭据的 Base64 解码失败、缺少密码段或头长度越界时抛出。
+    """
     parts = authorization.split(None, 1)
     if len(parts) != 2 or parts[0].lower() != "basic":
         return None
@@ -57,6 +71,16 @@ class WorkspaceGitHttpAuthenticator:
         authorize_repository: Callable[[WorkspaceCapabilityGrantRecord, str, GitOperation], None],
         now: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
+        """注入授权记录查询与仓库授权等回调依赖。
+
+        Args:
+            get_grant: 按凭据摘要查询能力授权记录的回调。
+            resolve_capability: 由授权记录解析出能力标识的回调。
+            check_active: 校验授权与能力仍然有效的回调。
+            repositories: 列出授权可访问仓库绑定的回调。
+            authorize_repository: 对具体仓库与操作做最终授权的回调。
+            now: 返回当前 Unix 时间秒的可调用对象。
+        """
         self._get_grant = get_grant
         self._resolve_capability = resolve_capability
         self._check_active = check_active
@@ -66,7 +90,22 @@ class WorkspaceGitHttpAuthenticator:
 
     def authenticate(self, password: str, *, authority: str, uri: str, method: str,
                      lfs_metadata_operation: str | None = None) -> GitHttpIdentity:
-        """仅在所有服务端边界通过时返回经过验证的身份。"""
+        """仅在所有服务端边界通过时返回经过验证的身份。
+
+        Args:
+            password: 客户端提交的凭据密码段。
+            authority: 请求的 Host 权威部分。
+            uri: 请求的路径与查询部分。
+            method: HTTP 方法。
+            lfs_metadata_operation: 可选的 LFS 控制面操作名。
+
+        Returns:
+            经验证的用户身份，含用户、项目与仓库标识。
+
+        Raises:
+            PermissionError: 凭据无效或过期、仓库作用域非法、仓库不可用或
+                仓库身份无效时抛出。
+        """
         now = self._now()
         operation = git_operation(authority, uri, method, lfs_metadata_operation=lfs_metadata_operation)
         grant = self._get_grant(token_digest(password, now))

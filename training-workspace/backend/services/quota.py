@@ -1,4 +1,4 @@
-"""Workspace-owned quota facts exposed to the Training Core overview."""
+"""向 Training Core 总览暴露工作区自身的配额事实。"""
 
 from __future__ import annotations
 
@@ -21,18 +21,21 @@ _STORAGE_MODE_NAMES = {
 
 
 def _strict_positive_int(value: object, field: str) -> int:
+    """校验值是严格正整数。"""
     if type(value) is not int or value <= 0:
         raise WorkspaceValidationError(f"{field} must be a positive integer")
     return value
 
 
 def _strict_nonnegative_int(value: object, field: str) -> int:
+    """校验值是非负整数。"""
     if type(value) is not int or value < 0:
         raise WorkspaceProtocolError(f"{field} is invalid")
     return value
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验字段值是规范形式的 UUID 字符串。"""
     if type(value) is not str:
         raise WorkspaceValidationError(f"{field} must be a UUID")
     try:
@@ -45,6 +48,7 @@ def _uuid(value: object, field: str) -> str:
 
 
 def _runtime_type(row: Mapping[str, object]) -> str:
+    """取运行时实例的类型名，优先用池名，回落到目标类型或 workspace。"""
     pool_name = row.get("runtime_pool_name")
     target_kind = row.get("runtime_target_kind")
     if type(pool_name) is not str or len(pool_name) > 120:
@@ -55,6 +59,19 @@ def _runtime_type(row: Mapping[str, object]) -> str:
 
 
 def quota_snapshot(payload: object) -> dict[str, object]:
+    """汇总某用户在某项目下的工作区配额占用快照。
+
+    Args:
+        payload: 查询载荷，须恰好含 user_id 与 project_id。
+
+    Returns:
+        含运行时实例数、并发占用与上限、存储用量、按类型分组的明细及
+        source_state 的字典。
+
+    Raises:
+        WorkspaceValidationError: 载荷形状、user_id 或 project_id 非法时抛出。
+        WorkspaceProtocolError: 工作区事实、状态、存储用量或设置值非法时抛出。
+    """
     if not isinstance(payload, Mapping) or set(payload) != {"user_id", "project_id"}:
         raise WorkspaceValidationError("quota snapshot payload is invalid")
     user_id = _strict_positive_int(payload["user_id"], "user_id")

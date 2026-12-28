@@ -1,3 +1,8 @@
+"""编辑器代码仓库绑定服务。
+
+代表 training-core 侧下发的「编辑器仓库绑定」协议：校验绑定文档的字段形状、
+项目与用户归属、仓库 URL 协议约束，并在委托调用被拒绝时映射为工作区侧异常。
+"""
 from __future__ import annotations
 
 import re
@@ -13,6 +18,7 @@ from .external_url import is_portable_e2e_git_http_enabled, is_https_or_loopback
 
 
 def _uuid(value: object) -> str:
+    """校验标识是规范的 UUID 字符串，否则抛出工作区协议错误。"""
     try:
         if type(value) is not str or str(UUID(value)) != value:
             raise ValueError
@@ -23,13 +29,23 @@ def _uuid(value: object) -> str:
 
 @dataclass(frozen=True)
 class EditorRepository:
+    """编辑器可访问的代码仓库绑定，字段来自 training-core 的绑定协议文档。"""
+
+    # 绑定所属项目标识（UUID 字符串）。
     project_id: str
+    # 代码仓库标识（UUID 字符串）。
     repository_id: str
+    # 绑定最终用户 ID。
     user_id: int
+    # 成员关系版本号，用于识别成员资格变更后的陈旧绑定。
     membership_version: int
+    # 仓库名称，需符合 [A-Za-z0-9][A-Za-z0-9._-]{0,99} 形态。
     name: str
+    # SSH 克隆地址，主机用户必须为 git。
     url: str
+    # 仓库 Web 浏览地址，须为 HTTPS 或受控回环 HTTP。
     web_url: str
+    # 默认分支名。
     default_branch: str
 
     @classmethod
@@ -42,6 +58,23 @@ class EditorRepository:
         repository_id: str | None = None,
         allow_portable_e2e_git_http: bool = False,
     ) -> 'EditorRepository':
+        """把 training-core 返回的绑定文档解析为类型化对象。
+
+        Args:
+            value: 待解析的绑定文档，字段集合必须与协议完全一致。
+            project_id: 期望的项目标识，用于拒绝跨项目绑定。
+            user_id: 期望的最终用户 ID，用于拒绝跨用户绑定。
+            repository_id: 可选的指定仓库标识；给定时要求文档与之完全一致。
+            allow_portable_e2e_git_http: 是否放宽 Web 地址的回环 HTTP 限制，
+                仅用于本机端到端验收。
+
+        Returns:
+            校验通过的编辑器仓库绑定对象。
+
+        Raises:
+            WorkspaceProtocolError: 字段集合、归属、版本、名称、引用长度、
+                端口或 URL 协议约束不满足时抛出。
+        """
         fields = {'project_id', 'repository_id', 'user_id', 'membership_version', 'name', 'url', 'web_url', 'default_branch'}
         if type(value) is not dict or set(value) != fields or value['project_id'] != project_id or value['user_id'] != user_id:
             raise WorkspaceProtocolError('editor repository scope is invalid')
@@ -66,6 +99,24 @@ class EditorRepository:
 
 
 def resolve_editor_repository(plugin, project_id: str, user_id: int, repository_id: str | None = None) -> EditorRepository:
+    """经委托调用向 training-core 取回编辑器仓库绑定并校验。
+
+    Args:
+        plugin: 插件宿主对象，用于申请委托租约并发起跨插件 API 调用。
+        project_id: 目标项目标识。
+        user_id: 绑定所属最终用户 ID。
+        repository_id: 可选的指定仓库标识；为 None 时由 training-core 按默认策略选择。
+
+    Returns:
+        校验通过的编辑器仓库绑定对象。
+
+    Raises:
+        WorkspaceProtocolError: 项目、用户或仓库标识不是合法 UUID 时抛出。
+        WorkspaceForbidden: 用户标识非法，或被 training-core 以越权、权限不足拒绝时抛出。
+        WorkspaceRepositorySelectionRequired: training-core 要求先选择仓库时抛出。
+        WorkspaceRepositoryUnavailable: training-core 报告仓库不存在时抛出。
+        WorkspaceDependencyUnavailable: training-core 不可用或返回其它错误时抛出。
+    """
     _uuid(project_id)
     if repository_id is not None:
         _uuid(repository_id)

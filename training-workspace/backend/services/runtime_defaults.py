@@ -1,3 +1,8 @@
+"""运行时模板默认值的校验与规范化。
+
+集中校验 CPU、内存、IO、网络出口与面板地址等模板默认项，并把 IP 字面量
+归一为规范形式，使运行时 allowlist 比对与 Panel/Git 推导出的主机名一致。
+"""
 from __future__ import annotations
 
 import ipaddress
@@ -50,12 +55,25 @@ _HOSTNAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
 def _positive_integer(value: object, field: str, *, maximum: int | None = None) -> int:
+    """校验字段是不小于 1 且不超过上限的整数。"""
     if type(value) is not int or value < 1 or (maximum is not None and value > maximum):
         raise WorkspaceProtocolError(f"Workspace Runtime template {field} is invalid")
     return value
 
 
 def validate_runtime_defaults(value: object) -> dict[str, object]:
+    """校验并规范化运行时模板默认值。
+
+    Args:
+        value: 待校验的默认值映射。
+
+    Returns:
+        校验通过、IP 字面量已归一的默认值字典。
+
+    Raises:
+        WorkspaceProtocolError: 字段集合、任一数值边界、IO 或网络策略、
+            允许清单、Panel CA SecretRef 或面板地址不合法时抛出。
+    """
     if (
         not isinstance(value, Mapping)
         or not _DEFAULT_FIELDS.issubset(value)
@@ -122,8 +140,8 @@ def validate_runtime_defaults(value: object) -> dict[str, object]:
         or (policy == "deny_all" and (hosts or ports))
     ):
         raise WorkspaceProtocolError("Workspace Runtime template network allowlist is invalid")
-    # IP literals are stored in canonical form so the allowlist compared at
-    # runtime matches the host names derived from the Panel URL and Git remote.
+    # IP 字面量以规范形式存储，使运行时比对的 allowlist 与从面板 URL 和
+    # Git 远端推导出的主机名保持一致。
     hosts = [_canonical_host(host) for host in hosts]
     if len(hosts) != len(set(hosts)):
         raise WorkspaceProtocolError("Workspace Runtime template network allowlist is invalid")

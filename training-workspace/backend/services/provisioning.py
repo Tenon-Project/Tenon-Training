@@ -1,3 +1,4 @@
+"""工作区代码仓库供给服务：远端仓库、部署密钥与绑定的幂等收敛。"""
 from __future__ import annotations
 
 import uuid
@@ -55,6 +56,18 @@ _DEPLOY_KEY_FIELDS = frozenset({
 
 
 def _canonical_uuid(value: object, field: str) -> str:
+    """校验字段值是规范形式的 UUID 字符串。
+
+    Args:
+        value: 待校验的值。
+        field: 字段名，用于错误信息定位。
+
+    Returns:
+        规范形式的 UUID 字符串。
+
+    Raises:
+        WorkspaceProtocolError: 值非字符串、不是 UUID 或未采用规范形式时抛出。
+    """
     if not isinstance(value, str):
         raise WorkspaceProtocolError(f"{field} must be a UUID")
     try:
@@ -77,6 +90,14 @@ def _valid_clone_urls(
     https URL 走统一的外部 URL 校验；开关显式开启的本机 Docker 验收链路
     额外放行精确临时域名的 loopback http 高端口（见 external_url），生产
     默认关闭，行为与严格规则完全一致。
+
+    Args:
+        https_clone_url: SCM 返回的 HTTPS clone 地址。
+        ssh_clone_url: SCM 返回的 SSH clone 地址。
+        allow_portable_e2e_git_http: 是否放行 portable 验收用的回环 HTTP。
+
+    Returns:
+        两个地址同时满足各自协议约束时返回 True，否则返回 False。
     """
     https_url = urlsplit(str(https_clone_url or ""))
     https_valid = (
@@ -99,6 +120,8 @@ def _valid_clone_urls(
 
 
 class WorkspaceProvisioningService:
+    """把工作区供给请求收敛为可用的远端仓库、部署密钥与代码绑定。"""
+
     def __init__(
         self,
         repository: WorkspaceProvisioningRepository,
@@ -118,6 +141,28 @@ class WorkspaceProvisioningService:
         resolve_editor_repository: Callable[[str, int, str], EditorRepository] | None = None,
         allow_portable_e2e_git_http: Callable[[], bool] | None = None,
     ) -> None:
+        """注入仓储、SCM 回调、密钥存储与代码访问校验依赖。
+
+        Args:
+            repository: 供给仓储。
+            create_remote_repository: 创建远端仓库的回调。
+            register_code_repository: 向 training-core 登记仓库的回调。
+            ensure_deploy_key: 确认部署密钥的回调。
+            revoke_deploy_key: 撤销部署密钥的回调。
+            key_store: 密钥材料存储。
+            get_deploy_key_policy: 查询部署密钥策略的回调。
+            get_deploy_key_status: 查询部署密钥状态的回调。
+            begin_operation: 开启供给操作的回调。
+            complete_create: 完成创建操作的回调。
+            enqueue_membership: 投递成员同步任务的回调。
+            require_code_access: 校验代码访问权限的回调。
+            get_remote_repository: 可选的查询既有远端仓库回调。
+            resolve_editor_repository: 可选的解析项目仓库绑定回调。
+            allow_portable_e2e_git_http: 可选的 portable 验收开关解析回调。
+
+        Raises:
+            TypeError: 仓储或密钥存储类型不符，或任一必需依赖不可调用时抛出。
+        """
         if type(repository) is not WorkspaceProvisioningRepository:
             raise TypeError("repository must be WorkspaceProvisioningRepository")
         if not all(callable(item) for item in (
@@ -149,6 +194,25 @@ class WorkspaceProvisioningService:
         self._allow_portable_e2e_git_http = allow_portable_e2e_git_http
 
     def process(self, payload: object, *, deploy_key_migration: bool = False) -> dict[str, object]:
+        """处理一次供给任务，幂等收敛到仓库可用与绑定生效。
+
+        Args:
+            payload: 任务载荷，须含 operation_id、workspace_id、kind 与
+                workspace_version。
+            deploy_key_migration: 为 True 时按部署密钥迁移语义处理，
+                只收敛已 revoked 的密钥状态。
+
+        Returns:
+            含 workspace 与 operation 的结果字典，按分支可能附带
+            superseded_by_delete、deploy_key_cleanup 或 deploy_key_migrated 标志。
+
+        Raises:
+            WorkspaceProtocolError: 载荷字段、任务类别、仓库来源、SCM 响应或
+                clone URL 非法时抛出。
+            WorkspaceConflictError: 供给事实不可用、被删除流程接管或密钥状态
+                冲突时抛出。
+            WorkspaceForbidden: 代码访问校验失败时抛出。
+        """
         if not isinstance(payload, Mapping) or set(payload) != _TASK_FIELDS:
             raise WorkspaceProtocolError("provisioning task fields are invalid")
         data = dict(payload)
@@ -324,6 +388,17 @@ class WorkspaceProvisioningService:
         )
 
     def _register_new_repository(self, facts, remote, https_clone_url: str, ssh_clone_url: str) -> None:
+        """把远端仓库信息幂等登记到 training-core 并核对回执身份。
+
+        Args:
+            facts: 供给事实。
+            remote: SCM 返回的远端仓库字段。
+            https_clone_url: HTTPS clone 地址。
+            ssh_clone_url: SSH clone 地址。
+
+        Raises:
+            WorkspaceProtocolError: 登记回执的字段集合或身份与事实不一致时抛出。
+        """
         core = self._register_code_repository({
             "actor": {
                 "user_id": facts.owner_user_id,
@@ -353,7 +428,18 @@ class WorkspaceProvisioningService:
 
 
     def _provision_deploy_keys(self, facts: ProvisioningFacts, ssh_clone_url: str) -> None:
-        """保存材料检查点后确认原生只读与交互密钥。"""
+        """保存材料检查点后确认原生只读与交互密钥。
+
+        Args:
+            facts: 供给事实，其部署密钥状态必须为 pending。
+            ssh_clone_url: 用于核对策略的 SSH clone 地址。
+
+        Raises:
+            WorkspaceProtocolError: 策略、密钥状态或 SSH host 策略与预期不一致时抛出。
+            WorkspaceConflictError: 密钥状态非法、退役或检查点被并发改变，
+                或撤销仍在进行时抛出。
+            WorkspaceForbidden: 代码访问校验失败时抛出。
+        """
         if facts.deploy_key_state != 'pending':
             raise WorkspaceConflictError('workspace deploy key state is invalid')
         policy = self._get_deploy_key_policy({'actor': {'user_id': facts.owner_user_id},
@@ -453,7 +539,15 @@ class WorkspaceProvisioningService:
             ssh_known_hosts_secret_ref=material.known_hosts.secret_ref)
 
     def _request_deploy_key_cleanup(self, facts: ProvisioningFacts, *, denied_version: int | None = None) -> None:
-        """先登记回收事实，再尝试原生撤销，失败交给现有迁移任务接续。"""
+        """先登记回收事实，再尝试原生撤销，失败交给现有迁移任务接续。
+
+        Args:
+            facts: 供给事实。
+            denied_version: 可选的越权成员版本号，用于在撤销回执中标明身份。
+
+        Raises:
+            WorkspaceConflictError: 回收意图被并发改变时抛出。
+        """
         self._repository.request_key_cleanup(facts)
         current = self._repository.get_facts(operation_id=facts.operation_id, workspace_id=facts.workspace_id)
         if current is None or current.binding_version != facts.binding_version + 1 or current.deploy_key_state != 'revoking':
@@ -461,12 +555,26 @@ class WorkspaceProvisioningService:
         self._cleanup_deploy_key_material(current, denied_version=denied_version)
 
     def _cleanup_deploy_key_material(self, facts: ProvisioningFacts, *, denied_version: int | None = None) -> None:
-        """按已持久化的旧绑定回收密钥，不要求已撤权用户重新获得编辑权。"""
+        """按已持久化的旧绑定回收密钥，不要求已撤权用户重新获得编辑权。
+
+        Args:
+            facts: 供给事实。
+            denied_version: 可选的越权成员版本号；给定时表示回收由撤权触发。
+        """
         self._retire_deploy_key_material(facts, require_access=False, denied_version=denied_version)
         self._repository.complete_key_cleanup(facts, revoked=denied_version is not None)
 
     def _retire_deploy_key_material(self, facts: ProvisioningFacts, *, require_access: bool = True, denied_version: int | None = None) -> None:
-        """确认旧原生密钥撤销后回收原材料，原位置保留到全部完成。"""
+        """确认旧原生密钥撤销后回收原材料，原位置保留到全部完成。
+
+        Args:
+            facts: 供给事实。
+            require_access: 是否在撤销前校验代码访问权限。
+            denied_version: 可选的越权成员版本号，会并入幂等键与撤销请求。
+
+        Raises:
+            Exception: 任一用途的撤销回执身份或状态不符时抛出首个异常。
+        """
         retirement = sha256(':'.join((facts.interactive_private_key_secret_ref, facts.interactive_public_key,
             facts.snapshot_private_key_secret_ref, facts.snapshot_public_key, facts.ssh_known_hosts_secret_ref)).encode()).hexdigest()[:24]
         failure: Exception | None = None
@@ -506,6 +614,22 @@ class WorkspaceProvisioningService:
         access: str,
         local_fingerprint: str,
     ) -> dict[str, object]:
+        """校验 SCM 部署密钥回执的字段集合与身份一致性。
+
+        Args:
+            value: 部署密钥回调的返回值。
+            facts: 供给事实，提供仓库与工作区标识。
+            purpose: 期望的密钥用途。
+            access: 期望的访问级别。
+            local_fingerprint: 本地材料指纹，用于比对回执指纹。
+
+        Returns:
+            校验通过的部署密钥回执字典。
+
+        Raises:
+            WorkspaceProtocolError: 字段集合、身份、状态、指纹或 known_hosts
+                不合法时抛出。
+        """
         if not isinstance(value, Mapping) or set(value) != _DEPLOY_KEY_FIELDS:
             raise WorkspaceProtocolError("SCM deploy key response fields are invalid")
         response = dict(value)
@@ -526,6 +650,16 @@ class WorkspaceProvisioningService:
 
     @staticmethod
     def _validate_active_deploy_keys(facts) -> None:
+        """校验生效绑定的密钥材料引用与公钥指纹齐备且形态合法。
+
+        Args:
+            facts: 供给事实。
+
+        Raises:
+            WorkspaceConflictError: 部署密钥状态非 active/verified，或任一
+                引用前缀、公钥、指纹形态不符时抛出。
+            WorkspaceProtocolError: 授权标识不是规范 UUID 时抛出。
+        """
         refs = (
             facts.interactive_private_key_secret_ref,
             facts.snapshot_private_key_secret_ref,

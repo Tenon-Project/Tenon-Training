@@ -1,3 +1,8 @@
+"""training-core 与 SCM 之间的受管代码仓库桥接服务。
+
+校验委托调用范围，按 training-core 下发的规格创建仓库或同步成员关系，
+并把工作区侧异常映射为插件 SDK 错误。
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,18 +17,28 @@ from .scm_membership import enqueue_project_membership
 
 
 def _id(value: object) -> str:
+    """校验标识是规范 UUID 字符串。"""
     if type(value) is not str or str(UUID(value)) != value:
         raise WorkspaceProtocolError('repository identity is invalid')
     return value
 
 
 def _positive(value: object) -> int:
+    """校验值是落在有符号 64 位范围内的正整数。"""
     if type(value) is not int or not 1 <= value < 2**63:
         raise WorkspaceProtocolError('repository version is invalid')
     return value
 
 
 def _caller() -> int:
+    """取出委托调用的最终用户标识。
+
+    Returns:
+        最终用户 ID。
+
+    Raises:
+        WorkspaceForbidden: 调用方不是 training-core 或缺少有效最终用户时抛出。
+    """
     actor = get_actor_user_id(default=None)
     if get_caller_plugin_id() != 'training-core' or type(actor) is not int or actor < 1:
         raise WorkspaceForbidden('repository bridge requires a delegated Core actor')
@@ -32,21 +47,47 @@ def _caller() -> int:
 
 @dataclass(frozen=True)
 class RepositorySpec:
+    """training-core 下发的仓库供给与成员同步规格。"""
+
+    # 供给操作标识。
     operation_id: str
+    # 操作世代号。
     generation: int
+    # 认领版本号。
     claim_version: int
+    # 所属项目标识。
     project_id: str
+    # 代码仓库标识。
     repository_id: str
+    # 仓库名称。
     name: str
+    # 仓库描述。
     description: str
+    # 项目展示名。
     project_name: str
+    # 最终用户标识。
     actor_user_id: int
+    # 成员关系版本号。
     membership_version: int
+    # 成员清单，元素为 (用户 ID, 角色)。
     members: tuple[tuple[int, str], ...]
+    # 是否已记录远端仓库。
     has_remote: bool
 
     @classmethod
     def parse(cls, value: object) -> 'RepositorySpec':
+        """把 training-core 返回的规格解析为类型化对象。
+
+        Args:
+            value: 待解析的规格字典，字段集合必须与协议完全一致。
+
+        Returns:
+            校验通过的仓库规格对象。
+
+        Raises:
+            WorkspaceProtocolError: 字段集合、默认分支、文本长度、成员策略或
+                成员字段非法时抛出。
+        """
         fields = {'operation_id', 'generation', 'claim_version', 'project_id', 'repository_id', 'repository_name',
             'description', 'project_display_name', 'default_branch', 'actor_user_id', 'membership_version', 'members', 'has_remote'}
         if type(value) is not dict or set(value) != fields or value['default_branch'] != 'main' or type(value['has_remote']) is not bool:
@@ -73,6 +114,20 @@ class RepositorySpec:
 
 
 def _spec(plugin, payload: object) -> RepositorySpec:
+    """校验调用方与载荷，并取回仓库规格。
+
+    Args:
+        plugin: 插件宿主对象。
+        payload: 调用载荷，须含 operation_id、generation 与 claim_version。
+
+    Returns:
+        校验通过的仓库规格。
+
+    Raises:
+        WorkspaceProtocolError: 载荷字段非法时抛出。
+        WorkspaceForbidden: 规格与载荷不一致、最终用户不匹配或项目超出委托
+            范围时抛出。
+    """
     actor = _caller()
     if type(payload) is not dict or set(payload) != {'operation_id', 'generation', 'claim_version'}:
         raise WorkspaceProtocolError('repository bridge fields are invalid')
@@ -86,6 +141,18 @@ def _spec(plugin, payload: object) -> RepositorySpec:
 
 
 def capabilities(payload: object) -> dict[str, object]:
+    """查询某项目的 SCM 仓库能力可用性。
+
+    Args:
+        payload: 调用载荷，须恰好含 project_id。
+
+    Returns:
+        含 project_id 与 available 标志的字典。
+
+    Raises:
+        WorkspaceProtocolError: 载荷字段或响应形态非法时抛出。
+        WorkspaceForbidden: 调用方越权或项目超出委托范围时抛出。
+    """
     _caller()
     if type(payload) is not dict or set(payload) != {'project_id'}:
         raise WorkspaceProtocolError('repository capabilities fields are invalid')
@@ -99,6 +166,18 @@ def capabilities(payload: object) -> dict[str, object]:
 
 
 def provision(payload: object) -> dict[str, object]:
+    """在 SCM 侧创建受管代码仓库。
+
+    Args:
+        payload: 调用载荷。
+
+    Returns:
+        含 project_id、repository_id、url、web_url 与 default_branch 的字典。
+
+    Raises:
+        WorkspaceProtocolError: 仓库已存在、SCM 响应作用域或 clone URL 非法时抛出。
+        WorkspaceForbidden: 调用方越权或超出委托范围时抛出。
+    """
     plugin = get_plugin('training-workspace')
     spec = _spec(plugin, payload)
     if spec.has_remote:
@@ -117,6 +196,20 @@ def provision(payload: object) -> dict[str, object]:
 
 
 def synchronize(payload: object) -> dict[str, object]:
+    """分页核对 SCM 成员同步进度，并回报是否已就绪。
+
+    Args:
+        payload: 调用载荷。
+
+    Returns:
+        含 operation_id、project_id、repository_id、generation、
+        membership_version 与 ready 标志的字典。
+
+    Raises:
+        WorkspaceProtocolError: 尚无远端记录，或进度响应不完整、成员字段非法时抛出。
+        WorkspaceConflictError: 分页期间成员总数发生变化时抛出。
+        WorkspaceForbidden: 调用方越权或超出委托范围时抛出。
+    """
     plugin = get_plugin('training-workspace')
     spec = _spec(plugin, payload)
     if not spec.has_remote:
@@ -157,6 +250,21 @@ def synchronize(payload: object) -> dict[str, object]:
 
 
 def public_call(action: str, payload: object) -> dict[str, object]:
+    """跨插件公共入口：按动作分派并把工作区异常映射为插件 SDK 错误。
+
+    Args:
+        action: 动作名，取 capabilities、provision 或 synchronize。
+        payload: 对应动作的调用载荷。
+
+    Returns:
+        对应动作的结果字典。
+
+    Raises:
+        PluginValidationError: 动作非法或载荷、协议校验失败时抛出。
+        PluginPermissionError: 工作区侧返回 403 时抛出。
+        PluginConflictError: 工作区侧返回 409 时抛出。
+        PluginUnavailableError: 工作区侧返回 503 时抛出。
+    """
     from src.plugin_sdk.errors import PluginConflictError, PluginPermissionError, PluginUnavailableError, PluginValidationError
 
     operations = {'capabilities': capabilities, 'provision': provision, 'synchronize': synchronize}

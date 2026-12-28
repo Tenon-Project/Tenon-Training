@@ -1,8 +1,8 @@
-"""Conservative managed-image reclamation plan.
+"""保守的受管镜像回收规划。
 
-Distribution manifest deletion is digest-wide, not scoped to the builder's
-attempt tag. Until a trusted per-tag deletion capability exists, classify only;
-do not revoke registry/Runtime references or delete any actual image.
+发行清单的删除是按摘要（digest）整体生效的，无法限定在构建器的单次尝试标签上。
+在具备可信的按标签删除能力之前，本模块只做分类：不吊销注册表或运行时引用，
+也不删除任何实际镜像。
 """
 from __future__ import annotations
 
@@ -12,6 +12,21 @@ from ..exceptions import WorkspaceConflictError
 
 
 def _all(data, name, *, page_size=100, maximum=10000):
+    """在单个事务内完整分页读取某仓储的全部记录。
+
+    Args:
+        data: 事务对象，提供 repository 入口。
+        name: 仓储名称。
+        page_size: 每页记录数。
+        maximum: 允许读取的最大记录数上限。
+
+    Returns:
+        按 id 排序的完整记录列表。
+
+    Raises:
+        WorkspaceConflictError: 分页期间总数或页码发生变化、结果出现重复、
+            或记录数超过上限导致读取不完整时抛出。
+    """
     repo = data.repository(name)
     page_index = 1
     total = None
@@ -34,13 +49,19 @@ def _all(data, name, *, page_size=100, maximum=10000):
 
 
 def image_reclamation_plan(data):
-    """Return a bounded, snapshot-consistent *advisory* result; no mutation.
+    """返回有界且快照一致的**咨询性**回收结果，不做任何变更。
 
-    Roots include the latest three successful revisions, active pointer and
-    inherited targets regardless of source age; all workspace bindings,
-    non-deleted workspaces, in-flight operations, open previews, recovery
-    records and retryable builds. A managed artifact with a digest shared by
-    any protected or non-owned artifact is itself protected.
+    保护根包括最近三个成功版本、当前生效指针以及不受来源年龄限制的继承目标，
+    外加全部工作区绑定、未删除的工作区、进行中的操作、未关闭的预览、恢复记录
+    与可重试构建。若某个受管制品的摘要同时被受保护或非受管制品共享，则该制品
+    自身也受保护。
+
+    Args:
+        data: 插件数据网关对象，用于开启只读一致性事务。
+
+    Returns:
+        含 candidates（仅标注为候选，附阻塞原因）、protected（制品到保护原因
+        的映射）与 physical_reclamation（固定为 not_supported）的字典。
     """
     with data.transaction() as tx:
         images = _all(tx, "WorkspaceRuntimeTemplateVersion")
@@ -77,19 +98,18 @@ def image_reclamation_plan(data):
         if row.fields.get("state") != "deleted":
             pin(value(row, "runtime_template_version_id"), "workspace")
     for row in bindings:
-        # Conservative: preserve bindings even if workspace was concurrently
-        # removed (repair/recovery can still depend on the historical record).
+        # 保守处理：即使工作区已被并发删除，仍保留绑定关系
+        # （修复与恢复流程可能仍依赖这条历史记录）。
         pin(value(row, "current_template_id"), "workspace-binding")
         pin(value(row, "target_template_id"), "workspace-binding")
     for row in operations:
-        # A failed start can retain a placement/lease pending cleanup; keeping
-        # its pin is safer than inferring absence from an operation terminal flag.
+        # 启动失败可能仍残留待清理的 placement/lease；
+        # 保留其 pin 比依据操作终态标志推断「不存在」更安全。
         unresolved = (row.fields.get("state") == "failed" and row.fields.get("kind") == "start"
                       and row.fields.get("runtime_start_cleanup_state") not in ("done", "complete", "completed", "resolved"))
         if row.fields.get("state") not in ("succeeded", "failed", "cancelled") or unresolved:
             pin(value(row, "artifact_id"), "in-flight-operation")
-            # Operations stored before the additive migration may contain the pin
-            # in their result/request snapshot instead.
+            # 增量迁移之前落库的操作，其 pin 可能藏在请求/结果快照里。
             for document in (row.fields.get("request_json"), row.fields.get("result_json"),
                              row.fields.get("resource_snapshot_json")):
                 if isinstance(document, dict):

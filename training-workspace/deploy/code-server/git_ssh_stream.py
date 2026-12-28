@@ -17,10 +17,12 @@ from pathlib import Path
 from workspace_git_ssh import GitSshRequest
 from git_http_protocol import USERNAME, GitTarget, clone_target, issue_token
 
+# 单次读写的帧长度上限，同时也是入站帧允许的最大载荷。
 _CHUNK = 64 * 1024
 
 
 def _copy_input(connection: socket.socket) -> None:
+    """在后台线程中把标准输入持续写入 IPC 连接，输入结束即半关闭。"""
     try:
         while data := os.read(sys.stdin.fileno(), _CHUNK):
             connection.sendall(data)
@@ -30,6 +32,18 @@ def _copy_input(connection: socket.socket) -> None:
 
 
 def _read_exact(reader, size: int) -> bytes:
+    """从流中精确读取指定字节数。
+
+    Args:
+        reader: 提供 read 的字节流。
+        size: 需要读取的字节数。
+
+    Returns:
+        长度为 size 的字节串。
+
+    Raises:
+        ConnectionError: 流在凑满指定长度前提前结束时抛出。
+    """
     result = bytearray()
     while len(result) < size:
         value = reader.read(size - len(result))
@@ -40,7 +54,20 @@ def _read_exact(reader, size: int) -> bytes:
 
 
 def run() -> int:
-    """按真实 Git argv 申请单次 SSH 数据流并传回 Git 进程状态。"""
+    """按真实 Git argv 申请单次 SSH 数据流并传回 Git 进程状态。
+
+    Git LFS 子命令走另一条路径：不申请 SSH 隧道，而是签发一次性的 HTTPS
+    Basic 凭据并把 LFS 批量端点以 JSON 打印给 Git。其余子命令经工作区 IPC
+    socket 申请授权，随后按帧回放 stdout、stderr 与退出状态。
+
+    Returns:
+        Git 进程退出码；LFS 分支返回 0。
+
+    Raises:
+        PermissionError: LFS 目标与主远端不一致，或 IPC 授权回执不符时抛出。
+        ConnectionError: broker 提前断开或帧格式非法时抛出。
+        KeyError: 必需的工作区环境变量缺失时抛出。
+    """
     lfs_request = GitSshRequest.from_lfs_argv(sys.argv[1:])
     if lfs_request is not None:
         # Namespace 只是客户端防泄漏边界；实际权限由每次 HTTPS 请求实时验证。

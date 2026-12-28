@@ -1,3 +1,4 @@
+"""运行时镜像的验证、灰度发布与状态流转服务。"""
 from __future__ import annotations
 
 import hashlib
@@ -48,12 +49,25 @@ _VERIFIED_OPTIONAL_FIELDS = frozenset({"template_definition"})
 
 
 def _positive_int(value: object, field: str) -> int:
+    """校验字段是正整数。"""
     if type(value) is not int or value < 1:
         raise WorkspaceProtocolError(f"verified release {field} is invalid")
     return value
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验字段值是规范形式的 UUID 字符串。
+
+    Args:
+        value: 待校验的值。
+        field: 字段名，用于错误信息定位。
+
+    Returns:
+        规范形式的 UUID 字符串。
+
+    Raises:
+        WorkspaceProtocolError: 值非字符串、不是 UUID 或未采用规范形式时抛出。
+    """
     if type(value) is not str:
         raise WorkspaceProtocolError(f"{field} must be a UUID")
     try:
@@ -66,10 +80,13 @@ def _uuid(value: object, field: str) -> str:
 
 
 def _utc_aware(value: datetime) -> datetime:
+    """把时间值归一为带时区的 UTC datetime。"""
     return ensure_aware_datetime(value).astimezone(timezone.utc)
 
 
 class WorkspaceImageRolloutService:
+    """运行时镜像发行的管理员服务：登记验证结果、灰度发布与状态流转。"""
+
     def __init__(
         self,
         repository: WorkspaceImageRolloutRepository | None,
@@ -78,6 +95,17 @@ class WorkspaceImageRolloutService:
         list_runtime_pools: Callable[[dict[str, object]], object] | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
+        """注入仓储、发行验证、运行池目录与时钟回调。
+
+        Args:
+            repository: 镜像发行仓储；为 None 时相关操作报仓储不可用。
+            verify_release: 验证发行证明的回调；为 None 时登记操作不可用。
+            list_runtime_pools: 列出运行时池目录的回调。
+            now: 返回当前时间的可调用对象，默认取 UTC 当前时间。
+
+        Raises:
+            TypeError: 仓储类型不符或任一回调不可调用时抛出。
+        """
         if repository is not None and type(repository) is not WorkspaceImageRolloutRepository:
             raise TypeError("repository must be WorkspaceImageRolloutRepository")
         if verify_release is not None and not callable(verify_release):
@@ -92,16 +120,34 @@ class WorkspaceImageRolloutService:
         self._now = now
 
     def _repo(self) -> WorkspaceImageRolloutRepository:
+        """取回仓储实例，未注入时抛出不可用。"""
         if self._repository is None:
             raise WorkspaceProtocolError("image rollout repository is unavailable")
         return self._repository
 
     @staticmethod
     def _require_admin(actor: ActorContext) -> None:
+        """要求操作者是已认证的系统超级管理员。
+
+        Raises:
+            WorkspaceForbidden: 操作者非管理员或匿名时抛出。
+        """
         if not isinstance(actor, ActorContext) or actor.is_anonymous or not actor.is_superuser:
             raise WorkspaceForbidden("system superuser is required")
 
     def _verified(self, value: object) -> dict[str, object]:
+        """验证发行证明并逐字段收敛为可发布的发行记录。
+
+        Args:
+            value: 发行证明原始值。
+
+        Returns:
+            校验通过的发行记录字典，verified_at 已归一为 UTC。
+
+        Raises:
+            WorkspaceProtocolError: 验证失败、字段集合或任一字段形态非法、
+                漏洞状态非 clean 或验证时间超过当前时间 5 分钟以上时抛出。
+        """
         try:
             verified = self._verify_release(value)
         except Exception as error:
@@ -159,6 +205,18 @@ class WorkspaceImageRolloutService:
         return result
 
     def list_releases(self, actor: ActorContext) -> tuple[dict[str, object], ...]:
+        """列出全部运行时镜像发行记录。
+
+        Args:
+            actor: 操作者上下文，必须是系统超级管理员。
+
+        Returns:
+            发行记录元组。
+
+        Raises:
+            WorkspaceForbidden: 操作者不是管理员时抛出。
+            WorkspaceProtocolError: 仓储读取失败时抛出。
+        """
         self._require_admin(actor)
         try:
             return self._repo().list_releases()
@@ -166,6 +224,20 @@ class WorkspaceImageRolloutService:
             raise WorkspaceProtocolError(str(error)) from error
 
     def get_release(self, actor: ActorContext, *, template_id: str) -> dict[str, object]:
+        """取回单个发行记录及其同名历史。
+
+        Args:
+            actor: 操作者上下文，必须是系统超级管理员。
+            template_id: 运行时模板标识。
+
+        Returns:
+            含 release 与 history 的字典。
+
+        Raises:
+            WorkspaceForbidden: 操作者不是管理员时抛出。
+            WorkspaceNotFound: 模板不存在时抛出。
+            WorkspaceProtocolError: 模板标识非法或名称无效时抛出。
+        """
         self._require_admin(actor)
         template_id = _uuid(template_id, "template_id")
         try:
@@ -185,6 +257,18 @@ class WorkspaceImageRolloutService:
             raise WorkspaceProtocolError(str(error)) from error
 
     def list_runtime_pool_catalog(self, actor: ActorContext) -> dict[str, object]:
+        """列出并校验运行时池目录，供灰度目标筛选使用。
+
+        Args:
+            actor: 操作者上下文，必须是系统超级管理员。
+
+        Returns:
+            含 items 元组的字典，每项为收敛后的运行池字段。
+
+        Raises:
+            WorkspaceForbidden: 操作者不是管理员或池目录回调未注入时抛出。
+            WorkspaceProtocolError: 目录结构、字段集合或取值非法时抛出。
+        """
         self._require_admin(actor)
         if self._list_runtime_pools is None:
             raise WorkspaceProtocolError("runtime pool catalog is unavailable")
@@ -233,6 +317,20 @@ class WorkspaceImageRolloutService:
         return {"items": tuple(pools)}
 
     def create_draft(self, actor: ActorContext, value: object) -> dict[str, object]:
+        """验证发行证明并登记为草稿发行。
+
+        Args:
+            actor: 操作者上下文，必须是系统超级管理员。
+            value: 只含 attestation 字段的登记请求。
+
+        Returns:
+            创建的草稿发行记录。
+
+        Raises:
+            WorkspaceForbidden: 操作者不是管理员或验证服务未注入时抛出。
+            WorkspaceProtocolError: 字段集合或发行证明非法时抛出。
+            WorkspaceConflictError: 仓储登记失败时抛出。
+        """
         self._require_admin(actor)
         if self._verify_release is None:
             raise WorkspaceProtocolError("release verification service is unavailable")
@@ -246,6 +344,7 @@ class WorkspaceImageRolloutService:
 
     @staticmethod
     def _canary_selected(template_id: str, workspace_id: str, percent: int) -> bool:
+        """按模板与工作区 ID 的稳定哈希判断是否落入灰度桶。"""
         bucket = int.from_bytes(
             hashlib.sha256(f"{template_id}:{workspace_id}".encode("ascii")).digest()[:8],
             "big",
@@ -263,6 +362,27 @@ class WorkspaceImageRolloutService:
         block_reason: str,
         workspace_ids: object = None,
     ) -> dict[str, object]:
+        """把发行推进到指定状态：灰度、全量生效或阻断。
+
+        Args:
+            actor: 操作者上下文，必须是系统超级管理员。
+            template_id: 运行时模板标识。
+            target_state: 目标状态，取 canary、active 或 blocked。
+            canary_percent: 灰度百分比；非灰度状态必须为 0。
+            rollback_target_id: 回滚目标模板标识；空串表示不设回滚目标。
+            block_reason: 阻断原因；仅 blocked 状态要求，其它状态必须为空。
+            workspace_ids: 可选的定向灰度工作区列表；仅在 canary_percent 为 0
+                且目标状态为 canary 时允许。
+
+        Returns:
+            流转后的发行记录。
+
+        Raises:
+            WorkspaceForbidden: 操作者不是管理员时抛出。
+            WorkspaceValidationError: 定向灰度参数或工作区列表非法时抛出。
+            WorkspaceProtocolError: 模板标识、灰度百分比、回滚目标或时间戳非法时抛出。
+            WorkspaceConflictError: 目标状态不可用或仓储流转失败时抛出。
+        """
         self._require_admin(actor)
         template_id = _uuid(template_id, "template_id")
         if target_state not in {"canary", "active", "blocked"}:
@@ -324,7 +444,22 @@ class WorkspaceImageRolloutService:
         pool_architectures: tuple[str, ...] = (), placement_architecture: str | None = None,
         preferred_digest: str | None = None,
     ) -> dict[str, object]:
-        """固定当前启动操作对应的环境版本和实际架构。"""
+        """固定当前启动操作对应的环境版本和实际架构。
+
+        Args:
+            workspace_id: 工作区标识。
+            operation_id: 可选的启动操作标识。
+            pool_architectures: 候选运行池支持的架构集合。
+            placement_architecture: 已确定的放置架构。
+            preferred_digest: 期望的镜像摘要。
+
+        Returns:
+            含环境版本与实际架构的解析结果字典。
+
+        Raises:
+            WorkspaceProtocolError: 工作区标识非法时抛出。
+            WorkspaceConflictError: 仓储解析失败时抛出。
+        """
         workspace_id = _uuid(workspace_id, "workspace_id")
         try:
             return self._repo().resolve_for_start(
@@ -337,7 +472,19 @@ class WorkspaceImageRolloutService:
 
     def start_candidates(self, workspace: Mapping[str, object], operation: Mapping[str, object],
                          pool_architectures: tuple[str, ...]) -> dict[str, object] | None:
-        """读取已验证的启动候选，不在事务内调用外部调度。"""
+        """读取已验证的启动候选，不在事务内调用外部调度。
+
+        Args:
+            workspace: 工作区记录。
+            operation: 启动操作记录。
+            pool_architectures: 候选运行池支持的架构集合。
+
+        Returns:
+            启动候选字典；无候选时返回 None。
+
+        Raises:
+            WorkspaceConflictError: 仓储读取失败时抛出。
+        """
         try:
             return self._repo().start_candidates(workspace, operation, pool_architectures)
         except (LookupError, PluginError, TypeError, ValueError) as error:

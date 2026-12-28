@@ -1,4 +1,4 @@
-"""Idempotent non-destructive import of already authenticated legacy release mappings."""
+"""以幂等且非破坏的方式导入已完成验证的旧版发行镜像映射。"""
 from __future__ import annotations
 
 import hashlib
@@ -15,8 +15,8 @@ from .runtime_defaults import validate_runtime_defaults
 
 ARCH_ALIASES = {"amd64": "x86_64", "x86_64": "x86_64", "aarch64": "arm64",
                 "arm64": "arm64", "loong64": "loongarch64", "loongarch64": "loongarch64"}
-# Matches WorkspaceAccessService._environment_settings's pre-migration global
-# private editor fallback exactly. Existing reservations and volumes are not changed.
+# 与 WorkspaceAccessService._environment_settings 迁移前的全局私有编辑器兜底
+# 取值完全一致；已有的资源预留与卷保持不变。
 LEGACY_GLOBAL_RESOURCES = {
     "cpu_millicores": 2000, "memory_bytes": 4 << 30,
     "disk_bytes": 20 << 30, "idle_timeout_seconds": 1800,
@@ -27,6 +27,17 @@ _HASH = re.compile(r"^[a-f0-9]{64}$")
 
 
 def canonical_arch(arch):
+    """把旧版架构别名归一为规范架构名。
+
+    Args:
+        arch: 旧记录中的架构标识，可为 amd64、aarch64、loong64 等等价写法。
+
+    Returns:
+        规范架构名，取值为 x86_64、arm64 或 loongarch64。
+
+    Raises:
+        WorkspaceConflictError: 架构标识无法识别时抛出。
+    """
     try:
         return ARCH_ALIASES[arch]
     except (KeyError, TypeError):
@@ -34,6 +45,17 @@ def canonical_arch(arch):
 
 
 def trusted_legacy(fields, arch=None, *, active_only=False):
+    """判定一条旧版发行记录是否具备可信迁移资格。
+
+    Args:
+        fields: 旧版运行时模板记录的字段字典。
+        arch: 可选的期望架构；给定时要求该记录的架构集合包含此架构。
+        active_only: 为 True 时只接受 active 发行，否则同时接受 deprecated。
+
+    Returns:
+        记录同时满足灰度状态、漏洞状态、验证时间、摘要、证明哈希、签名引用、
+        SBOM 引用、发布密钥等约束时返回 True，否则返回 False。
+    """
     allowed = ("active",) if active_only else ("active", "deprecated")
     if (fields.get("rollout_state") not in allowed
             or fields.get("vulnerability_state") != "clean"
@@ -57,6 +79,7 @@ def trusted_legacy(fields, arch=None, *, active_only=False):
 
 
 def _legacy_choices(source):
+    """按架构汇总可信的旧版镜像候选，供人工消歧使用。"""
     candidates = source.repository("WorkspaceRuntimeTemplateVersion").list(DataQuery(
         filters=(DataFilter("rollout_state", "eq", "active"),),
         ordering=(DataSort("id"),), page_size=500,
@@ -79,12 +102,21 @@ def _legacy_choices(source):
 
 
 def _selection_hash(choices):
+    """计算候选清单的稳定摘要，用于确认阶段的乐观并发核对。"""
     return hashlib.sha256(json.dumps(choices, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False).encode()).hexdigest()
 
 
 def legacy_migration_status(data):
-    """Show only verified candidate choices; no unauthenticated image accepted."""
+    """查询旧版迁移状态，只展示已验证的候选而不接受任何未验证镜像。
+
+    Args:
+        data: 插件数据网关对象。
+
+    Returns:
+        含 state（none/blocked/choose/ready）、candidates、selection_hash 与
+        message 的状态字典；已有生效版本时为 none，候选存在歧义时为 choose。
+    """
     from ..repositories.environment import _head
     head = _head(data.repository("WorkspaceEnvHead"))
     if head is not None and head.fields.get("active_revision_id"):
@@ -99,7 +131,22 @@ def legacy_migration_status(data):
 
 
 def seed_legacy_environment(data, actor_id, *, selected=None, expected_selection_hash=None):
-    """Retain pre-existing image IDs and artifacts, invent no unavailable recipe."""
+    """保留既有镜像 ID 与制品，不虚构不可得的安装配方。
+
+    Args:
+        data: 插件数据网关对象。
+        actor_id: 执行导入的用户标识，用于审计与版本记录。
+        selected: 可选的人工选择结果，形如 {架构: 制品 ID}；为 None 时要求
+            每个架构只有唯一候选。
+        expected_selection_hash: 期望的候选清单摘要；与当前候选不一致时拒绝执行。
+
+    Returns:
+        导入产生的环境版本 ID；无候选可导入时返回 None。
+
+    Raises:
+        WorkspaceConflictError: 缺少审计身份、已存在生效版本、版本与指针不一致、
+            候选变化或存在歧义候选时抛出。
+    """
     from ..repositories.environment import _head
     if type(actor_id) is not int or actor_id <= 0:
         raise WorkspaceConflictError("迁移缺少审计身份")
@@ -133,8 +180,8 @@ def seed_legacy_environment(data, actor_id, *, selected=None, expected_selection
             targets[arch] = (artifact["artifact_id"], artifact["image_digest"])
         if not targets:
             return None
-        # Old release records do not encode code-server semver or package/script
-        # recipe. Null means unavailable, never a guessed/default installation.
+        # 旧版发行记录不编码 code-server 版本号，也不记录包与脚本配方。
+        # 取 None 表示不可得，绝不猜测或套用默认安装内容。
         configuration = {"code_server": None, "packages": None, "scripts": None,
                          "resources": dict(LEGACY_GLOBAL_RESOURCES),
                          "architectures": sorted(targets)}
@@ -166,6 +213,19 @@ def seed_legacy_environment(data, actor_id, *, selected=None, expected_selection
 
 
 def reconcile_legacy(plugin, payload):
+    """由环境工作进程调用的旧版导入对账入口。
+
+    Args:
+        plugin: 插件宿主对象，提供数据网关、审计用户与审计写入能力。
+        payload: 工作进程载荷，必须为空字典。
+
+    Returns:
+        含 status 的结果字典：current 表示已有生效版本，imported 表示本次完成
+        导入，empty 表示无候选，blocked 表示存在冲突需人工处理。
+
+    Raises:
+        ValueError: 载荷非空字典时抛出。
+    """
     if payload != {}:
         raise ValueError("legacy environment worker expects an empty payload")
     from ..repositories.environment import EnvironmentRepository
@@ -176,8 +236,7 @@ def reconcile_legacy(plugin, payload):
     try:
         revision = seed_legacy_environment(data, actor)
     except WorkspaceConflictError as error:
-        # Do not modify ambiguous records; administrative endpoint will surface
-        # the exact conflict on a subsequent change attempt.
+        # 有歧义的记录不做任何修改；冲突详情由管理端在后续变更尝试时给出。
         return {"status": "blocked", "message": error.message}
     if revision:
         plugin.write_audit(actor, "training.workspace.environment.imported",

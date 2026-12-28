@@ -1,3 +1,7 @@
+"""运行时模板可展示定义的校验。
+
+集中校验发行包在管理界面展示的元信息，与运行时默认值 schema 相互独立。
+"""
 from __future__ import annotations
 
 import re
@@ -22,13 +26,21 @@ _MAX_STARTUP_COMMAND_LENGTH = 512
 
 
 def validate_template_definition(value: object) -> dict[str, object]:
-    """Validate the signed, displayable facts for a Runtime template.
+    """校验运行时模板已签名、可展示的定义事实。
 
-    The definition is intentionally separate from ``runtime_defaults``.  The
-    latter is consumed by the Runtime control path and has a different strict
-    schema; these fields describe the release package shown by the admin UI.
-    An empty mapping is the explicit legacy value for packages published
-    before this metadata was added.
+    该定义有意与 ``runtime_defaults`` 分离：后者由运行时控制路径消费，采用
+    不同的严格 schema；这里的字段描述的是管理界面展示的发行包元信息。
+    空映射是本元信息引入之前发布的发行包的显式旧值。
+
+    Args:
+        value: 待校验的定义映射。
+
+    Returns:
+        校验并归一后的定义字典；输入为空映射时返回空字典。
+
+    Raises:
+        WorkspaceProtocolError: 定义非映射、字段集合、生命周期、启动命令、
+            健康检查路径、编辑器标识或仓库集成标志不合法时抛出。
     """
     if not isinstance(value, Mapping):
         raise WorkspaceProtocolError("Workspace Runtime template definition is invalid")

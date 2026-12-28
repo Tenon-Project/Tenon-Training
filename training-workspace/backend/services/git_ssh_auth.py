@@ -18,6 +18,7 @@ SSH_ACTIONS = frozenset({"git_ssh_issue", "git_ssh_validate", "git_ssh_revoke"})
 
 
 def _valid_host(value: object) -> bool:
+    """判断 SSH 目标是规范 IP 字面量或合法主机名。"""
     if type(value) is not str:
         return False
     try:
@@ -27,7 +28,17 @@ def _valid_host(value: object) -> bool:
 
 
 def _matches(remote: str, host: str, port: int, path: str) -> bool:
-    """比较 SCM 记录的完整 SSH 用户、远端与仓库路径。"""
+    """比较 SCM 记录的完整 SSH 用户、远端与仓库路径。
+
+    Args:
+        remote: SCM 记录中的 SSH clone 地址。
+        host: 客户端声明的目标主机。
+        port: 客户端声明的目标端口。
+        path: 客户端声明的仓库路径。
+
+    Returns:
+        四项全部精确一致时返回 True，否则返回 False。
+    """
     parsed = urlsplit(remote)
     return (parsed.scheme == "ssh" and parsed.username == "git" and parsed.password is None
             and not parsed.query and not parsed.fragment and parsed.hostname == host
@@ -35,7 +46,21 @@ def _matches(remote: str, host: str, port: int, path: str) -> bool:
 
 
 def _repository(plugin, context: Mapping[str, object], payload: Mapping[str, object]) -> str:
-    """核对 SCM 归属和 Core 已授权仓库，禁止客户端指定内部 repository ID。"""
+    """核对 SCM 归属和 Core 已授权仓库，禁止客户端指定内部 repository ID。
+
+    Args:
+        plugin: 插件宿主对象，用于调用 SCM provider。
+        context: 请求上下文，含最终用户与项目信息。
+        payload: 客户端声明的目标主机、端口、路径与操作。
+
+    Returns:
+        唯一匹配且经 Core 授权的代码仓库标识。
+
+    Raises:
+        WorkspaceForbidden: 目标形态非法、仓库作用域不符、仓库不可用或
+            绑定与声明目标不一致时抛出。
+        WorkspaceProtocolError: 仓库目录或仓库标识形态非法时抛出。
+    """
     host, port, path, operation = (payload[name] for name in ("host", "port", "path", "operation"))
     if (not _valid_host(host)
             or type(port) is not int or not 1 <= port <= 65535
@@ -72,7 +97,21 @@ def _repository(plugin, context: Mapping[str, object], payload: Mapping[str, obj
 
 def runtime_git_ssh_action(plugin, event: Mapping[str, object], context: Mapping[str, object],
                            value: Mapping[str, object]) -> dict[str, object]:
-    """签发、复验或撤销由 Agent 保持私钥的实际用户 SSH 会话。"""
+    """签发、复验或撤销由 Agent 保持私钥的实际用户 SSH 会话。
+
+    Args:
+        plugin: 插件宿主对象，用于调用 SCM provider 的凭据接口。
+        event: Runtime Agent 上行的事件，含 action 名称与 nonce。
+        context: 请求上下文，含最终用户与项目信息。
+        value: 动作参数，字段集合随动作类型不同。
+
+    Returns:
+        SCM provider 返回的结果字典，含 key_id、title、expires_at 等字段。
+
+    Raises:
+        WorkspaceForbidden: 动作或参数非法、目标无效、仓库权限被拒或公钥非法时抛出。
+        WorkspaceProtocolError: 仓库目录、身份、撤销确认或签发结果形态非法时抛出。
+    """
     name = event["payload"]["name"]
     actor = {"user_id": context["actor"]["user_id"]}
     if name == "git_ssh_revoke":

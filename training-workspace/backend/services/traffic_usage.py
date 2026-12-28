@@ -1,3 +1,4 @@
+"""工作区流量用量事件的解析、幂等入库与异常告警判定。"""
 from __future__ import annotations
 
 import uuid
@@ -59,6 +60,7 @@ _MAX_SMALLINT_COUNTER = 2**31 - 1
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验字段值是规范形式的 UUID 字符串。"""
     if not isinstance(value, str):
         raise ValueError(f"traffic {field} must be a UUID")
     try:
@@ -77,6 +79,7 @@ def _integer(
     minimum: int = 0,
     maximum: int = _MAX_BIGINT,
 ) -> int:
+    """校验值是非 bool 的整数且落在给定区间内。"""
     if (
         isinstance(value, bool)
         or not isinstance(value, int)
@@ -87,6 +90,18 @@ def _integer(
 
 
 def parse_traffic_usage_event(value: object) -> dict[str, object]:
+    """把原始流量用量事件解析为带类型与范围约束的字典。
+
+    Args:
+        value: 待解析的事件映射。
+
+    Returns:
+        校验通过的流量用量事件字典。
+
+    Raises:
+        ValueError: 字段集合、标识、事件类型、协议、统计窗口或各计数字段
+            的类型与范围不合法时抛出。
+    """
     if not isinstance(value, Mapping) or set(value) != _EVENT_FIELDS:
         raise ValueError("traffic event fields are invalid")
     event = dict(value)
@@ -131,12 +146,24 @@ def parse_traffic_usage_event(value: object) -> dict[str, object]:
 
 
 def claim_traffic_warning(cache, event, *, now_ms: int):
+    """在缓存中占用一次流量告警名额，抑制重复告警。
+
+    Args:
+        cache: 缓存客户端，提供 add 与 get。
+        event: 已解析的流量用量事件。
+        now_ms: 当前时间（毫秒）。
+
+    Returns:
+        需要告警时返回 (告警类别, 冷却键)；时间窗不符、证据不足或冷却期内
+        返回 None。
+    """
     payload = event["payload"]
     ended = payload["window_ended_at_ms"]
     if not -60_000 <= now_ms - ended < 600_000:
         return None
 
     def key(slot):
+        """按工作区与槽位构造缓存键。"""
         return CacheKey({"workspace_id": event["workspace_id"], "slot": slot})
 
     if payload["rate_limit_events"] or payload["http_429_count"]:
@@ -158,6 +185,8 @@ def claim_traffic_warning(cache, event, *, now_ms: int):
 
 
 class WorkspaceTrafficUsageService:
+    """把工作区流量用量事件按 nonce 幂等入库并估算费用。"""
+
     def __init__(
         self,
         repository: WorkspaceTrafficUsageRepository,
@@ -165,6 +194,17 @@ class WorkspaceTrafficUsageService:
         ingress_gib_cost_microunits: int = 0,
         egress_gib_cost_microunits: int = 0,
     ) -> None:
+        """绑定仓储与出入向流量单价。
+
+        Args:
+            repository: 流量用量仓储。
+            ingress_gib_cost_microunits: 每 GiB 入向流量的微元单价。
+            egress_gib_cost_microunits: 每 GiB 出向流量的微元单价。
+
+        Raises:
+            TypeError: 仓储类型不符时抛出。
+            ValueError: 单价不是合法非负整数时抛出。
+        """
         if type(repository) is not WorkspaceTrafficUsageRepository:
             raise TypeError("repository must be WorkspaceTrafficUsageRepository")
         self._repository = repository
@@ -178,6 +218,18 @@ class WorkspaceTrafficUsageService:
         )
 
     def ingest(self, value: object) -> dict[str, object]:
+        """按事件 nonce 幂等写入一条流量用量记录。
+
+        Args:
+            value: 原始流量用量事件。
+
+        Returns:
+            含 accepted、usage_id、workspace_id、project_id、owner_user_id
+            与 alert 标志的字典。
+
+        Raises:
+            ValueError: 事件校验失败或估算费用越界时抛出。
+        """
         event = parse_traffic_usage_event(value)
         payload = event["payload"]
         started_at = datetime.fromtimestamp(

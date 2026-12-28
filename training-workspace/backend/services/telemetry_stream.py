@@ -16,6 +16,18 @@ _ALLOWED_KINDS = frozenset({"lifecycle", "storage", "traffic", "policy", "resour
 
 
 def _ensure_stream(plugin: object, *, owner_user_id: int) -> str:
+    """确保共享遥测流已开启；已存在时视为成功。
+
+    Args:
+        plugin: 插件宿主对象，提供实时流开启能力。
+        owner_user_id: 流的归属用户 ID。
+
+    Returns:
+        流标识。
+
+    Raises:
+        ValueError: 开启失败且原因不是「流已存在」时抛出。
+    """
     try:
         plugin.host_open_realtime_stream(
             ADMIN_TELEMETRY_STREAM_ID,
@@ -36,7 +48,18 @@ def _ensure_stream(plugin: object, *, owner_user_id: int) -> str:
 
 
 def issue_admin_telemetry_stream_ticket(actor: ActorContext) -> dict[str, object]:
-    """为已通过管理员鉴权的调用方签发工作区实时遥测 SSE 订阅票据。"""
+    """为已通过管理员鉴权的调用方签发工作区实时遥测 SSE 订阅票据。
+
+    Args:
+        actor: 操作者上下文，必须是已认证的系统超级管理员。
+
+    Returns:
+        含 url、expires_at 与 stream_id 的票据字典。
+
+    Raises:
+        WorkspaceForbidden: 操作者匿名或非管理员时抛出。
+        RuntimeError: 插件实例不可用时抛出。
+    """
     if actor.is_anonymous or not actor.is_superuser:
         raise WorkspaceForbidden("workspace telemetry stream requires administration")
     plugin = get_plugin()
@@ -63,7 +86,16 @@ def publish_admin_workspace_telemetry(
     kind: TelemetryEventKind,
     ts_ms: int | None = None,
 ) -> None:
-    """推送一条轻量工作区遥测更新通知；失败不影响主业务链路。"""
+    """推送一条轻量工作区遥测更新通知；失败不影响主业务链路。
+
+    Args:
+        workspace_id: 触发更新的工作区标识；为空时直接跳过。
+        kind: 事件类别，须在允许集合内。
+        ts_ms: 可选的事件时间戳（毫秒），仅用于日志关联。
+
+    Raises:
+        WorkspaceValidationError: 事件类别不在允许集合内时抛出。
+    """
     if kind not in _ALLOWED_KINDS:
         raise WorkspaceValidationError(f"invalid workspace telemetry event kind: {kind}")
     normalized_id = str(workspace_id or "").strip()
@@ -73,8 +105,8 @@ def publish_admin_workspace_telemetry(
         plugin = get_plugin()
         if plugin is None:
             return
-        # A real, authorized subscriber registers the shared stream when
-        # requesting its ticket. Background events do not have a user owner.
+        # 真正经过授权的订阅者在申请票据时就会注册共享流；
+        # 后台事件没有用户归属。
         plugin.host_push_realtime_event(
             ADMIN_TELEMETRY_STREAM_ID,
             "workspace.telemetry.updated",

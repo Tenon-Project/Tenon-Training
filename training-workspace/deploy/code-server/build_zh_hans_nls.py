@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a local VS Code Web Simplified Chinese NLS module at image build time."""
+"""在镜像构建期生成 VS Code Web 的简体中文 NLS 消息模块。"""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,17 @@ import sys
 
 
 def _key_name(value: object) -> str:
+    """从 NLS 元数据键项中取出键名。
+
+    Args:
+        value: 键名字符串，或含 key 字段的映射。
+
+    Returns:
+        解析出的键名。
+
+    Raises:
+        SystemExit: 值既不是字符串也不含字符串 key 字段时退出。
+    """
     if isinstance(value, str):
         return value
     if isinstance(value, dict) and isinstance(value.get("key"), str):
@@ -16,6 +27,14 @@ def _key_name(value: object) -> str:
 
 
 def main() -> None:
+    """按模块顺序把翻译回填为消息数组，写出浏览器可直接加载的 NLS 模块。
+
+    命令行需给出元数据、翻译与输出三个路径。缺失的译文回退到英文默认文案；
+    回填后的消息总数不足一万条时视为源文件不完整并退出。
+
+    Raises:
+        SystemExit: 参数个数不符、源文件不可读或结构非法、消息总量不足时退出。
+    """
     if len(sys.argv) != 4:
         raise SystemExit("usage: build_zh_hans_nls.py METADATA TRANSLATIONS OUTPUT")
     metadata_path, translations_path, output_path = map(Path, sys.argv[1:])

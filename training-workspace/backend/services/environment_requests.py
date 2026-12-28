@@ -1,4 +1,4 @@
-"""Execute only requests which have a frozen payload and genuine Guard authorization."""
+"""只执行载荷已冻结且确实获得统一审批授权的环境变更请求。"""
 from ..exceptions import TrainingWorkspaceError, WorkspaceDependencyUnavailable, WorkspaceConflictError
 from src.plugin_sdk.data import DataFilter, DataQuery, RecordKey
 from ..repositories.environment import EnvironmentRepository
@@ -8,10 +8,19 @@ from .environment_actions import execute_change
 
 
 def _recheck_admission(plugin, data, payload):
-    """Host read-only admission check outside DB transaction; commit checks
-    identical immutable source/digest again. Managed images must also pass
-    live trusted-registry verification before publication. Legacy signed rows
-    have no managed build job and retain their separate signed runtime trust path.
+    """在数据库事务之外做宿主只读准入复核；提交阶段会再次比对同一份不可变
+    来源与摘要。受管镜像在发布前还必须通过受信镜像仓库的在线验证。旧版签名行
+    没有受管构建作业，仍走各自独立的签名运行时信任路径。
+
+    Args:
+        plugin: 插件宿主对象，用于访问运行时宿主。
+        data: 插件数据网关对象。
+        payload: 已冻结的环境操作载荷。
+
+    Raises:
+        WorkspaceConflictError: 所选构建产物不可用、摘要不一致、镜像来源未知、
+            宿主准入不通过或镜像验证失败时抛出。
+        WorkspaceDependencyUnavailable: 宿主在线完整性检查不可用时抛出。
     """
     from ..runtime_host import workspace_runtime_host
     env = EnvironmentRepository(data)
@@ -61,8 +70,17 @@ def _recheck_admission(plugin, data, payload):
 
 
 def _committed_result(data, actor_id, payload):
-    """Recover a committed idempotent operation if the request's final stamp
-    was interrupted. Never adopt another actor's or a different payload's row.
+    """在请求终态盖章被中断时，恢复已提交的幂等操作结果。
+
+    绝不认领其它执行者或不同载荷对应的记录。
+
+    Args:
+        data: 插件数据网关对象。
+        actor_id: 执行者用户标识。
+        payload: 已冻结的环境操作载荷。
+
+    Returns:
+        找到完全匹配的已提交结果时返回其标识；否则返回 None。
     """
     action = payload["action"]
     request_id = payload["request_id"]
@@ -103,14 +121,26 @@ def _committed_result(data, actor_id, payload):
 
 
 def execute_authorized(data, actor_id, payload, guard_id, *, plugin=None):
+    """在审批授权下执行环境变更，并把结果或错误码写回持久化请求记录。
+
+    Args:
+        data: 插件数据网关对象。
+        actor_id: 执行者用户标识。
+        payload: 已冻结的环境操作载荷。
+        guard_id: 统一审批回执标识。
+        plugin: 可选的插件宿主对象；给定时会在执行前做宿主准入复核。
+
+    Returns:
+        请求仓储返回的终态字典，含结果标识或错误码。
+    """
     request = EnvironmentRequestRepository(data)
     previous = request.get(actor_id, payload["request_id"])
     claimed, state = request.claim(actor_id, payload, guard_id)
     if not claimed and state["state"] != "executing":
         return state
     try:
-        # A previous executor may have committed the exact change before the
-        # durable request's terminal stamp. Resolve that committed fact first.
+        # 前一个执行者可能已在持久化请求盖章终态之前提交了这次变更；
+        # 先确认这条已提交的事实。
         committed = (_committed_result(data, actor_id, payload)
                      if previous["state"] == "executing" or not claimed else None)
         if committed is not None:
@@ -127,7 +157,7 @@ def execute_authorized(data, actor_id, payload, guard_id, *, plugin=None):
     except Exception:
         if not claimed:
             return state
-        # Request/Guard record records the failure; do not leak private script/secret/backend error.
+        # 由请求/审批记录承载失败结论；不外泄脚本、密钥或后端错误细节。
         return request.finish(actor_id, payload, guard_ref=guard_id,
                               error_code=WorkspaceDependencyUnavailable.code)
     return request.finish(actor_id, payload, guard_ref=guard_id, result_id=str(result))

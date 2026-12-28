@@ -1,7 +1,7 @@
-"""Workspace BYOK provider and extension-artifact input contracts.
+"""工作区 BYOK 推理提供方与扩展制品的输入契约。
 
-The control plane stores only these validated descriptors.  Credentials are
-separate SecretRefs and are intentionally absent from this module.
+控制面只保存这里校验过的描述符。凭据以独立的 SecretRef 形式存放，
+本模块有意不包含任何凭据内容。
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ _MAX_BYTES = 32 * 1024 * 1024
 
 
 def _positive(value: object, field: str, maximum: int) -> int:
+    """校验字段是落在 1..maximum 之间的正整数。"""
     if type(value) is not int or not 1 <= value <= maximum:
         raise ValueError(f"{field} is invalid")
     return value
@@ -46,6 +47,7 @@ def _display_name(value: object, field: str) -> str:
 
 
 def _egress_name(value: object, field: str) -> str:
+    """校验出站策略名是合法 slug 形态。"""
     if type(value) is not str or _EGRESS_NAME.fullmatch(value) is None:
         raise ValueError(f"{field} is invalid")
     return value
@@ -70,20 +72,44 @@ def _provider_url(value: object) -> str:
 
 @dataclass(frozen=True, slots=True)
 class InferenceProviderSpec:
+    """推理提供方规格，全部字段已通过输入契约校验。"""
+
+    # 显示名称，允许空格与中文。
     name: str
+    # 协议标识，取 openai_chat、openai_responses 或 anthropic_messages。
     protocol: str
+    # 接入根地址，已去除结尾斜杠。
     base_url: str
+    # 绑定的出站策略名，网络出口安全由此统一管控。
     egress_policy: str
+    # 单次请求超时秒数。
     timeout_seconds: int
+    # 最大并发数。
     max_concurrency: int
+    # 请求体字节上限。
     max_request_bytes: int
+    # 响应体字节上限。
     max_response_bytes: int
+    # 流式响应最长秒数。
     max_stream_seconds: int
+    # 允许的模型标识集合。
     models: tuple[str, ...]
+    # 按模型划分的每百万微元计价表；未配置时为空映射。
     pricing: Mapping[str, Mapping[str, int]]
 
 
 def parse_inference_provider(value: object) -> InferenceProviderSpec:
+    """把原始映射解析为推理提供方规格。
+
+    Args:
+        value: 待解析的提供方描述映射。
+
+    Returns:
+        校验通过的提供方规格对象。
+
+    Raises:
+        ValueError: 字段集合、协议、模型列表、计价表或任一数值边界非法时抛出。
+    """
     required = {
         "name", "protocol", "base_url", "egress_policy", "timeout_seconds",
         "max_concurrency", "max_request_bytes", "max_response_bytes", "max_stream_seconds", "models",
@@ -133,15 +159,35 @@ def parse_inference_provider(value: object) -> InferenceProviderSpec:
 
 @dataclass(frozen=True, slots=True)
 class ExtensionArtifactSpec:
+    """扩展制品描述符，控制面据此校验并暂存 VSIX 制品。"""
+
+    # 扩展标识，形如 <发布者>.<名称>。
     extension_id: str
+    # 语义化版本号。
     version: str
+    # 制品的 SHA-256 十六进制摘要。
     sha256: str
+    # 制品在本插件对象存储中的引用。
     artifact_ref: str
+    # 签名文件在本插件对象存储中的引用。
     signature_ref: str
+    # 声明的能力集合，如 chat、tools、vision、reasoning。
     capabilities: frozenset[str]
 
 
 def parse_extension_artifact(value: object) -> ExtensionArtifactSpec:
+    """把原始映射解析为扩展制品描述符。
+
+    Args:
+        value: 待解析的制品描述映射，字段集合必须完全匹配。
+
+    Returns:
+        校验通过的制品描述符对象。
+
+    Raises:
+        ValueError: 字段集合不符、扩展标识或版本形态非法、摘要格式错误、
+            引用前缀不符或能力集合非法时抛出。
+    """
     expected = {"extension_id", "version", "sha256", "artifact_ref", "signature_ref", "capabilities"}
     if not isinstance(value, Mapping) or set(value) != expected:
         raise ValueError("extension artifact fields are invalid")

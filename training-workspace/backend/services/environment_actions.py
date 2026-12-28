@@ -1,3 +1,8 @@
+"""环境构建操作入口：载荷校验、审批种类映射与变更执行。
+
+对上游传入的操作载荷做严格形状与取值校验，再按操作类型分派到环境版本库、
+构建库或旧版导入逻辑，并在执行前做草稿与生效版本的乐观并发复核。
+"""
 import re
 from uuid import UUID
 
@@ -8,6 +13,7 @@ from ..repositories.environment_build import EnvironmentBuildRepository
 
 
 def _uuid(value):
+    """校验请求标识是规范 UUID 字符串，否则抛出请求标识无效。"""
     try:
         if type(value) is str and str(UUID(value)) == value:
             return value
@@ -17,6 +23,16 @@ def _uuid(value):
 
 
 def validate_action(payload):
+    """校验环境操作载荷的字段集合与各操作专有参数。
+
+    Args:
+        payload: 待校验的操作载荷，必须恰好包含 action、request_id、
+            draft_hash、base_revision_id、options 五个字段。
+
+    Raises:
+        WorkspaceValidationError: 字段集合不符、标识或草稿校验值非法，
+            或该操作的 options 键集合、取值不合法时抛出。
+    """
     if set(payload) != {"action", "request_id", "draft_hash", "base_revision_id", "options"}:
         raise WorkspaceValidationError("操作字段无效")
     _uuid(payload["request_id"])
@@ -54,11 +70,38 @@ def validate_action(payload):
 
 
 def guard_kind_for_payload(payload):
+    """按操作类型返回对应的统一审批种类。
+
+    Args:
+        payload: 已通过形状校验前校验的环境操作载荷。
+
+    Returns:
+        该操作在审批门控中登记的 guard kind 标识。
+
+    Raises:
+        WorkspaceValidationError: 载荷未通过 validate_action 校验时抛出。
+    """
     validate_action(payload)
     return guard_kind_for_action(payload["action"])
 
 
 def execute_change(data, actor_id, payload):
+    """执行环境变更并返回结果对象。
+
+    Args:
+        data: 插件数据网关对象，用于构造仓储与开启事务。
+        actor_id: 发起操作的用户标识。
+        payload: 已通过校验的环境操作载荷。
+
+    Returns:
+        对应操作的结果：旧版导入与构建返回版本记录，应用与回滚返回版本库
+        结果，重试返回构建记录。
+
+    Raises:
+        WorkspaceValidationError: 载荷校验失败时抛出。
+        WorkspaceConflictError: 旧版导入无可迁移镜像，或草稿、生效版本已被
+            其它操作改变导致乐观并发冲突时抛出。
+    """
     validate_action(payload)
     env = EnvironmentRepository(data)
     jobs = EnvironmentBuildRepository(data)

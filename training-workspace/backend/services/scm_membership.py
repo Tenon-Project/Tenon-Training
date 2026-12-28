@@ -1,3 +1,8 @@
+"""把 training-core 的项目成员变化同步到 SCM 原生成员与本地编辑权限。
+
+只持久化身份不携带历史授权，任务执行时重读权威权限事实；对尚未绑定托管仓库
+的项目按未绑定收敛，避免周期性对账把任务送进死信。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -30,13 +35,26 @@ _EVENTS = {
 class ScmMembershipTask:
     """仅持久化身份、不携带历史授权角色的成员同步任务。"""
 
+    # 目标项目标识。
     project_id: str
+    # 待同步的成员用户 ID。
     user_id: int
+    # 触发本次同步的操作者用户 ID。
     actor_user_id: int
 
     @classmethod
     def parse(cls, value: object) -> "ScmMembershipTask":
-        """校验任务字段、规范项目标识与可信用户标识。"""
+        """校验任务字段、规范项目标识与可信用户标识。
+
+        Args:
+            value: 待解析的任务字典，字段集合必须完全匹配。
+
+        Returns:
+            校验通过的任务对象。
+
+        Raises:
+            ValueError: 字段集合、项目标识或用户标识非法时抛出。
+        """
         if type(value) is not dict or set(value) != {'project_id', 'user_id', 'actor_user_id'}:
             raise ValueError('SCM membership task fields are invalid')
         project_id = value['project_id']
@@ -51,12 +69,24 @@ class ScmMembershipTask:
         return cls(project_id, value['user_id'], value['actor_user_id'])
 
     def payload(self) -> dict[str, object]:
-        """生成可以重新读取权威权限事实的最小任务载荷。"""
+        """生成可以重新读取权威权限事实的最小任务载荷。
+
+        Returns:
+            仅含 project_id、user_id 与 actor_user_id 的载荷字典。
+        """
         return {'project_id': self.project_id, 'user_id': self.user_id, 'actor_user_id': self.actor_user_id}
 
 
 def handle_membership_event(event: object) -> None:
-    """校验 Core 成员与删除事件，仅按事件身份派发重读任务。"""
+    """校验 Core 成员与删除事件，仅按事件身份派发重读任务。
+
+    Args:
+        event: 待处理的插件事件，必须来自 training-core 且属于已登记的事件名。
+
+    Raises:
+        PermissionError: 事件来源或事件名不在可信集合内时抛出。
+        ValueError: 事件字段集合、角色或删除事件字段非法时抛出。
+    """
     if type(event) is not PluginEvent or event.source_plugin != 'training-core' or event.name not in _EVENTS:
         raise PermissionError('trusted project membership event is required')
     data = event.data
@@ -88,6 +118,12 @@ def _unbound(error: Exception) -> bool:
     但 `error_type` 保留了源类型名（training-core 用 `NotFound` 表示该状态）。
     同时兼容 provider 适配层的裸 LookupError；裸 KeyError 必须继续抛出——
     它是 provider 内部缺陷，当 unbound 会静默吞掉真实故障。
+
+    Args:
+        error: 跨插件调用或 provider 适配层抛出的异常。
+
+    Returns:
+        表示「项目尚未绑定托管仓库」时返回 True，其它情形返回 False。
     """
     if isinstance(error, KeyError):
         return False
@@ -110,7 +146,18 @@ def _unbound(error: Exception) -> bool:
 
 
 def scm_membership_worker(plugin: TrainingWorkspace, payload: object) -> dict[str, object]:
-    """同步当前成员角色，原生故障时仍独立处置本地编辑权限。"""
+    """同步当前成员角色，原生故障时仍独立处置本地编辑权限。
+
+    Args:
+        plugin: 插件宿主对象。
+        payload: 成员同步任务载荷。
+
+    Returns:
+        含 status 的字典，取值为 unbound、ignored 或 queued。
+
+    Raises:
+        ValueError: 任务载荷或 SCM 成员变更回执非法时抛出。
+    """
     task = ScmMembershipTask.parse(payload)
     try:
         result = _current_membership(plugin, task)
@@ -140,7 +187,18 @@ def scm_membership_worker(plugin: TrainingWorkspace, payload: object) -> dict[st
 
 
 def _current_membership(plugin: TrainingWorkspace, task: ScmMembershipTask) -> dict[str, object]:
-    """读取并严格校验 Core 当前项目成员事实。"""
+    """读取并严格校验 Core 当前项目成员事实。
+
+    Args:
+        plugin: 插件宿主对象。
+        task: 成员同步任务。
+
+    Returns:
+        含 project_id、user_id、desired_role 与 membership_version 的快照字典。
+
+    Raises:
+        ValueError: 快照字段集合、身份、版本号或期望角色非法时抛出。
+    """
     result = plugin.call_plugin_api('training-core', 'training.project.scm_membership', {'project_id': task.project_id, 'user_id': task.user_id})
     expected = {'project_id', 'user_id', 'desired_role', 'membership_version'}
     if type(result) is not dict or set(result) != expected or result['project_id'] != task.project_id or type(result['user_id']) is not int or result['user_id'] != task.user_id:
@@ -152,7 +210,14 @@ def _current_membership(plugin: TrainingWorkspace, task: ScmMembershipTask) -> d
 
 
 def enforce_member_workspace_access(plugin: TrainingWorkspace, task: ScmMembershipTask, *, role: str, version: int) -> None:
-    """通过插件已有权限账本、票据和生命周期服务处置会话。"""
+    """通过插件已有权限账本、票据和生命周期服务处置会话。
+
+    Args:
+        plugin: 插件宿主对象。
+        task: 成员同步任务，提供项目与成员身份。
+        role: 期望的成员角色。
+        version: 对应的成员版本号。
+    """
     from ..repositories.code_access import WorkspaceCodeAccessRepository
     from ..repositories.lifecycle import WorkspaceLifecycleRepository
     from ..api._helpers import capability_service
@@ -166,7 +231,15 @@ def enforce_member_workspace_access(plugin: TrainingWorkspace, task: ScmMembersh
         lambda value: plugin.host_enqueue_task('default', 'training_workspace.operation', value, idempotency_key=f"workspace-operation:{value['operation_id']}"))
     capabilities = capability_service()
     def stop(workspace: WorkspaceCodeAccess, access_version: int) -> object:
-        """按成员版本派发可重试且不可覆盖新策略的系统停止请求。"""
+        """按成员版本派发可重试且不可覆盖新策略的系统停止请求。
+
+        Args:
+            workspace: 待停止的工作区访问记录。
+            access_version: 对应的代码访问版本号。
+
+        Returns:
+            生命周期服务返回的停止请求结果。
+        """
         key = f'member-stop:{workspace.workspace_id}:{access_version}'
         return lifecycle.request_system_stop(workspace_id=workspace.workspace_id, project_id=workspace.project_id,
             expected_version=workspace.version, operation_id=str(uuid.uuid5(uuid.NAMESPACE_URL, key)), idempotency_key=key,
@@ -178,7 +251,16 @@ def enforce_member_workspace_access(plugin: TrainingWorkspace, task: ScmMembersh
 
 
 def enqueue_project_membership(plugin: TrainingWorkspace, *, project_id: str, actor_user_id: int, key: str, priority_user_id: int | None = None, coalesce_key: str | None = None) -> None:
-    """按稳定幂等键派发项目同步及可选的优先成员同步。"""
+    """按稳定幂等键派发项目同步及可选的优先成员同步。
+
+    Args:
+        plugin: 插件宿主对象。
+        project_id: 目标项目标识。
+        actor_user_id: 触发同步的操作者用户 ID。
+        key: 项目级同步的幂等键。
+        priority_user_id: 可选的优先成员用户 ID，给定时先派发其成员同步。
+        coalesce_key: 可选的合并键，用于折叠重复的项目同步任务。
+    """
     identity = ScmMembershipTask.parse({'project_id': project_id, 'user_id': actor_user_id, 'actor_user_id': actor_user_id})
     if priority_user_id is not None:
         priority = ScmMembershipTask.parse({'project_id': project_id, 'user_id': priority_user_id, 'actor_user_id': actor_user_id})
@@ -188,7 +270,18 @@ def enqueue_project_membership(plugin: TrainingWorkspace, *, project_id: str, ac
 
 
 def scm_project_membership_worker(plugin: TrainingWorkspace, payload: object) -> dict[str, object]:
-    """合并权威目录、原生成员和本地待处置用户后分别派发。"""
+    """合并权威目录、原生成员和本地待处置用户后分别派发。
+
+    Args:
+        plugin: 插件宿主对象。
+        payload: 任务载荷，须含 project_id 与 actor_user_id。
+
+    Returns:
+        含 status 与 queued 计数的字典；项目未绑定托管仓库时状态为 unbound。
+
+    Raises:
+        ValueError: 载荷、目录快照、版本号或成员列表非法时抛出。
+    """
     if type(payload) is not dict or set(payload) != {'project_id', 'actor_user_id'}:
         raise ValueError('SCM project membership task fields are invalid')
     task = ScmMembershipTask.parse({**payload, 'user_id': payload['actor_user_id']})
@@ -228,7 +321,18 @@ def scm_project_membership_worker(plugin: TrainingWorkspace, payload: object) ->
 
 
 def _membership_directory_versions(value: object, project_id: str) -> dict[int, int]:
-    """校验原生成员目录，仅返回作用域一致且无重复的成员版本。"""
+    """校验原生成员目录，仅返回作用域一致且无重复的成员版本。
+
+    Args:
+        value: SCM provider 返回的成员目录。
+        project_id: 期望的项目标识。
+
+    Returns:
+        用户 ID 到成员版本号的映射。
+
+    Raises:
+        ValueError: 目录字段集合、项目标识、成员列表或成员版本非法时抛出。
+    """
     if type(value) is not dict or set(value) != {'project_id', 'members'} or value['project_id'] != project_id:
         raise ValueError('SCM project membership directory is invalid')
     members = value['members']
@@ -246,7 +350,18 @@ def _membership_directory_versions(value: object, project_id: str) -> dict[int, 
 
 
 def scm_membership_reconcile_worker(plugin: TrainingWorkspace, payload: object) -> dict[str, object]:
-    """分页补偿原生项目与私有会话绑定遗漏的成员同步。"""
+    """分页补偿原生项目与私有会话绑定遗漏的成员同步。
+
+    Args:
+        plugin: 插件宿主对象。
+        payload: 任务载荷，须含 1 到 2000 之间的 page。
+
+    Returns:
+        含 projects 计数的字典；SCM provider 不可用时状态为 unavailable。
+
+    Raises:
+        ValueError: 载荷、项目目录、绑定分页结果非法或存在重复身份时抛出。
+    """
     from src.plugin_sdk.data import DataQuery, DataSort
     from src.plugin_sdk.errors import PluginUnavailableError
     from src.plugin_sdk.time import system_now

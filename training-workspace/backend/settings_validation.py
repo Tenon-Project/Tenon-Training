@@ -1,3 +1,4 @@
+"""工作区运行时池策略设置的保存前校验。"""
 from __future__ import annotations
 
 import uuid
@@ -17,6 +18,21 @@ _REQUEST_FIELDS = frozenset({"values", "changed_keys", "actor_user_id"})
 
 
 def validate_runtime_pool_policy_settings(value: object) -> dict[str, bool]:
+    """校验管理员提交的运行时池策略设置能否安全落盘。
+
+    除字段形状外，还会向运行时宿主核对默认池确实存在、类型落在允许范围内且
+    当前可用，避免把指向失效池的配置写进设置。
+
+    Args:
+        value: 设置校验请求，须恰含 values、changed_keys 与 actor_user_id。
+
+    Returns:
+        含 valid 标志为 True 的字典；校验不通过时以异常形式失败。
+
+    Raises:
+        ValueError: 请求字段、变更键、操作者、允许的运行位置、默认池标识或
+            默认池可用性与目录响应不符时抛出。
+    """
     if not isinstance(value, Mapping) or set(value) != _REQUEST_FIELDS:
         raise ValueError("Workspace Runtime Pool 设置验证请求无效")
     values = value["values"]

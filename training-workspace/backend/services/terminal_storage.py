@@ -1,4 +1,4 @@
-"""Durable terminal storage receipts from successful native workspace deletion."""
+"""记录原生工作区删除成功后的持久化终端存储回执。"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -13,6 +13,19 @@ from ..exceptions import WorkspaceConflictError, WorkspaceForbidden, WorkspacePr
 
 
 def _one(scope, name, *filters):
+    """在给定过滤条件下取唯一一条记录。
+
+    Args:
+        scope: 数据网关或事务对象。
+        name: 仓储名称。
+        filters: 过滤条件。
+
+    Returns:
+        唯一记录；无匹配时返回 None。
+
+    Raises:
+        WorkspaceConflictError: 匹配到多条记录或分页计数与记录数不一致时抛出。
+    """
     page = scope.repository(name).list(DataQuery(filters=filters, ordering=(DataSort("id"),), page=1, page_size=1))
     if page.total > 1 or page.total != len(page.records):
         raise WorkspaceConflictError("terminal storage identity differs")
@@ -20,11 +33,25 @@ def _one(scope, name, *filters):
 
 
 def terminal_key(operation_id: str) -> str:
+    """返回终端存储回执的幂等键。"""
     return f"workspace-storage-destroyed:{operation_id}"
 
 
 def enqueue_terminal_zero(transaction, *, workspace, operation_id: str, now: datetime) -> dict:
-    """Caller has already verified the exact native deletion; append the next measurement atomically."""
+    """调用方已核实确为那次原生删除；原子追加下一次用量测量。
+
+    Args:
+        transaction: 事务对象。
+        workspace: 工作区记录。
+        operation_id: 删除操作标识。
+        now: 本次测量的时间戳。
+
+    Returns:
+        归零后的存储用量字段字典；无存储分配或回执已存在时返回空字典。
+
+    Raises:
+        WorkspaceConflictError: 存储预留缺失、身份或世代号非法时抛出。
+    """
     workspace_id = str(workspace.key.id)
     reservation = _one(transaction, "WorkspaceReservation", DataFilter("workspace_id", "eq", workspace_id))
     if reservation is None:
@@ -65,10 +92,24 @@ def enqueue_terminal_zero(transaction, *, workspace, operation_id: str, now: dat
 
 
 def terminal_receipt(scope, *, workspace_id: str, operation_id: str):
+    """按删除操作取回对应的终端存储回执记录。"""
     return _one(scope, "WorkspaceStorageAccountingOutbox", DataFilter("idempotency_key", "eq", terminal_key(operation_id)))
 
 
 def verify_receipt(value: object, *, plugin=None) -> dict:
+    """核验终端存储回执与已持久化的删除事实完全一致。
+
+    Args:
+        value: training-core 传入的回执字典。
+        plugin: 可选的插件宿主对象，缺省时从服务上下文取。
+
+    Returns:
+        原回执附加 confirmed 标志的字典。
+
+    Raises:
+        WorkspaceForbidden: 调用方不是 training-core、回执身份或世代号非法，
+            或回执与工作区、操作、预留、出箱记录不匹配时抛出。
+    """
     if get_caller_plugin_id() != "training-core" or type(value) is not dict or set(value) != {
         "workspace_id", "project_id", "user_id", "operation_id", "reservation_id", "allocation_id",
         "volume_ref", "generation", "measured_at"}:
@@ -114,7 +155,18 @@ def verify_receipt(value: object, *, plugin=None) -> dict:
 
 
 def recheck_legacy_native(plugin, workspace, operation) -> None:
-    """Replay the exact original native command, never infer absence from a plugin tombstone."""
+    """重放原始的原生删除命令，绝不依据插件侧墓碑推断资源已不存在。
+
+    Args:
+        plugin: 插件宿主对象。
+        workspace: 工作区记录。
+        operation: 删除操作记录。
+
+    Raises:
+        WorkspaceConflictError: 卷引用不符、运行时缺席未确认或原生放置回执
+            不可用时抛出。
+        WorkspaceProtocolError: 原生删除重放的回执与预期不一致时抛出。
+    """
     from ..runtime_host import workspace_runtime_host
     host = workspace_runtime_host(plugin)
     wid, oid = str(workspace.key.id), str(operation.key.id)

@@ -20,11 +20,12 @@ _LOCK_UNLOCK = re.compile(r"locks/([1-9][0-9]{0,18})/unlock\Z")
 
 
 def _lock_id(value: str) -> bool:
+    """校验 LFS 锁 ID 是正整数字符串且落在有符号 64 位范围内。"""
     return bool(_LOCK_ID.fullmatch(value)) and int(value) < 2**63
 
 
 def _lock_query(query: str) -> bool:
-    """Validate Gitea's repository-local lock list filters without altering its native values."""
+    """校验 Gitea 仓库级锁列表的过滤参数，但不改动其原生取值。"""
     if not query:
         return True
     if re.search(r"%(?![0-9a-fA-F]{2})", query) or ";" in query:
@@ -59,7 +60,9 @@ class GitCredentialExpired(ValueError):
 class GitTarget:
     """经过校验的 HTTPS Git 仓库身份。"""
 
+    # 仓库主机的权威部分，含显式端口。
     authority: str
+    # 仓库路径，以 / 结尾于 .git。
     path: str
 
 
@@ -67,7 +70,9 @@ class GitTarget:
 class GitOperation:
     """请求指向的仓库与最低权限。"""
 
+    # 请求指向的仓库身份。
     target: GitTarget
+    # 本次请求所需的最低权限范围，如 git:read 或 git:write。
     scope: str
 
 
@@ -157,6 +162,7 @@ def git_operation(authority: str, uri: str, method: str, *, lfs_metadata_operati
 
 
 def _proof_input(target: GitTarget, digest: str, expiry: int) -> bytes:
+    """构造凭据签名的待签输入，用 NUL 分隔防止字段拼接歧义。"""
     return f"tenon-git-v1\0{digest}\0{expiry}\0{target.authority}\0{target.path}".encode("ascii")
 
 
@@ -199,7 +205,19 @@ def verify_token(token: str, capability: str, target: GitTarget, now: int) -> No
 
 
 def credential_fields(lines: list[str], remote: str) -> GitTarget | None:
-    """仅对启动时注入的同一 SCM origin 和项目路径派生凭据。"""
+    """仅对启动时注入的同一 SCM origin 和项目路径派生凭据。
+
+    Args:
+        lines: Git credential 协议的输入行，遇空行或协议结束即停止。
+        remote: 仓库的 HTTPS remote 地址，用于比对权威部分与项目路径。
+
+    Returns:
+        匹配同一 origin 与项目路径时返回凭据指向的仓库身份；
+        协议、主机、路径或用户名不匹配时返回 None。
+
+    Raises:
+        ValueError: 主机或仓库路径形态非法时抛出。
+    """
     fields: dict[str, str] = {}
     for line in lines:
         if not line:
@@ -207,9 +225,9 @@ def credential_fields(lines: list[str], remote: str) -> GitTarget | None:
         key, sep, value = line.partition("=")
         if not sep:
             return None
-        # Git credential protocol includes multi-value challenge/capability
-        # metadata (wwwauth[], capability[], state[]). These never affect the
-        # four security-bearing fields and must not reject ordinary Git clone.
+        # Git credential 协议带有多种取值的 challenge/capability 元数据
+        # （wwwauth[]、capability[]、state[]）。它们不影响四个安全相关字段，
+        # 也不能因此拒绝普通的 Git clone。
         if key not in {"protocol", "host", "path", "username"}:
             continue
         if key in fields:
@@ -223,8 +241,8 @@ def credential_fields(lines: list[str], remote: str) -> GitTarget | None:
     if raw_path.startswith("//"):
         return None
     path = "/" + raw_path.removeprefix("/")
-    # Git clone/fetch can query credentials for its normalized base URL with a
-    # single terminal slash. Do not normalize any other separators or paths.
+    # Git clone/fetch 可能以规范化基址加单个结尾斜杠的形式查询凭据。
+    # 除这一处外不对任何其它分隔符或路径做规范化。
     if path.endswith(".git/"):
         path = path[:-1]
     lfs_path, marker, suffix = path.partition(".git/info/lfs")

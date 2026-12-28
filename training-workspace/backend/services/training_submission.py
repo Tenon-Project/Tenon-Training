@@ -1,3 +1,4 @@
+"""工作区训练提交编排：绑定代码快照并以幂等键提交训练任务。"""
 from __future__ import annotations
 
 import hashlib
@@ -51,6 +52,18 @@ _JOB_FIELDS = frozenset(
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验字段值是规范形式的 UUID 字符串。
+
+    Args:
+        value: 待校验的值。
+        field: 字段名，用于错误信息定位。
+
+    Returns:
+        规范形式的 UUID 字符串。
+
+    Raises:
+        WorkspaceValidationError: 值非字符串、不是 UUID 或未采用规范形式时抛出。
+    """
     if not isinstance(value, str):
         raise WorkspaceValidationError(f"{field} must be a UUID")
     try:
@@ -63,6 +76,12 @@ def _uuid(value: object, field: str) -> str:
 
 
 class WorkspaceTrainingSubmissionService:
+    """把一次工作区训练提交推进到终态：快照就绪后派生幂等键并提交任务。
+
+    操作记录本身充当幂等锚点：重复投递或 Worker 重试都会命中同一 operation，
+    已终态的操作直接返回结论，过期的 attempt 不再产生副作用。
+    """
+
     def __init__(
         self,
         repository: WorkspaceTrainingSubmissionRepository,
@@ -72,6 +91,18 @@ class WorkspaceTrainingSubmissionService:
         submit_job: Callable[[dict[str, object], dict[str, object]], object],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
+        """注入提交仓储、快照与任务回调以及时钟。
+
+        Args:
+            repository: 训练提交仓储。
+            create_snapshot: 创建代码快照的回调。
+            get_snapshot: 查询代码快照的回调。
+            submit_job: 提交训练任务的回调。
+            clock: 返回当前时间的可调用对象，默认取 UTC 当前时间。
+
+        Raises:
+            TypeError: 任一回调不可调用，或仓储类型不符时抛出。
+        """
         for callback in (create_snapshot, get_snapshot, submit_job, clock):
             if not callable(callback):
                 raise TypeError("training submission callbacks must be callable")
@@ -84,6 +115,25 @@ class WorkspaceTrainingSubmissionService:
         self._clock = clock
 
     def process(self, value: object) -> dict[str, object]:
+        """推进一次训练提交操作至终态或等待快照。
+
+        流程为：领取操作 → 校验请求与训练配置 → 绑定或创建代码快照并核验其
+        身份 → 派生确定性幂等键 → 提交训练任务 → 记录成功结论。快照未就绪时
+        返回 waiting_snapshot 交由 Worker 稍后续跑。
+
+        Args:
+            value: 任务载荷，须恰含 operation_id、workspace_id 与 attempt。
+
+        Returns:
+            含 operation_id 与 state 的字典；成功时附带 job_id，等待快照时
+            附带 snapshot_id。
+
+        Raises:
+            WorkspaceValidationError: 任务字段或 attempt 非法时抛出。
+            WorkspaceConflictError: 操作无法领取，或已绑定快照与请求快照不一致时抛出。
+            WorkspaceProtocolError: 请求、快照或任务响应的元信息与预期不符时抛出。
+            PluginError: 快照或提交环节出现可重试错误时向上抛出以触发重试。
+        """
         task = self._task(value)
         try:
             operation = self._repository.begin(
@@ -235,6 +285,18 @@ class WorkspaceTrainingSubmissionService:
 
     @staticmethod
     def _task(value: object) -> dict[str, object]:
+        """校验并归一 Worker 派发的任务载荷。
+
+        Args:
+            value: 待校验的任务映射。
+
+        Returns:
+            标识已归一、attempt 已确认非负的任务字典。
+
+        Raises:
+            WorkspaceValidationError: 字段集合不符、标识非规范 UUID 或 attempt
+                为布尔值、非整数、负数时抛出。
+        """
         if not isinstance(value, Mapping) or set(value) != _TASK_FIELDS:
             raise WorkspaceValidationError(
                 "training submission task fields are invalid"
@@ -251,6 +313,18 @@ class WorkspaceTrainingSubmissionService:
 
     @staticmethod
     def _request(value: object) -> dict[str, object]:
+        """校验操作记录中持久化的原始提交请求。
+
+        Args:
+            value: 待校验的请求映射。
+
+        Returns:
+            标识已归一、options 已转为字典的请求字典。
+
+        Raises:
+            WorkspaceProtocolError: 字段集合不符、标识非规范 UUID、提交标识
+                非字符串或 options 不是映射时抛出。
+        """
         if not isinstance(value, Mapping) or set(value) != _REQUEST_FIELDS:
             raise WorkspaceProtocolError(
                 "training submission request is invalid"
@@ -278,6 +352,14 @@ class WorkspaceTrainingSubmissionService:
 
     @staticmethod
     def _config_error(request: Mapping[str, object]) -> str:
+        """检查训练配置中环境预设版本是否可用，返回面向用户的错误文案。
+
+        Args:
+            request: 已归一的原始提交请求。
+
+        Returns:
+            配置合法时返回空字符串；否则返回可直接展示给用户的中文原因。
+        """
         options = request["options"]
         if not isinstance(options, Mapping):
             return "training submission options are invalid"
@@ -300,6 +382,19 @@ class WorkspaceTrainingSubmissionService:
         value: object,
         request: Mapping[str, object],
     ) -> dict[str, object]:
+        """校验快照响应字段完整，且身份与本次请求的来源方式一致。
+
+        Args:
+            value: training-core 返回的快照响应。
+            request: 已归一的原始提交请求，用于比对来源与提交标识。
+
+        Returns:
+            校验通过的快照字典。
+
+        Raises:
+            WorkspaceProtocolError: 字段集合不符、项目或状态非法，或快照来源
+                （上传包 / Git 提交）与请求方式不匹配时抛出。
+        """
         if not isinstance(value, Mapping) or set(value) != SNAPSHOT_RESPONSE_FIELDS:
             raise WorkspaceProtocolError("code snapshot response fields are invalid")
         snapshot = dict(value)
@@ -326,6 +421,18 @@ class WorkspaceTrainingSubmissionService:
 
     @staticmethod
     def _job(value: object) -> dict[str, object]:
+        """校验训练任务响应字段，且任务处于可接受的初始状态。
+
+        Args:
+            value: training-core 返回的任务响应。
+
+        Returns:
+            校验通过的任务字典。
+
+        Raises:
+            WorkspaceProtocolError: 字段集合不符、job_id 非规范 UUID，或任务
+                状态不属于 queued / pending_approval 时抛出。
+        """
         if not isinstance(value, Mapping) or set(value) != _JOB_FIELDS:
             raise WorkspaceProtocolError("training job response fields are invalid")
         job = dict(value)
@@ -335,6 +442,16 @@ class WorkspaceTrainingSubmissionService:
         return job
 
     def _fail(self, operation_id: str, code: str, message: str) -> dict[str, object]:
+        """把操作标记为失败终态并返回精简结论。
+
+        Args:
+            operation_id: 操作标识。
+            code: 失败原因码。
+            message: 面向用户的失败说明。
+
+        Returns:
+            含 operation_id 与 state 的字典。
+        """
         operation = self._repository.fail(
             operation_id=operation_id,
             code=code,
@@ -345,6 +462,7 @@ class WorkspaceTrainingSubmissionService:
 
     @staticmethod
     def _waiting_result(operation) -> dict[str, object]:
+        """构造等待快照的中间态结论，已绑定快照时附带其标识。"""
         result = dict(operation.result)
         return {
             "operation_id": operation.id,
@@ -358,6 +476,7 @@ class WorkspaceTrainingSubmissionService:
 
     @staticmethod
     def _operation_result(operation) -> dict[str, object]:
+        """把操作记录投影为对外结论，成功时附带训练任务标识。"""
         result = dict(operation.result)
         return {
             "operation_id": operation.id,

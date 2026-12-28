@@ -1,3 +1,8 @@
+"""对外 URL 的统一安全校验门槛。
+
+集中实现 HTTPS 与 loopback HTTP 的判定规则，以及仅供本机验收栈使用的
+portable 临时 Git 域名放行开关，供工作区各处 URL 校验复用。
+"""
 from __future__ import annotations
 
 import ipaddress
@@ -9,15 +14,15 @@ if TYPE_CHECKING:  # 仅用于类型注解；避免运行时载入重量级 SDK 
     from src.plugin_sdk.service import PluginService
 
 
-# Portable-acceptance setting key. When explicitly enabled (local Docker E2E
-# stacks only, never production), Git URL validation additionally allows the
-# exact Workspace temporary domain forms below on high localhost ports.
+# portable 验收开关的配置键。仅当显式开启时（只用于本机 Docker 验收栈，
+# 绝不用于生产），Git URL 校验才会在本机回环高端口上额外放行下文列出的
+# 精确临时域名形态。
 PORTABLE_E2E_GIT_HTTP_SETTING_KEY = "allow_portable_e2e_http"
 
-# Temporary local Git hosts used by explicitly-enabled portable E2E stacks.
-# The label form mirrors the portable runtime agent's host mapping
-# (``workspace-<12 hex>.localhost``). Anything else (subdomains of other
-# suffixes, look-alike hosts, remote IPs) is never accepted.
+# 显式开启的 portable 验收栈所使用的本机临时 Git 主机。
+# 标签形态与 portable runtime agent 的主机映射保持一致
+# （``workspace-<12 位十六进制>.localhost``）。其它形态一律拒绝
+# （其它后缀的子域、相似主机名、远端 IP）。
 PORTABLE_E2E_TEMPORARY_GIT_HOST_RE = re.compile(
     r"(?:localhost|workspace-[0-9a-f]{12}\.localhost)\Z"
 )
@@ -41,9 +46,9 @@ def is_loopback_hostname(hostname: str | None) -> bool:
     """
     if not hostname:
         return False
-    # RFC 6761 reserves the complete ``.localhost`` domain for loopback.
-    # Local browser E2E uses a unique subdomain so that each test stack has a
-    # separate OAuth/cookie origin; look-alike suffixes remain forbidden.
+    # RFC 6761 把整个 ``.localhost`` 域保留给 loopback 使用。
+    # 本机浏览器 E2E 使用唯一子域，使每个测试栈拥有独立的
+    # OAuth/cookie origin；相似后缀形态仍然禁止。
     normalized = hostname.rstrip(".").lower()
     if (
         normalized in {"localhost", "localhost.localdomain"}

@@ -1,3 +1,4 @@
+"""代码快照凭据服务：把工作区只读部署密钥短期委托给快照拥有者。"""
 from __future__ import annotations
 
 import re
@@ -23,6 +24,18 @@ _REQUEST_FIELDS = frozenset({
     "commit_sha",
 })
 def _uuid(value: object, field: str) -> str:
+    """校验字段值是规范形式的 UUID 字符串。
+
+    Args:
+        value: 待校验的值。
+        field: 字段名，用于错误信息定位。
+
+    Returns:
+        规范形式的 UUID 字符串。
+
+    Raises:
+        WorkspaceValidationError: 值非字符串、不是 UUID 或未采用规范形式时抛出。
+    """
     if not isinstance(value, str):
         raise WorkspaceValidationError(f"{field} must be a UUID")
     try:
@@ -47,6 +60,19 @@ class WorkspaceSnapshotCredentialService:
         storage_accounting: WorkspaceStorageAccountingService | None = None,
         require_code_access: Callable[[str, int], int] | None = None,
     ) -> None:
+        """注入仓储、委托签发、快照创建与时钟等依赖。
+
+        Args:
+            repository: Git 绑定仓储。
+            issue_delegation: 签发密钥委托租约的回调。
+            create_snapshot: 创建代码快照的回调。
+            clock: 返回当前时间的可调用对象，默认取 UTC 当前时间。
+            storage_accounting: 可选的存储计量服务，用于校验卷可写。
+            require_code_access: 可选的代码访问校验回调。
+
+        Raises:
+            TypeError: 必需回调不可调用，或仓储、存储计量服务类型不符时抛出。
+        """
         callbacks = (
             issue_delegation,
             create_snapshot,
@@ -75,6 +101,22 @@ class WorkspaceSnapshotCredentialService:
         actor: ActorContext,
         value: object,
     ) -> object:
+        """为指定提交创建代码快照，并携带短期只读凭据委托。
+
+        Args:
+            actor: 操作者上下文，必须是已认证的普通用户。
+            value: 快照请求，须含 operation_id、workspace_id、project_id、
+                repository_id 与 commit_sha。
+
+        Returns:
+            快照创建回调的返回结果。
+
+        Raises:
+            WorkspaceValidationError: 操作者身份或请求字段、commit_sha 非法时抛出。
+            WorkspaceProtocolError: Git 绑定不可用、代码访问或存储计量事实缺失、
+                SecretRef 形态非法或委托回执作用域不符时抛出。
+            WorkspaceForbidden: 快照委托访问被拒时抛出。
+        """
         if type(actor) is not ActorContext or actor.is_anonymous or actor.is_superuser or type(actor.user_id) is not int:
             raise WorkspaceValidationError("snapshot actor is invalid")
         if type(value) is not dict or set(value) != _REQUEST_FIELDS:

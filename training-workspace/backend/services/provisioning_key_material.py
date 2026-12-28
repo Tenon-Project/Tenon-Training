@@ -1,3 +1,8 @@
+"""工作区 Git 绑定所需的持久密钥材料存储。
+
+按绑定世代隔离保存交互私钥、快照私钥与 SSH known_hosts 三份材料，
+在轮换前撤销旧材料，并在恢复流程中从绑定检查点复验同一版本的材料。
+"""
 from __future__ import annotations
 
 import json
@@ -18,7 +23,20 @@ _NAMESPACE = 'workspace-git'
 
 
 def delete_workspace_git_secret(plugin, namespace: str, key: str) -> bool:
-    """按真实认领身份撤销本插件 Git 凭据。"""
+    """按真实认领身份撤销本插件 Git 凭据。
+
+    Args:
+        plugin: 插件宿主对象。
+        namespace: 密钥命名空间，必须是 workspace-git。
+        key: 密钥键名，须匹配 <workspace-uuid>[-<世代>]-<用途> 形态。
+
+    Returns:
+        凭据已不存在或已撤销时返回 True。
+
+    Raises:
+        WorkspaceProtocolError: 命名空间、键名、Secret 身份、认领信息或删除
+            回执与预期不一致时抛出。
+    """
     match = re.fullmatch(r'([0-9a-f-]{36})(?:-([1-9][0-9]*))?-(interactive|snapshot|known-hosts)', key)
     if namespace != _NAMESPACE or match is None or str(UUID(match.group(1))) != match.group(1):
         raise WorkspaceProtocolError('workspace Git secret namespace differs')
@@ -64,11 +82,17 @@ def delete_workspace_git_secret(plugin, namespace: str, key: str) -> bool:
 class ProvisioningKey:
     """持久密钥材料的受权引用。"""
 
+    # 材料的 SecretRef。
     secret_ref: str
+    # 公钥行（known_hosts 材料为空串）。
     public_key: str
+    # 公钥指纹（known_hosts 材料为空串）。
     fingerprint: str
+    # 认领令牌；repr=False 防止其出现在日志中。
     claim_token: str = field(repr=False)
+    # 认领标识。
     claim_id: str
+    # 认领世代号。
     claim_generation: int
 
 
@@ -76,8 +100,11 @@ class ProvisioningKey:
 class ProvisioningKeyMaterial:
     """单次 Git 绑定版本的三份密钥材料引用。"""
 
+    # 交互式会话用的私钥材料。
     interactive: ProvisioningKey
+    # 代码快照拉取用的私钥材料。
     snapshot: ProvisioningKey
+    # SSH known_hosts 策略材料。
     known_hosts: ProvisioningKey
 
 
@@ -87,7 +114,18 @@ class WorkspaceProvisioningKeyStore:
     def __init__(self, *, claim: Callable[..., object], describe: Callable[..., object],
                  resolve: Callable[..., object], generate: Callable[..., WorkspaceDeployKeyPair],
                  retire: Callable[[str, str], bool]) -> None:
-        """绑定宿主 Secret 端口与本插件密钥生成器。"""
+        """绑定宿主 Secret 端口与本插件密钥生成器。
+
+        Args:
+            claim: 原子认领密钥的回调。
+            describe: 查询密钥描述的回调。
+            resolve: 解析密钥明文的回调。
+            generate: 生成部署密钥对的回调。
+            retire: 撤销密钥的回调。
+
+        Raises:
+            TypeError: 任一依赖不可调用时抛出。
+        """
         if not all(callable(item) for item in (claim, describe, resolve, generate, retire)):
             raise TypeError('workspace key material dependencies must be callable')
         self._claim = claim
@@ -98,21 +136,47 @@ class WorkspaceProvisioningKeyStore:
 
     @staticmethod
     def _key(facts: ProvisioningFacts, epoch: int, suffix: str) -> str:
-        """按绑定版本生成隔离的材料位置。"""
+        """按绑定版本生成隔离的材料位置。
+
+        Args:
+            facts: 供给事实，提供工作区标识与绑定版本号。
+            epoch: 材料世代号，须落在 1 到绑定版本号之间。
+            suffix: 材料用途后缀。
+
+        Returns:
+            密钥键名，形如 <workspace-uuid>-<世代>-<用途>。
+
+        Raises:
+            WorkspaceProtocolError: 世代号越界时抛出。
+        """
         if type(epoch) is not int or epoch < 1 or epoch > facts.binding_version:
             raise WorkspaceProtocolError('workspace key material epoch is invalid')
         return f'{facts.workspace_id}-{epoch}-{suffix}'
 
     @staticmethod
     def _metadata(facts: ProvisioningFacts, epoch: int, suffix: str) -> dict[str, object]:
-        """生成不含私钥的材料归属。"""
+        """生成不含私钥的材料归属元数据。"""
         return {'workspace_id': facts.workspace_id, 'project_id': facts.project_id,
             'repository_id': facts.repository_id, 'operation_id': facts.operation_id,
             'binding_id': facts.binding_id, 'owner_user_id': facts.owner_user_id,
             'material_epoch': epoch, 'purpose': suffix}
 
     def _read(self, facts: ProvisioningFacts, epoch: int, suffix: str, known_hosts: str) -> ProvisioningKey:
-        """核对宿主保存的材料身份和检查点。"""
+        """核对宿主保存的材料身份和检查点。
+
+        Args:
+            facts: 供给事实。
+            epoch: 材料世代号。
+            suffix: 材料用途后缀。
+            known_hosts: 期望的 SSH known_hosts 内容。
+
+        Returns:
+            复验通过的密钥材料引用。
+
+        Raises:
+            WorkspaceProtocolError: 材料引用、归属、认领信息、快照或
+                known_hosts 内容、私钥与公钥指纹不一致时抛出。
+        """
         key = self._key(facts, epoch, suffix)
         token = 'workspace-key-' + sha256(f'{facts.binding_id}:{epoch}:{suffix}'.encode()).hexdigest()
         description = self._describe(_NAMESPACE, key)
@@ -142,7 +206,20 @@ class WorkspaceProvisioningKeyStore:
             metadata['fingerprint'], token, value.claim_id, value.claim_generation)
 
     def _ensure(self, facts: ProvisioningFacts, suffix: str, known_hosts: str) -> ProvisioningKey:
-        """首次认领材料，竞争时复用已保存的赢家。"""
+        """首次认领材料，竞争时复用已保存的赢家。
+
+        Args:
+            facts: 供给事实。
+            suffix: 材料用途后缀。
+            known_hosts: 期望的 SSH known_hosts 内容。
+
+        Returns:
+            已保存并通过复验的密钥材料引用。
+
+        Raises:
+            WorkspaceProtocolError: 密钥生成器响应形态不符时抛出。
+            PluginConflictError: 认领竞争失败且读回已保存材料也失败时抛出。
+        """
         epoch = key_material_epoch(facts)
         key = self._key(facts, epoch, suffix)
         try:
@@ -171,14 +248,35 @@ class WorkspaceProvisioningKeyStore:
         return self._read(facts, epoch, suffix, known_hosts)
 
     def prepare(self, facts: ProvisioningFacts, known_hosts: str) -> ProvisioningKeyMaterial:
-        """在调用原生 Key API 前保存完整材料。"""
+        """在调用原生 Key API 前保存完整材料。
+
+        Args:
+            facts: 供给事实，其部署密钥状态必须为 pending。
+            known_hosts: 期望的 SSH known_hosts 内容，不可为空白。
+
+        Returns:
+            三份材料的引用集合。
+
+        Raises:
+            WorkspaceProtocolError: 事实类型、状态或 known_hosts 非法时抛出。
+        """
         if type(facts) is not ProvisioningFacts or facts.deploy_key_state != 'pending' or type(known_hosts) is not str or not known_hosts.strip():
             raise WorkspaceProtocolError('workspace key preparation is invalid')
         return ProvisioningKeyMaterial(self._ensure(facts, 'interactive', known_hosts),
             self._ensure(facts, 'snapshot', known_hosts), self._ensure(facts, 'known-hosts', known_hosts))
 
     def retire(self, facts: ProvisioningFacts) -> None:
-        """轮换前撤销旧材料，失败时保留原位置供重试。"""
+        """轮换前撤销旧材料，失败时保留原位置供重试。
+
+        三份材料逐一尝试撤销，全部执行完毕后才抛出首个失败，
+        以便后续重试仍能定位到未清理的位置。
+
+        Args:
+            facts: 供给事实，提供三份材料的 SecretRef。
+
+        Raises:
+            Exception: 任一材料的位置不符、撤销未完成或撤销调用失败时抛出首个异常。
+        """
         failure: Exception | None = None
         for reference, suffix in ((facts.interactive_private_key_secret_ref, 'interactive'),
             (facts.snapshot_private_key_secret_ref, 'snapshot'), (facts.ssh_known_hosts_secret_ref, 'known-hosts')):
@@ -198,7 +296,19 @@ class WorkspaceProvisioningKeyStore:
             raise failure
 
     def load(self, facts: ProvisioningFacts, known_hosts: str) -> ProvisioningKeyMaterial:
-        """从绑定检查点恢复同一版本的材料。"""
+        """从绑定检查点恢复同一版本的材料。
+
+        Args:
+            facts: 供给事实，提供三份材料的 SecretRef 与公钥指纹。
+            known_hosts: 期望的 SSH known_hosts 内容。
+
+        Returns:
+            复验通过的三份材料引用集合。
+
+        Raises:
+            WorkspaceProtocolError: 检查点位置、世代号、公钥指纹不一致或
+                材料复验失败时抛出。
+        """
         refs = ((facts.interactive_private_key_secret_ref, 'interactive'),
             (facts.snapshot_private_key_secret_ref, 'snapshot'), (facts.ssh_known_hosts_secret_ref, 'known-hosts'))
         keys: list[ProvisioningKey] = []

@@ -1,3 +1,8 @@
+"""工作区 IDE（code-server）的对外访问端点计算。
+
+按子域名或基础路径两种 URL 风格，把插件配置与可信反向代理注入的头合成为
+一致的对外 origin、主机与路径前缀，并与插件设置做交叉核对以防配置漂移。
+"""
 from __future__ import annotations
 
 import ipaddress
@@ -9,13 +14,16 @@ from urllib.parse import urlsplit
 from .external_url import is_https_or_loopback_http
 
 
+# 可信反向代理注入的校验标记头，值为 "1" 表示该批头已由代理核实。
 TRUSTED_INGRESS_VERIFIED_HEADER = "X-Sm-Trusted-Ingress-Verified"
 
 
+# 插件设置键：对外 origin、URL 风格与基础路径。
 WORKSPACE_PUBLIC_ORIGIN_SETTING_KEY = "workspace_public_origin"
 WORKSPACE_PUBLIC_URL_STYLE_SETTING_KEY = "workspace_public_url_style"
 WORKSPACE_PUBLIC_BASE_PATH_SETTING_KEY = "workspace_public_base_path"
 
+# 支持的两种 URL 风格：子域名与基础路径。
 WORKSPACE_PUBLIC_URL_STYLE_SUBDOMAIN = "subdomain"
 WORKSPACE_PUBLIC_URL_STYLE_BASE_PATH = "base_path"
 WORKSPACE_PUBLIC_URL_STYLE_VALUES = frozenset(
@@ -28,6 +36,7 @@ WORKSPACE_PUBLIC_URL_STYLE_PATTERN = (
     f"{WORKSPACE_PUBLIC_URL_STYLE_SUBDOMAIN}|"
     f"{WORKSPACE_PUBLIC_URL_STYLE_BASE_PATH}"
 )
+# 默认值与路由片段、可信代理注入的配置头名称。
 DEFAULT_WORKSPACE_PUBLIC_ORIGIN = "https://workspaces.example.test"
 DEFAULT_WORKSPACE_PUBLIC_BASE_PATH = "/panel/plugins/training"
 WORKSPACE_HOST_PREFIX = "ws-"
@@ -41,6 +50,17 @@ _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def _canonical_workspace_id(value: str) -> str:
+    """校验工作区标识是规范小写 UUID 形式。
+
+    Args:
+        value: 待校验的工作区标识。
+
+    Returns:
+        规范形式的 UUID 字符串。
+
+    Raises:
+        ValueError: 值不是 UUID 或未采用规范形式时抛出。
+    """
     try:
         parsed = uuid.UUID(value)
     except (ValueError, AttributeError) as error:
@@ -52,6 +72,17 @@ def _canonical_workspace_id(value: str) -> str:
 
 
 def _canonical_project_id(value: str) -> str:
+    """校验项目标识是规范小写 UUID 形式。
+
+    Args:
+        value: 待校验的项目标识。
+
+    Returns:
+        规范形式的 UUID 字符串。
+
+    Raises:
+        ValueError: 值不是 UUID 或未采用规范形式时抛出。
+    """
     try:
         parsed = uuid.UUID(value)
     except (ValueError, AttributeError) as error:
@@ -63,6 +94,7 @@ def _canonical_project_id(value: str) -> str:
 
 
 def _normalized_host(value: str) -> str:
+    """去掉结尾点并转小写，得到规范主机名。"""
     host = value.rstrip(".").lower()
     if not host:
         raise ValueError("workspace public host is invalid")
@@ -70,6 +102,17 @@ def _normalized_host(value: str) -> str:
 
 
 def _subdomain_base_host(value: str) -> str:
+    """校验并返回可承载工作区子域名的基址主机名。
+
+    Args:
+        value: 待校验的主机名。
+
+    Returns:
+        规范化的基址主机名。
+
+    Raises:
+        ValueError: 主机名过长、是 IP 字面量或某级标签不合法时抛出。
+    """
     host = _normalized_host(value)
     if len(host) > 253:
         raise ValueError("workspace public host is invalid")
@@ -86,6 +129,8 @@ def _subdomain_base_host(value: str) -> str:
 
 
 class WorkspaceIdePublicEndpoint:
+    """已校验的工作区 IDE 对外端点，按配置风格派生 origin、主机与路径。"""
+
     def __init__(
         self,
         public_origin: str,
@@ -93,6 +138,16 @@ class WorkspaceIdePublicEndpoint:
         url_style: str = WORKSPACE_PUBLIC_URL_STYLE_SUBDOMAIN,
         base_path: str = DEFAULT_WORKSPACE_PUBLIC_BASE_PATH,
     ) -> None:
+        """校验并固化对外 origin、URL 风格与基础路径。
+
+        Args:
+            public_origin: 对外访问基址，必须是 HTTPS 源或回环 HTTP 源。
+            url_style: URL 风格，取 subdomain 或 base_path。
+            base_path: 基础路径风格下的路由前缀，须以 / 开头且不含穿越片段。
+
+        Raises:
+            ValueError: URL 风格、origin、主机、端口或基础路径不合法时抛出。
+        """
         if url_style not in WORKSPACE_PUBLIC_URL_STYLE_VALUES:
             raise ValueError("workspace public URL style is invalid")
         parsed = urlsplit(public_origin)
@@ -140,15 +195,40 @@ class WorkspaceIdePublicEndpoint:
 
     @property
     def origin(self) -> str:
+        """返回对外访问的 origin（含协议、主机与显式端口）。"""
         return self._origin
 
     def origin_for(self, workspace_id: str) -> str:
+        """返回某工作区的对外 origin。
+
+        子域名风格下返回该工作区专属主机，基础路径风格下返回共享 origin。
+
+        Args:
+            workspace_id: 工作区标识。
+
+        Returns:
+            对应的对外 origin 字符串。
+
+        Raises:
+            ValueError: 工作区标识不是规范 UUID 时抛出。
+        """
         if self.url_style == WORKSPACE_PUBLIC_URL_STYLE_BASE_PATH:
             _canonical_workspace_id(workspace_id)
             return self._origin
         return f"{self._scheme}://{self.host_for(workspace_id)}"
 
     def host_for(self, workspace_id: str) -> str:
+        """返回某工作区对应的主机名（含显式端口）。
+
+        Args:
+            workspace_id: 工作区标识。
+
+        Returns:
+            子域名风格返回 ws-<去横线 UUID>.<基址主机>，否则返回共享主机。
+
+        Raises:
+            ValueError: 工作区标识不是规范 UUID 时抛出。
+        """
         workspace = _canonical_workspace_id(workspace_id)
         if self.url_style == WORKSPACE_PUBLIC_URL_STYLE_BASE_PATH:
             return self._netloc
@@ -159,6 +239,7 @@ class WorkspaceIdePublicEndpoint:
         return host if self._port is None else f"{host}:{self._port}"
 
     def _path_prefix(self, *, project_id: str, workspace_id: str) -> str:
+        """拼出基础路径风格下的 IDE 路由前缀。"""
         project = _canonical_project_id(project_id)
         workspace = _canonical_workspace_id(workspace_id)
         return (
@@ -167,6 +248,18 @@ class WorkspaceIdePublicEndpoint:
         )
 
     def ide_url_for(self, workspace_id: str, *, project_id: str | None = None) -> str:
+        """返回某工作区 IDE 的完整访问 URL。
+
+        Args:
+            workspace_id: 工作区标识。
+            project_id: 项目标识；基础路径风格下必填。
+
+        Returns:
+            IDE 入口 URL。
+
+        Raises:
+            ValueError: 标识不是规范 UUID 时抛出。
+        """
         workspace = _canonical_workspace_id(workspace_id)
         if self.url_style == WORKSPACE_PUBLIC_URL_STYLE_SUBDOMAIN:
             return f"{self.origin_for(workspace)}/"
@@ -175,6 +268,18 @@ class WorkspaceIdePublicEndpoint:
     def session_exchange_url_for(
         self, workspace_id: str, *, project_id: str | None = None
     ) -> str:
+        """返回某工作区 IDE 的会话交换端点 URL。
+
+        Args:
+            workspace_id: 工作区标识。
+            project_id: 项目标识；基础路径风格下必填。
+
+        Returns:
+            以 /_session 结尾的会话交换 URL。
+
+        Raises:
+            ValueError: 标识不是规范 UUID 时抛出。
+        """
         workspace = _canonical_workspace_id(workspace_id)
         if self.url_style == WORKSPACE_PUBLIC_URL_STYLE_SUBDOMAIN:
             return f"{self.origin_for(workspace)}/_session"
@@ -190,6 +295,21 @@ def workspace_ide_public_endpoint(
     ingress_headers: Mapping[str, str] | None = None,
     require_trusted_ingress: bool = False,
 ) -> WorkspaceIdePublicEndpoint:
+    """从插件设置构造端点，并在提供代理头时做一致性核对。
+
+    Args:
+        plugin: 插件宿主对象，提供设置读取能力。
+        ingress_headers: 可信反向代理注入的配置头；为 None 表示未提供。
+        require_trusted_ingress: 为 True 时强制要求代理已核实标记头，
+            且缺失或不完整的配置一律拒绝。
+
+    Returns:
+        校验后的工作区 IDE 对外端点对象。
+
+    Raises:
+        ValueError: 缺少必需的代理配置头、代理未标记已核实、头集合不完整，
+            或代理配置与插件设置不一致时抛出。
+    """
     public_origin = str(
         plugin.get_setting(
             WORKSPACE_PUBLIC_ORIGIN_SETTING_KEY,
