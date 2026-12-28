@@ -1,3 +1,4 @@
+"""调度准备阶段回归：候选顺序、失败重试上限与批次计数不变量。"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -15,15 +16,20 @@ pytestmark = pytest.mark.unit
 
 
 class _CoerciblePreparationTimestamp:
+    """可被隐式转换为时间戳的替身对象，用于检测强制转换调用。"""
+
     def __init__(self) -> None:
+        """初始化转换调用计数。"""
         self.calls = 0
 
     def replace(self) -> datetime:
+        """记录一次转换调用并返回伪造时间。"""
         self.calls += 1
         return datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
 
 def test_v3_preparation_batch_rejects_coercible_timestamp_without_calling_it() -> None:
+    """可被强制转换的时间戳字段被拒绝，且不触发任何转换调用。"""
     from backend.scheduler.services.scheduler_preparation_v3 import (
         SchedulerPreparationBatch,
         SchedulerPreparationCounts,
@@ -89,6 +95,7 @@ def test_v3_preparation_consumes_planned_candidates_in_order() -> None:
     host.gateway.calls.clear()
 
     def resolve_job(job_id: str):
+        """断言解析发生在事务外并核对各作业的提交进度。"""
         assert host.gateway.v3_transaction_snapshots == []
         transaction_commits = [
             name
@@ -104,6 +111,7 @@ def test_v3_preparation_consumes_planned_candidates_in_order() -> None:
         )
 
     def resolve_runner(job):
+        """解析运行器归属，同样不得处于事务内。"""
         assert host.gateway.v3_transaction_snapshots == []
         calls.append(f"runner:{job.job_id}")
         return _runner(job.job_id)
@@ -137,6 +145,8 @@ def test_v3_preparation_consumes_planned_candidates_in_order() -> None:
 
 @pytest.mark.parametrize("dataset_integrity", [False, True])
 def test_invalid_gpu_vendor_has_bounded_retries_and_settles_once(dataset_integrity) -> None:
+    """非法 GPU 厂商在重试上限内不投递，耗尽后才结算一次。"""
+
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
     from backend.scheduler.services.scheduler_planning_v3 import SchedulerPlanningConfig, plan_scheduler_cycle
@@ -149,6 +159,7 @@ def test_invalid_gpu_vendor_has_bounded_retries_and_settles_once(dataset_integri
     calls = []
 
     def invalid_job(job_id):
+        """按参数化开关抛出数据集完整性错误或厂商非法异常。"""
         if dataset_integrity:
             from backend.exceptions import RunnerDatasetIntegrityError
             raise RunnerDatasetIntegrityError("fixture private key detail")
@@ -210,6 +221,7 @@ def test_v3_preparation_records_ordinary_failure_and_continues() -> None:
     calls: list[str] = []
 
     def resolve_job(job_id: str):
+        """高优先级作业解析抛错，验证异常详情不进入失败记录。"""
         calls.append(f"job:{job_id}")
         if job_id == "job-high":
             raise RuntimeError("secret resolver detail")
@@ -285,6 +297,7 @@ def test_v3_preparation_isolates_malformed_outcome_identity(
         resolve_job,
         resolve_runner,
     ) -> SingleEntryDispatchOutcome:
+        """伪造 entry_id 的单条结果，用于验证批次身份校验。"""
         del resolve_job, resolve_runner
         outcome = SingleEntryDispatchOutcome(
             candidate.id,
@@ -352,6 +365,7 @@ def test_v3_preparation_releases_provisional_commit_after_validation_failure(
         resolve_job,
         resolve_runner,
     ):
+        """先正常提交再篡改结果意图，验证提交后的回滚释放。"""
         outcome = original_prepare(
             current_repository,
             candidate=candidate,
@@ -639,6 +653,7 @@ def test_v3_preparation_requeues_failed_replay_and_continues() -> None:
     assert replay_candidate.state == "allocating"
 
     def resolve_job(job_id: str):
+        """重放候选解析抛错，验证失败回滚并释放既有分配。"""
         if job_id == "job-replay":
             raise RuntimeError("replay resolver failed")
         return _authoritative_job(job_id)
@@ -700,6 +715,7 @@ def test_v3_preparation_accepts_zero_release_allocating_failure_and_continues() 
     assert allocating_candidate.state == "allocating"
 
     def resolve_job(job_id: str):
+        """allocating 候选解析抛错，验证零释放量的重新入队路径。"""
         if job_id == "job-empty":
             raise RuntimeError("resolver failed before replay")
         return _authoritative_job(job_id)
@@ -774,6 +790,7 @@ def test_v3_preparation_failure_storage_contract_propagates_and_stops(
             *,
             error_message: str,
         ) -> object:
+            """写入失败记录时抛出存储异常，模拟基础设施不可用。"""
             del error_message
             raise OSError("storage unavailable")
 
@@ -785,6 +802,7 @@ def test_v3_preparation_failure_storage_contract_propagates_and_stops(
     resolver_calls: list[str] = []
 
     def resolve_job(job_id: str):
+        """仅高优先级作业解析失败，验证首个失败后立即停止。"""
         resolver_calls.append(job_id)
         if job_id == "job-high":
             raise RuntimeError("prepare failed")
@@ -857,6 +875,7 @@ def test_v3_preparation_keeps_all_explicit_normal_statuses_as_outcomes() -> None
     )
 
     def resolve_runner(job):
+        """按作业分别返回无 runner、可重试异常与正常 runner。"""
         if job.job_id == "job-blocked":
             return None
         if job.job_id == "job-retryable":
@@ -928,6 +947,7 @@ def test_v3_preparation_accepts_allocating_no_capacity_without_failure_write(
         *,
         error_message: str,
     ):
+        """记录失败写入的调用轨迹后委托原始实现。"""
         failure_calls.append(str(entry_id))
         return original_failure(
             current_repository,
@@ -1243,6 +1263,7 @@ def test_v3_preparation_does_not_catch_base_exception(
         *,
         error_message: str,
     ):
+        """记录失败写入的调用轨迹后委托原始实现。"""
         failure_calls.append(str(entry_id))
         return original_failure(
             current_repository,
@@ -1257,6 +1278,7 @@ def test_v3_preparation_does_not_catch_base_exception(
     )
 
     def stop(_job_id: str):
+        """抛出 KeyboardInterrupt，验证基础异常不被吞掉。"""
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
@@ -1340,6 +1362,7 @@ def test_v3_preparation_downgrades_not_dispatchable_to_retryable_without_attempt
     )
 
     def resolve_job(job_id: str):
+        """解析始终抛不可派发错误，验证降级为可重试而非失败。"""
         # 模拟 core 对账器已把任务挂起为 blocked_no_runner。
         raise JobNotDispatchableError(
             "job state blocked_no_runner 不可派发（等待 core 对账器恢复）"

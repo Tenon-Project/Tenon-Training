@@ -129,6 +129,7 @@ def test_reset_requires_valid_options_and_audit_before_runner(kwargs):
     calls = []
 
     def audit(user_id, action, module, content):
+        """断言审计三元组正确后模拟审计不可用。"""
         assert (user_id, action, module) == (7, "scheduler.queue.dispatch_reset", "TrainingScheduler")
         raise RuntimeError("audit unavailable")
 

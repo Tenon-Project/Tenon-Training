@@ -1,3 +1,4 @@
+"""维护窗口排空回归：幂等请求、按版本恢复与伪造结果回滚。"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from src.plugin_sdk.runtime import bind_context
 
 
 def _host() -> FakeHost:
+    """构造声明 GpuDevice、GpuAllocation 与维护排空租约模型的测试宿主。"""
     host = FakeHost(plugin_id="training-scheduler")
     host.declare_model(
         "GpuDevice",
@@ -111,6 +113,7 @@ def _host() -> FakeHost:
 
 
 def _device(host: FakeHost, accelerator_id: str, *, state: str = "online"):
+    """在维护节点上按幂等键创建一台指定状态的设备。"""
     return host.context().data.repository("GpuDevice").create(
         CreateRecord({
             "node_uuid": "node-maintenance", "accelerator_id": accelerator_id,
@@ -125,6 +128,7 @@ def _device(host: FakeHost, accelerator_id: str, *, state: str = "online"):
 
 
 def test_v3_maintenance_drain_is_idempotent_and_restores_only_owned_versions() -> None:
+    """排空请求幂等，恢复时只回写本窗口持有的版本，外部改动保持不动。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -188,6 +192,7 @@ def test_v3_maintenance_drain_is_idempotent_and_restores_only_owned_versions() -
 
 
 def test_v3_maintenance_handlers_reject_unknown_fields_without_data_calls() -> None:
+    """排空请求含未知字段时直接判非法，不产生任何数据调用。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.maintenance_drain_v3 import MaintenanceDrainV3
 
@@ -206,6 +211,7 @@ def test_v3_maintenance_handlers_reject_unknown_fields_without_data_calls() -> N
 
 
 def test_v3_maintenance_restore_without_lease_is_safe_noop() -> None:
+    """没有排空租约时恢复操作是安全空操作。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_host().context().data)
@@ -219,6 +225,7 @@ def test_v3_maintenance_restore_without_lease_is_safe_noop() -> None:
 
 
 def test_v3_maintenance_drain_rejects_forged_second_device_and_rolls_back(monkeypatch) -> None:
+    """第二台设备更新结果被伪造时整体回滚，不留排空租约与状态改动。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -229,6 +236,7 @@ def test_v3_maintenance_drain_rejects_forged_second_device_and_rolls_back(monkey
     update_count = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在第二次 GpuDevice 更新时把状态伪造成 online。"""
         nonlocal update_count
         result = original_call_data(repository_name, operation, request)
         if repository_name == "GpuDevice" and operation == "update":
@@ -259,6 +267,7 @@ def test_v3_maintenance_drain_rejects_forged_second_device_and_rolls_back(monkey
 
 
 def test_v3_maintenance_module_handler_uses_bound_data_context() -> None:
+    """模块级排空 handler 使用绑定的数据上下文完成排空。"""
     from backend.scheduler.services.maintenance_drain_v3 import handle_drain_request
 
     host = _host()

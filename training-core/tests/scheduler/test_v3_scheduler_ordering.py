@@ -1,3 +1,4 @@
+"""V3 调度候选排序回归：重放优先、公平份额罚分与严格类型校验。"""
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
@@ -15,18 +16,25 @@ pytestmark = pytest.mark.unit
 
 
 class _PageSubclass(PageDTO):
+    """PageDTO 子类，用于验证分页类型必须精确匹配。"""
+
     __slots__ = ()
 
 
 class _RecordSubclass(RecordDTO):
+    """RecordDTO 子类，用于验证记录类型必须精确匹配。"""
+
     __slots__ = ()
 
 
 class _RecordKeySubclass(RecordKey):
+    """RecordKey 子类，用于验证记录键类型必须精确匹配。"""
+
     __slots__ = ()
 
 
 def _raw_record(record: RecordDTO, *, fields: object) -> RecordDTO:
+    """绕过构造器直接构造携带任意字段的 RecordDTO。"""
     return tuple.__new__(RecordDTO, (
         record.key,
         fields,
@@ -42,6 +50,7 @@ def _raw_page(
     records: object,
     page_type: type[PageDTO] = PageDTO,
 ) -> PageDTO:
+    """绕过构造器直接构造指定类型的 PageDTO。"""
     return tuple.__new__(page_type, (
         records,
         page.total,
@@ -51,6 +60,7 @@ def _raw_page(
 
 
 def test_v3_repository_reads_replay_and_waiting_candidates_separately() -> None:
+    """重放候选与等待候选分两次查询，过滤条件与排序各自正确。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host_with_allocation_relation()
@@ -96,6 +106,7 @@ def test_v3_separate_candidate_reads_accept_full_first_page_with_larger_total(
     state: str,
     method_name: str,
 ) -> None:
+    """总数超过一页时仍返回满页候选，且只发一次查询。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host_with_allocation_relation()
@@ -128,6 +139,7 @@ def test_v3_separate_candidate_reads_accept_full_first_page_with_larger_total(
 
 
 def test_v3_separate_candidate_reads_reject_mutable_record_fields(monkeypatch) -> None:
+    """记录字段容器被换成可变 dict 时拒绝读取候选。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host_with_allocation_relation()
@@ -136,6 +148,7 @@ def test_v3_separate_candidate_reads_reject_mutable_record_fields(monkeypatch) -
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """把队列 list 结果的记录字段替换为可变容器。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "QueueEntry" or operation != "list":
             return result
@@ -161,6 +174,7 @@ def test_v3_separate_candidate_reads_reject_invalid_limit_before_data_call(
     method_name: str,
     limit: object,
 ) -> None:
+    """非法 limit 在触达数据层之前就被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host_with_allocation_relation()
@@ -178,6 +192,7 @@ def test_v3_separate_candidate_read_rejects_non_exact_page_or_record(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """分页、记录或记录键为子类/非元组容器时拒绝候选读取。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host_with_allocation_relation()
@@ -186,6 +201,7 @@ def test_v3_separate_candidate_read_rejects_non_exact_page_or_record(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """按畸形类型替换队列 list 的分页或记录结构。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "QueueEntry" or operation != "list":
             return result
@@ -214,6 +230,7 @@ def test_v3_separate_candidate_read_rejects_non_exact_page_or_record(
 
 
 def test_v3_batch_prioritizes_replays_then_ranks_waiting_by_fair_share() -> None:
+    """批次先放重放候选，再按用户与项目罚分对等待候选排序。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.fair_share_v3 import FairShareResult
     from backend.scheduler.services.scheduler_ordering_v3 import (
@@ -238,6 +255,7 @@ def test_v3_batch_prioritizes_replays_then_ranks_waiting_by_fair_share() -> None
     calls: list[str] = []
 
     def resolver(job_id: str) -> CandidateFairShareIdentity:
+        """在事务外返回候选的公平份额身份。"""
         assert host.gateway.v3_transaction_snapshots == []
         calls.append(job_id)
         return identities[job_id]
@@ -286,6 +304,7 @@ def _candidate(
     priority: int = 10,
     entry_id: str | None = None,
 ):
+    """构造一条单条目派发候选。"""
     from backend.scheduler.repositories import SingleEntryDispatchCandidate
 
     return SingleEntryDispatchCandidate(
@@ -302,6 +321,7 @@ def _candidate(
 
 
 def _zero_fair_share():
+    """构造罚分全为 0 的公平份额结果。"""
     from backend.scheduler.services.fair_share_v3 import FairShareResult
 
     return FairShareResult(
@@ -313,18 +333,23 @@ def _zero_fair_share():
 
 
 def test_v3_replay_full_batch_skips_waiting_read_and_identity_resolution() -> None:
+    """重放批次占满派发额度时跳过等待读取与身份解析。"""
     from backend.scheduler.services.scheduler_ordering_v3 import build_scheduler_ordering_batch
 
     replay = _candidate("job-replay", state="allocating")
 
     class Repository:
+        """记录读取次数的仓储替身。"""
+
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int):
+            """返回预设的重放候选。"""
             assert limit == 1
             return (replay,)
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int):
+            """被调用即失败：等待候选读取必须被跳过。"""
             pytest.fail(f"waiting read must be skipped, got limit={limit}")
 
     batch = build_scheduler_ordering_batch(
@@ -341,19 +366,24 @@ def test_v3_replay_full_batch_skips_waiting_read_and_identity_resolution() -> No
 
 
 def test_v3_all_zero_penalties_preserve_waiting_order_without_resolver() -> None:
+    """罚分全为 0 时保持原始等待顺序，且不需要身份解析器。"""
     from backend.scheduler.services.scheduler_ordering_v3 import build_scheduler_ordering_batch
 
     high = _candidate("job-high", priority=20)
     low = _candidate("job-low", priority=10)
 
     class Repository:
+        """返回固定候选集合的仓储替身。"""
+
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int):
+            """无重放候选。"""
             assert limit == 2
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int):
+            """按给定顺序返回等待候选。"""
             assert limit == 2
             return (high, low)
 
@@ -371,6 +401,7 @@ def test_v3_all_zero_penalties_preserve_waiting_order_without_resolver() -> None
 
 
 def test_v3_only_retryable_identity_error_and_none_exclude_waiting_candidates() -> None:
+    """只有可重试身份错误与 None 会把候选排除出等待排名。"""
     from backend.scheduler.services.fair_share_v3 import FairShareResult
     from backend.scheduler.services.scheduler_ordering_v3 import (
         CandidateFairShareIdentity,
@@ -385,17 +416,22 @@ def test_v3_only_retryable_identity_error_and_none_exclude_waiting_candidates() 
     )
 
     class Repository:
+        """返回固定候选集合的仓储替身。"""
+
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int):
+            """无重放候选。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int):
+            """返回三条等待候选。"""
             return waiting
 
     calls: list[str] = []
 
     def resolver(job_id: str):
+        """按 job 分别返回 None、可重试错误或正常身份。"""
         calls.append(job_id)
         if job_id == "job-a":
             return None
@@ -423,21 +459,27 @@ def test_v3_only_retryable_identity_error_and_none_exclude_waiting_candidates() 
 
 
 def test_v3_ordinary_identity_resolver_exception_propagates() -> None:
+    """身份解析器的普通异常原样向上传播，不静默降级。"""
     from backend.scheduler.services.fair_share_v3 import FairShareResult
     from backend.scheduler.services.scheduler_ordering_v3 import build_scheduler_ordering_batch
 
     candidate = _candidate("job-a")
 
     class Repository:
+        """返回单条候选的仓储替身。"""
+
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int):
+            """无重放候选。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int):
+            """返回单条等待候选。"""
             return (candidate,)
 
     def resolver(_job_id: str):
+        """抛出非可重试异常。"""
         raise RuntimeError("resolver bug")
 
     with pytest.raises(RuntimeError, match="resolver bug"):
@@ -452,6 +494,7 @@ def test_v3_ordinary_identity_resolver_exception_propagates() -> None:
 
 @pytest.mark.parametrize("mode", ("subclass", "tampered", "mismatched"))
 def test_v3_malformed_candidate_identity_result_propagates(mode: str) -> None:
+    """身份结果为子类、被篡改或 job 不匹配时向上传播错误。"""
     from backend.scheduler.services.fair_share_v3 import FairShareResult
     from backend.scheduler.services.scheduler_ordering_v3 import (
         CandidateFairShareIdentity,
@@ -459,17 +502,23 @@ def test_v3_malformed_candidate_identity_result_propagates(mode: str) -> None:
     )
 
     class IdentitySubclass(CandidateFairShareIdentity):
+        """身份 DTO 的伪造子类。"""
+
         pass
 
     candidate = _candidate("job-a")
 
     class Repository:
+        """返回单条候选的仓储替身。"""
+
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int):
+            """无重放候选。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int):
+            """返回单条等待候选。"""
             return (candidate,)
 
     if mode == "subclass":
@@ -491,15 +540,19 @@ def test_v3_malformed_candidate_identity_result_propagates(mode: str) -> None:
 
 
 def test_v3_tampered_fair_share_is_revalidated_before_repository_access() -> None:
+    """被篡改的公平份额结果在触达仓储之前就被重新校验拒绝。"""
     from backend.scheduler.services.scheduler_ordering_v3 import build_scheduler_ordering_batch
 
     fair_share = _zero_fair_share()
     object.__setattr__(fair_share, "user_penalties", [(1, 0)])
 
     class Repository:
+        """统计读取次数的仓储替身。"""
+
         calls = 0
 
         def list_allocating_single_entry_replay_candidates(self, *, limit: int):
+            """累加调用次数并返回空集合。"""
             self.calls += 1
             return ()
 
@@ -518,10 +571,13 @@ def test_v3_tampered_fair_share_is_revalidated_before_repository_access() -> Non
 
 @pytest.mark.parametrize("mode", ("list", "subclass", "tampered", "wrong_state", "unordered"))
 def test_v3_service_revalidates_repository_candidate_batches(mode: str) -> None:
+    """候选批次为 list、子类、被篡改、状态不符或未排序时全部拒绝。"""
     from backend.scheduler.repositories import SingleEntryDispatchCandidate
     from backend.scheduler.services.scheduler_ordering_v3 import build_scheduler_ordering_batch
 
     class CandidateSubclass(SingleEntryDispatchCandidate):
+        """候选 DTO 的伪造子类。"""
+
         pass
 
     high = _candidate("job-high", priority=20)
@@ -539,12 +595,16 @@ def test_v3_service_revalidates_repository_candidate_batches(mode: str) -> None:
         waiting = (low, high)
 
     class Repository:
+        """返回预设等待候选的仓储替身。"""
+
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int):
+            """无重放候选。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int):
+            """返回本用例构造的等待候选集合。"""
             return waiting
 
     with pytest.raises((TypeError, ValueError), match="候选|tuple|状态|排序|priority"):
@@ -578,18 +638,23 @@ def test_v3_service_rejects_coerced_or_subclassed_candidate_times(
     field: str,
     value: object,
 ) -> None:
+    """候选时间字段为字符串、无时区或 datetime 子类时被拒绝。"""
     from backend.scheduler.services.scheduler_ordering_v3 import build_scheduler_ordering_batch
 
     candidate = _candidate("job-a")
     object.__setattr__(candidate, field, value)
 
     class Repository:
+        """返回单条候选的仓储替身。"""
+
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int):
+            """无重放候选。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int):
+            """返回被篡改时间字段的候选。"""
             return (candidate,)
 
     with pytest.raises(ValueError, match="时间|datetime|候选"):
@@ -617,12 +682,16 @@ def test_v3_service_rejects_invalid_exact_limits_before_repository_access(
     field_name: str,
     value: object,
 ) -> None:
+    """非法派发或扫描上限在触达仓储之前就被拒绝。"""
     from backend.scheduler.services.scheduler_ordering_v3 import build_scheduler_ordering_batch
 
     class Repository:
+        """统计读取次数的仓储替身。"""
+
         calls = 0
 
         def list_allocating_single_entry_replay_candidates(self, *, limit: int):
+            """累加调用次数并返回空集合。"""
             self.calls += 1
             return ()
 
@@ -640,6 +709,7 @@ def test_v3_service_rejects_invalid_exact_limits_before_repository_access(
 
 
 def test_v3_ordering_dtos_are_frozen_and_strict() -> None:
+    """排序相关 DTO 不可变，且对非法字段组合严格拒绝。"""
     from backend.scheduler.services.scheduler_ordering_v3 import (
         CandidateFairShareIdentity,
         RankedWaitingCandidate,
@@ -666,6 +736,7 @@ def test_v3_ordering_dtos_are_frozen_and_strict() -> None:
 
 
 def test_v3_ordering_batch_rejects_unordered_replay_candidates() -> None:
+    """重放候选未按优先级降序排列时被拒绝。"""
     from backend.scheduler.services.scheduler_ordering_v3 import SchedulerOrderingBatch
 
     high = _candidate("job-high", state="allocating", priority=20)
@@ -676,6 +747,7 @@ def test_v3_ordering_batch_rejects_unordered_replay_candidates() -> None:
 
 
 def test_v3_ordering_batch_rejects_replay_job_repeated_in_waiting_ranking() -> None:
+    """同一 job 同时出现在重放与等待排名中被拒绝。"""
     from backend.scheduler.services.scheduler_ordering_v3 import (
         RankedWaitingCandidate,
         SchedulerOrderingBatch,
@@ -690,6 +762,7 @@ def test_v3_ordering_batch_rejects_replay_job_repeated_in_waiting_ranking() -> N
 
 
 def test_v3_ordering_service_imports_only_allowed_modules() -> None:
+    """排序服务只允许导入标准库白名单与两个同级模块。"""
     from backend.scheduler.services import scheduler_ordering_v3
 
     source = Path(scheduler_ordering_v3.__file__).read_text(encoding="utf-8")

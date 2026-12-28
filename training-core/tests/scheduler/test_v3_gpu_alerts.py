@@ -1,3 +1,4 @@
+"""GPU 告警回归：低利用率与恢复意图、遥测校验与配置边界。"""
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
@@ -14,6 +15,7 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明 GpuDevice、GpuAllocation 及其关系的测试宿主。"""
     host = FakeHost(plugin_id="training-scheduler").declare_model(
         "GpuDevice",
         fields={
@@ -140,6 +142,7 @@ def _create_device(
     vendor: str = "NVIDIA",
     model: str = "H100 SXM",
 ) -> str:
+    """写入一块在线 GPU 设备并返回其主键。"""
     record = host.context().data.repository("GpuDevice").create(
         CreateRecord({
             "node_uuid": node_uuid,
@@ -171,6 +174,7 @@ def _create_allocation(
     state: str,
     reserved_at: datetime,
 ) -> str:
+    """写入一条指定状态与预留时间的 GPU 分配并返回其主键。"""
     record = host.context().data.repository("GpuAllocation").create(
         CreateRecord({
             "gpu_device": device_id,
@@ -186,6 +190,7 @@ def _create_allocation(
 
 
 def test_v3_gpu_alert_repository_filters_orders_and_includes_device_once() -> None:
+    """候选查询按状态过滤、稳定排序，且每块卡只带出一份设备关系。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     cutoff = datetime(2026, 7, 15, 8, 0, tzinfo=timezone.utc)
@@ -263,6 +268,7 @@ def test_v3_gpu_alert_repository_filters_orders_and_includes_device_once() -> No
 
 
 def test_v3_gpu_alert_repository_keeps_missing_or_mismatched_device_closed() -> None:
+    """设备缺失、关系不匹配或非法编码时候选保持 device 为 None。"""
     from backend.scheduler.repositories import GpuUtilizationAlertCandidate, SchedulerDataRepository
 
     cutoff = datetime(2026, 7, 15, 8, 0, tzinfo=timezone.utc)
@@ -351,6 +357,7 @@ def test_v3_gpu_alert_repository_keeps_missing_or_mismatched_device_closed() -> 
 
 
 def test_v3_gpu_alert_repository_uses_one_page_at_limit_500() -> None:
+    """候选查询在上限处只发一次单页请求。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     cutoff = datetime(2026, 7, 15, 8, 0, tzinfo=timezone.utc)
@@ -382,6 +389,7 @@ def test_v3_gpu_alert_repository_uses_one_page_at_limit_500() -> None:
 
 @pytest.mark.parametrize("limit", (0, 501, "500", 500.0, True))
 def test_v3_gpu_alert_repository_rejects_invalid_or_multi_page_limit(limit: object) -> None:
+    """候选扫描上限拒绝越界与非精确整数取值。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     with pytest.raises(ValueError, match="1 到 500"):
@@ -400,6 +408,7 @@ def test_v3_gpu_alert_repository_rejects_invalid_or_multi_page_limit(limit: obje
     ),
 )
 def test_v3_gpu_alert_repository_rejects_invalid_cutoff(cutoff: object) -> None:
+    """截止时间必须是带时区的 datetime，其它类型直接拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     with pytest.raises(ValueError, match="cutoff"):
@@ -409,6 +418,7 @@ def test_v3_gpu_alert_repository_rejects_invalid_cutoff(cutoff: object) -> None:
 
 
 def test_v3_gpu_alert_service_builds_low_and_recovery_intents_after_query() -> None:
+    """扫描在查询完成后依次解析遥测与归属，分别产出低利用率与恢复事件。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.gpu_alerts_v3 import (
         EVENT_GPU_LOW_UTILIZATION,
@@ -457,6 +467,7 @@ def test_v3_gpu_alert_service_builds_low_and_recovery_intents_after_query() -> N
         accelerator_id: str,
         window_seconds: int,
     ) -> GpuTelemetrySummary:
+        """断言遥测解析发生在候选查询之后，并返回对应平均利用率。"""
         list_calls = [call for call in host.gateway.calls if call[0] == "data:GpuAllocation:list"]
         assert len(list_calls) == 1
         callback_order.append(("telemetry", accelerator_id))
@@ -469,6 +480,7 @@ def test_v3_gpu_alert_service_builds_low_and_recovery_intents_after_query() -> N
         )
 
     def resolve_job(job_id: str) -> GpuJobIdentity:
+        """按作业名解析出项目归属身份。"""
         callback_order.append(("job", job_id))
         return GpuJobIdentity(project_id=f"project-{job_id}", job_id=job_id)
 
@@ -545,6 +557,7 @@ def test_v3_gpu_alert_service_builds_low_and_recovery_intents_after_query() -> N
 
 
 def test_v3_gpu_alert_service_skips_bad_telemetry_and_continues() -> None:
+    """遥测异常、缺失、类型不符或样本不足的分配被跳过后继续扫描。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.gpu_alerts_v3 import (
         GpuAlertConfig,
@@ -576,6 +589,7 @@ def test_v3_gpu_alert_service_skips_bad_telemetry_and_continues() -> None:
         accelerator_id: str,
         _window_seconds: int,
     ) -> GpuTelemetrySummary | None:
+        """按加速卡名返回异常、空值、样本不足或节点不匹配的遥测摘要。"""
         kind = accelerator_id.removeprefix("gpu-")
         if kind == "error":
             raise RuntimeError("telemetry unavailable")
@@ -590,6 +604,7 @@ def test_v3_gpu_alert_service_skips_bad_telemetry_and_continues() -> None:
         return GpuTelemetrySummary(node_uuid, accelerator_id, 1.0, 8)
 
     def resolve_job(job_id: str) -> GpuJobIdentity:
+        """为全部作业返回同一项目归属。"""
         job_calls.append(job_id)
         return GpuJobIdentity(project_id="project-a", job_id=job_id)
 
@@ -610,6 +625,7 @@ def test_v3_gpu_alert_service_skips_bad_telemetry_and_continues() -> None:
 
 
 def test_v3_gpu_alert_classifies_with_unrounded_average_and_keeps_old_runtime() -> None:
+    """分类用未取整的平均利用率判定，运行时长取真实分配时长。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.gpu_alerts_v3 import (
         EVENT_GPU_LOW_UTILIZATION,
@@ -651,6 +667,7 @@ def test_v3_gpu_alert_classifies_with_unrounded_average_and_keeps_old_runtime() 
 
 
 def test_v3_gpu_alert_raw_classification_survives_rounding_across_precise_threshold() -> None:
+    """平均利用率取整后越过阈值时，判定仍以原始值为准。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.gpu_alerts_v3 import (
         EVENT_GPU_LOW_UTILIZATION_RECOVERED,
@@ -692,6 +709,7 @@ def test_v3_gpu_alert_raw_classification_survives_rounding_across_precise_thresh
 
 
 def test_v3_gpu_alert_service_skips_bad_job_resolvers_and_missing_device() -> None:
+    """归属解析异常或缺失设备的分配被跳过，且不浪费遥测查询。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.gpu_alerts_v3 import (
         GpuAlertConfig,
@@ -729,10 +747,12 @@ def test_v3_gpu_alert_service_skips_bad_job_resolvers_and_missing_device() -> No
         accelerator_id: str,
         _window_seconds: int,
     ) -> GpuTelemetrySummary:
+        """记录被查询的加速卡并返回统一低利用率摘要。"""
         telemetry_calls.append(accelerator_id)
         return GpuTelemetrySummary(node_uuid, accelerator_id, 1.0, 8)
 
     def resolve_job(job_id: str) -> GpuJobIdentity | None:
+        """按作业名返回异常、空值、字典、不匹配或正常归属。"""
         kind = job_id.removeprefix("job-")
         if kind == "error":
             raise RuntimeError("training-core unavailable")
@@ -785,6 +805,7 @@ def test_v3_gpu_alert_service_skips_bad_job_resolvers_and_missing_device() -> No
     ),
 )
 def test_v3_gpu_alert_rejects_invalid_config(kwargs: dict[str, object]) -> None:
+    """告警配置的上限、窗口、阈值与样本数拒绝非法取值。"""
     from backend.scheduler.services.gpu_alerts_v3 import GpuAlertConfig
 
     with pytest.raises(ValueError):
@@ -811,6 +832,7 @@ def test_v3_gpu_alert_rejects_invalid_telemetry_summary(
     average: object,
     sample_count: object,
 ) -> None:
+    """遥测摘要的平均利用率与样本数拒绝非精确类型与越界值。"""
     from backend.scheduler.services.gpu_alerts_v3 import GpuTelemetrySummary
 
     with pytest.raises(ValueError):
@@ -818,6 +840,7 @@ def test_v3_gpu_alert_rejects_invalid_telemetry_summary(
 
 
 def test_v3_gpu_alert_rejects_unbounded_telemetry_sample_count() -> None:
+    """样本数超过上限时遥测摘要构造被拒绝。"""
     from backend.scheduler.services.gpu_alerts_v3 import (
         MAX_GPU_TELEMETRY_SAMPLE_COUNT,
         GpuTelemetrySummary,
@@ -833,6 +856,7 @@ def test_v3_gpu_alert_rejects_unbounded_telemetry_sample_count() -> None:
 
 
 def test_v3_gpu_alert_accepts_explicit_empty_telemetry_summary() -> None:
+    """显式声明零样本的空遥测摘要被接受。"""
     from backend.scheduler.services.gpu_alerts_v3 import GpuTelemetrySummary
 
     assert GpuTelemetrySummary("node-a", "gpu-0", None, 0).sample_count == 0
@@ -853,6 +877,7 @@ def test_v3_gpu_alert_accepts_explicit_empty_telemetry_summary() -> None:
     ),
 )
 def test_v3_gpu_alert_rejects_invalid_identity_text(factory: str, args: tuple[object, ...]) -> None:
+    """身份与遥测摘要的文本字段拒绝空白、控制字符与非法码点。"""
     from backend.scheduler.services.gpu_alerts_v3 import GpuJobIdentity, GpuTelemetrySummary
 
     with pytest.raises(ValueError):
@@ -863,6 +888,7 @@ def test_v3_gpu_alert_rejects_invalid_identity_text(factory: str, args: tuple[ob
 
 
 def test_v3_gpu_alert_rejects_invalid_now_and_contract_objects() -> None:
+    """扫描拒绝无时区的 now 与非契约类型的配置对象。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.gpu_alerts_v3 import GpuAlertConfig, scan_gpu_utilization_alerts
 
@@ -886,6 +912,7 @@ def test_v3_gpu_alert_rejects_invalid_now_and_contract_objects() -> None:
 
 
 def test_v3_gpu_alert_intent_rejects_unsafe_direct_text_and_stays_within_budget() -> None:
+    """告警意图的载荷受字节预算约束，且直接构造非法文本被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services import gpu_alerts_v3
 
@@ -943,6 +970,7 @@ def test_v3_gpu_alert_intent_rejects_unsafe_direct_text_and_stays_within_budget(
 
 
 def test_v3_gpu_alert_source_has_no_host_orm_or_side_effect_escape_hatch() -> None:
+    """告警服务与仓储源码不含宿主、ORM、副作用或动态属性调用。"""
     from backend.scheduler import repositories
     from backend.scheduler.services import gpu_alerts_v3
 

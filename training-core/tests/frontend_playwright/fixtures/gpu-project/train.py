@@ -1,3 +1,4 @@
+"""浏览器 GPU 提交流程的最小真实训练脚本：读数据集、在 CUDA 上拟合直线并落盘检查点。"""
 import csv
 from pathlib import Path
 import torch

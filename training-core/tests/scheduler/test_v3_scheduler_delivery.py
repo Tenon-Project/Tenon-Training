@@ -18,10 +18,14 @@ pytestmark = pytest.mark.unit
 
 
 class _CoercibleDeliveryTimestamp:
+    """可被隐式转换为时间戳的替身对象，用于检测强制转换调用。"""
+
     def __init__(self) -> None:
+        """初始化转换调用计数。"""
         self.calls = 0
 
     def replace(self):
+        """记录一次转换调用并返回伪造时间。"""
         from datetime import datetime, timezone
 
         self.calls += 1
@@ -29,6 +33,8 @@ class _CoercibleDeliveryTimestamp:
 
 
 def test_v3_delivery_rejects_coercible_timestamp_before_any_effect() -> None:
+    """可强制转换的时间戳在任何副作用前被拒绝。"""
+
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 
     host, repository, _candidate, _outcome, batch = _prepared_batch()
@@ -40,6 +46,7 @@ def test_v3_delivery_rejects_coercible_timestamp_before_any_effect() -> None:
     host.gateway.calls.clear()
 
     def forbidden(*_args, **_kwargs):
+        """任何回调被触发即视为失败。"""
         calls.append("effect")
         raise AssertionError("严格重建前不得触发 callback")
 
@@ -58,6 +65,8 @@ def test_v3_delivery_rejects_coercible_timestamp_before_any_effect() -> None:
 
 
 def _prepared_batch():
+    """构造只含一个已准备条目的批次及其宿主与仓储。"""
+
     from backend.scheduler.services.scheduler_preparation_v3 import (
         SchedulerPreparationBatch,
         SchedulerPreparationCounts,
@@ -80,6 +89,8 @@ def _prepared_batch():
 
 
 def _build_envelope(intent):
+    """按派发意图构造 Runner 信封，GPU 序号按分配顺序编号。"""
+
     from backend.scheduler.services.scheduler_runner_envelope_v3 import (
         RunnerGpuIndexBinding,
         build_single_entry_runner_envelope,
@@ -108,6 +119,8 @@ def _build_envelope(intent):
 
 
 def _receipt_payload(payload: dict[str, object]) -> dict[str, str]:
+    """从公开载荷派生 Runner 回执字段。"""
+
     dispatch_id = payload["dispatch_id"]
     assert type(dispatch_id) is str
     return {
@@ -127,6 +140,8 @@ def _core_result(
     phase: str,
     replayed: bool = False,
 ) -> dict[str, object]:
+    """构造 training-core 指定阶段的结果载荷。"""
+
     return {
         "phase": phase,
         "replayed": replayed,
@@ -150,6 +165,8 @@ def _core_result(
 
 
 def _deliver_core(api_name: str, payload: dict[str, object]) -> object:
+    """按 core API 名称返回 ensure 或 commit 阶段结果。"""
+
     if api_name == "training.job.update_state":
         # 补偿重试 sync_job 的 requeue 载荷没有 ensure/commit 的
         # project_id/expected_job_version 字段，这里仅确认调用并返回。
@@ -165,18 +182,23 @@ def _committed_ensure_result(
     *,
     replayed: bool,
 ) -> dict[str, object]:
+    """构造带委托引用的已提交结果，模拟 ensure 重放。"""
+
     result = _core_result(payload, phase="committed", replayed=replayed)
     result["delegation_reference"] = "delegation-ref"
     return result
 
 
 def test_invalid_entrypoint_closes_queue_before_runner() -> None:
+    """入口点非法时在启动 Runner 前关闭队列条目。"""
+
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 
     _, repository, _, outcome, batch = _prepared_batch()
     calls = []
 
     def build(_intent):
+        """构造信封时抛出入口点非法错误。"""
         raise ValueError("entrypoint 无效")
 
     deliver_prepared_single_entries(
@@ -192,6 +214,8 @@ def test_invalid_entrypoint_closes_queue_before_runner() -> None:
 
 
 def test_v3_delivery_coordinates_core_ensure_runner_commit_before_ack() -> None:
+    """按 ensure → runner → commit 顺序编排，最后才确认回执。"""
+
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 
     _host, repository, _candidate, outcome, batch = _prepared_batch()
@@ -199,6 +223,8 @@ def test_v3_delivery_coordinates_core_ensure_runner_commit_before_ack() -> None:
     calls: list[str] = []
 
     def deliver_core(api_name: str, payload: dict[str, object]) -> object:
+        """校验 core 调用载荷字段集合精确并返回对应阶段结果。"""
+
         calls.append(api_name)
         assert set(payload) == {
             "project_id",
@@ -222,6 +248,8 @@ def test_v3_delivery_coordinates_core_ensure_runner_commit_before_ack() -> None:
         return _core_result(payload, phase=phase)
 
     def deliver_runner(_plugin_id, _api_name, delegation_reference, payload):
+        """校验委托引用一致并返回 Runner 回执。"""
+
         calls.append("runner")
         assert delegation_reference == "delegation-ref"
         return _receipt_payload(payload)
@@ -243,6 +271,8 @@ def test_v3_delivery_coordinates_core_ensure_runner_commit_before_ack() -> None:
 
 
 def _two_prepared_batch():
+    """构造含两个已准备条目的批次，按优先级顺序派发。"""
+
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.scheduler_preparation_v3 import (
         SchedulerPreparationBatch,
@@ -299,6 +329,8 @@ def test_v3_delivery_acknowledges_only_after_exact_runner_receipt() -> None:
         _delegation_reference: str,
         payload: dict[str, object],
     ) -> dict[str, str]:
+        """记录 Runner 调用参数并返回回执。"""
+
         calls.append((plugin_id, api_name, payload))
         return _receipt_payload(payload)
 
@@ -416,6 +448,8 @@ def test_v3_delivery_classifies_runner_errors_without_ack_or_secret_leakage(
     }
 
     def deliver_runner(*_args):
+        """按参数化类型抛出对应 Runner 派发异常。"""
+
         raise error_classes[error_type]("secret-runner-detail")
 
     result = deliver_prepared_single_entries(
@@ -457,6 +491,8 @@ def test_v3_delivery_compensated_releases_gpu_reservation() -> None:
     assert held_before, "前置条件：准备阶段必须已为该任务预留 GPU"
 
     def deliver_runner(*_args):
+        """抛出补偿型异常，模拟 Runner 已确认无遗留资源。"""
+
         raise RunnerDispatchCompensatedError("secret-runner-detail")
 
     result = deliver_prepared_single_entries(
@@ -489,6 +525,8 @@ def test_v3_delivery_compensated_releases_gpu_reservation() -> None:
 def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
     monkeypatch: pytest.MonkeyPatch, error_type: str, expected_type: str, diagnosis: str,
 ) -> None:
+    """补偿耗尽后作业判失败、队列关闭且预算结算。"""
+
     from backend.scheduler.services import scheduler_delivery_v3
     from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
     from src.plugin_sdk.runner_dispatch import RunnerDispatchCompensatedError
@@ -499,6 +537,8 @@ def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
     calls: list[tuple[str, dict[str, object]]] = []
 
     def call_training_core(api_name: str, payload=None, **kwargs) -> object:
+        """ensure 返回 prepared 结果，其余调用仅记录参数。"""
+
         if api_name.endswith("ensure.v3"):
             return _core_result(payload, phase="prepared")
         assert payload is None
@@ -508,6 +548,8 @@ def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
     adapter = SchedulerHostAdapterV3(host, repository, call_training_core=call_training_core)
 
     def deliver_runner(*_args):
+        """按参数化类型抛出沙箱执行错误或补偿异常。"""
+
         if error_type:
             from src.apps.plugin.core.sandbox import PluginExecutionError
             raise PluginExecutionError(
@@ -558,6 +600,8 @@ def test_v3_delivery_compensated_retry_resets_job_in_queue_transaction() -> None
     calls: list[tuple[str, dict[str, object]]] = []
 
     def call_training_core(api_name: str, payload=None, **kwargs) -> object:
+        """ensure 返回 prepared，状态更新需携带同事务对象。"""
+
         if api_name.endswith("ensure.v3"):
             return _core_result(payload, phase="prepared")
         assert payload is None
@@ -576,6 +620,8 @@ def test_v3_delivery_compensated_retry_resets_job_in_queue_transaction() -> None
     )
 
     def deliver_runner(*_args):
+        """抛出补偿异常，触发重试路径。"""
+
         raise RunnerDispatchCompensatedError("runner could not start")
 
     result = deliver_prepared_single_entries(
@@ -618,6 +664,8 @@ def test_v3_delivery_wrapped_compensated_error_releases_gpu_reservation() -> Non
     assert [i for i in before if i.job_id == outcome.job_id]
 
     def deliver_runner(*_args):
+        """抛出被沙箱包装的补偿异常，原类型只留在 error_type。"""
+
         raise PluginExecutionError(
             "training-runner-docker",
             "Docker dispatch 已补偿失败",
@@ -652,9 +700,13 @@ def test_v3_delivery_compensated_downgrades_to_uncertain_when_release_fails(
     _host, repository, _candidate, _outcome, batch = _prepared_batch()
 
     def deliver_runner(*_args):
+        """抛出补偿异常，制造预留释放前置条件。"""
+
         raise RunnerDispatchCompensatedError("already compensated")
 
     def failing_release(_repository, job_id: str) -> bool:
+        """模拟预留释放失败，返回未释放。"""
+
         return False
 
     monkeypatch.setattr(
@@ -703,6 +755,8 @@ def test_v3_delivery_rejects_malformed_or_unbound_runner_receipt(
         """用于验证 exact dict 契约。"""
 
     def deliver_runner(_plugin_id, _api_name, _delegation_reference, payload):
+        """按参数化方式伪造或篡改 Runner 回执。"""
+
         receipt = _receipt_payload(payload)
         if malformation == "dict_subclass":
             return DictSubclass(receipt)
@@ -743,14 +797,20 @@ def test_v3_delivery_rejects_malformed_or_unbound_runner_receipt(
 
 
 class _DeliveryDictSubclass(dict):
+    """字典子类，用于验证 core 结果的精确类型校验。"""
+
     pass
 
 
 class _DeliveryTextSubclass(str):
+    """字符串子类，用于验证 core 结果的精确类型校验。"""
+
     pass
 
 
 class _DeliveryIntSubclass(int):
+    """整数子类，用于验证 core 结果的精确类型校验。"""
+
     pass
 
 
@@ -760,6 +820,8 @@ def _malformed_core_result(
     operation: str,
     malformation: str,
 ) -> object:
+    """按参数化方式构造畸形或伪造的 core 阶段结果。"""
+
     phase = "prepared" if operation == "ensure" else "committed"
     result = _core_result(payload, phase=phase)
     job = result["job"]
@@ -858,12 +920,16 @@ _CORE_MALFORMATIONS = (
 def test_v3_delivery_core_ensure_failure_has_zero_later_effects(
     malformation: str,
 ) -> None:
+    """ensure 阶段结果畸形时归为可重试且无任何后续副作用。"""
+
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 
     _host, repository, _candidate, outcome, batch = _prepared_batch()
     calls: list[str] = []
 
     def deliver_core(api_name, payload):
+        """只放行 ensure 调用并返回畸形结果。"""
+
         calls.append(api_name)
         assert api_name == "training.job.dispatch.ensure.v3"
         return _malformed_core_result(
@@ -873,6 +939,8 @@ def test_v3_delivery_core_ensure_failure_has_zero_later_effects(
         )
 
     def deliver_runner(*_args):
+        """ensure 失败后触发即视为失败。"""
+
         calls.append("runner")
         raise AssertionError("ensure 失败后不得调用 Runner")
 
@@ -894,12 +962,16 @@ def test_v3_delivery_core_ensure_failure_has_zero_later_effects(
 
 
 def test_v3_delivery_rejects_non_replayed_committed_ensure_before_runner() -> None:
+    """非重放的 committed ensure 结果在启动 Runner 前被拒绝。"""
+
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 
     _host, repository, _candidate, _outcome, batch = _prepared_batch()
     calls: list[str] = []
 
     def deliver_core(api_name, payload):
+        """返回非重放的 committed 结果，制造阶段越界。"""
+
         calls.append(api_name)
         return _core_result(payload, phase="committed", replayed=False)
 
@@ -919,12 +991,16 @@ def test_v3_delivery_rejects_non_replayed_committed_ensure_before_runner() -> No
 def test_v3_delivery_core_commit_failure_retains_receipt_without_ack(
     malformation: str,
 ) -> None:
+    """commit 阶段结果畸形时保留回执但不确认。"""
+
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 
     _host, repository, _candidate, outcome, batch = _prepared_batch()
     calls: list[str] = []
 
     def deliver_core(api_name, payload):
+        """ensure 正常返回，commit 返回畸形结果。"""
+
         calls.append(api_name)
         if api_name.endswith("ensure.v3"):
             return _core_result(payload, phase="prepared")
@@ -935,6 +1011,8 @@ def test_v3_delivery_core_commit_failure_retains_receipt_without_ack(
         )
 
     def deliver_runner(_plugin_id, _api_name, _delegation_reference, payload):
+        """正常启动 Runner 并返回回执。"""
+
         calls.append("runner")
         return _receipt_payload(payload)
 
@@ -961,6 +1039,8 @@ def test_v3_delivery_core_commit_failure_retains_receipt_without_ack(
 
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_v3_delivery_core_prepared_and_runner_started_restart_reuses_dispatch(wrapped: bool) -> None:
+    """core 已 prepared 且 Runner 已启动时，重启复用同一派发身份。"""
+
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
     from src.apps.plugin.core.sandbox import PluginExecutionError
     from src.plugin_sdk.runner_dispatch import RunnerDispatchInProgressError
@@ -972,6 +1052,8 @@ def test_v3_delivery_core_prepared_and_runner_started_restart_reuses_dispatch(wr
     calls: list[str] = []
 
     def deliver_core(api_name, payload):
+        """按已提交标记返回 prepared、重放或 committed 结果。"""
+
         nonlocal prepared_exists, core_committed
         calls.append(api_name)
         if api_name.endswith("ensure.v3"):
@@ -984,6 +1066,8 @@ def test_v3_delivery_core_prepared_and_runner_started_restart_reuses_dispatch(wr
         return _core_result(payload, phase="committed")
 
     def deliver_runner(_plugin_id, _api_name, _delegation_reference, payload):
+        """首次调用抛进行中异常，重启后返回回执。"""
+
         dispatch_id = payload["dispatch_id"]
         assert type(dispatch_id) is str
         runner_dispatch_ids.append(dispatch_id)
@@ -1027,6 +1111,8 @@ def test_v3_delivery_core_prepared_and_runner_started_restart_reuses_dispatch(wr
 def test_v3_delivery_core_committed_ack_retry_and_replay_keep_exact_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """commit 后 ACK 失败再重试与重放，调用顺序保持精确。"""
+
     from backend.scheduler.services import scheduler_delivery_v3
 
     _host, repository, _candidate, _outcome, batch = _prepared_batch()
@@ -1036,6 +1122,8 @@ def test_v3_delivery_core_committed_ack_retry_and_replay_keep_exact_order(
     dispatch_ids: list[str] = []
 
     def deliver_core(api_name, payload):
+        """按提交标记返回 prepared、重放或 committed 结果。"""
+
         nonlocal core_committed
         calls.append(api_name)
         if api_name.endswith("ensure.v3"):
@@ -1047,6 +1135,8 @@ def test_v3_delivery_core_committed_ack_retry_and_replay_keep_exact_order(
         return _core_result(payload, phase="committed", replayed=replayed)
 
     def deliver_runner(_plugin_id, _api_name, _delegation_reference, payload):
+        """记录派发身份并返回回执。"""
+
         calls.append("runner")
         dispatch_id = payload["dispatch_id"]
         assert type(dispatch_id) is str
@@ -1054,6 +1144,8 @@ def test_v3_delivery_core_committed_ack_retry_and_replay_keep_exact_order(
         return _receipt_payload(payload)
 
     def failing_ack(*_args, **_kwargs):
+        """模拟 ACK 不可用并抛异常。"""
+
         calls.append("ack-failed")
         raise RuntimeError("ack unavailable")
 
@@ -1126,6 +1218,8 @@ def test_v3_delivery_classifies_envelope_build_failures_before_runner(
     calls: list[str] = []
 
     def build_envelope(intent):
+        """按参数化方式抛异常、返回原始字典或伪造绑定意图。"""
+
         calls.append("build")
         if malformation == "exception":
             raise RuntimeError("secret-builder-detail")
@@ -1143,6 +1237,8 @@ def test_v3_delivery_classifies_envelope_build_failures_before_runner(
         return _build_envelope(forged)
 
     def deliver_runner(*_args):
+        """构建失败后触发即视为失败。"""
+
         calls.append("runner")
         raise AssertionError("Runner 不得被调用")
 
@@ -1183,6 +1279,8 @@ def test_v3_delivery_classifies_ack_exception_or_malformed_ack_as_retryable(
     assert outcome.intent is not None
 
     def fake_ack(_repository, *, intent):
+        """按参数化方式抛异常或返回被篡改的确认结果。"""
+
         if malformation == "exception":
             raise RuntimeError("secret-ack-detail")
         if malformation == "wrong_type":
@@ -1324,6 +1422,8 @@ def test_v3_delivery_preserves_skipped_preparation_items_without_callbacks() -> 
     calls: list[str] = []
 
     def forbidden(*_args, **_kwargs):
+        """被跳过的条目触发任何回调即视为失败。"""
+
         calls.append("forbidden")
         raise AssertionError("skipped item 不得触发 callback")
 
@@ -1363,6 +1463,8 @@ def test_v3_delivery_uses_fresh_intent_payload_and_rejects_runner_mutation() -> 
     callback_order: list[str] = []
 
     def build_envelope(intent):
+        """校验意图在事务外被完整重建后复用同一信封。"""
+
         assert host.gateway.v3_transaction_snapshots == []
         assert type(intent) is SingleEntryDispatchIntent
         assert intent == outcome.intent
@@ -1375,6 +1477,8 @@ def test_v3_delivery_uses_fresh_intent_payload_and_rejects_runner_mutation() -> 
         return envelope
 
     def deliver_runner(plugin_id, api_name, _delegation_reference, payload):
+        """校验载荷为新副本，并篡改载荷验证失败关闭。"""
+
         assert host.gateway.v3_transaction_snapshots == []
         assert plugin_id == outcome.intent.runner_plugin_id
         assert api_name == "training.runner.dispatch.v3"
@@ -1432,11 +1536,15 @@ def test_v3_delivery_isolates_each_item_failure_and_continues(
     original_ack = scheduler_delivery_v3.acknowledge_single_entry_dispatch
 
     def build_envelope(intent):
+        """仅首项在 build 阶段抛错，其余正常构建。"""
+
         if failure_stage == "build" and intent.job_id == first_job:
             raise RuntimeError("first build failure")
         return _build_envelope(intent)
 
     def deliver_runner(_plugin_id, _api_name, _delegation_reference, payload):
+        """按失败阶段让首项抛错或返回畸形回执。"""
+
         if payload["job_id"] == first_job:
             if failure_stage == "runner":
                 raise RuntimeError("first runner failure")
@@ -1445,6 +1553,8 @@ def test_v3_delivery_isolates_each_item_failure_and_continues(
         return _receipt_payload(payload)
 
     def deliver_core(api_name, payload):
+        """按失败阶段让首项的 ensure 或 commit 抛错。"""
+
         if payload["job_id"] == first_job:
             if failure_stage == "core_ensure" and api_name.endswith("ensure.v3"):
                 raise RuntimeError("first core ensure failure")
@@ -1453,6 +1563,8 @@ def test_v3_delivery_isolates_each_item_failure_and_continues(
         return _deliver_core(api_name, payload)
 
     def acknowledge(repository_arg, *, intent):
+        """按失败阶段让首项 ACK 抛错，其余走原始实现。"""
+
         if failure_stage == "ack" and intent.job_id == first_job:
             raise RuntimeError("first ack failure")
         return original_ack(repository_arg, intent=intent)
@@ -1572,6 +1684,8 @@ def test_v3_delivery_rebuilds_complete_batch_before_any_effect(
     host.gateway.calls.clear()
 
     def callback(*_args):
+        """批次校验通过前触发任何回调即视为失败。"""
+
         calls.append("callback")
         raise AssertionError("batch validation 后才可调用 callback")
 
@@ -1648,6 +1762,8 @@ def test_v3_delivery_rejects_hostile_items_only_changes_before_any_effect(
     host.gateway.calls.clear()
 
     def callback(*_args):
+        """敌意批次触发任何回调即视为失败。"""
+
         calls.append("callback")
         raise AssertionError("hostile batch 必须在 callback 前被拒绝")
 
@@ -1673,6 +1789,8 @@ def test_v3_delivery_rejects_repository_impostor_before_callbacks() -> None:
     calls: list[str] = []
 
     def callback(*_args):
+        """仓储校验通过前触发任何回调即视为失败。"""
+
         calls.append("callback")
         raise AssertionError("repository 验证后才可调用 callback")
 
@@ -1831,6 +1949,8 @@ def test_v3_delivery_binds_every_envelope_identity_before_runner(
     calls: list[str] = []
 
     def build_envelope(intent):
+        """按参数化方式伪造或原地篡改意图后构建信封。"""
+
         if changed == "mutated_callback_intent":
             object.__setattr__(intent, "entry_id", "entry-other")
             forged = intent
@@ -1873,6 +1993,8 @@ def test_v3_delivery_binds_every_envelope_identity_before_runner(
         return _build_envelope(forged)
 
     def deliver_runner(*_args):
+        """身份不绑定的信封触发即视为失败。"""
+
         calls.append("runner")
         raise AssertionError("不绑定的信封不得交付")
 
@@ -1896,6 +2018,8 @@ def test_v3_delivery_rejects_raw_envelope_authoritative_fact_tampering(
     field: str,
     value: object,
 ) -> None:
+    """绕过信封构造器替换权威事实时按 build_failed 拒绝。"""
+
     from dataclasses import replace
 
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
@@ -1905,6 +2029,8 @@ def test_v3_delivery_rejects_raw_envelope_authoritative_fact_tampering(
     calls: list[str] = []
 
     def build_envelope(intent):
+        """在既有摘要下替换信封内的原始意图。"""
+
         envelope = _build_envelope(intent)
         raw = tuple(envelope)
         forged_intent = replace(raw[8], **{field: value})
@@ -1914,6 +2040,8 @@ def test_v3_delivery_rejects_raw_envelope_authoritative_fact_tampering(
         )
 
     def deliver_runner(*_args):
+        """篡改信封触发即视为失败。"""
+
         calls.append("runner")
         raise AssertionError("篡改信封不得交付 Runner")
 
@@ -1962,8 +2090,8 @@ def test_v3_delivery_source_and_live_v2_boundary() -> None:
         "scheduler_runner_envelope_v3",
         "scheduler_tick_v3",
     }
-    # This public pure helper reads an optional declared SDK error field.
-    # It is not a dispatch, transaction, network, or plugin bypass.
+    # 该公开纯工具函数只读取 SDK 声明的可选错误字段。
+    # 它不构成派发、事务、网络或插件旁路。
     assert {
         (alias.name, alias.asname)
         for node in ast.walk(tree)

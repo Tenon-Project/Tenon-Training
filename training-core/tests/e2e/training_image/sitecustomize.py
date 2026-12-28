@@ -26,6 +26,8 @@ if torch.cuda.is_available():
             """强制非 fused 路径的 AdamW，规避老架构上的 kernel 校验失败。"""
 
             def __init__(self, *args, **kwargs):
+                """强制 fused=False 后委托原始 AdamW 构造。"""
+
                 kwargs['fused'] = False
                 super().__init__(*args, **kwargs)
 

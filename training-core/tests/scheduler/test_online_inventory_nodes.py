@@ -77,10 +77,14 @@ def test_inventory_queries_declared_telemetry_port() -> None:
     from backend.scheduler import _query_node_accelerator_telemetry
 
     class _TelemetryPlugin:
+        """记录遥测查询参数并返回固定加速器行的替身插件。"""
+
         def __init__(self) -> None:
+            """初始化调用记录容器。"""
             self.calls = []
 
         def host_query_telemetry(self, actor_context, super_table, filters=(), time_range=None, aggregation=None):
+            """记录入参并返回一行模拟的加速器遥测数据。"""
             self.calls.append((actor_context, super_table, filters, time_range, aggregation))
             return (
                 TelemetryRow(

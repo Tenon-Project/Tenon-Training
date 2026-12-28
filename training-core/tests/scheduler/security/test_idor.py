@@ -1,8 +1,7 @@
-"""IDOR tests for scheduler plugin APIs.
+"""调度器插件 API 的 IDOR（越权对象访问）测试。
 
-queue.snapshot must filter out jobs the actor cannot see in the training-core
-project membership scope. cluster.capacity is intentionally NOT scoped — it
-returns aggregate cluster numbers visible to any authorized caller.
+queue.snapshot 必须过滤掉 actor 在 training-core 项目成员范围外看不到的作业。
+cluster.capacity 有意不做范围过滤——它返回任何已授权调用方可见的集群聚合数字。
 
 调度器子包 2026-12 并入 training-core：服务函数仍按本地裸权限码判定；
 HTTP 层的 ``plugin.training-core.*`` 前缀码由 ``scheduler_facade`` 投影回
@@ -22,12 +21,14 @@ pytestmark = pytest.mark.security
 
 
 def _queue_entry():
+    """取得已注册的 QueueEntry 模型，未注册时断言失败。"""
     model = PluginModelRegistry.get('training-core', 'QueueEntry')
     assert model is not None
     return model
 
 
 def _read_actor(user_id: int = 42):
+    """构造仅持有调度器读权限的普通用户 actor 上下文。"""
     return {
         'user_id': user_id,
         'is_superuser': False,
@@ -37,6 +38,7 @@ def _read_actor(user_id: int = 42):
 
 @pytest.mark.django_db
 def test_queue_snapshot_drops_jobs_invisible_to_actor(monkeypatch):
+    """队列快照只返回 actor 可见的作业，其余被过滤掉。"""
     from backend.scheduler.services.plugin_apis_v3 import api_queue_snapshot, configure_plugin_apis
 
     QE = _queue_entry()
@@ -65,6 +67,7 @@ def test_queue_snapshot_drops_jobs_invisible_to_actor(monkeypatch):
 
 @pytest.mark.django_db
 def test_queue_snapshot_superuser_sees_all(monkeypatch):
+    """超级用户绕过可见性过滤，看到全部排队作业。"""
     from backend.scheduler.services.plugin_apis_v3 import api_queue_snapshot, configure_plugin_apis
 
     QE = _queue_entry()

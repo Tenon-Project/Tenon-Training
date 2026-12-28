@@ -1,4 +1,4 @@
-"""Shared fixtures and sys.path setup for the training-core scheduler suite.
+"""training-core 调度器测试套件的共享夹具与 sys.path 初始化。
 
 本目录是原 training-scheduler 插件的测试套件（2026-12 并入 training-core）。
 调度器子包的模型与 Hook 由宿主以 training-core 插件名义加载，这里只负责
@@ -42,13 +42,14 @@ _SCHEDULER_MODEL_NAMES = (
 
 
 def _manifest() -> dict:
+    """返回 training-core 插件的有效清单。"""
     from training_core_manifest_utils import effective_manifest
 
     return effective_manifest()
 
 
 def _seed_core_plugin_row() -> None:
-    """Insert/refresh the training-core Plugin row so the loader considers it enabled."""
+    """插入或刷新 training-core 插件行，使加载器认为它处于启用状态。"""
     manifest = _manifest()
     from src.apps.plugin.models import Plugin as PluginModel
     from src.apps.plugin.permissions import get_manifest_approval_ids
@@ -74,7 +75,7 @@ def _seed_core_plugin_row() -> None:
 
 
 def _ensure_training_core_loaded() -> None:
-    """Load the training-core plugin once per session (含调度器子包模型与 Hook)."""
+    """每个会话加载一次 training-core 插件（含调度器子包模型与 Hook）。"""
     from src.apps.plugin.core.manager import plugin_manager
 
     # 仅从注册表移除会丢掉运行时实例却不走清理栈，把 worker handler 与
@@ -114,7 +115,7 @@ def _scheduler_service_module() -> ModuleType:
 
 @pytest.fixture(autouse=True)
 def _ensure_scheduler_test_environment(request):
-    """Refresh the plugin row and isolate scheduler tables around each DB test."""
+    """在每个依赖数据库的用例前后刷新插件行并隔离调度器表数据。"""
     # API V3 的 FakeHost 契约不需要也不应初始化 Django；本机缺少与项目匹配的
     # Django 5.2 运行时时，仍可运行这种纯 SDK 单元测试。
     if request.node.get_closest_marker("unit") is not None:
@@ -136,7 +137,7 @@ def _ensure_scheduler_test_environment(request):
 
 
 def _delete_scheduler_rows() -> None:
-    """Clear scheduler subpackage model data plus the core gang execution table."""
+    """清空调度器子包各模型数据以及 core 的 gang 执行表。"""
     from src.apps.plugin.core.database import PluginModelRegistry
 
     for name in ('TrainingGangExecution', *_SCHEDULER_MODEL_NAMES):

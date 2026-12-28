@@ -19,6 +19,7 @@ pytestmark = pytest.mark.unit
 
 
 def _cpu_job(job_id: str = "job-a", **changes: object):
+    """按默认 CPU 语义构造权威单节点作业，changes 覆盖指定字段。"""
     from backend.scheduler.services.scheduler_tick_v3 import AuthoritativeSingleNodeJob
 
     values: dict[str, object] = {
@@ -40,6 +41,7 @@ def _cpu_job(job_id: str = "job-a", **changes: object):
 
 
 def test_v3_cpu_authoritative_job_expected_allocation_count_is_zero() -> None:
+    """CPU 作业的期望分配数为 0，分配请求保留 CPU 语义字段。"""
     job = _cpu_job()
     assert job.expected_allocation_count == 0
     request = job.allocation_request()
@@ -61,6 +63,7 @@ def test_v3_cpu_authoritative_job_expected_allocation_count_is_zero() -> None:
     ),
 )
 def test_v3_cpu_authoritative_job_rejects_gpu_semantics(changes: dict[str, object]) -> None:
+    """GPU 语义字段混入 CPU 作业时构造即失败。"""
     with pytest.raises(ValueError):
         _cpu_job(**changes)
 
@@ -76,6 +79,7 @@ def test_v3_gpu_job_allocation_count_unchanged() -> None:
 
 
 def test_v3_cpu_allocation_request_rejects_gpu_semantics() -> None:
+    """单节点分配请求在 kind=cpu 下拒绝 GPU 专属字段与未知 kind。"""
     from backend.scheduler.services.allocation_v3 import SingleNodeGpuAllocationRequest
 
     base: dict[str, object] = {
@@ -98,6 +102,7 @@ def test_v3_cpu_allocation_request_rejects_gpu_semantics() -> None:
 
 
 def test_v3_cpu_node_selection_is_deterministic_and_respects_constraints() -> None:
+    """CPU 节点选择结果确定，受节点约束限制，无法满足时报容量不可用。"""
     from backend.scheduler.services.allocation_v3 import (
         GpuCapacityUnavailable,
         SingleNodeGpuAllocationRequest,
@@ -136,6 +141,7 @@ def test_v3_cpu_node_selection_is_deterministic_and_respects_constraints() -> No
 
 
 def test_v3_waiting_cpu_entry_prepares_zero_allocation_intent() -> None:
+    """等待中的 CPU 条目产出零分配意图，不读取 GPU 分配表。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     # device_count=0：CPU 任务不依赖任何 GPU 设备库存。
@@ -161,6 +167,7 @@ def test_v3_waiting_cpu_entry_prepares_zero_allocation_intent() -> None:
 
 
 def test_v3_cpu_allocating_replay_returns_same_logical_intent() -> None:
+    """allocating 态重放返回同一逻辑意图，不重复计数尝试次数。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     _host_obj, repository, candidate = _waiting_dispatch_fixture(device_count=0)
@@ -223,6 +230,7 @@ def test_v3_cpu_allocating_replay_rejects_stray_gpu_allocation() -> None:
 
 
 def test_v3_cpu_dispatch_ack_accepts_empty_allocations() -> None:
+    """零分配意图的派发 ACK 正常把条目推进到 dispatched。"""
     from backend.scheduler.services.scheduler_tick_v3 import (
         acknowledge_single_entry_dispatch,
         prepare_single_entry_dispatch,
@@ -250,6 +258,7 @@ def test_v3_cpu_dispatch_ack_accepts_empty_allocations() -> None:
 
 @pytest.mark.parametrize("cancel_requested", [True, False])
 def test_cpu_signal_exit_respects_dispatched_cancel_intent(cancel_requested: bool) -> None:
+    """信号退出按已登记的取消意图判定终态，并正确结算预算。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch, prepare_single_entry_dispatch
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
     from test_v3_terminal_live_events import _core_seam, _plugin
@@ -321,6 +330,7 @@ def test_v3_cpu_terminal_event_falls_back_to_runner_node_uuid() -> None:
 
 
 def test_v3_cpu_terminal_event_without_node_uuid_keeps_empty_nodes() -> None:
+    """终态事件缺少 node_uuid 时节点归属保持为空，不臆造归属。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
     from test_v3_terminal_live_events import _core_seam, _plugin

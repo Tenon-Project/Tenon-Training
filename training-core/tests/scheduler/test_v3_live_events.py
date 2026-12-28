@@ -1,3 +1,4 @@
+"""V3 实时事件适配器的入站校验与结果形态回归。"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -14,6 +15,7 @@ pytestmark = pytest.mark.unit
 
 
 def test_v3_live_submission_adapter_projects_full_authoritative_event() -> None:
+    """完整提交事件被投影入队，重复投递只回放不新建。"""
     from backend.scheduler.services.live_events_v3 import handle_training_job_submitted
 
     payload = {
@@ -54,6 +56,7 @@ def test_v3_live_submission_adapter_projects_full_authoritative_event() -> None:
 
 
 def test_v3_live_submission_adapter_rejects_unknown_field_before_data_access() -> None:
+    """含未知字段的提交载荷在触达数据层之前就被拒绝。"""
     from backend.scheduler.services.live_events_v3 import handle_training_job_submitted
 
     host = submission_host()
@@ -69,6 +72,7 @@ def test_v3_live_submission_adapter_rejects_unknown_field_before_data_access() -
 
 
 def test_v3_live_inventory_adapters_return_primitive_results() -> None:
+    """清单更新与节点离线适配器返回可直接序列化的基础类型结果。"""
     from backend.scheduler.services.live_events_v3 import (
         handle_node_accelerator_inventory_updated,
         handle_node_offline_event,

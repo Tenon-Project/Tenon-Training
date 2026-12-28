@@ -11,6 +11,7 @@ from src.plugin_sdk.events import PluginEvent
     ('training-runner-docker', 'venv'), ('training-runner-venv', 'docker'),
 ))
 def test_foreign_or_mismatched_runner_event_cannot_write_core(publisher, kind):
+    """外部插件或执行类型不匹配的 Runner 事件被拒绝且不产生任何副作用。"""
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
 
     calls = []

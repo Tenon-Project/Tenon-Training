@@ -1,3 +1,4 @@
+"""Docker 网络探针与 DDP 训练编排：验证共享/隔离网络下的连通性与吞吐。"""
 import argparse
 import inspect
 import itertools
@@ -13,6 +14,7 @@ BYTES = 32 * 1024 * 1024
 
 
 def server():
+    """在 29831 端口回显收到的字节数，供探针测量跨容器连通与吞吐。"""
     import socket
     import struct
 
@@ -31,6 +33,7 @@ def server():
 
 
 def probe():
+    """向目标容器发送固定字节数并统计连接耗时与吞吐，输出 JSON 结果。"""
     import json
     import socket
     import struct
@@ -60,24 +63,29 @@ def probe():
 
 
 def docker(*args, timeout=25):
+    """执行 docker CLI 并返回去除首尾空白的 stdout。"""
     return subprocess.run(
         ["docker", *args], stdout=subprocess.PIPE, text=True, check=True, timeout=timeout,
     ).stdout.strip()
 
 
 def ip(name):
+    """返回容器在各网络上的 IP 地址串。"""
     return docker("inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
 
 
 def python_code(function):
+    """把函数源码与调用语句拼成可直接 python -c 执行的脚本。"""
     return inspect.getsource(function) + f"\n{function.__name__}()"
 
 
 def run_probe(source, target):
+    """在 source 容器内执行探针，测量到 target 容器 IP 的连通性与吞吐。"""
     return json.loads(docker("exec", source, "python", "-c", python_code(probe), target, str(BYTES)))
 
 
 def run_training(prefix, network, image, containers):
+    """在共享网络上拉起 3 进程 DDP 训练容器并等待其正常退出。"""
     script = Path(__file__).with_name("docker_ddp_workload.py").resolve(strict=True)
     for suffix, offset, processes in (("train-a", 0, 1), ("train-b", 1, 2)):
         name = f"{prefix}-{suffix}"
@@ -99,6 +107,7 @@ def run_training(prefix, network, image, containers):
 
 
 def main():
+    """建共享与隔离两张内部网络，跑探针断言连通性，并按需执行 DDP 训练。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--probe-image", default="python:3.12-slim")
     parser.add_argument("--training-image")

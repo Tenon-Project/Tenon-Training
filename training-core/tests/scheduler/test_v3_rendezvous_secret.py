@@ -1,3 +1,4 @@
+"""V3 Gang 会合密钥回归：单次申领、冲突恢复与删除的精确比对。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -16,13 +17,17 @@ _NOW = datetime(2026, 7, 17, 4, 0, tzinfo=timezone.utc)
 
 
 class _SecretHost:
+    """模拟宿主密钥申领/解析/删除三接口的内存替身。"""
+
     def __init__(self) -> None:
+        """初始化申领存储与各接口调用记录。"""
         self.claims: dict[tuple[str, str], dict[str, object]] = {}
         self.claim_calls: list[tuple[object, ...]] = []
         self.resolve_calls: list[tuple[str, str]] = []
         self.delete_calls: list[tuple[str, str, str, str, int]] = []
 
     def host_claim_secret(self, namespace, key, value, claim_token, **kwargs):
+        """申领密钥：同值同令牌重复申领视为回放，否则冲突。"""
         self.claim_calls.append((namespace, key, value, claim_token, kwargs))
         identity = (namespace, key)
         existing = self.claims.get(identity)
@@ -66,6 +71,7 @@ class _SecretHost:
         }
 
     def host_resolve_secret(self, namespace, key):
+        """解析已申领密钥，已撤销时抛 KeyError。"""
         self.resolve_calls.append((namespace, key))
         existing = self.claims[(namespace, key)]
         if existing["revoked"]:
@@ -90,6 +96,7 @@ class _SecretHost:
         claim_id,
         claim_generation,
     ):
+        """按令牌、claim_id 与代号精确比对后撤销密钥；不匹配视为过期。"""
         self.delete_calls.append((namespace, key, claim_token, claim_id, claim_generation))
         existing = self.claims.get((namespace, key))
         if (
@@ -106,6 +113,7 @@ class _SecretHost:
 
 
 def _ensure(host: _SecretHost, *, gang_id: str, root_job_id: str):
+    """以固定时间窗为指定 gang 申领会合密钥。"""
     from backend.scheduler.services.rendezvous_secret_v3 import ensure_gang_rendezvous_secret
 
     return ensure_gang_rendezvous_secret(
@@ -118,6 +126,7 @@ def _ensure(host: _SecretHost, *, gang_id: str, root_job_id: str):
 
 
 def test_v3_gang_secret_claims_once_and_rebuilds_without_plaintext_repr():
+    """密钥只申领一次，且 repr 不泄漏明文值与申领凭据。"""
     host = _SecretHost()
     gang_id = str(uuid4())
     root_job_id = str(uuid4())
@@ -143,6 +152,7 @@ def test_v3_gang_secret_claims_once_and_rebuilds_without_plaintext_repr():
 
 
 def test_v3_gang_secret_new_process_resolves_persisted_winner_after_conflict():
+    """冲突后新进程能解析出既有胜者的同一密钥，不再新建。"""
     from backend.scheduler.services.rendezvous_secret_v3 import resolve_gang_rendezvous_secret
 
     host = _SecretHost()
@@ -160,6 +170,7 @@ def test_v3_gang_secret_new_process_resolves_persisted_winner_after_conflict():
 
 
 def test_v3_gang_secret_compare_delete_is_exact_and_replay_safe():
+    """删除要求令牌与代号完全匹配，重复删除只标记回放。"""
     from backend.scheduler.services.rendezvous_secret_v3 import delete_gang_rendezvous_secret
 
     host = _SecretHost()
@@ -210,10 +221,12 @@ def test_v3_gang_secret_compare_delete_is_exact_and_replay_safe():
     ),
 )
 def test_v3_gang_secret_rejects_forged_claim_payload(change):
+    """申领响应被篡改关键字段时拒绝接受。"""
     host = _SecretHost()
     original = host.host_claim_secret
 
     def forged(*args, **kwargs):
+        """在真实响应上注入指定篡改字段。"""
         payload = original(*args, **kwargs)
         payload.update(change)
         return payload
@@ -225,6 +238,7 @@ def test_v3_gang_secret_rejects_forged_claim_payload(change):
 
 
 def test_v3_gang_secret_rejects_forged_resolve_payload():
+    """解析响应中的非法密钥值被拒绝。"""
     from backend.scheduler.services.rendezvous_secret_v3 import resolve_gang_rendezvous_secret
 
     host = _SecretHost()
@@ -257,6 +271,7 @@ def test_v3_gang_secret_rejects_forged_resolve_payload():
     ),
 )
 def test_v3_gang_secret_rejects_invalid_lifetime(now, expires_at):
+    """过期时间不晚于当前或超出上限、以及缺少时区的输入被拒绝。"""
     from backend.scheduler.services.rendezvous_secret_v3 import ensure_gang_rendezvous_secret
 
     with pytest.raises(ValueError):

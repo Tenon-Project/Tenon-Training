@@ -1,7 +1,9 @@
+"""为调度器计算资源用例构造声明了算力守卫与作业账本的 FakeHost。"""
 from src.plugin_sdk.testing import FakeHost
 
 
 def compute_test_host() -> FakeHost:
+    """返回预声明 NodeComputeGuard、算力预留、Outbox 与训练作业模型的测试宿主。"""
     host = FakeHost(plugin_id="training-scheduler")
     fields = {"node_uuid": "str", "version": "int", "idempotency_key": "str"}
     host.declare_model(
@@ -23,8 +25,8 @@ def compute_test_host() -> FakeHost:
         ordering=("id",),
         idempotency_field="idempotency_key",
     )
-    # Current declared scheduler data contract includes the private durable
-    # cancel/dispatch ledger. Legacy unit fixtures start with these models empty.
+    # 当前声明的调度器数据契约包含私有的持久化取消/派发账本。
+    # 传统单元测试夹具以这些模型为空作为起点。
     outbox={"aggregate_id":"str","project_id":"str","event_type":"str","idempotency_key":"str",
             "payload_json":"json","published":"bool","publish_claimed_at":"datetime","publish_claim_token":"str",
             "failure_count":"int","created_at":"datetime","version":"int"}

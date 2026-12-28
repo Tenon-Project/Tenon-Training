@@ -1,3 +1,4 @@
+"""单入口调度周期的完整派发顺序与本地 ACK 回归测试。"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ pytestmark = pytest.mark.unit
 
 
 def _config():
+    """构造关闭老化与公平份额的固定调度规划配置。"""
     from backend.scheduler.services.scheduler_planning_v3 import SchedulerPlanningConfig
 
     return SchedulerPlanningConfig(
@@ -27,12 +29,14 @@ def _config():
 
 
 def test_v3_scheduler_cycle_runs_full_delivery_order_and_acknowledges() -> None:
+    """一次调度周期按 ensure → runner → commit 顺序完成派发并记录本地 ACK。"""
     from backend.scheduler.services.scheduler_cycle_v3 import run_single_entry_scheduler_cycle
 
     _host, repository, _candidate = _waiting_dispatch_fixture()
     calls: list[str] = []
 
     def deliver_core(api_name: str, payload: dict[str, object]) -> object:
+        """记录核心 API 调用并按阶段返回伪造结果。"""
         calls.append(api_name)
         return _core_result(
             payload,
@@ -45,6 +49,7 @@ def test_v3_scheduler_cycle_runs_full_delivery_order_and_acknowledges() -> None:
         delegation_reference: str,
         payload: dict[str, object],
     ):
+        """校验委派引用后返回 runner 回执载荷。"""
         calls.append("runner")
         assert delegation_reference == "delegation-ref"
         return _receipt_payload(payload)
@@ -75,6 +80,7 @@ def test_v3_scheduler_cycle_runs_full_delivery_order_and_acknowledges() -> None:
 
 
 def test_v3_scheduler_cycle_empty_queue_has_no_external_effects() -> None:
+    """空队列时调度周期不产生任何外部回调副作用。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.scheduler_cycle_v3 import run_single_entry_scheduler_cycle
     from test_v3_terminal_reconciliation import _host_with_allocation_relation
@@ -83,6 +89,7 @@ def test_v3_scheduler_cycle_empty_queue_has_no_external_effects() -> None:
     calls: list[str] = []
 
     def forbidden(*_args, **_kwargs):
+        """任何外部回调被触达即视为失败。"""
         calls.append("external")
         raise AssertionError("空队列不得调用外部 callback")
 

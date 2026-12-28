@@ -13,6 +13,7 @@ PLUGIN_ROOT = plugin_paths_for(__file__).root
 
 
 def test_v3_scheduler_backend_passes_sandbox_scan():
+    """调度器后端源码通过插件沙箱静态扫描，不产生任何告警。"""
     manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
     warnings = PluginSandbox().validate_plugin_code(

@@ -1,3 +1,4 @@
+"""V3 加速器清单与节点离线事件的处理、校验与拒绝路径回归。"""
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
@@ -52,6 +53,7 @@ def mig_slice(
 
 
 def test_v3_accelerator_event_syncs_parent_and_slice_and_replays() -> None:
+    """父卡与 MIG 切片一次同步落库，重复事件只回放不重复写入。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import (
         AcceleratorInventoryEventResult,
@@ -166,6 +168,7 @@ def test_v3_accelerator_event_rejects_non_string_vendor_metadata() -> None:
 
 
 def test_v3_accelerator_event_persists_zero_on_create_but_preserves_known_memory() -> None:
+    """显存为 0 时新建照实落库，但不会覆盖已有设备的已知显存。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import handle_accelerator_inventory_updated
 
@@ -194,6 +197,7 @@ def test_v3_accelerator_event_persists_zero_on_create_but_preserves_known_memory
 
 
 def test_v3_accelerator_empty_snapshot_retains_existing_devices() -> None:
+    """空加速器快照不做下线处理，已有设备保持 online。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import handle_accelerator_inventory_updated
 
@@ -279,6 +283,7 @@ def test_v3_accelerator_empty_snapshot_retains_existing_devices() -> None:
 def test_v3_accelerator_event_rejects_malformed_payload_before_data(
     payload: object,
 ) -> None:
+    """畸形清单载荷在触达数据层之前就被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import handle_accelerator_inventory_updated
 
@@ -292,6 +297,7 @@ def test_v3_accelerator_event_rejects_malformed_payload_before_data(
 
 
 def test_v3_accelerator_event_rejects_count_budgets_before_data() -> None:
+    """超出加速器数、切片数与总量预算的事件在数据访问前被拒。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import handle_accelerator_inventory_updated
 
@@ -325,6 +331,7 @@ def test_v3_accelerator_event_rejects_count_budgets_before_data() -> None:
 
 
 def test_v3_accelerator_event_rejects_wrong_sdk_event_name_before_data() -> None:
+    """SDK 事件名不匹配清单事件时被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import handle_accelerator_inventory_updated
 
@@ -348,6 +355,7 @@ def test_v3_accelerator_event_rejects_forged_repository_result(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """仓储返回与载荷不符的伪造结果时被拒绝，不静默接受。"""
     from backend.scheduler.repositories import (
         GpuDeviceRecord,
         GpuInventorySyncResult,
@@ -363,6 +371,7 @@ def test_v3_accelerator_event_rejects_forged_repository_result(
     }
 
     def record(node_uuid: str, accelerator_id: str) -> GpuDeviceRecord:
+        """构造一条字段完整、便于篡改对照的设备记录。"""
         return GpuDeviceRecord(
             id="5a90474b-c942-5059-90b7-ec623006b649",
             node_uuid=node_uuid,
@@ -416,6 +425,7 @@ def test_v3_accelerator_event_rejects_forged_repository_result(
 
 
 def test_v3_node_offline_event_marks_only_matching_online_devices() -> None:
+    """节点离线只下线该节点的在线设备，其他节点与已离线设备不受影响。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import NodeOfflineEventResult, handle_node_offline
 
@@ -457,6 +467,7 @@ def test_v3_node_offline_event_marks_only_matching_online_devices() -> None:
 def test_v3_node_offline_event_rejects_malformed_payload_before_data(
     payload: object,
 ) -> None:
+    """畸形离线事件载荷在触达数据层之前就被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import handle_node_offline
 

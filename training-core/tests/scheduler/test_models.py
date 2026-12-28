@@ -1,5 +1,4 @@
-"""Model shape tests — guards against future field churn that would silently
-break the scheduler implementation or MIG/gang features.
+"""模型形状测试——防止后续字段变动悄悄破坏调度器实现或 MIG/gang 能力。
 
 调度器子包 2026-12 并入 training-core：模型按宿主动态注册表登记在
 ``training-core`` 名下，app label 为 ``training_core``。
@@ -12,15 +11,14 @@ from src.apps.plugin.core.database import PluginModelRegistry
 
 
 def _model(name: str):
+    """按名称取回已注册模型，未登记时断言失败。"""
     model = PluginModelRegistry.get('training-core', name)
     assert model is not None, f'{name} 未在 training-core 注册表登记'
     return model
 
 
 def test_models_use_correct_app_label():
-    """Every scheduler model belongs to the ``training_core`` Django app
-    label (merged plugin identity), so cross-plugin code uses one canonical
-    label."""
+    """每个调度器模型都属于合并后的 ``training_core`` app label，跨插件代码只用这一个规范标签。"""
     for model_name in (
         'GpuDevice', 'GpuAllocation', 'QueueEntry', 'GangSet',
         'JobAllocationGuard',
@@ -32,8 +30,7 @@ def test_models_use_correct_app_label():
 
 
 def test_models_use_namespaced_db_tables():
-    """All tables live under the ``plugin_training_core_`` prefix to
-    keep plugin schemas namespaced in the dynamic model registry."""
+    """所有表都在 ``plugin_training_core_`` 前缀下，保持动态注册表中的插件命名空间。"""
     expected = {
         'GpuDevice': 'plugin_training_core_gpu_device',
         'GpuAllocation': 'plugin_training_core_gpu_allocation',
@@ -46,8 +43,7 @@ def test_models_use_namespaced_db_tables():
 
 
 def test_gpu_device_mig_parent_self_reference():
-    """``mig_parent_id`` must self-reference ``GpuDevice``; the inventory
-    relies on walking parent → children to enumerate slices."""
+    """``mig_parent_id`` 必须自引用 GpuDevice，清单依赖父到子遍历来枚举切片。"""
     GpuDevice = _model('GpuDevice')
     field = GpuDevice._meta.get_field('mig_parent_id')
     assert field.remote_field.model is GpuDevice
@@ -55,9 +51,7 @@ def test_gpu_device_mig_parent_self_reference():
 
 
 def test_gang_set_secret_field_stores_redacted_value():
-    """The actual rendezvous secret lives in Redis; the DB column must default
-    to the literal ``[REDACTED]`` sentinel so a leaked DB snapshot or audit
-    row cannot expose it."""
+    """真实会合密钥存于 Redis；DB 列默认必须是字面量 ``[REDACTED]`` 哨兵值。"""
     GangSet = _model('GangSet')
     field = GangSet._meta.get_field('rendezvous_secret_redacted')
     assert field.default == '[REDACTED]'
@@ -65,8 +59,7 @@ def test_gang_set_secret_field_stores_redacted_value():
 
 
 def test_gpu_allocation_job_id_is_bare_uuid_field():
-    """Cross-table DB isolation: the scheduler models must NOT have a
-    ForeignKey to ``TrainingJob``. ``job_id`` is a bare UUIDField."""
+    """跨表隔离：调度器模型不得对 TrainingJob 建外键，job_id 是裸 UUIDField。"""
     GpuAllocation = _model('GpuAllocation')
     field = GpuAllocation._meta.get_field('job_id')
     assert field.get_internal_type() == 'UUIDField'
@@ -74,6 +67,7 @@ def test_gpu_allocation_job_id_is_bare_uuid_field():
 
 
 def test_queue_entry_job_id_is_bare_uuid_field():
+    """队列条目的 job_id 是唯一的裸 UUID 字段。"""
     QueueEntry = _model('QueueEntry')
     field = QueueEntry._meta.get_field('job_id')
     assert field.get_internal_type() == 'UUIDField'
@@ -82,6 +76,7 @@ def test_queue_entry_job_id_is_bare_uuid_field():
 
 
 def test_job_allocation_guard_has_unique_job_and_idempotency_identity():
+    """分配守卫对 job_id 与幂等键都施加唯一约束，且版本号默认为 1。"""
     JobAllocationGuard = _model('JobAllocationGuard')
     job_field = JobAllocationGuard._meta.get_field('job_id')
     key_field = JobAllocationGuard._meta.get_field('idempotency_key')
@@ -93,6 +88,7 @@ def test_job_allocation_guard_has_unique_job_and_idempotency_identity():
 
 
 def test_gang_set_root_job_id_is_bare_uuid_field():
+    """Gang 集合的 root_job_id 是裸 UUID 字段，不建外键。"""
     GangSet = _model('GangSet')
     field = GangSet._meta.get_field('root_job_id')
     assert field.get_internal_type() == 'UUIDField'
@@ -100,10 +96,7 @@ def test_gang_set_root_job_id_is_bare_uuid_field():
 
 
 def test_queue_entry_dispatch_index_present():
-    """The scheduler's hot path is
-    ``WHERE state=? ORDER BY priority DESC, submitted_at``. The composite
-    index must exist or the tick budget (< 500ms p95) will break under load.
-    """
+    """调度热路径为 ``WHERE state=? ORDER BY priority DESC, submitted_at``，复合索引必须存在。"""
     QueueEntry = _model('QueueEntry')
     index_names = {idx.name for idx in QueueEntry._meta.indexes}
     assert 'tc_queue_dispatch_idx' in index_names
@@ -117,9 +110,7 @@ def test_dynamic_queue_entry_model_matches_runtime_projection_fields():
 
 
 def test_gpu_allocation_partial_unique_constraint_present():
-    """The partial unique constraint is the foundational double-allocation
-    guard. Its presence is checked here at the model level; the actual SQL
-    enforcement is covered in ``test_allocation_uniqueness``."""
+    """部分唯一约束是防重复分配的基础守卫，此处只验模型层存在性，SQL 强制由 test_allocation_uniqueness 覆盖。"""
     GpuAllocation = _model('GpuAllocation')
     constraint_names = {c.name for c in GpuAllocation._meta.constraints}
     assert 'tc_alloc_uniq_active_per_slice' in constraint_names
@@ -127,8 +118,7 @@ def test_gpu_allocation_partial_unique_constraint_present():
 
 @pytest.mark.django_db
 def test_gpu_device_defaults_to_online_state():
-    """Newly-discovered devices come up ``online``; offline/drain require an
-    explicit state transition."""
+    """新发现的设备默认为 online，offline/drain 需要显式状态迁移。"""
     GpuDevice = _model('GpuDevice')
     device = GpuDevice.objects.create(
         node_uuid='nd', accelerator_id='gpu-0', vendor='nvidia',

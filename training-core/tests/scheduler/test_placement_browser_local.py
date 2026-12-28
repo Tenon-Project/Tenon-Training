@@ -1,3 +1,4 @@
+"""浏览器端 CPU 与分布式 GPU 排布的真实集成验收（需本地 Chromium 与 Vite）。"""
 import base64
 import hashlib
 import io
@@ -20,9 +21,9 @@ from test_http_api import _seed_enabled_plugin, _token_with_permissions, _user
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.skipif(os.getenv('TRAINING_PLACEMENT_BROWSER') != '1', reason='需要本地 Chromium 和 Vite')
 def test_cpu_and_distributed_placement_in_the_browser(request, settings, monkeypatch):
-    """Opt-in Chromium placement test; TENON_PLACEMENT_GITEA_CONNECTION
-    names a 0600 file containing disposable loopback Gitea port and service token.
-    The runner owns and removes that entire isolated Gitea instance.
+    """可选启用的 Chromium 排布测试；TENON_PLACEMENT_GITEA_CONNECTION 指向一个
+    0600 文件，内含一次性回环 Gitea 端口与服务令牌，整个隔离 Gitea 实例由
+    runner 负责创建和销毁。
     """
     from src.apps.group.manager.models import NodeGroupMembership, Node_Group
     from src.apps.install.api.install_state import mark_system_installed
@@ -70,6 +71,7 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings, monkeyp
                                      state='online', total_memory_bytes=80 * 1024**3)
 
     def model(name):
+        """按名称取回 training-core 动态注册的模型。"""
         return PluginModelRegistry.get('training-core', name)
 
     project = model('Project').objects.create(
@@ -84,10 +86,9 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings, monkeyp
         preset_id=preset.id, project_id=project.id, version=1, kind='docker',
         spec_json={'kind': 'docker', 'docker_image': 'python:3.13'}, created_by_id=user.id,
     )
-    # The placement page now requires a managed code repository. Prepare a
-    # genuine commit and archive against a dedicated local Gitea test instance.
-    # Only the cross-plugin SCM transport is replaced in this focused test;
-    # the browser, Panel HTTP submission, permission and scheduling paths are real.
+    # 排布页面现在要求受管代码仓库。这里针对专用本地 Gitea 测试实例准备一次
+    # 真实提交与归档。本聚焦测试只替换跨插件 SCM 传输层；浏览器、Panel HTTP
+    # 提交、权限与调度路径都是真实的。
     from src.tests.plugin_modules import load_plugin_module
     from src.apps.plugin.core.manager import plugin_manager
     from src.apps.s3_storage import local_backend
@@ -101,6 +102,7 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings, monkeyp
     origin = "http://127.0.0.1:33000/api/v1"
 
     def local_scm_request(method, url, **kwargs):
+        """把宿主出站 SCM 请求改写到本地回环 Gitea 实例。"""
         assert url.startswith(origin + "/")
         assert kwargs.pop("egress")
         return requests.request(method, url.replace(origin, remote + "/api/v1", 1), **kwargs)
@@ -125,7 +127,10 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings, monkeyp
     binding = {"organization_name": owner, "repository_name": repo_name, "default_branch": ref}
 
     class TestBindings:
+        """不带用户级仓库映射绑定的测试替身。"""
+
         def get_user_mapping(self, uid):
+            """始终返回无映射，让引用查询走项目级绑定。"""
             return None
 
     refs = refs_module.RepositoryRefService(client=client, bindings=TestBindings())
@@ -156,6 +161,7 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings, monkeyp
     assert plugin is not None
 
     def scoped_fixture_provider(operation, payload):
+        """校验载荷归属后按操作类型返回真实的分支或提交列表。"""
         assert payload["project_id"] == str(project.id)
         assert payload["code_repository_id"] == str(external_id)
         assert payload["actor"]["user_id"] == user.id

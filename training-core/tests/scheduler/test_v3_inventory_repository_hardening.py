@@ -1,3 +1,4 @@
+"""GPU 清单同步仓储加固回归：批次校验、幂等键与伪造响应回滚。"""
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
@@ -13,6 +14,8 @@ pytestmark = pytest.mark.unit
 
 
 class _RecordKeySubclass(RecordKey):
+    """RecordKey 子类，用于验证记录键类型必须精确匹配。"""
+
     __slots__ = ()
 
 
@@ -67,6 +70,7 @@ def inventory_host() -> FakeHost:
     original_call_data = host.gateway.call_data
 
     def iso_record(record: RecordDTO) -> RecordDTO:
+        """把记录中的时间字段转为 ISO 字符串，模拟序列化边界。"""
         fields = {
             field_name: (
                 value.isoformat()
@@ -85,6 +89,7 @@ def inventory_host() -> FakeHost:
         )
 
     def serialized_call_data(repository_name: str, operation: str, request: object):
+        """在真实响应之上做时间字段的序列化改写。"""
         result = original_call_data(repository_name, operation, request)
         if type(result) is RecordDTO:
             return iso_record(result)
@@ -168,6 +173,7 @@ def _forge_record(
     version: object | None = None,
     created: object | None = None,
 ) -> RecordDTO:
+    """按给定篡改项重建记录，绕过冻结构造器保留原字段容器类型。"""
     fields = dict(record.fields)
     if field is not None:
         fields[field] = value
@@ -187,6 +193,7 @@ def _raw_page(
     page: object = 1,
     page_size: object = 500,
 ) -> PageDTO:
+    """绕过 PageDTO 构造器直接拼出指定元数据的分页信封。"""
     return tuple.__new__(PageDTO, (records, total, page, page_size))
 
 
@@ -210,6 +217,7 @@ def test_v3_gpu_inventory_item_is_frozen_and_rejects_coercion(
     field: str,
     value: object,
 ) -> None:
+    """清单项字段拒绝非精确类型与危险字符，且实例保持不可变。"""
     from backend.scheduler.repositories import GpuInventoryItem
 
     values: dict[str, object] = {
@@ -239,6 +247,7 @@ def test_v3_gpu_inventory_item_is_frozen_and_rejects_coercion(
 
 
 def test_v3_gpu_inventory_rejects_mutable_and_over_budget_batches_before_data() -> None:
+    """批次必须是元组且不超过 5000 项，校验失败时不触碰数据层。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -257,6 +266,7 @@ def test_v3_gpu_inventory_rejects_mutable_and_over_budget_batches_before_data() 
 
 
 def test_v3_gpu_inventory_uses_bounded_collision_resistant_keys_for_max_identities() -> None:
+    """超长标识下幂等键仍有界不冲突，且不泄漏原始节点与卡号。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -290,6 +300,7 @@ def test_v3_gpu_inventory_uses_bounded_collision_resistant_keys_for_max_identiti
 def test_v3_gpu_inventory_rejects_inconsistent_mig_flags_before_data(
     malformation: str,
 ) -> None:
+    """父卡或切片卡的 MIG 开关不自洽时在访问数据层前拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -328,6 +339,7 @@ def test_v3_gpu_inventory_rejects_forged_existing_page_before_writes(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """现有分页信封被篡改时在写入前拒绝，不产生任何创建或更新。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -338,6 +350,7 @@ def test_v3_gpu_inventory_rejects_forged_existing_page_before_writes(
     list_count = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """只篡改首次 list 响应的分页元数据或记录内容。"""
         nonlocal list_count
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuDevice" or operation != "list":
@@ -403,6 +416,7 @@ def test_v3_gpu_inventory_rejects_forged_create_and_rolls_back(
     value: object,
     monkeypatch,
 ) -> None:
+    """创建响应被篡改时整批回滚，库中不留下半成品设备。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -410,6 +424,7 @@ def test_v3_gpu_inventory_rejects_forged_create_and_rolls_back(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """篡改 create 响应的键、字段值或版本标记。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuDevice" or operation != "create":
             return result
@@ -436,6 +451,7 @@ def test_v3_gpu_inventory_rejects_forged_create_and_rolls_back(
 
 
 def test_v3_gpu_inventory_second_update_forgery_rolls_back_every_write(monkeypatch) -> None:
+    """批次内第二次更新失败时，前面已成功的更新也一并回滚。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -446,6 +462,7 @@ def test_v3_gpu_inventory_second_update_forgery_rolls_back_every_write(monkeypat
     update_count = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """篡改第二次 update 响应中的状态字段。"""
         nonlocal update_count
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuDevice" or operation != "update":
@@ -477,6 +494,7 @@ def test_v3_gpu_inventory_second_update_forgery_rolls_back_every_write(monkeypat
 
 
 def test_v3_gpu_inventory_empty_snapshot_retains_current_state_without_data_calls() -> None:
+    """空清单快照不产生数据调用，也不下线任何现有设备。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -492,6 +510,7 @@ def test_v3_gpu_inventory_empty_snapshot_retains_current_state_without_data_call
 
 
 def test_v3_gpu_inventory_preserves_matched_drain_parent_and_slice() -> None:
+    """清单命中的排空父卡与其切片保留 drain 状态，不被改回在线。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(inventory_host().context().data)
@@ -524,6 +543,7 @@ def test_v3_gpu_inventory_preserves_matched_drain_parent_and_slice() -> None:
 
 
 def test_v3_gpu_inventory_preserves_missing_drain_parent_and_slice() -> None:
+    """清单未命中的排空父卡与切片仍保留状态，只有其余在线卡下线。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(inventory_host().context().data)
@@ -557,6 +577,7 @@ def test_v3_gpu_inventory_rejects_forged_update_timestamps_and_rolls_back(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """更新响应的时间戳被篡改时拒绝并回滚整批写入。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -565,6 +586,7 @@ def test_v3_gpu_inventory_rejects_forged_update_timestamps_and_rolls_back(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """篡改 update 响应中的创建或更新时间戳。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuDevice" or operation != "update":
             return result
@@ -612,6 +634,7 @@ def test_v3_gpu_inventory_rejects_forged_create_timestamps_and_rolls_back(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """创建响应缺失或时间戳非法时拒绝并回滚，不留下在线设备。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -619,6 +642,7 @@ def test_v3_gpu_inventory_rejects_forged_create_timestamps_and_rolls_back(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """篡改 create 响应的创建或更新时间戳。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuDevice" or operation != "create":
             return result
@@ -654,6 +678,7 @@ def test_v3_gpu_inventory_rejects_forged_create_timestamps_and_rolls_back(
 
 
 def test_v3_mark_node_offline_rejects_more_than_one_bounded_page_before_writes() -> None:
+    """在线设备超过单页上限时先拒绝下线，不产生任何更新。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -688,6 +713,7 @@ def test_v3_mark_node_offline_rejects_forged_current_page_before_writes(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """下线前的当前分页被篡改时拒绝，不产生任何更新。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -698,6 +724,7 @@ def test_v3_mark_node_offline_rejects_forged_current_page_before_writes(
     list_count = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """只篡改首次 list 响应的分页元数据或记录字段。"""
         nonlocal list_count
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuDevice" or operation != "list":
@@ -767,6 +794,7 @@ def test_v3_mark_node_offline_rejects_forged_current_page_before_writes(
 
 
 def test_v3_mark_node_offline_second_update_forgery_rolls_back_every_write(monkeypatch) -> None:
+    """下线批次内第二次更新失败时，前面已成功的下线也一并回滚。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = inventory_host()
@@ -777,6 +805,7 @@ def test_v3_mark_node_offline_second_update_forgery_rolls_back_every_write(monke
     update_count = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """篡改第二次 update 响应的版本号。"""
         nonlocal update_count
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuDevice" or operation != "update":
