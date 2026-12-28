@@ -15,6 +15,7 @@ import pytest
 from src.apps.plugin.core.sdk_adapter import _coerce_gpu_process_actor
 
 
+# 采样链路测试统一使用的目标节点标识。
 NODE_UUID = "11111111-2222-3333-4444-555555555555"
 
 
@@ -89,7 +90,15 @@ def test_dispatch_payload_carries_node_uuid():
     calls: list[tuple[str, dict]] = []
 
     class _Rpc:
+        """记录 typed RPC 调用参数的替身 RPC 客户端。"""
+
         def configure_per_proc_gpu(self, node_uuid: str, **kwargs) -> None:
+            """记录单次 per-proc GPU 配置调用的节点与参数。
+
+            Args:
+                node_uuid: 目标节点 UUID。
+                **kwargs: 采样控制参数。
+            """
             calls.append((node_uuid, kwargs))
 
     adapter = PerProcessGpuPortAdapter(process_rpc=_Rpc(), cache_backend=_FakeCache())
@@ -109,7 +118,15 @@ def test_dispatch_uses_typed_rpc_with_actor_identity():
     calls: list[tuple[str, dict]] = []
 
     class _Rpc:
+        """记录 typed RPC 调用参数的替身 RPC 客户端。"""
+
         def configure_per_proc_gpu(self, node_uuid: str, **kwargs) -> None:
+            """记录单次 per-proc GPU 配置调用的节点与参数。
+
+            Args:
+                node_uuid: 目标节点 UUID。
+                **kwargs: 采样控制参数。
+            """
             calls.append((node_uuid, kwargs))
 
     adapter = PerProcessGpuPortAdapter(process_rpc=_Rpc(), cache_backend=_FakeCache())
@@ -127,12 +144,31 @@ class _FakeCache:
     """最小缓存替身。"""
 
     def __init__(self) -> None:
+        """初始化空的键值存储。"""
         self.data: dict = {}
 
     def get(self, key):
+        """按键读取缓存值。
+
+        Args:
+            key: 缓存键。
+
+        Returns:
+            命中时返回值，未命中返回 None。
+        """
         return self.data.get(key)
 
     def set(self, key, value, timeout=None):
+        """写入缓存值（替身实现忽略超时）。
+
+        Args:
+            key: 缓存键。
+            value: 待写入的值。
+            timeout: 过期秒数，替身实现不使用。
+
+        Returns:
+            None: 只写内存字典，不返回结果。
+        """
         self.data[key] = value
 
 

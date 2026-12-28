@@ -101,10 +101,24 @@ def test_dataset_version_with_manifest_enqueues_index_worker(actor, project, mon
     from backend.services import dataset as ds
 
     class FakePlugin:
+        """替身插件：记录入队的 worker 任务参数。"""
+
         def __init__(self):
+            """初始化入队记录列表。"""
             self.enqueued = []
 
         def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None):
+            """记录一次任务入队并返回固定任务标识。
+
+            Args:
+                queue: 目标队列名。
+                task_type: 任务类型。
+                payload: 任务载荷。
+                idempotency_key: 幂等键。
+
+            Returns:
+                str: 固定的任务标识。
+            """
             self.enqueued.append((queue, task_type, dict(payload), idempotency_key))
             return 'task-dataset-index'
 
@@ -165,15 +179,36 @@ def test_dataset_file_preview_returns_presigned_url_without_backend_stream(actor
     from backend.services import dataset as ds
 
     class FakePlugin:
+        """替身插件：只发放预签名 URL，并让后端直读立刻失败。"""
+
         def __init__(self):
+            """初始化预签名记录与直读标记。"""
             self.presigned_keys = []
             self.read_called = False
 
         def host_storage_presigned_get(self, key, *, expires_seconds):
+            """记录预签名请求并返回指向对象存储的签名 URL。
+
+            Args:
+                key: 对象键。
+                expires_seconds: 签名有效期秒数。
+
+            Returns:
+                str: 预签名下载 URL。
+            """
             self.presigned_keys.append((key, expires_seconds))
             return f'http://s3:9000/file-distribution/plugin/training-core/{key}?X-Amz-SignedHeaders=host'
 
         def host_storage_read(self, key, *, max_bytes=None):
+            """标记后端尝试直读并抛错，用于证明预览不走后端流。
+
+            Args:
+                key: 对象键。
+                max_bytes: 最大读取字节数。
+
+            Raises:
+                AssertionError: 预览接口不应通过后端读取对象内容。
+            """
             self.read_called = True
             raise AssertionError('文件预览接口不应通过后端读取对象内容')
 
@@ -212,7 +247,17 @@ def test_reserve_dataset_allows_first_committed_version(actor, project, monkeypa
     from backend.services import dataset as ds
 
     class FakePlugin:
+        """替身插件：对任意对象 HEAD 都返回已存在元数据。"""
+
         def host_storage_head(self, key):
+            """返回伪造的对象头部元数据，表示对象已存在。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                SimpleNamespace: 含键名、大小、内容类型、ETag 与修改时间的头部。
+            """
             return SimpleNamespace(
                 key=f'plugin/training-core/{key}',
                 size_bytes=5,
@@ -269,7 +314,14 @@ def test_b3_prepare_upload_web_normalizes_storage_port_result(actor, project, mo
     from backend.services import dataset as ds
 
     class FakePlugin:
+        """替身插件：返回固定预签名信息与固定大小的对象头部。"""
+
         def host_storage_presigned_put(self, **kwargs):
+            """返回指向 demo.bin 的固定预签名上传信息。
+
+            Returns:
+                SimpleNamespace: 含上传 URL、请求头、有效期与对象键。
+            """
             return SimpleNamespace(
                 url='http://localhost:9000/tenon/plugin/training-core/datasets/demo.bin?signature=ok',
                 headers=(('Content-Type', kwargs['content_type']),),
@@ -281,6 +333,14 @@ def test_b3_prepare_upload_web_normalizes_storage_port_result(actor, project, mo
             )
 
         def host_storage_head(self, key):
+            """返回大小 42 字节、etag 可推导内容哈希的头部元数据。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                SimpleNamespace: 伪造的对象头部元数据。
+            """
             return SimpleNamespace(
                 key=f'plugin/training-core/{key}',
                 size_bytes=42,
@@ -323,15 +383,31 @@ def test_b3_directory_upload_prepares_chunks_completes_manifest_and_indexes(acto
     from backend.services import dataset as ds
 
     class FakePlugin:
+        """替身存储插件：以内存字典模拟对象存储的读写、合并与摘要能力。"""
+
         def __init__(self):
+            """初始化内存对象表与预签名键记录。"""
             self.objects: dict[str, bytes] = {}
             self.presigned_keys: list[str] = []
 
         def _key(self, key: str) -> str:
+            """剥掉插件前缀还原为存储内部对象键。
+
+            Args:
+                key: 可能带插件前缀的对象键。
+
+            Returns:
+                str: 去掉前缀后的对象键。
+            """
             prefix = 'plugin/training-core/'
             return key[len(prefix):] if key.startswith(prefix) else key
 
         def host_storage_presigned_put(self, **kwargs):
+            """记录预签名 PUT 请求并返回可直接上传的签名信息。
+
+            Returns:
+                SimpleNamespace: 含上传 URL、请求头、表单字段、有效期与对象键。
+            """
             key = kwargs['key']
             self.presigned_keys.append(key)
             return SimpleNamespace(
@@ -345,6 +421,14 @@ def test_b3_directory_upload_prepares_chunks_completes_manifest_and_indexes(acto
             )
 
         def host_storage_head(self, key):
+            """对象存在时返回头部元数据，否则返回 None。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                SimpleNamespace | None: 对象头部元数据或不存在标记。
+            """
             key = self._key(key)
             if key not in self.objects:
                 return None
@@ -357,6 +441,18 @@ def test_b3_directory_upload_prepares_chunks_completes_manifest_and_indexes(acto
             )
 
         def host_storage_read(self, key, *, max_bytes=None):
+            """读取对象内容，超过上限时抛错。
+
+            Args:
+                key: 对象键。
+                max_bytes: 允许的最大读取字节数。
+
+            Returns:
+                bytes: 对象内容。
+
+            Raises:
+                RuntimeError: 对象大小超过 max_bytes 时抛出。
+            """
             key = self._key(key)
             payload = self.objects[key]
             if max_bytes is not None and len(payload) > max_bytes:
@@ -364,15 +460,37 @@ def test_b3_directory_upload_prepares_chunks_completes_manifest_and_indexes(acto
             return payload
 
         def host_storage_write(self, key, data, *, content_type):
+            """把数据整体写入内存对象表。
+
+            Args:
+                key: 目标对象键。
+                data: 待写入内容。
+                content_type: 内容类型。
+            """
             key = self._key(key)
             self.objects[key] = bytes(data)
 
         def host_storage_compose(self, destination_key, sources, *, content_type):
+            """按顺序拼接多个源对象并写入目标对象键。
+
+            Args:
+                destination_key: 目标对象键。
+                sources: 源对象描述序列。
+                content_type: 合并后的内容类型。
+            """
             self.objects[self._key(destination_key)] = b''.join(
                 self.objects[self._key(source.get('key'))] for source in sources
             )
 
         def host_storage_sha256(self, key):
+            """计算内存中指定对象的 SHA-256 摘要。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                str: 十六进制摘要。
+            """
             import hashlib
             key = self._key(key)
             return hashlib.sha256(self.objects[key]).hexdigest()
@@ -454,10 +572,18 @@ def test_directory_presign_failure_is_retryable_without_exposing_storage_details
     dataset = ds.reserve_dataset(actor, project_id=str(project.id), name='storage-outage')
 
     class UnavailableStorage:
+        """替身存储插件：模拟存储不可用且错误信息含内部凭据。"""
+
         def host_storage_head(self, _key):
+            """始终返回 None，表示对象不存在。"""
             return None
 
         def host_storage_presigned_put(self, **_kwargs):
+            """抛出含内部地址与凭据的运行时错误，用于验证脱敏。
+
+            Raises:
+                RuntimeError: 模拟存储端返回的内部错误详情。
+            """
             raise RuntimeError('http://private-user:private-password@storage.internal:9000')
 
     storage = F.bind_sdk_context(UnavailableStorage())
@@ -478,19 +604,43 @@ def test_b3_directory_upload_skips_file_when_sha256_matches_cas(actor, project, 
     from backend.services import dataset as ds
 
     class FakePlugin:
+        """替身存储插件：支持秒传判重，并对任何分块签发直接失败。"""
+
         def __init__(self):
+            """初始化内存对象表与预签名调用计数。"""
             self.objects: dict[str, bytes] = {}
             self.presigned_count = 0
 
         def _key(self, key: str) -> str:
+            """剥掉插件前缀还原为存储内部对象键。
+
+            Args:
+                key: 可能带插件前缀的对象键。
+
+            Returns:
+                str: 去掉前缀后的对象键。
+            """
             prefix = 'plugin/training-core/'
             return key[len(prefix):] if key.startswith(prefix) else key
 
         def host_storage_presigned_put(self, **kwargs):
+            """计数并抛错，用于证明秒传命中时不签发上传地址。
+
+            Raises:
+                AssertionError: 秒传命中不应生成分块上传 URL。
+            """
             self.presigned_count += 1
             raise AssertionError('秒传命中不应生成分块上传 URL')
 
         def host_storage_head(self, key):
+            """对象存在时返回头部元数据，否则返回 None。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                SimpleNamespace | None: 对象头部元数据或不存在标记。
+            """
             key = self._key(key)
             if key not in self.objects:
                 return None
@@ -503,6 +653,18 @@ def test_b3_directory_upload_skips_file_when_sha256_matches_cas(actor, project, 
             )
 
         def host_storage_read(self, key, *, max_bytes=None):
+            """读取对象内容，超过上限时抛错。
+
+            Args:
+                key: 对象键。
+                max_bytes: 允许的最大读取字节数。
+
+            Returns:
+                bytes: 对象内容。
+
+            Raises:
+                RuntimeError: 对象大小超过 max_bytes 时抛出。
+            """
             key = self._key(key)
             payload = self.objects[key]
             if max_bytes is not None and len(payload) > max_bytes:
@@ -510,14 +672,36 @@ def test_b3_directory_upload_skips_file_when_sha256_matches_cas(actor, project, 
             return payload
 
         def host_storage_write(self, key, data, *, content_type):
+            """把数据整体写入内存对象表。
+
+            Args:
+                key: 目标对象键。
+                data: 待写入内容。
+                content_type: 内容类型。
+            """
             self.objects[self._key(key)] = bytes(data)
 
         def host_storage_compose(self, destination_key, sources, *, content_type):
+            """按顺序拼接多个源对象并写入目标对象键。
+
+            Args:
+                destination_key: 目标对象键。
+                sources: 源对象描述序列。
+                content_type: 合并后的内容类型。
+            """
             self.objects[self._key(destination_key)] = b''.join(
                 self.objects[self._key(source.get('key'))] for source in sources
             )
 
         def host_storage_sha256(self, key):
+            """计算内存中指定对象的 SHA-256 摘要。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                str: 十六进制摘要。
+            """
             import hashlib
             return hashlib.sha256(self.objects[self._key(key)]).hexdigest()
 
@@ -576,20 +760,51 @@ def test_b3_directory_tree_reads_worker_indexed_manifest(actor, project, monkeyp
     from backend.services import dataset as ds
 
     class FakePlugin:
+        """替身存储插件：以内存字典提供清单读取与头部查询。"""
+
         def __init__(self):
+            """初始化内存对象表。"""
             self.objects: dict[str, bytes] = {}
 
         def _key(self, key: str) -> str:
+            """剥掉插件前缀还原为存储内部对象键。
+
+            Args:
+                key: 可能带插件前缀的对象键。
+
+            Returns:
+                str: 去掉前缀后的对象键。
+            """
             prefix = 'plugin/training-core/'
             return key[len(prefix):] if key.startswith(prefix) else key
 
         def host_storage_read(self, key, *, max_bytes=None):
+            """读取对象内容，超过上限时抛错。
+
+            Args:
+                key: 对象键。
+                max_bytes: 允许的最大读取字节数。
+
+            Returns:
+                bytes: 对象内容。
+
+            Raises:
+                RuntimeError: 对象大小超过 max_bytes 时抛出。
+            """
             payload = self.objects[self._key(key)]
             if max_bytes is not None and len(payload) > max_bytes:
                 raise RuntimeError('too large')
             return payload
 
         def host_storage_head(self, key):
+            """对象存在时返回 JSON 类型的头部元数据，否则返回 None。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                SimpleNamespace | None: 对象头部元数据或不存在标记。
+            """
             key = self._key(key)
             if key not in self.objects:
                 return None
@@ -648,11 +863,27 @@ def test_b3_directory_manifest_index_does_not_require_tempfile(actor, project, m
     manifest_key = f"upload-manifests/{project.id}/{reserved['id']}/{hashlib.sha256(manifest).hexdigest()}/dataset-manifest.json"
 
     class FakePlugin:
+        """替身插件：只允许读取指定清单对象。"""
+
         def host_storage_read(self, key, *, max_bytes=None):
+            """断言只读取该清单对象并返回其字节内容。
+
+            Args:
+                key: 对象键。
+                max_bytes: 最大读取字节数。
+
+            Returns:
+                bytes: 清单对象内容。
+            """
             assert key == manifest_key
             return manifest
 
     def fail_tempfile(*args, **kwargs):
+        """模拟临时目录不可用，任何调用都抛 FileNotFoundError。
+
+        Raises:
+            FileNotFoundError: 表示没有可用的临时目录。
+        """
         raise FileNotFoundError('No usable temporary directory found')
 
     monkeypatch.setattr(ds, '_resolve_storage_plugin', lambda: F.bind_sdk_context(FakePlugin()))
@@ -699,10 +930,18 @@ def test_b3_prepare_upload_git_issues_push_token(actor, project, monkeypatch):
     )
 
     class FakePlugin:
+        """替身插件：签发 Git 推送 Token 并记录签发参数。"""
+
         def __init__(self):
+            """初始化签发参数记录列表。"""
             self.issued = []
 
         def host_git_push_issue(self, **kwargs):
+            """记录签发请求并返回短期推送 Token 与容量上限。
+
+            Returns:
+                dict: 含推送路径、Token、授权标识与有效期等信息。
+            """
             self.issued.append(dict(kwargs))
             return {
                 'path': f"/git/datasets/{v1.dataset_id}/v2.git",
@@ -787,10 +1026,22 @@ def test_b3_prepare_upload_sftp_issues_host_credentials(actor, project, monkeypa
     prefix = f'datasets/{project.id}/{v1.dataset_id}/v2/'
 
     class FakePlugin:
+        """替身插件：签发 SFTP 上传账号并记录签发参数。"""
+
         def __init__(self):
+            """初始化签发调用记录列表。"""
             self.calls = []
 
         def host_sftp_issue_upload(self, upload_prefix, **kwargs):
+            """记录签发请求并返回临时 SFTP 账号与配额信息。
+
+            Args:
+                upload_prefix: 上传目录前缀。
+                **kwargs: 授权范围与对外主机等参数。
+
+            Returns:
+                dict: 含主机、端口、临时账号、有效期与存储前缀。
+            """
             self.calls.append((upload_prefix, dict(kwargs)))
             return {
                 'host': 'sftp.example.com',
@@ -884,7 +1135,14 @@ def test_b3_commit_upload_git_requires_push_receipt(actor, project, monkeypatch)
     sha256 = 'a' * 64
 
     class MissingPlugin:
+        """替身插件：报告 Git 推送状态为 none 且无回执。"""
+
         def host_git_push_status(self, **kwargs):
+            """返回未收到推送的状态回执。
+
+            Returns:
+                dict: state 为 none、receipt 为空的状态字典。
+            """
             return {'state': 'none', 'expires_at': 0, 'received_bytes': 0, 'receipt': None}
 
     import backend as training_backend
@@ -896,7 +1154,14 @@ def test_b3_commit_upload_git_requires_push_receipt(actor, project, monkeypatch)
         )
 
     class MissingObjectPlugin:
+        """替身插件：回执声称已上传，但对象存储中并不存在该对象。"""
+
         def host_git_push_status(self, **kwargs):
+            """返回 state 为 uploaded 且带完整回执的状态字典。
+
+            Returns:
+                dict: 含相对对象键、引用、提交号与摘要的回执状态。
+            """
             return {
                 'state': 'uploaded',
                 'expires_at': 0,
@@ -912,6 +1177,7 @@ def test_b3_commit_upload_git_requires_push_receipt(actor, project, monkeypatch)
             }
 
         def host_storage_head(self, key):
+            """始终返回 None，模拟回执指向的对象不存在。"""
             return None
 
     monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(MissingObjectPlugin()))
@@ -922,7 +1188,14 @@ def test_b3_commit_upload_git_requires_push_receipt(actor, project, monkeypatch)
         )
 
     class UploadedPlugin:
+        """替身插件：回执与对象存储头部均齐备，代表推送已完成。"""
+
         def host_git_push_status(self, **kwargs):
+            """返回 state 为 uploaded 且带完整回执的状态字典。
+
+            Returns:
+                dict: 含相对对象键、引用、提交号与摘要的回执状态。
+            """
             return {
                 'state': 'uploaded',
                 'expires_at': 0,
@@ -938,6 +1211,14 @@ def test_b3_commit_upload_git_requires_push_receipt(actor, project, monkeypatch)
             }
 
         def host_storage_head(self, key):
+            """断言只查询回执指向的对象并返回其头部元数据。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                SimpleNamespace: 大小 42 字节的 bundle 对象头部。
+            """
             assert key == object_key
             return SimpleNamespace(
                 key=f'plugin/training-core/{key}',
@@ -948,6 +1229,7 @@ def test_b3_commit_upload_git_requires_push_receipt(actor, project, monkeypatch)
             )
 
         def write_audit(self, *args, **kwargs):
+            """吞掉审计写入，避免测试触发真实审计副作用。"""
             return None
 
     monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(UploadedPlugin()))
@@ -962,7 +1244,14 @@ def test_b3_commit_upload_git_requires_push_receipt(actor, project, monkeypatch)
     assert v2.content_hash == sha256
 
     class MismatchedReceiptPlugin(UploadedPlugin):
+        """替身插件：把回执对象键改指到别的版本，制造归属不匹配。"""
+
         def host_git_push_status(self, **kwargs):
+            """在父类回执基础上把相对对象键改写为其它版本路径。
+
+            Returns:
+                dict: 对象键与请求版本不一致的回执状态。
+            """
             payload = super().host_git_push_status(**kwargs)
             payload['receipt']['relative_object_key'] = (
                 f'datasets/{project.id}/{v1.dataset_id}/v3/other.bundle'
@@ -997,7 +1286,7 @@ def test_b3_commit_upload_rejects_sftp_single_object(actor, project):
 
 @pytest.mark.django_db(transaction=True)
 def test_b3_commit_upload(actor, project):
-    """commit_upload 创建 DatasetVersion，content_hash 为 placeholder。"""
+    """commit_upload 按显式传入的内容哈希与体积创建 DatasetVersion 记录。"""
     from backend.services import dataset as ds
     v1 = ds.create_dataset(
         actor, project_id=str(project.id), name='ds-commit', version='v1',
@@ -1017,6 +1306,7 @@ def test_b3_commit_upload(actor, project):
 
 @pytest.mark.django_db(transaction=True)
 def test_b4_list_members(actor, project, monkeypatch, declared_project_plugin):
+    """成员列表包含项目归属人与新增成员，且携带用户摘要信息。"""
     from backend.services import project as proj
     import backend
 
@@ -1031,9 +1321,9 @@ def test_b4_list_members(actor, project, monkeypatch, declared_project_plugin):
     proj.add_member(actor, str(project.id), user_id=3001, role='viewer')
 
     members = proj.list_members(actor, str(project.id))
-    assert len(members) >= 3  # owner + 2 added
+    assert len(members) >= 3  # 归属人 + 2 名新增成员
     user_ids = {m['user_id'] for m in members}
-    assert 1001 in user_ids  # owner
+    assert 1001 in user_ids  # 项目归属人
     assert 2001 in user_ids
     assert 3001 in user_ids
     role_by_uid = {m['user_id']: m['role'] for m in members}
@@ -1046,6 +1336,7 @@ def test_b4_list_members(actor, project, monkeypatch, declared_project_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_b5_update_member_role(actor, project, declared_project_plugin):
+    """更新成员角色返回变更前后角色，且列表查询同步生效。"""
     from backend.services import project as proj
     proj.add_member(actor, str(project.id), user_id=4001, role='viewer')
 
@@ -1061,6 +1352,7 @@ def test_b5_update_member_role(actor, project, declared_project_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_b5_update_member_role_no_op(actor, project, declared_project_plugin):
+    """目标角色与当前角色相同时视为空操作，changed 为 False。"""
     from backend.services import project as proj
     proj.add_member(actor, str(project.id), user_id=5001, role='developer')
     result = proj.update_member_role(actor, str(project.id), user_id=5001, new_role='developer')
@@ -1069,6 +1361,7 @@ def test_b5_update_member_role_no_op(actor, project, declared_project_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_b5_update_member_role_invalid(actor, project, declared_project_plugin):
+    """未定义的角色名被拒绝，抛出校验错误。"""
     from backend.services import project as proj
     from backend.exceptions import ValidationError
     proj.add_member(actor, str(project.id), user_id=6001, role='developer')
@@ -1078,6 +1371,7 @@ def test_b5_update_member_role_invalid(actor, project, declared_project_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_member_management_cannot_assign_or_downgrade_owner(actor, project, declared_project_plugin):
+    """禁止指派或降级项目归属人，且越权改角色被拒后成员版本与角色不变。"""
     from backend.services import project as proj
     from backend.exceptions import Conflict, IDORError
     from backend.dtos import ActorContext
@@ -1122,15 +1416,31 @@ def test_b3_directory_upload_reuses_unchanged_blobs(actor, project, monkeypatch)
     from backend.services import dataset as ds
 
     class FakePlugin:
+        """替身存储插件：以内存字典模拟对象存储并记录合并调用。"""
+
         def __init__(self):
+            """初始化内存对象表与合并调用记录。"""
             self.objects: dict[str, bytes] = {}
             self.compose_calls: list[str] = []
 
         def _key(self, key: str) -> str:
+            """剥掉插件前缀还原为存储内部对象键。
+
+            Args:
+                key: 可能带插件前缀的对象键。
+
+            Returns:
+                str: 去掉前缀后的对象键。
+            """
             prefix = 'plugin/training-core/'
             return key[len(prefix):] if key.startswith(prefix) else key
 
         def host_storage_presigned_put(self, **kwargs):
+            """返回可直接上传的预签名 PUT 信息。
+
+            Returns:
+                SimpleNamespace: 含上传 URL、有效期、对象键与容量上限。
+            """
             key = kwargs['key']
             return SimpleNamespace(
                 url=f'http://localhost:9000/b/{key}?sig=ok',
@@ -1143,6 +1453,14 @@ def test_b3_directory_upload_reuses_unchanged_blobs(actor, project, monkeypatch)
             )
 
         def host_storage_head(self, key):
+            """对象存在时返回头部元数据，否则返回 None。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                SimpleNamespace | None: 对象头部元数据或不存在标记。
+            """
             key = self._key(key)
             if key not in self.objects:
                 return None
@@ -1155,19 +1473,50 @@ def test_b3_directory_upload_reuses_unchanged_blobs(actor, project, monkeypatch)
             )
 
         def host_storage_read(self, key, *, max_bytes=None):
+            """返回内存中指定对象的内容。
+
+            Args:
+                key: 对象键。
+                max_bytes: 形参占位，本实现不做大小限制。
+
+            Returns:
+                bytes: 对象内容。
+            """
             key = self._key(key)
             return self.objects[key]
 
         def host_storage_write(self, key, data, *, content_type):
+            """把数据整体写入内存对象表。
+
+            Args:
+                key: 目标对象键。
+                data: 待写入内容。
+                content_type: 内容类型。
+            """
             self.objects[self._key(key)] = bytes(data)
 
         def host_storage_compose(self, destination_key, sources, *, content_type):
+            """记录合并调用并把多个源对象拼接写入目标对象键。
+
+            Args:
+                destination_key: 目标对象键。
+                sources: 源对象描述序列。
+                content_type: 合并后的内容类型。
+            """
             self.compose_calls.append(destination_key)
             self.objects[self._key(destination_key)] = b''.join(
                 self.objects[self._key(source.get('key'))] for source in sources
             )
 
         def host_storage_sha256(self, key):
+            """计算内存中指定对象的 SHA-256 摘要。
+
+            Args:
+                key: 对象键。
+
+            Returns:
+                str: 十六进制摘要。
+            """
             return hashlib.sha256(self.objects[self._key(key)]).hexdigest()
 
     v1 = ds.create_dataset(

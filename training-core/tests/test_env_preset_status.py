@@ -17,10 +17,28 @@ from training_core_test_security import (
 
 @pytest.fixture
 def _declared_plugin(monkeypatch):
+    """绑定已声明的 worker 插件，为服务层提供数据网关上下文。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        已绑定 SDK 上下文的插件对象。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _make_wheelhouse(*, project_id, env, status: str) -> None:
+    """为指定环境预设版本创建一条 wheelhouse 构建记录。
+
+    Args:
+        project_id: 所属项目标识。
+        env: 环境预设版本模型实例。
+        status: 构建状态字符串。
+
+    Returns:
+        None: 只写库，不返回结果。
+    """
     EnvWheelhouseBuild = F.get_model('EnvWheelhouseBuild')
     EnvWheelhouseBuild.objects.create(
         id=uuid.uuid4(),
@@ -40,6 +58,11 @@ def _make_wheelhouse(*, project_id, env, status: str) -> None:
 
 
 def _venv_spec() -> dict[str, str]:
+    """构造一份标准的 venv 环境预设规格。
+
+    Returns:
+        dict[str, str]: 含 Python 版本、平台、架构与依赖文本的规格字典。
+    """
     return {
         'python_version': '3.11',
         'platform': 'linux',
@@ -50,6 +73,7 @@ def _venv_spec() -> dict[str, str]:
 
 @pytest.mark.django_db(transaction=True)
 def test_env_preset_list_reports_real_runtime_status_per_latest_version(_declared_plugin):
+    """列表按各预设最新版本解析真实运行时状态，覆盖可用/构建中/失败/未构建。"""
     user, token = bootstrap_super_admin(username='sb-env-status-http')
     F.make_user_pool(user_id=user.id, total=None)
     project = F.make_project(owner_user_id=user.id, pool_total='100')
@@ -103,6 +127,7 @@ def test_env_preset_list_reports_real_runtime_status_per_latest_version(_declare
 
 @pytest.mark.django_db(transaction=True)
 def test_env_preset_list_filters_by_runtime_status(_declared_plugin):
+    """按运行时状态筛选时只返回命中项，归档预设走独立的 archived 分支。"""
     user, token = bootstrap_super_admin(username='sb-env-status-filter')
     F.make_user_pool(user_id=user.id, total=None)
     project = F.make_project(owner_user_id=user.id, pool_total='100')
@@ -151,6 +176,7 @@ def test_env_preset_list_filters_by_runtime_status(_declared_plugin):
 
 
 def test_resolve_env_preset_status_priority_and_archival():
+    """状态解析的优先级：归档最高，其次按类型与构建状态推导。"""
     from backend.env_preset_status import resolve_env_preset_status
 
     spec = _venv_spec()

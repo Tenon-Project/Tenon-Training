@@ -14,6 +14,14 @@ pytestmark = pytest.mark.unit
 
 
 def _classify(**kwargs):
+    """按给定的任务状态与失败信息调用失败归因分类。
+
+    Args:
+        **kwargs: 传给 classify_failure 的关键字参数。
+
+    Returns:
+        str: 归因分类结果，取值为 infrastructure 或 user_code。
+    """
     from backend.services.auto_retry import classify_failure
 
     return classify_failure(**kwargs)

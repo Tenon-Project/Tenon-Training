@@ -27,11 +27,20 @@ from training_core_test_security import (
 
 @pytest.fixture(autouse=True)
 def _declared_plugin(monkeypatch):
+    """绑定已声明的 worker 插件，为服务层提供数据网关上下文。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        已绑定 SDK 上下文的插件对象。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 @pytest.mark.django_db(transaction=True)
 def test_version_http_waits_for_approval_before_writing(monkeypatch):
+    """创建版本按审批状态决定落库时机：待审/降级返 202，通过返 201 并写库。"""
     from backend.services import envpreset
     from src.plugin_sdk.services import business_approval
 
@@ -64,6 +73,7 @@ def test_version_http_waits_for_approval_before_writing(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_list_presets_attaches_latest_version_per_preset():
+    """列表为每个预设挂载最新版本，多版本取最高号、单版本取首版。"""
     F.make_user_pool(user_id=501, total=None)
     project = F.make_project(owner_user_id=501, pool_total='100')
 
@@ -133,6 +143,7 @@ def test_latest_versions_for_presets_uses_two_batch_queries():
 
 @pytest.mark.django_db(transaction=True)
 def test_env_preset_list_rows_expose_latest_version_fields_and_project_scope():
+    """HTTP 列表行暴露最新版本字段，且不泄漏其他项目的预设。"""
     user, token = bootstrap_super_admin(username='sb-p07-env-latest')
     F.make_user_pool(user_id=user.id, total=None)
     project = F.make_project(owner_user_id=user.id, pool_total='100')
@@ -180,6 +191,7 @@ def test_env_preset_list_rows_expose_latest_version_fields_and_project_scope():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_presets_denies_non_member():
+    """服务层拒绝非项目成员列出环境预设（IDOR）。"""
     F.make_user_pool(user_id=502, total=None)
     F.make_user_pool(user_id=503, total=None)
     project = F.make_project(owner_user_id=502, pool_total='100')
@@ -197,6 +209,7 @@ def test_list_presets_denies_non_member():
 
 @pytest.mark.django_db(transaction=True)
 def test_env_preset_list_http_denies_non_member_even_with_plugin_permission():
+    """仅有插件权限但非项目成员的用户访问列表返回 403。"""
     owner, _ = bootstrap_super_admin(username='sb-p07-env-owner')
     F.make_user_pool(user_id=owner.id, total=None)
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
@@ -221,6 +234,19 @@ def test_env_preset_list_http_denies_non_member_even_with_plugin_permission():
 
 
 def _create_job(*, project, experiment_id, env_version_id, user_id: int, state='queued', job_id=None):
+    """创建引用指定环境预设版本的训练任务。
+
+    Args:
+        project: 所属项目模型实例。
+        experiment_id: 所属实验标识。
+        env_version_id: 引用的环境预设版本标识。
+        user_id: 提交人用户标识。
+        state: 任务状态，默认 queued。
+        job_id: 指定任务主键，缺省时自动生成。
+
+    Returns:
+        TrainingJob: 新建的训练任务模型实例。
+    """
     TrainingJob = F.get_model('TrainingJob')
     return TrainingJob.objects.create(
         id=job_id or uuid.uuid4(),
@@ -237,6 +263,7 @@ def _create_job(*, project, experiment_id, env_version_id, user_id: int, state='
 
 @pytest.mark.django_db(transaction=True)
 def test_list_presets_aggregates_job_reference_counts():
+    """按预设聚合任务引用数，映射只含被引用过的预设。"""
     F.make_user_pool(user_id=505, total=None)
     project = F.make_project(owner_user_id=505, pool_total='100')
     experiment = F.make_experiment(project_id=project.id)
@@ -282,6 +309,7 @@ def test_list_presets_aggregates_job_reference_counts():
 
 @pytest.mark.django_db(transaction=True)
 def test_env_preset_list_rows_expose_spec_display_and_job_count_fields():
+    """列表行按最新版本解析展示字段，未知 spec 键一律解析为空。"""
     user, token = bootstrap_super_admin(username='sb-p07-env-display')
     F.make_user_pool(user_id=user.id, total=None)
     project = F.make_project(owner_user_id=user.id, pool_total='100')
@@ -372,6 +400,7 @@ def test_env_preset_list_rows_expose_spec_display_and_job_count_fields():
 
 @pytest.mark.django_db(transaction=True)
 def test_env_preset_framework_filter_uses_latest_version_snapshot_and_rejects_unknown_query_fields():
+    """框架筛选基于最新版本快照，未知查询字段返回 400。"""
     user, token = bootstrap_super_admin(username='sb-p07-env-framework-filter')
     F.make_user_pool(user_id=user.id, total=None)
     project = F.make_project(owner_user_id=user.id, pool_total='100')
@@ -421,6 +450,7 @@ def test_env_preset_framework_filter_uses_latest_version_snapshot_and_rejects_un
 
 @pytest.mark.django_db(transaction=True)
 def test_env_preset_metadata_validation_rejects_invalid_names_and_sources():
+    """非法环境变量名与非法镜像来源类型在创建时被校验拒绝。"""
     F.make_user_pool(user_id=507, total=None)
     project = F.make_project(owner_user_id=507, pool_total='100')
 

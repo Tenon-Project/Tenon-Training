@@ -36,6 +36,7 @@ def _make_ready_upload_snapshot(project_id, user_id: int) -> str:
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_with_project_upload_snapshot_succeeds() -> None:
+    """项目成员用本项目 ready 上传快照提交任务成功，复现包回落到显式 commit_sha。"""
     F.make_user_pool(user_id=1, total='100', reserved='0', used='0')
     project = F.make_project(owner_user_id=1, pool_total='100')
     exp = F.make_experiment(project_id=project.id)
@@ -63,6 +64,7 @@ def test_submit_with_project_upload_snapshot_succeeds() -> None:
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_with_foreign_project_snapshot_rejected() -> None:
+    """引用其它项目的代码快照提交任务被拒绝（跨项目 IDOR 防护）。"""
     F.make_user_pool(user_id=1, total='100', reserved='0', used='0')
     own = F.make_project(owner_user_id=1, pool_total='100')
     other = F.make_project(owner_user_id=1, pool_total='100')

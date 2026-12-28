@@ -19,6 +19,11 @@ from backend.services import tensorboard_parser as P
 
 
 def _session_svc():
+    """取回 TensorBoard 会话服务门面。
+
+    Returns:
+        object: 提供会话创建与生命周期操作的测试门面。
+    """
     return F.TensorBoardLiveTestFacade()
 
 
@@ -29,6 +34,14 @@ def _timeline_svc():
 
 
 def _varint(value: int) -> bytes:
+    """按 protobuf varint 规则编码整数。
+
+    Args:
+        value: 待编码的非负整数。
+
+    Returns:
+        bytes: varint 字节串。
+    """
     out = bytearray()
     while True:
         byte = value & 0x7F
@@ -42,26 +55,80 @@ def _varint(value: int) -> bytes:
 
 
 def _tag(field: int, wire_type: int) -> bytes:
+    """写出 protobuf 字段标签。
+
+    Args:
+        field: 字段编号。
+        wire_type: 线型编号。
+
+    Returns:
+        bytes: 编码后的标签字节。
+    """
     return _varint((field << 3) | wire_type)
 
 
 def _length_delimited(field: int, payload: bytes) -> bytes:
+    """写出长度前缀型（线型 2）字段。
+
+    Args:
+        field: 字段编号。
+        payload: 字段内容。
+
+    Returns:
+        bytes: 标签、长度与内容拼接后的字节。
+    """
     return _tag(field, 2) + _varint(len(payload)) + payload
 
 
 def _fixed32(field: int, value: float) -> bytes:
+    """写出 32 位定长浮点字段（线型 5）。
+
+    Args:
+        field: 字段编号。
+        value: 待写入的单精度浮点数。
+
+    Returns:
+        bytes: 标签与 4 字节小端浮点拼接后的字节。
+    """
     return _tag(field, 5) + struct.pack('<f', value)
 
 
 def _fixed64(field: int, value: float) -> bytes:
+    """写出 64 位定长浮点字段（线型 1）。
+
+    Args:
+        field: 字段编号。
+        value: 待写入的双精度浮点数。
+
+    Returns:
+        bytes: 标签与 8 字节小端双精度浮点拼接后的字节。
+    """
     return _tag(field, 1) + struct.pack('<d', value)
 
 
 def _varint_field(field: int, value: int) -> bytes:
+    """写出 varint 型整数字段（线型 0）。
+
+    Args:
+        field: 字段编号。
+        value: 待写入的整数。
+
+    Returns:
+        bytes: 标签与 varint 内容拼接后的字节。
+    """
     return _tag(field, 0) + _varint(value)
 
 
 def _make_value(tag: str, *, simple: float | None = None) -> bytes:
+    """构造单个 Tensor value，带指标名与可选的简单标量值。
+
+    Args:
+        tag: 指标名称。
+        simple: 简单标量值；为 None 时不写入该字段。
+
+    Returns:
+        bytes: 编码后的 value 字节。
+    """
     payload = bytearray()
     payload += _length_delimited(1, tag.encode('utf-8'))
     if simple is not None:
@@ -70,6 +137,14 @@ def _make_value(tag: str, *, simple: float | None = None) -> bytes:
 
 
 def _make_summary(values: list[bytes]) -> bytes:
+    """把多个 value 组装为 Summary 消息。
+
+    Args:
+        values: 已编码的 value 字节列表。
+
+    Returns:
+        bytes: 编码后的 Summary 字节。
+    """
     payload = bytearray()
     for value in values:
         payload += _length_delimited(1, value)
@@ -77,6 +152,16 @@ def _make_summary(values: list[bytes]) -> bytes:
 
 
 def _make_event(wall_time: float, step: int, summary: bytes | None = None) -> bytes:
+    """构造一条 Event 消息，含墙钟时间、步数与可选 Summary。
+
+    Args:
+        wall_time: 事件墙钟时间。
+        step: 训练步数。
+        summary: 已编码的 Summary 字节；为 None 时不写入该字段。
+
+    Returns:
+        bytes: 编码后的 Event 字节。
+    """
     payload = bytearray()
     payload += _fixed64(1, wall_time)
     payload += _varint_field(2, step)
@@ -86,6 +171,14 @@ def _make_event(wall_time: float, step: int, summary: bytes | None = None) -> by
 
 
 def _frame(payload: bytes) -> bytes:
+    """把 Event 包装成带长度与 CRC 校验的 TFRecord 风格帧。
+
+    Args:
+        payload: 帧内容。
+
+    Returns:
+        bytes: 长度、长度校验、内容与数据校验拼接后的帧字节。
+    """
     length = len(payload)
     length_crc = P._mask(P._crc32c(struct.pack('<Q', length)))
     data_crc = P._mask(P._crc32c(payload))
@@ -93,6 +186,14 @@ def _frame(payload: bytes) -> bytes:
 
 
 def _make_event_file_bytes(events: list[bytes]) -> bytes:
+    """把多条 Event 顺序封装为完整的 event 文件字节。
+
+    Args:
+        events: 已编码的 Event 字节列表。
+
+    Returns:
+        bytes: 逐帧拼接后的 event 文件内容。
+    """
     out = bytearray()
     for event in events:
         out += _frame(event)

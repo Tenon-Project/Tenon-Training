@@ -1,3 +1,4 @@
+"""任务时间线测试，覆盖故障诊断、事件投影、诊断处置与清理重放。"""
 from __future__ import annotations
 
 import uuid
@@ -11,6 +12,7 @@ import training_core_test_factories as F
 
 
 def test_launch_failure_timeline_uses_job_diagnosis():
+    """启动失败事件在时间线上投影出错误码与错误摘要。"""
     from types import SimpleNamespace
     from backend.services.timeline import _event_to_timeline_item
 
@@ -25,6 +27,7 @@ def test_launch_failure_timeline_uses_job_diagnosis():
 
 
 def test_long_log_source_keys_are_bounded_stable_and_do_not_collide_on_shared_prefix():
+    """长日志源键长度受限、幂等稳定，共享前缀也不会碰撞。"""
     from backend.services.timeline import _source_key_for_item
     prefix = 'job:log:0:jobs/' + 'x' * 200
     first = _source_key_for_item('job', {'source_key': prefix + '/first.bin'})
@@ -36,10 +39,32 @@ def test_long_log_source_keys_are_bounded_stable_and_do_not_collide_on_shared_pr
 
 @pytest.fixture(autouse=True)
 def _declared_plugin(monkeypatch):
+    """绑定已声明的 worker 插件数据网关。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        None: 不返回夹具产物，仅在测试期间完成绑定。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _make_job(*, project, exp, env, user_id: int, state='failed', exit_code=137, max_runtime_seconds=3600):
+    """创建一个带完整运行时字段的训练任务。
+
+    Args:
+        project: 所属项目模型实例。
+        exp: 所属实验模型实例。
+        env: 引用的环境预设版本模型实例。
+        user_id: 提交人用户标识。
+        state: 任务状态，默认 failed。
+        exit_code: 退出码，默认 137。
+        max_runtime_seconds: 最长运行秒数。
+
+    Returns:
+        TrainingJob: 新建的训练任务模型实例。
+    """
     TrainingJob = F.get_model('TrainingJob')
     finished = dj_timezone.now()
     started = finished - timedelta(seconds=max_runtime_seconds + 5)
@@ -73,6 +98,16 @@ def _make_job(*, project, exp, env, user_id: int, state='failed', exit_code=137,
 
 
 def _add_event(job, *, event_type='training.observed.runner.exec.state_changed', payload=None):
+    """为指定任务写入一条未发布的 outbox 事件。
+
+    Args:
+        job: 目标训练任务模型实例。
+        event_type: 事件类型，默认为 runner 执行状态变更。
+        payload: 事件载荷，缺省为空字典。
+
+    Returns:
+        JobOutboxEvent: 新建的事件模型实例。
+    """
     JobOutboxEvent = F.get_model('JobOutboxEvent')
     return JobOutboxEvent.objects.create(
         id=uuid.uuid4(),
@@ -86,6 +121,7 @@ def _add_event(job, *, event_type='training.observed.runner.exec.state_changed',
 
 @pytest.mark.django_db(transaction=True)
 def test_job_timeline_detects_faults_timeout_and_no_logs():
+    """时间线识别显存不足、异常退出、无日志与超时四类故障并落库，重复读取幂等。"""
     user_id = 820
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -172,6 +208,7 @@ def test_job_timeline_surfaces_incomplete_terminal_logs():
 
 @pytest.mark.django_db(transaction=True)
 def test_job_timeline_resolves_user_actor_without_exposing_numeric_id(monkeypatch):
+    """时间线操作者显示为可读名称，不泄漏内部用户编号。"""
     user_id = 821
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -195,6 +232,7 @@ def test_job_timeline_resolves_user_actor_without_exposing_numeric_id(monkeypatc
 
 @pytest.mark.django_db(transaction=True)
 def test_job_timeline_materializes_runner_cleanup_failure():
+    """清理失败事件物化为 error 级时间线条目并生成需审批的诊断。"""
     user_id = 823
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -246,6 +284,7 @@ def test_job_timeline_materializes_runner_cleanup_failure():
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_job_diagnosis_is_idempotent_and_stays_resolved(monkeypatch):
+    """诊断处置幂等，重复调用不产生新事件，已处置项从诊断列表移除。"""
     user_id = 824
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -267,10 +306,24 @@ def test_resolve_job_diagnosis_is_idempotent_and_stays_resolved(monkeypatch):
     )
 
     class FakePlugin:
+        """替身插件：记录审计写入以便断言时间线落库。"""
+
         def __init__(self):
+            """初始化空的审计记录列表。"""
             self.audits = []
 
         def write_audit(self, user_id, action, module, content):
+            """记录一次审计写入。
+
+            Args:
+                user_id: 操作者用户标识。
+                action: 审计动作名。
+                module: 所属模块名。
+                content: 审计正文。
+
+            Returns:
+                None: 只追加到内存列表，不返回结果。
+            """
             self.audits.append((user_id, action, module, content))
 
     fake = F.bind_declared_data_context(F.bind_sdk_context(FakePlugin()))
@@ -323,6 +376,7 @@ def test_resolve_job_diagnosis_is_idempotent_and_stays_resolved(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_job_diagnosis_requires_project_admin():
+    """处置诊断需要项目管理员权限，普通成员被拒。"""
     owner_id = 825
     member_id = 826
     F.make_user_pool(user_id=owner_id, total=None)
@@ -348,6 +402,7 @@ def test_resolve_job_diagnosis_requires_project_admin():
 
 @pytest.mark.django_db(transaction=True)
 def test_replay_runner_cleanup_requires_approval_and_is_idempotent(monkeypatch):
+    """清理重放经审批后只调一次 Runner，重复请求走幂等重放。"""
     user_id = 827
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -382,15 +437,39 @@ def test_replay_runner_cleanup_requires_approval_and_is_idempotent(monkeypatch):
     )
 
     class FakePlugin:
+        """替身插件：记录插件 API 调用与审计写入。"""
+
         def __init__(self):
+            """初始化插件调用与审计记录列表。"""
             self.calls = []
             self.audits = []
 
         def call_plugin_api(self, target_plugin_id, api_name, payload):
+            """记录一次插件 API 调用并返回清理完成回执。
+
+            Args:
+                target_plugin_id: 目标插件标识。
+                api_name: 插件 API 名称。
+                payload: 调用载荷。
+
+            Returns:
+                dict: 含 replayed 标记与空错误列表的回执。
+            """
             self.calls.append((target_plugin_id, api_name, dict(payload)))
             return {'replayed': True, 'event': 'runner.cleanup.completed', 'errors': []}
 
         def write_audit(self, user_id, action, module, content):
+            """记录一次审计写入。
+
+            Args:
+                user_id: 操作者用户标识。
+                action: 审计动作名。
+                module: 所属模块名。
+                content: 审计正文。
+
+            Returns:
+                None: 只追加到内存列表，不返回结果。
+            """
             self.audits.append((user_id, action, module, content))
 
     from backend.services.approval_gate import DecisionResult, STATUS_APPROVED
@@ -452,6 +531,7 @@ def test_replay_runner_cleanup_requires_approval_and_is_idempotent(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_replay_runner_cleanup_pending_approval_does_not_call_runner(monkeypatch):
+    """审批待处理时清理重放不下发 Runner，也不写重放事件。"""
     user_id = 828
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -471,7 +551,19 @@ def test_replay_runner_cleanup_pending_approval_does_not_call_runner(monkeypatch
     )
 
     class FakePlugin:
+        """替身插件：任何插件 API 调用都视为审批未通过即触达 Runner 的违约。"""
+
         def call_plugin_api(self, target_plugin_id, api_name, payload):
+            """任何调用都视为违约并抛错。
+
+            Args:
+                target_plugin_id: 目标插件标识。
+                api_name: 插件 API 名称。
+                payload: 调用载荷。
+
+            Raises:
+                AssertionError: 审批未通过时不应触达 Runner。
+            """
             raise AssertionError('runner cleanup replay must wait for approval')
 
     from backend.services.approval_gate import DecisionResult, STATUS_PENDING
@@ -505,6 +597,7 @@ def test_replay_runner_cleanup_pending_approval_does_not_call_runner(monkeypatch
 
 @pytest.mark.django_db(transaction=True)
 def test_job_timeline_uses_log_chunks_to_clear_no_logs_warning():
+    """已有日志分块时撤销无日志告警，并自动结算陈旧的无日志诊断。"""
     user_id = 821
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -545,6 +638,7 @@ def test_job_timeline_uses_log_chunks_to_clear_no_logs_warning():
 
 @pytest.mark.django_db(transaction=True)
 def test_timeline_excludes_normal_receipts_before_limit_and_preserves_failures_and_evidence():
+    """海量正常回执不占用核心时间线与分页，失败投递与结算证据保留且脱敏。"""
     import json
     from types import SimpleNamespace
     from django.test import RequestFactory
@@ -602,8 +696,8 @@ def test_timeline_excludes_normal_receipts_before_limit_and_preserves_failures_a
     with pytest.raises(IDORError):
         timeline.job_timeline(F.actor(user_id + 1), str(job.id), view='events', limit=50)
 
-    # Pre-existing noisy projected rows must not occupy the unified list or
-    # summary; the normal receipt row and the source outbox remain intact.
+    # 历史遗留的噪音投影行不得占据统一时间线列表与摘要；
+    # 正常回执行与源 outbox 记录必须保持原样。
     unified_timeline.record_unified_event(project_id=str(project.id), job_id=str(job.id),
         source='sdk', event_type=normal_type, status='info', source_key='historical-noise')
     unified_timeline.record_unified_event(project_id=str(project.id), job_id=str(job.id),
@@ -622,6 +716,7 @@ def test_timeline_excludes_normal_receipts_before_limit_and_preserves_failures_a
 
 @pytest.mark.django_db(transaction=True)
 def test_materialize_job_observability_emits_outbox_events_idempotently():
+    """可观测性物化首次发出时间线与诊断事件，重复执行不再发事件。"""
     user_id = 822
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -714,6 +809,15 @@ def test_diagnose_reports_incomplete_logs_only_from_marked_runner_terminal_event
     from backend.services.timeline import _diagnose
 
     def event(event_type: str, payload: dict) -> SimpleNamespace:
+        """构造一条用于诊断的轻量事件对象。
+
+        Args:
+            event_type: 事件类型。
+            payload: 事件载荷。
+
+        Returns:
+            SimpleNamespace: 含 id、created_at、event_type 与载荷的事件替身。
+        """
         return SimpleNamespace(
             id='event-1', created_at=dj_timezone.now(), event_type=event_type, payload_json=payload,
         )
@@ -825,7 +929,7 @@ def test_base_phase_items_respects_requeue_cycle_and_naive_datetimes():
 
     from backend.services.timeline import _base_phase_items
 
-    t0 = datetime(2026, 12, 25, 4, 0, 0)  # naive
+    t0 = datetime(2026, 12, 25, 4, 0, 0)  # 不带时区的朴素时间
     t_old_alloc = datetime(2026, 12, 25, 4, 1, 0, tzinfo=timezone.utc)
     t_requeue = datetime(2026, 12, 25, 4, 2, 0, tzinfo=timezone.utc)
     t_new_alloc = datetime(2026, 12, 25, 4, 12, 0, tzinfo=timezone.utc)

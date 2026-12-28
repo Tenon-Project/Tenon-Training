@@ -1,3 +1,4 @@
+"""任务查询服务契约测试，覆盖引用标签投影与失败诊断摘要的边界。"""
 from __future__ import annotations
 
 import uuid
@@ -9,11 +10,20 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_data_plugin(monkeypatch):
+    """绑定已声明的 worker 插件数据网关。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        None: 不返回夹具产物，仅在测试期间完成绑定。
+    """
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_job_get_returns_none_for_missing_job():
+    """调度器查询不存在的任务时返回 None 而不是抛异常。"""
     from backend.services.job_query import api_job_get
 
     with F.sdk_call_context(caller_plugin_id='training-scheduler'):
@@ -29,6 +39,7 @@ def test_scheduler_job_get_returns_none_for_missing_job():
 
 
 def test_job_record_key_candidates_cover_sqlite_hex_and_route_uuid_forms():
+    """记录键候选同时覆盖 SQLite 十六进制与路由 UUID 两种形态。"""
     from backend.repositories.job_queries import _canonical_record_id, _record_key_candidates
 
     canonical = "c2500000-0000-0000-0000-000000000004"
@@ -42,6 +53,7 @@ def test_job_record_key_candidates_cover_sqlite_hex_and_route_uuid_forms():
 
 @pytest.mark.django_db(transaction=True)
 def test_job_get_projects_safe_reference_labels_without_exposing_ids():
+    """任务详情投影安全的引用标签，标签文本中不含内部 ID。"""
     import training_core_test_factories as F
 
     project = F.make_project(owner_user_id=1)
@@ -218,6 +230,7 @@ def test_job_diagnosis_severity_ranking_prefers_error_over_warning_and_info():
 
 @pytest.mark.django_db(transaction=True)
 def test_job_diagnosis_counts_include_more_than_one_record_page():
+    """诊断条数超过单页记录上限时仍完整计数，级别取未解决项的最高值。"""
     from backend.api.jobs import _dto_to_response
     from backend import _get_plugin
     from backend.repositories.job_queries import JobQueryRepository
@@ -236,6 +249,7 @@ def test_job_diagnosis_counts_include_more_than_one_record_page():
 
 @pytest.mark.django_db(transaction=True)
 def test_job_diagnosis_batches_current_page_and_skips_active_jobs(monkeypatch):
+    """诊断计数按批查询当前页任务，运行中的任务直接跳过不查库。"""
     from dataclasses import replace
     from backend import _get_plugin
     from backend.repositories.job_observability import DiagnosisCount, JobObservabilityRepository
@@ -248,6 +262,15 @@ def test_job_diagnosis_batches_current_page_and_skips_active_jobs(monkeypatch):
     calls = []
 
     def counts(_repository, ids):
+        """记录每批查询的任务标识并返回固定的诊断计数。
+
+        Args:
+            _repository: 未被使用的可观测性仓储。
+            ids: 本批待统计的任务标识元组。
+
+        Returns:
+            tuple[DiagnosisCount, ...]: 只含首个任务的 error 级计数。
+        """
         calls.append(ids)
         return (DiagnosisCount(ids[0], str(project.id), 'error', 2),)
 

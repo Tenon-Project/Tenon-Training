@@ -19,6 +19,11 @@ def _spec(env) -> dict:
 
 @pytest.fixture(autouse=True)
 def declared_pipeline_data(monkeypatch):
+    """为每个用例绑定声明式数据上下文的 worker 插件。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+    """
     bind_declared_worker_plugin(monkeypatch)
 
 
@@ -34,25 +39,25 @@ class TestEvaluateCondition:
         assert evaluate_condition('always', '', {'status': 'failed'}) is True
 
     def test_on_success_completed(self):
-        """on_success + status=completed -> True。"""
+        """on_success 条件在步骤状态为 completed 时判定为真。"""
         from backend.services.pipeline import evaluate_condition
 
         assert evaluate_condition('on_success', '', {'status': 'completed'}) is True
 
     def test_on_success_failed(self):
-        """on_success + status=failed -> False。"""
+        """on_success 条件在步骤状态为 failed 时判定为假。"""
         from backend.services.pipeline import evaluate_condition
 
         assert evaluate_condition('on_success', '', {'status': 'failed'}) is False
 
     def test_on_failure_failed(self):
-        """on_failure + status=failed -> True。"""
+        """on_failure 条件在步骤状态为 failed 时判定为真。"""
         from backend.services.pipeline import evaluate_condition
 
         assert evaluate_condition('on_failure', '', {'status': 'failed'}) is True
 
     def test_on_failure_completed(self):
-        """on_failure + status=completed -> False。"""
+        """on_failure 条件在步骤状态为 completed 时判定为假。"""
         from backend.services.pipeline import evaluate_condition
 
         assert evaluate_condition('on_failure', '', {'status': 'completed'}) is False
@@ -240,6 +245,7 @@ class TestConditionalEdge:
         assert get_model('PipelineRun').objects.get(pk=run['run_id']).state == 'completed'
 
     def test_condition_failure_rolls_back_completion_then_reconcile_skips_branch(self, monkeypatch):
+        """条件评估失败时步骤完成被整体回滚，后续对账把该分支标记为跳过。"""
         from backend.services import pipeline
 
         _, exp, pipeline_id, step_ids = self._setup_pipeline()
@@ -254,6 +260,15 @@ class TestConditionalEdge:
         before = get_model('JobOutboxEvent').objects.count()
         with monkeypatch.context() as patch:
             def fail_condition(*args, **kwargs):
+                """模拟条件评估不可用。
+
+                Args:
+                    *args: 未被使用的位置参数。
+                    **kwargs: 未被使用的关键字参数。
+
+                Raises:
+                    RuntimeError: 固定抛出条件评估不可用错误。
+                """
                 raise RuntimeError('condition unavailable')
             patch.setattr(pipeline, 'evaluate_condition', fail_condition)
             with pytest.raises(RuntimeError, match='condition unavailable'):
@@ -274,6 +289,7 @@ class TestConditionalEdge:
 
     @pytest.mark.parametrize('lost_event', [False, True])
     def test_event_and_reconcile_use_the_same_authoritative_exit_code(self, lost_event):
+        """事件驱动与对账两条路径都依据权威退出码判定条件，结果一致。"""
         from backend.services import pipeline
         from backend.services.scheduler_hooks import on_job_terminal
         from src.plugin_sdk.events import PluginEvent

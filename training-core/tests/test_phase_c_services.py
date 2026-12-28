@@ -22,20 +22,43 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_submission_plugin(monkeypatch):
+    """为每个用例绑定声明式数据上下文的 worker 插件。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        object: 已绑定的插件替身。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _tracking_service():
+    """取回追踪服务模块。
+
+    Returns:
+        module: backend.services.tracking 模块对象。
+    """
     from backend.services import tracking
     return tracking
 
 
 def _search_executor():
+    """取回运行搜索执行器模块。
+
+    Returns:
+        module: backend.services.run_search_executor 模块对象。
+    """
     from backend.services import run_search_executor
     return run_search_executor
 
 
 def _run_compare():
+    """构造绑定声明式数据网关的运行对比服务门面。
+
+    Returns:
+        SimpleNamespace: 暴露对比、平行坐标与散点图三类入口。
+    """
     from backend.services import run_compare
     data = _declared_data()
     return SimpleNamespace(
@@ -46,14 +69,37 @@ def _run_compare():
 
 
 def _run_views():
+    """构造绑定声明式数据网关的保存视图与对比集服务门面。
+
+    Returns:
+        SimpleNamespace: 暴露保存视图与对比集的增删改查入口。
+    """
     from backend.services import run_views
     data = _declared_data()
 
     def create_saved_view(*args, **kwargs):
+        """补全幂等键后创建保存视图。
+
+        Args:
+            *args: 透传给服务层的位置参数。
+            **kwargs: 透传给服务层的关键字参数，未指定幂等键时自动生成。
+
+        Returns:
+            dict: 已创建的保存视图记录。
+        """
         kwargs.setdefault('idempotency_key', str(uuid4()))
         return run_views.create_saved_view(data, *args, **kwargs)
 
     def create_comparison_set(*args, **kwargs):
+        """补全幂等键后创建对比集。
+
+        Args:
+            *args: 透传给服务层的位置参数。
+            **kwargs: 透传给服务层的关键字参数，未指定幂等键时自动生成。
+
+        Returns:
+            dict: 已创建的对比集记录。
+        """
         kwargs.setdefault('idempotency_key', str(uuid4()))
         return run_views.create_comparison_set(data, *args, **kwargs)
 
@@ -72,10 +118,24 @@ def _run_views():
 
 
 def _experiment_reports():
+    """构造绑定声明式数据网关的实验报告服务门面。
+
+    Returns:
+        SimpleNamespace: 暴露实验报告生成、列表、详情与删除入口。
+    """
     from backend.services import experiment_reports
     data = _declared_data()
 
     def generate_experiment_report(*args, **kwargs):
+        """补全幂等键后生成实验报告。
+
+        Args:
+            *args: 透传给服务层的位置参数。
+            **kwargs: 透传给服务层的关键字参数，未指定幂等键时自动生成。
+
+        Returns:
+            dict: 已生成的实验报告记录。
+        """
         kwargs.setdefault('idempotency_key', str(uuid4()))
         return experiment_reports.generate_experiment_report(data, *args, **kwargs)
 
@@ -88,17 +148,35 @@ def _experiment_reports():
 
 
 def _declared_data():
+    """取回当前插件的声明式数据网关上下文。
+
+    Returns:
+        object: 插件上下文中的数据网关。
+    """
     from backend import _get_plugin
 
     return _get_plugin().ctx.data
 
 
 def _exc():
+    """取回插件异常模块。
+
+    Returns:
+        module: backend.exceptions 模块对象。
+    """
     from backend import exceptions
     return exceptions
 
 
 def _submitted_job(user_id: int = 901):
+    """准备用户资源池、项目、实验与环境并提交一个训练任务。
+
+    Args:
+        user_id: 操作者用户标识。
+
+    Returns:
+        tuple: 依次为项目、实验与已提交的任务记录。
+    """
     from backend.services.submission import SubmissionService
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -114,6 +192,22 @@ def _submitted_job(user_id: int = 901):
 
 def _start_run(user_id, project, exp, job, *, name='run-x', framework='pytorch',
                params=None, tags=None, metrics=None):
+    """在指定任务上启动一次追踪运行，并按需写入指标批次。
+
+    Args:
+        user_id: 操作者用户标识。
+        project: 项目记录。
+        exp: 实验记录。
+        job: 关联的训练任务记录。
+        name: 运行名称。
+        framework: 训练框架名。
+        params: 超参数映射，缺省用默认学习率与批大小。
+        tags: 标签映射，缺省标记为 dev。
+        metrics: 待写入的指标列表；为空时不写入。
+
+    Returns:
+        dict: 已启动的运行记录。
+    """
     tracking = _tracking_service()
     actor = F.actor(user_id)
     started = tracking.start_run(
@@ -130,6 +224,21 @@ def _start_run(user_id, project, exp, job, *, name='run-x', framework='pytorch',
 def _make_run_with_metrics(user_id=901, *, name='run-a', framework='pytorch',
                             lr=0.01, loss_values=(0.9, 0.5, 0.3), tag_stage='dev',
                             project=None, exp=None):
+    """创建一条带 loss/acc 指标、指定参数与标签的追踪运行。
+
+    Args:
+        user_id: 操作者用户标识。
+        name: 运行名称。
+        framework: 训练框架名。
+        lr: 学习率参数值。
+        loss_values: loss 指标的逐步取值。
+        tag_stage: stage 标签取值。
+        project: 复用已有项目；为空时新建。
+        exp: 复用已有实验；为空时新建。
+
+    Returns:
+        tuple: 依次为项目、实验与已启动的运行记录。
+    """
     if project is None or exp is None:
         project, exp, job = _submitted_job(user_id)
     else:
@@ -149,9 +258,11 @@ def _make_run_with_metrics(user_id=901, *, name='run-a', framework='pytorch',
 
 
 class TestSearchRuns:
+    """运行搜索用例：DSL 过滤、排序分页、计数与跨项目越权。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_search_projects_project_scoped_lineage_and_latest_metric(self):
+        """搜索结果的展示字段带项目内血缘（实验名、数据集、环境）与最新指标。"""
         from backend.services.submission import SubmissionService
 
         user_id = 901
@@ -199,6 +310,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_status(self):
+        """按状态过滤命中处于该状态的运行。"""
         project, _exp, started = _make_run_with_metrics(901, name='r1')
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='status = "running"')
@@ -207,6 +319,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_framework(self):
+        """按训练框架过滤命中对应运行。"""
         project, _exp, started = _make_run_with_metrics(901, framework='pytorch')
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='framework = "pytorch"')
@@ -214,6 +327,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_text_matches_run_name_and_tags(self):
+        """全文检索同时匹配运行名与标签，且不区分大小写。"""
         project, _exp, started = _make_run_with_metrics(
             901, name='text-search-baseline', tag_stage='acceptance',
         )
@@ -231,12 +345,14 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_text_rejects_unbounded_input(self):
+        """超长检索文本被拒绝，避免无界输入进入查询。"""
         project, _exp, _started = _make_run_with_metrics(901)
         with pytest.raises(_exc().ValidationError):
             _search_executor().search_runs(F.actor(901), str(project.id), text='x' * 201)
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_param_numeric(self):
+        """数值参数比较命中满足条件的运行。"""
         project, _exp, started = _make_run_with_metrics(901, lr=0.01)
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='param.lr > 0.005')
@@ -244,6 +360,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_param_numeric_no_match(self):
+        """数值参数条件不满足时返回空结果。"""
         project, _exp, _started = _make_run_with_metrics(901, lr=0.01)
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='param.lr > 1.0')
@@ -251,6 +368,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_param_string(self):
+        """字符串参数按字面量等值匹配。"""
         project, _exp, started = _make_run_with_metrics(901)
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='param.batch_size = "32"')
@@ -258,6 +376,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_tag(self):
+        """按标签等值过滤命中对应运行。"""
         project, _exp, started = _make_run_with_metrics(901, tag_stage='prod')
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='tag.stage = "prod"')
@@ -320,6 +439,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_metric_last(self):
+        """指标 last 聚合参与比较并命中最新值满足条件的运行。"""
         project, _exp, started = _make_run_with_metrics(901, loss_values=(0.9, 0.5, 0.3))
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='metric.loss.last < 0.5')
@@ -327,6 +447,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_metric_min(self):
+        """指标 min 聚合参与比较。"""
         project, _exp, started = _make_run_with_metrics(901, loss_values=(0.9, 0.5, 0.3))
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='metric.loss.min < 0.4')
@@ -334,6 +455,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_by_metric_max(self):
+        """指标 max 聚合参与比较。"""
         project, _exp, started = _make_run_with_metrics(901, loss_values=(0.9, 0.5, 0.3))
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='metric.loss.max > 0.8')
@@ -341,6 +463,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_combined_and(self):
+        """and 组合条件要求两侧同时满足。"""
         project, _exp, started = _make_run_with_metrics(901, framework='pytorch', lr=0.01)
         executor = _search_executor()
         result = executor.search_runs(
@@ -351,6 +474,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_combined_or(self):
+        """or 组合条件命中任一分支即可。"""
         project, _exp, started = _make_run_with_metrics(901, framework='pytorch')
         executor = _search_executor()
         result = executor.search_runs(
@@ -361,6 +485,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_in_list(self):
+        """in 列表条件命中集合内的取值。"""
         project, _exp, started = _make_run_with_metrics(901, framework='pytorch')
         executor = _search_executor()
         result = executor.search_runs(
@@ -371,6 +496,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_like_pattern(self):
+        """like 通配符按前缀模式匹配运行名。"""
         project, _exp, started = _make_run_with_metrics(901, name='exp-run-001')
         executor = _search_executor()
         result = executor.search_runs(
@@ -381,6 +507,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_pagination(self):
+        """分页返回不重叠的条目且总数正确。"""
         project, exp, job = _submitted_job(901)
         for i in range(5):
             _start_run(901, project, exp, job, name=f'run-{i}')
@@ -396,6 +523,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_sort_by_name(self):
+        """按名称升序排序时结果有序。"""
         project, exp, job = _submitted_job(901)
         _start_run(901, project, exp, job, name='zebra')
         _start_run(901, project, exp, job, name='alpha')
@@ -409,6 +537,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_empty_query_returns_all(self):
+        """空查询条件返回项目内全部运行。"""
         project, _exp, _started = _make_run_with_metrics(901)
         executor = _search_executor()
         result = executor.search_runs(F.actor(901), str(project.id), query='')
@@ -416,6 +545,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_search_idor_rejected(self):
+        """他项目用户搜索本项目运行被拒绝。"""
         project, _exp, _started = _make_run_with_metrics(901)
         F.make_project(owner_user_id=902, pool_total='100')
         executor = _search_executor()
@@ -424,6 +554,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_count_runs(self):
+        """无条件计数返回项目内全部运行数。"""
         project, exp, job = _submitted_job(901)
         for i in range(3):
             _start_run(901, project, exp, job, name=f'r{i}')
@@ -433,6 +564,7 @@ class TestSearchRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_count_runs_with_query(self):
+        """带条件的计数与同一过滤条件下的搜索一致。"""
         project, exp, job = _submitted_job(901)
         _start_run(901, project, exp, job, name='r1', framework='pytorch')
         _start_run(901, project, exp, job, name='r2', framework='tensorflow')
@@ -623,9 +755,11 @@ class TestSearchRuns:
 
 
 class TestCompareRuns:
+    """运行对比用例：指标参数聚合、排名与入参边界。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_compare_basic(self):
+        """对比返回两条运行的指标与参数聚合明细。"""
         project, exp, started_a = _make_run_with_metrics(
             901, name='run-a', lr=0.01, loss_values=(0.9, 0.5, 0.3)
         )
@@ -648,6 +782,7 @@ class TestCompareRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_compare_rankings(self):
+        """排名按指标方向判定最优运行，loss 取最小值。"""
         project, exp, started_a = _make_run_with_metrics(
             901, name='run-a', loss_values=(0.9, 0.5, 0.3)
         )
@@ -668,6 +803,7 @@ class TestCompareRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_compare_too_many_runs(self):
+        """参与对比的运行数超上限时被拒绝。"""
         project, exp, job = _submitted_job(901)
         run_ids = []
         for i in range(13):
@@ -679,6 +815,7 @@ class TestCompareRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_compare_cross_project_idor(self):
+        """他项目用户对比本项目运行被拒绝。"""
         project, _exp, started = _make_run_with_metrics(901)
         F.make_project(owner_user_id=902, pool_total='100')
         compare = _run_compare()
@@ -687,6 +824,7 @@ class TestCompareRuns:
 
     @pytest.mark.django_db(transaction=True)
     def test_compare_empty_run_ids(self):
+        """运行标识列表为空时按校验错误拒绝。"""
         project, _exp, _started = _make_run_with_metrics(901)
         compare = _run_compare()
         with pytest.raises(_exc().ValidationError):
@@ -694,9 +832,11 @@ class TestCompareRuns:
 
 
 class TestSavedViews:
+    """保存视图 CRUD 用例，含私有视图隔离与重名校验。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_create_and_get(self):
+        """创建保存视图后可读回查询条件与列配置。"""
         project, _exp, _started = _make_run_with_metrics(901)
         views = _run_views()
         created = views.create_saved_view(
@@ -712,6 +852,7 @@ class TestSavedViews:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_only_own_and_shared(self):
+        """列表返回自己的私有视图与共享视图。"""
         project, _exp, _started = _make_run_with_metrics(901)
         views = _run_views()
         views.create_saved_view(
@@ -729,6 +870,7 @@ class TestSavedViews:
 
     @pytest.mark.django_db(transaction=True)
     def test_update(self):
+        """更新视图名称与共享标记后返回最新值。"""
         project, _exp, _started = _make_run_with_metrics(901)
         views = _run_views()
         created = views.create_saved_view(
@@ -743,6 +885,7 @@ class TestSavedViews:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete(self):
+        """删除视图后读取该视图不再可见。"""
         project, _exp, _started = _make_run_with_metrics(901)
         views = _run_views()
         created = views.create_saved_view(
@@ -754,6 +897,7 @@ class TestSavedViews:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_other_user_private(self):
+        """他人无法读取我的私有视图。"""
         project, _exp, _started = _make_run_with_metrics(901)
         F.add_member(project.id, 902, role='developer')
         views = _run_views()
@@ -765,6 +909,7 @@ class TestSavedViews:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_other_user_update(self):
+        """他人无法修改我的视图。"""
         project, _exp, _started = _make_run_with_metrics(901)
         F.add_member(project.id, 902, role='developer')
         views = _run_views()
@@ -778,6 +923,7 @@ class TestSavedViews:
 
     @pytest.mark.django_db(transaction=True)
     def test_duplicate_name_rejected(self):
+        """同一项目内重名视图被拒绝。"""
         project, _exp, _started = _make_run_with_metrics(901)
         views = _run_views()
         views.create_saved_view(
@@ -790,9 +936,11 @@ class TestSavedViews:
 
 
 class TestComparisonSets:
+    """对比集 CRUD 用例，含跨项目运行引用拒绝与归属隔离。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_create_and_get(self):
+        """创建对比集后可读回名称与参与运行的标识列表。"""
         project, _exp, started = _make_run_with_metrics(901)
         views = _run_views()
         created = views.create_comparison_set(
@@ -808,6 +956,7 @@ class TestComparisonSets:
 
     @pytest.mark.django_db(transaction=True)
     def test_update_run_ids(self):
+        """更新参与运行列表后条目数随之变化。"""
         project, exp, started_a = _make_run_with_metrics(901, name='a')
         project, exp, started_b = _make_run_with_metrics(901, name='b', project=project, exp=exp)
         views = _run_views()
@@ -823,6 +972,7 @@ class TestComparisonSets:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete(self):
+        """删除对比集后读取不再可见。"""
         project, _exp, started = _make_run_with_metrics(901)
         views = _run_views()
         created = views.create_comparison_set(
@@ -834,6 +984,7 @@ class TestComparisonSets:
 
     @pytest.mark.django_db(transaction=True)
     def test_cross_project_run_id_rejected(self):
+        """引用其他项目的运行创建对比集被拒绝。"""
         project, _exp, _started = _make_run_with_metrics(901)
         other_project, _exp2, _started2 = _make_run_with_metrics(902, name='other')
         TrackingRun = F.get_model('TrackingRun')
@@ -847,6 +998,7 @@ class TestComparisonSets:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_other_user(self):
+        """他人无法读取我创建的对比集。"""
         project, _exp, started = _make_run_with_metrics(901)
         F.add_member(project.id, 902, role='developer')
         views = _run_views()
@@ -858,9 +1010,11 @@ class TestComparisonSets:
 
 
 class TestExperimentReports:
+    """实验报告生成、列表、详情与删除用例，含归属隔离与入参校验。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_generate_with_run_ids(self):
+        """按运行标识生成 Markdown 报告，快照不含用户标识与运行 ID。"""
         project, _exp, started = _make_run_with_metrics(901)
         reports = _experiment_reports()
         created = reports.generate_experiment_report(
@@ -880,6 +1034,7 @@ class TestExperimentReports:
 
     @pytest.mark.django_db(transaction=True)
     def test_generate_with_experiment_id(self):
+        """生成报告时记录所属实验标识。"""
         project, exp, started = _make_run_with_metrics(901)
         reports = _experiment_reports()
         created = reports.generate_experiment_report(
@@ -892,6 +1047,7 @@ class TestExperimentReports:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_reports(self):
+        """列表返回项目内已生成的全部报告。"""
         project, _exp, started = _make_run_with_metrics(901)
         reports = _experiment_reports()
         for i in range(3):
@@ -904,6 +1060,7 @@ class TestExperimentReports:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_report(self):
+        """按标识读取已生成的报告。"""
         project, _exp, started = _make_run_with_metrics(901)
         reports = _experiment_reports()
         created = reports.generate_experiment_report(
@@ -914,6 +1071,7 @@ class TestExperimentReports:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_report_by_owner(self):
+        """归属人可删除报告，删除后读取返回未找到。"""
         project, _exp, started = _make_run_with_metrics(901)
         reports = _experiment_reports()
         created = reports.generate_experiment_report(
@@ -925,6 +1083,7 @@ class TestExperimentReports:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_report_by_non_owner_idor(self):
+        """非归属成员删除他人报告被拒绝。"""
         project, _exp, started = _make_run_with_metrics(901)
         F.add_member(project.id, 902, role='developer')
         reports = _experiment_reports()
@@ -936,6 +1095,7 @@ class TestExperimentReports:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_cross_project(self):
+        """他项目用户列出本项目报告被拒绝。"""
         project, _exp, started = _make_run_with_metrics(901)
         F.make_project(owner_user_id=902, pool_total='100')
         reports = _experiment_reports()
@@ -944,6 +1104,7 @@ class TestExperimentReports:
 
     @pytest.mark.django_db(transaction=True)
     def test_empty_title_rejected(self):
+        """报告标题为空时按校验错误拒绝。"""
         project, _exp, _started = _make_run_with_metrics(901)
         reports = _experiment_reports()
         with pytest.raises(_exc().ValidationError):
@@ -953,6 +1114,7 @@ class TestExperimentReports:
 
     @pytest.mark.django_db(transaction=True)
     def test_unsupported_format_rejected(self):
+        """不支持的报告格式被拒绝。"""
         project, _exp, started = _make_run_with_metrics(901)
         reports = _experiment_reports()
         with pytest.raises(_exc().ValidationError):
@@ -963,6 +1125,7 @@ class TestExperimentReports:
 
 
 class TestParallelCoordinates:
+    """平行坐标图用例：维度构成、聚合方式与入参边界。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_parallel_coords_basic(self):
@@ -1061,6 +1224,7 @@ class TestParallelCoordinates:
 
 
 class TestScatterPlot:
+    """散点图用例：坐标轴解析、着色维度与入参边界。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_scatter_basic(self):

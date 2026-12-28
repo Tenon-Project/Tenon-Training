@@ -119,6 +119,11 @@ class _FakeTrainer:
     """只暴露 gpu_smoke_training 读取的 trainer 字段。"""
 
     def __init__(self, tloss) -> None:
+        """绑定 CUDA 设备与待判定的训练损失值。
+
+        Args:
+            tloss: 训练脚本产出的损失，可为 Tensor 或 dict。
+        """
         import torch
 
         self.device = torch.device('cuda', 0)
@@ -198,6 +203,7 @@ def _run_build_training_image(monkeypatch, tmp_path, *, base_image):
         captured: list[list[str]] = []
 
         def _fake_run(command, **kwargs):
+            """记录子进程调用命令并返回成功，避免真实执行 docker 构建。"""
             captured.append(list(command))
             return None
 

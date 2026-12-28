@@ -20,6 +20,14 @@ from backend.services.job_naming import (
 
 @pytest.fixture(autouse=True)
 def _declared_plugin(monkeypatch):
+    """绑定已声明的 worker 插件，为命名服务提供数据网关上下文。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        已绑定 SDK 上下文的插件对象。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
@@ -64,6 +72,14 @@ def test_direct_llm_call_generates_name_and_marks_source(monkeypatch):
     llm_kwargs = {}
 
     def fake_text(**kwargs):
+        """记录调用参数并返回预置的模型响应。
+
+        Args:
+            **kwargs: 传给 LLM 的调用参数。
+
+        Returns:
+            SimpleNamespace: 预置的 ok/text/error 响应对象。
+        """
         llm_kwargs.update(kwargs)
         return loaded
 

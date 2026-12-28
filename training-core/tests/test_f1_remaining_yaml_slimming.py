@@ -26,6 +26,7 @@ def _plugin_dir(plugin_id: str) -> Path:
             return ROOT / family / plugin_id
     return ROOT / plugin_id
 
+# Hook 类业务段的键名清单：这些段一律由 Python 声明，不得回填到 plugin.yaml。
 HOOK_DECLARED_BUSINESS_KEYS = (
     "api_routes",
     "events",
@@ -38,8 +39,10 @@ HOOK_DECLARED_BUSINESS_KEYS = (
     "node_actions",
 )
 
+# 允许在 api_version 2 下由 YAML 声明的加载期业务段集合。
 YAML_DECLARED_BUSINESS_KEYS = frozenset({"database_models"})
 
+# F1 阶段仍需校验的插件及其生效业务段条数期望；空字典表示只做通用校验。
 F1_REMAINING_EXPECTATIONS = {
     "install-repair-agent": {
         "plugin_hooks": 1,
@@ -53,10 +56,27 @@ F1_REMAINING_EXPECTATIONS = {
 
 
 def _raw_manifest(plugin_id: str) -> dict:
+    """读取插件 plugin.yaml 的原始内容，不做任何加载期加工。
+
+    Args:
+        plugin_id: 插件标识。
+
+    Returns:
+        dict: plugin.yaml 解析出的字典，文件为空时返回空字典。
+    """
     return yaml.safe_load((_plugin_dir(plugin_id) / "plugin.yaml").read_text(encoding="utf-8")) or {}
 
 
 def _effective_manifest(plugin_id: str) -> tuple[dict, dict]:
+    """合并插件类的 Hook 定义与 YAML 声明，得到生效的业务定义清单。
+
+    Args:
+        plugin_id: 插件标识。
+
+    Returns:
+        tuple[dict, dict]: 前一项为插件类内声明的 Hook 清单，后一项为与 YAML
+        合并后的生效清单。
+    """
     loader = PluginLoader()
     plugin_dir = _plugin_dir(plugin_id)
     manifest = loader.load_manifest(str(plugin_dir))
@@ -75,6 +95,7 @@ def _effective_manifest(plugin_id: str) -> tuple[dict, dict]:
 
 
 def test_all_plugin_yaml_files_keep_hook_business_definitions_out_of_raw_yaml():
+    """全部受检插件的 plugin.yaml 不含 Hook 业务段，且数据契约版本匹配。"""
     hook_offenders = {}
     invalid_data_contracts = {}
     for plugin_id in F1_REMAINING_EXPECTATIONS:
@@ -92,6 +113,7 @@ def test_all_plugin_yaml_files_keep_hook_business_definitions_out_of_raw_yaml():
 
 @pytest.mark.parametrize("plugin_id,expected", F1_REMAINING_EXPECTATIONS.items())
 def test_f1_remaining_plugins_keep_effective_business_definitions(plugin_id, expected):
+    """生效业务段条数符合期望，且路由/API/Hook/前端/模型条目均可用。"""
     raw = _raw_manifest(plugin_id)
     hook_manifest, effective = _effective_manifest(plugin_id)
 

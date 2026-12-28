@@ -1,3 +1,4 @@
+"""托管代码仓库申请流程测试，覆盖幂等、租约代次、原子性与入参校验。"""
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -8,6 +9,11 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def environment():
+    """搭建声明式数据网关宿主并预置一个测试项目。
+
+    Returns:
+        tuple: 依次为宿主替身、托管仓库仓储与项目标识。
+    """
     from backend.model_definitions import DATABASE_MODELS_BY_NAME
     from backend.repositories.managed_repositories import ManagedRepositoryRepository
 
@@ -46,6 +52,15 @@ def test_managed_operation_keeps_its_explicit_least_privilege_data_grant():
 
 
 def request(project_id, **changes):
+    """构造一份托管仓库创建申请契约。
+
+    Args:
+        project_id: 目标项目标识。
+        **changes: 需要覆盖的字段，name 与 key 可单独指定。
+
+    Returns:
+        ManagedRepositoryCreate: 解析后的创建申请契约对象。
+    """
     from backend.managed_repository_contracts import ManagedRepositoryCreate
 
     return ManagedRepositoryCreate.parse({'name': changes.pop('name', 'classifier'), 'description': 'Image classification'},
@@ -53,6 +68,15 @@ def request(project_id, **changes):
 
 
 def remote(operation, **changes):
+    """构造与操作绑定的远端仓库回执契约。
+
+    Args:
+        operation: 已认领的托管仓库操作对象。
+        **changes: 需要覆盖的回执字段。
+
+    Returns:
+        ManagedRepositoryRemote: 解析后的远端回执契约对象。
+    """
     from backend.managed_repository_contracts import ManagedRepositoryRemote
 
     return ManagedRepositoryRemote.parse({'project_id': operation.project_id, 'repository_id': operation.repository_id,
@@ -61,6 +85,7 @@ def remote(operation, **changes):
 
 
 def test_request_replay_is_same_operation_and_same_audit_fact():
+    """相同幂等键重放返回同一操作与同一条审计事实，不重复建行。"""
     host, repository, project_id = environment()
     created, is_new = repository.request(request(project_id))
     repeated, replay_new = repository.request(request(project_id))
@@ -73,6 +98,7 @@ def test_request_replay_is_same_operation_and_same_audit_fact():
 
 
 def test_unfinished_requests_are_project_scoped_paginated_and_exclude_completed():
+    """未完成申请按项目隔离分页，已完成的记录被排除。"""
     host, repository, project_id = environment()
     other = host.context().data.repository('Project').create(CreateRecord({'name': 'Other',
         'owner_user_id': 7, 'budget_source_user_id': 7, 'created_by_id': 7}), idempotency_key='other-project')
@@ -95,6 +121,7 @@ def test_unfinished_requests_are_project_scoped_paginated_and_exclude_completed(
 
 @pytest.mark.parametrize('page', [True, 0, -1, '1', 10_001])
 def test_operation_list_rejects_untyped_or_unbounded_pages(page):
+    """页码非整数、越界或超上限时抛出校验错误。"""
     from backend.exceptions import ValidationError
 
     _, repository, project_id = environment()
@@ -103,6 +130,7 @@ def test_operation_list_rejects_untyped_or_unbounded_pages(page):
 
 
 def test_concurrent_idempotency_conflict_recovers_already_running_intent(monkeypatch):
+    """幂等冲突时恢复已在执行中的申请，不新建记录也不补发审计。"""
     from src.plugin_sdk.errors import PluginConflictError
 
     host, repository, project_id = environment()
@@ -110,6 +138,14 @@ def test_concurrent_idempotency_conflict_recovers_already_running_intent(monkeyp
     running = repository.claim(created.id, generation=1, now=datetime.now(timezone.utc))
 
     def conflicted(_request):
+        """模拟并发写入触发的幂等冲突。
+
+        Args:
+            _request: 未被使用的申请对象。
+
+        Raises:
+            PluginConflictError: 固定抛出并发冲突错误。
+        """
         raise PluginConflictError('concurrent request')
 
     monkeypatch.setattr(repository, '_request_atomic', conflicted)
@@ -119,6 +155,7 @@ def test_concurrent_idempotency_conflict_recovers_already_running_intent(monkeyp
 
 
 def test_idempotency_conflict_and_case_insensitive_native_name_collision_are_rejected():
+    """同键改载荷与大小写不敏感的重名仓库都按冲突拒绝。"""
     from backend.exceptions import Conflict
 
     _, repository, project_id = environment()
@@ -132,10 +169,24 @@ def test_idempotency_conflict_and_case_insensitive_native_name_collision_are_rej
 
 
 def test_outbox_failure_rolls_back_creation(monkeypatch):
+    """审计 outbox 写入失败时整体回滚，不留下操作记录。"""
     host, repository, project_id = environment()
     original = host.gateway.call_data
 
     def broken(model, operation, payload):
+        """在写入审计 outbox 时注入故障。
+
+        Args:
+            model: 目标模型名。
+            operation: 数据操作名。
+            payload: 写入载荷。
+
+        Returns:
+            object: 非审计写入时透传给原始网关调用。
+
+        Raises:
+            RuntimeError: 目标为审计 outbox 的 create 时抛出。
+        """
         if model == 'JobOutboxEvent' and operation == 'create':
             raise RuntimeError('audit storage unavailable')
         return original(model, operation, payload)
@@ -147,6 +198,7 @@ def test_outbox_failure_rolls_back_creation(monkeypatch):
 
 
 def test_remote_receipt_and_final_activation_are_atomic_and_keep_pending_unusable(monkeypatch):
+    """远端回执与最终激活各自原子，中途失败时仓库停留在 provisioning 不可用。"""
     host, repository, project_id = environment()
     created, _ = repository.request(request(project_id))
     claim = repository.claim(created.id, generation=1, now=datetime.now(timezone.utc))
@@ -157,6 +209,19 @@ def test_remote_receipt_and_final_activation_are_atomic_and_keep_pending_unusabl
     original = host.gateway.call_data
 
     def broken(model, operation, payload):
+        """在最终激活写入操作回执时注入故障。
+
+        Args:
+            model: 目标模型名。
+            operation: 数据操作名。
+            payload: 写入载荷。
+
+        Returns:
+            object: 非目标写入时透传给原始网关调用。
+
+        Raises:
+            RuntimeError: 目标为托管仓库操作 update 时抛出。
+        """
         if model == 'ManagedCodeRepositoryOperation' and operation == 'update':
             raise RuntimeError('operation receipt unavailable')
         return original(model, operation, payload)
@@ -174,6 +239,7 @@ def test_remote_receipt_and_final_activation_are_atomic_and_keep_pending_unusabl
 
 
 def test_claim_recovery_and_retry_generation_fence_out_old_workers():
+    """认领租约到期后可被重新认领，重试递增代次并阻断旧 worker 回执。"""
     from backend.exceptions import Conflict
 
     host, repository, project_id = environment()
@@ -194,6 +260,7 @@ def test_claim_recovery_and_retry_generation_fence_out_old_workers():
 
 @pytest.mark.parametrize('payload', [None, [], {}, {'name': 'classifier', 'actor_user_id': 1}, {'name': '../classifier'}, {'name': True}])
 def test_request_rejects_expanded_or_invalid_fields(payload):
+    """创建申请契约拒绝非对象载荷、多余字段与非法仓库名。"""
     from backend.exceptions import ValidationError
     from backend.managed_repository_contracts import ManagedRepositoryCreate
 
@@ -203,6 +270,7 @@ def test_request_rejects_expanded_or_invalid_fields(payload):
 
 @pytest.mark.parametrize('changes', [{'project_id': str(uuid4())}, {'repository_id': str(uuid4())}])
 def test_remote_receipt_cannot_be_rebound_to_another_resource(changes):
+    """远端回执不得绑定到其它项目或仓库，改写即被拒且不建行。"""
     from backend.exceptions import ValidationError
 
     host, repository, project_id = environment()

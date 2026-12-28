@@ -1,4 +1,4 @@
-"""Opt-in PostgreSQL / real dedicated RustFS protected log integration."""
+"""按需启用的 PostgreSQL 与专用 RustFS 受保护日志集成测试。"""
 
 import base64
 from hashlib import sha256
@@ -28,6 +28,7 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 @pytest.mark.parametrize("runner_kind", ["venv", "docker"])
 def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runner_kind):
+    """受保护日志在关闭时拒绝降级写入，开启后按精确摘要提交并支持翻页与重试。"""
     endpoint = os.getenv("TEST_GUARDED_LOG_S3_ENDPOINT")
     if not endpoint:
         pytest.skip("dedicated isolated guarded RustFS fixture absent")
@@ -57,14 +58,43 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
         data_base64=base64.b64encode(formal).decode())
 
     def generic_forbidden(*args, **kwargs):
+        """断言受保护日志绝不走通用对象存储通道。
+
+        Args:
+            *args: 未使用的位置参数。
+            **kwargs: 未使用的关键字参数。
+
+        Raises:
+            AssertionError: 一旦有调用即说明发生了降级写入。
+        """
         raise AssertionError("protected log attempted generic storage")
 
     def write(key, body, digest):
+        """经属主受保护端口写入不可变对象。
+
+        Args:
+            key: 对象键。
+            body: 对象内容。
+            digest: 期望的 SHA-256 摘要。
+
+        Returns:
+            写入结果对象。
+        """
         return guarded_storage_for_owner("training-core").write_immutable(key, body, expected_sha256=digest)
 
     read_keys = []
 
     def read(key, digest, size):
+        """经属主受保护端口读取不可变对象并记录读取的键。
+
+        Args:
+            key: 对象键。
+            digest: 期望的 SHA-256 摘要。
+            size: 期望的字节数。
+
+        Returns:
+            读取到的对象内容。
+        """
         read_keys.append(key)
         return guarded_storage_for_owner("training-core").read_immutable(key, expected_sha256=digest, expected_size=size)
 
@@ -76,6 +106,16 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
     service = LogIngestV3Service(data, deps)
 
     def store_prep(body=prep, exec_handle=handle, offset=1_000_000):
+        """写入一段准备阶段日志并返回落库记录。
+
+        Args:
+            body: 准备阶段日志内容，默认为标准准备帧。
+            exec_handle: 执行句柄，用于归属校验。
+            offset: 源偏移量。
+
+        Returns:
+            dict: 日志服务返回的落库记录。
+        """
         return service.store(job_id, stream="stdout", offset=offset,
             data_base64=base64.b64encode(body).decode(), exec_handle_id=exec_handle,
             runner_kind=runner_kind, preparation=True)
@@ -126,8 +166,7 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
         GuardedPlatformLogStore(data, LogIngestRepository(data), deps).push(str(event.id))
         assert ports.pushes[-1][4] == prep
         assert not ports.objects
-        # A new execution has its own source offset zero semantics, but the
-        # job-global history cursor must retain both attempts in DB order.
+        # 新执行有各自的源偏移零语义，但任务全局历史游标必须按入库顺序保留两次尝试。
         next_handle = "dispatch-" + "b" * 64
         job.runner_exec_handle = next_handle
         job.save(update_fields=['runner_exec_handle'])

@@ -1,4 +1,4 @@
-"""Notification preference and webhook fanout tests."""
+"""通知偏好与 Webhook 分发测试，覆盖站内通知、告警去重与投递重试死信。"""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -17,6 +17,15 @@ from training_core_test_security import bootstrap_plain_user, bootstrap_super_ad
 
 @pytest.fixture(autouse=True)
 def declared_notification_data(monkeypatch, request):
+    """清理通知投递记录与限流窗口，并为每个用例绑定声明式 worker 插件。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+        request: 当前测试项，用于判定是否需要访问数据库。
+
+    Yields:
+        None: 用例执行前后各做一次状态清理。
+    """
     from src.apps.plugin.models import PluginNotificationDelivery
     from src.apps.plugin.core.port_adapters import NotificationPortAdapter
 
@@ -37,6 +46,7 @@ def declared_notification_data(monkeypatch, request):
 
 @pytest.mark.django_db(transaction=True)
 def test_retry_exhausted_outbox_replay_creates_one_alert_and_message(monkeypatch):
+    """重试耗尽事件重放两次只产生一条告警事实与一条站内消息。"""
     from backend import hooks
     from backend.services import notifications
     from backend.services.workers_live_v3 import outbox_publisher_service_v3
@@ -55,6 +65,18 @@ def test_retry_exhausted_outbox_replay_creates_one_alert_and_message(monkeypatch
     payload = {'project_id': str(project.id), 'job_id': str(job.id), 'retry_attempt': 3}
 
     def publish(name, data):
+        """把事件转交真实 hook 处理，并校验事件名。
+
+        Args:
+            name: 事件名。
+            data: 事件载荷。
+
+        Returns:
+            object: 重试耗尽 hook 的处理结果。
+
+        Raises:
+            AssertionError: 事件名与预期不一致时失败。
+        """
         assert name == event_name
         return hooks._event_training_job_auto_retry_exhausted(
             PluginEvent(name=name, source_plugin='training-core', data=data),
@@ -74,6 +96,7 @@ def test_retry_exhausted_outbox_replay_creates_one_alert_and_message(monkeypatch
 
 @pytest.mark.django_db(transaction=True)
 def test_actionable_alerts_are_scoped_deduplicated_and_resolvable(monkeypatch):
+    """可处置告警按项目与实体去重，无关节点不建告警，处置后不再重复激活。"""
     from backend.scheduler import hooks
     from backend.scheduler.services import live_events_v3
     from backend.services import notifications, notification_operations
@@ -107,7 +130,10 @@ def test_actionable_alerts_are_scoped_deduplicated_and_resolvable(monkeypatch):
 
 
 class _FakeWebhookHost:
+    """记录宿主端口调用的替身，覆盖 Webhook 校验、投递与站内通知能力。"""
+
     def __init__(self):
+        """初始化各类调用记录容器并声明限流缓存命名空间。"""
         self.enqueued = []
         self.delivered = []
         self.delivery_results = []
@@ -134,6 +160,17 @@ class _FakeWebhookHost:
         self.context = self._cache_host.context()
 
     def host_validate_webhook_url(self, url: str) -> str:
+        """按宿主出口策略校验 Webhook 地址，仅放行白名单前缀。
+
+        Args:
+            url: 待校验的 Webhook 地址。
+
+        Returns:
+            str: 去除首尾空白后的合法地址。
+
+        Raises:
+            PermissionError: 地址不属于允许前缀时抛出。
+        """
         self.validated.append(url)
         value = str(url or '').strip()
         if not value.startswith('https://8.8.8.8/'):
@@ -141,6 +178,20 @@ class _FakeWebhookHost:
         return value
 
     def host_enqueue_task(self, queue: str, task_type: str, payload: dict, idempotency_key=None):
+        """记录宿主任务入队并按需模拟队列不可用。
+
+        Args:
+            queue: 目标队列名。
+            task_type: 任务类型名。
+            payload: 任务载荷。
+            idempotency_key: 幂等键。
+
+        Returns:
+            str: 自增的任务标识。
+
+        Raises:
+            RuntimeError: enqueue_error 已设置时抛出队列不可用错误。
+        """
         if self.enqueue_error is not None:
             raise RuntimeError(self.enqueue_error)
         task_id = f'task-{len(self.enqueued) + 1}'
@@ -148,6 +199,17 @@ class _FakeWebhookHost:
         return task_id
 
     def host_deliver_webhook(self, url: str, payload: dict, **kwargs):
+        """记录一次 Webhook 投递并按预置结果返回回执。
+
+        Args:
+            url: 目标地址。
+            payload: 投递载荷。
+            **kwargs: 附加投递选项。
+
+        Returns:
+            SimpleNamespace: 含 delivered、status_code 与 error 的投递回执；
+                预置结果耗尽时默认返回成功。
+        """
         self.delivered.append((url, dict(payload), dict(kwargs)))
         if self.delivery_results:
             return self.delivery_results.pop(0)
@@ -164,6 +226,20 @@ class _FakeWebhookHost:
         link_url: str = '',
         link_label: str = '',
     ):
+        """记录站内通知参数并转交真实通知端口适配器执行。
+
+        Args:
+            user_ids: 收件人用户标识列表。
+            title: 通知标题。
+            content: 通知正文。
+            level: 通知级别。
+            idempotency_key: 幂等键。
+            link_url: 跳转地址。
+            link_label: 跳转按钮文案。
+
+        Returns:
+            object: 通知端口的发送结果。
+        """
         from src.apps.plugin.core.port_adapters import NotificationPortAdapter
         from src.apps.plugin.ports.notifications import NotificationSendRequest
 
@@ -182,6 +258,7 @@ class _FakeWebhookHost:
 
 @pytest.mark.django_db(transaction=True)
 def test_training_event_sends_site_notifications_to_project_members(monkeypatch):
+    """任务提交事件只通知项目成员并带跳转链接，重复投递被去重、缓存丢失后可重投。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-site-owner')
     member, _ = bootstrap_plain_user(username='notify-site-member')
@@ -241,6 +318,7 @@ def test_training_event_sends_site_notifications_to_project_members(monkeypatch)
 
 @pytest.mark.django_db(transaction=True)
 def test_settled_notification_uses_job_name_and_compact_gpu_hours(monkeypatch):
+    """结算通知使用任务入口名并压缩 GPU 小时精度，同时入队归档任务。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-settled-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -275,6 +353,7 @@ def test_settled_notification_uses_job_name_and_compact_gpu_hours(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_diagnosis_updated_event_sends_site_notifications(monkeypatch):
+    """诊断更新事件按成员发送 error 级别的站内通知。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-diagnosis-owner')
     member, _ = bootstrap_plain_user(username='notify-diagnosis-member')
@@ -309,6 +388,7 @@ def test_diagnosis_updated_event_sends_site_notifications(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_queue_wait_event_sends_notifications_and_webhook(monkeypatch):
+    """排队超时事件发送站内通知并入队 Webhook，幂等键绑定订阅与任务。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-queue-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -352,6 +432,7 @@ def test_scheduler_queue_wait_event_sends_notifications_and_webhook(monkeypatch)
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_gang_failed_event_sends_notifications_and_webhook(monkeypatch):
+    """Gang 调度失败事件发送站内通知并入队 Webhook。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-gang-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -395,6 +476,7 @@ def test_scheduler_gang_failed_event_sends_notifications_and_webhook(monkeypatch
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_gpu_offline_event_sends_notifications_and_webhook(monkeypatch):
+    """节点或 GPU 离线事件发送站内通知，Webhook 幂等键额外带上节点标识。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-node-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -438,6 +520,7 @@ def test_scheduler_gpu_offline_event_sends_notifications_and_webhook(monkeypatch
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_gpu_low_utilization_event_sends_notifications_and_webhook(monkeypatch):
+    """GPU 低利用率事件发送通知并按分配标识落一条 active 告警状态。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-gpu-low-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -491,6 +574,7 @@ def test_scheduler_gpu_low_utilization_event_sends_notifications_and_webhook(mon
 
 @pytest.mark.django_db(transaction=True)
 def test_nonrecoverable_alerts_do_not_create_alert_state(monkeypatch):
+    """不可恢复的事件照常通知但不产生告警状态记录。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-nonrecoverable-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -516,6 +600,7 @@ def test_nonrecoverable_alerts_do_not_create_alert_state(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_gpu_low_utilization_recovery_resolves_active_alert(monkeypatch):
+    """低利用率恢复事件解除对应告警状态，并按同一分配标识重发 Webhook。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-gpu-recovery-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -576,6 +661,7 @@ def test_scheduler_gpu_low_utilization_recovery_resolves_active_alert(monkeypatc
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_gpu_low_utilization_recovery_is_project_scoped(monkeypatch):
+    """恢复事件按项目隔离，他项目的同名分配标识不会解除本项目告警。"""
     cache.clear()
     owner_a, _ = bootstrap_super_admin(username='notify-gpu-scope-owner-a')
     owner_b, _ = bootstrap_super_admin(username='notify-gpu-scope-owner-b')
@@ -626,6 +712,7 @@ def test_scheduler_gpu_low_utilization_recovery_is_project_scoped(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_gpu_low_utilization_recovery_without_active_alert_is_skipped(monkeypatch):
+    """没有对应 active 告警时恢复事件整体跳过，不发通知也不入队。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-gpu-recovery-skip-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -659,6 +746,7 @@ def test_scheduler_gpu_low_utilization_recovery_without_active_alert_is_skipped(
 
 @pytest.mark.django_db(transaction=True)
 def test_notification_preferences_can_disable_site_channel(monkeypatch):
+    """偏好只订阅 webhook 通道时不再发送站内通知。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-pref-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -689,6 +777,7 @@ def test_notification_preferences_can_disable_site_channel(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_webhook_subscription_enqueue_and_delivery_use_host_port(monkeypatch):
+    """创建订阅时校验地址，投递经宿主端口完成并回写成功状态。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-webhook-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -732,6 +821,7 @@ def test_webhook_subscription_enqueue_and_delivery_use_host_port(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_webhook_delivery_failure_reenqueues_retry(monkeypatch):
+    """投递失败时重新入队下一次重试，记录失败计数但不进死信。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-webhook-retry-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -782,6 +872,7 @@ def test_webhook_delivery_failure_reenqueues_retry(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_webhook_delivery_failure_handles_retry_enqueue_failure(monkeypatch):
+    """重试入队自身失败时把错误记入 last_error，不吞掉投递失败事实。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-retry-enqueue-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -830,6 +921,7 @@ def test_webhook_delivery_failure_handles_retry_enqueue_failure(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_webhook_delivery_failure_moves_to_dlq_after_max_attempts(monkeypatch):
+    """达到最大投递次数后转入死信，不再入队重试。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-webhook-dlq-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -876,6 +968,7 @@ def test_webhook_delivery_failure_moves_to_dlq_after_max_attempts(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_budget_alert_scan_sends_project_near_exhausted_notifications(monkeypatch):
+    """预算扫描对逼近耗尽的项目发一条 warning 通知，重复扫描被去重。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-budget-project-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -907,6 +1000,7 @@ def test_budget_alert_scan_sends_project_near_exhausted_notifications(monkeypatc
 
 @pytest.mark.django_db(transaction=True)
 def test_budget_alert_scan_enqueues_budget_webhooks(monkeypatch):
+    """用户预算逼近耗尽时为订阅者入队 Webhook，任务载荷不带任务标识。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-budget-webhook-owner')
     F.make_user_pool(user_id=owner.id, total='10', used='9.5', reserved='0')
@@ -938,10 +1032,24 @@ def test_budget_alert_scan_enqueues_budget_webhooks(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_budget_scan_does_not_repair_decimal_columns_at_runtime(monkeypatch):
+    """预算扫描不在运行时修复 decimal 字段，也不触碰旧数据库接口。"""
     from backend.services import notifications
 
     class FakePlugin:
+        """任何 db_ 前缀访问都判定失败的插件替身。"""
+
         def __getattr__(self, name: str):
+            """拦截旧数据库接口访问，仅放行非 db_ 属性。
+
+            Args:
+                name: 被访问的属性名。
+
+            Returns:
+                object: 非 db_ 前缀属性抛 AttributeError 交由默认行为处理。
+
+            Raises:
+                AssertionError: 访问 db_ 前缀属性时失败。
+            """
             if name.startswith('db_'):
                 raise AssertionError(f'预算扫描不得调用旧数据库接口: {name}')
             raise AttributeError(name)
@@ -956,6 +1064,7 @@ def test_budget_scan_does_not_repair_decimal_columns_at_runtime(monkeypatch):
 
 
 def test_budget_user_alert_skips_invalid_budget_source_user_id():
+    """预算来源用户标识为空时不解析归属人也不发用户级告警。"""
     from backend.services import notifications
 
     project = SimpleNamespace(budget_source_user_id='', name='bad-project')
@@ -970,6 +1079,16 @@ def test_budget_user_alert_skips_invalid_budget_source_user_id():
 
 
 def _make_running_job(*, user_id, project, started_seconds_ago=3600):
+    """创建一个从指定时间前开始运行的训练任务。
+
+    Args:
+        user_id: 提交人用户标识。
+        project: 任务所属项目记录。
+        started_seconds_ago: 开始时间距当前时间的秒数。
+
+    Returns:
+        TrainingJob: 处于 running 状态的任务记录。
+    """
     exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
     env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
     TrainingJob = F.get_model('TrainingJob')
@@ -1003,6 +1122,17 @@ def _make_running_job(*, user_id, project, started_seconds_ago=3600):
 
 
 def _make_retry_exhausted_job(*, user_id, project, retry_attempt=3, state='failed'):
+    """创建一条重试血缘的训练任务，用于重试耗尽告警场景。
+
+    Args:
+        user_id: 提交人用户标识。
+        project: 任务所属项目记录。
+        retry_attempt: 已消耗的重试次数。
+        state: 任务终态，默认 failed。
+
+    Returns:
+        TrainingJob: 带重试血缘的任务记录。
+    """
     exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
     env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
     TrainingJob = F.get_model('TrainingJob')
@@ -1044,6 +1174,7 @@ def _make_retry_exhausted_job(*, user_id, project, retry_attempt=3, state='faile
 
 @pytest.mark.django_db(transaction=True)
 def test_job_stall_scan_sends_no_logs_and_metrics_stalled_notifications(monkeypatch):
+    """停滞扫描对同一任务发出无日志与指标未变化两条告警，重复扫描被去重。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-stall-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -1095,6 +1226,7 @@ def test_job_stall_scan_sends_no_logs_and_metrics_stalled_notifications(monkeypa
 
 @pytest.mark.django_db(transaction=True)
 def test_job_stall_scan_skips_recent_log_and_metric(monkeypatch):
+    """日志与指标均有新鲜写入的任务不触发停滞告警。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-stall-recent-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -1137,6 +1269,7 @@ def test_job_stall_scan_skips_recent_log_and_metric(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_retry_exhaustion_scan_sends_notifications_and_webhook(monkeypatch):
+    """重试次数达阈值时发通知并入队 Webhook，重复扫描不再产告警。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-retry-exhausted-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -1187,6 +1320,7 @@ def test_retry_exhaustion_scan_sends_notifications_and_webhook(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_retry_exhaustion_scan_skips_below_threshold(monkeypatch):
+    """重试次数未达阈值时不纳入扫描也不发告警。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='notify-retry-below-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -1206,6 +1340,7 @@ def test_retry_exhaustion_scan_skips_below_threshold(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_webhook_url_validation_delegates_to_host(monkeypatch):
+    """Webhook 地址校验委托宿主出口策略，被拒地址不入库。"""
     owner, _ = bootstrap_super_admin(username='notify-webhook-policy-owner')
     F.make_user_pool(user_id=owner.id, total=None)
     project = F.make_project(owner_user_id=owner.id, pool_total='100')

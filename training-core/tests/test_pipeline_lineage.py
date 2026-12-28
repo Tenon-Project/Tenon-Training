@@ -16,6 +16,11 @@ from training_core_test_factories import (
 
 @pytest.fixture(autouse=True)
 def declared_pipeline_data(monkeypatch):
+    """为每个用例绑定声明式数据上下文的 worker 插件。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+    """
     bind_declared_worker_plugin(monkeypatch)
 
 

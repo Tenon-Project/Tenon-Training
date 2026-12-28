@@ -16,6 +16,14 @@ from backend.services import job_query
 
 
 def _profile(user_id: int):
+    """构造指定用户的当前身份档案。
+
+    Args:
+        user_id: 用户标识。
+
+    Returns:
+        CurrentUserProfile: 非超管的当前用户档案。
+    """
     from src.plugin_sdk.system.users import CurrentUserProfile
 
     return CurrentUserProfile(
@@ -32,6 +40,15 @@ def captured_spec(monkeypatch):
     spec_holder: dict = {}
 
     def _fake_submit(_actor, spec):
+        """替换提交入口：记录 JobSpec 并返回最小提交结果。
+
+        Args:
+            _actor: 未被使用的操作者上下文。
+            spec: 待捕获的任务规格对象。
+
+        Returns:
+            SimpleNamespace: 含 job_id、state 与 GPU 小时占位值的结果。
+        """
         spec_holder["spec"] = spec
         return SimpleNamespace(
             job_id="job-x", state="queued",
@@ -69,6 +86,7 @@ def test_agent_submit_forwards_name_to_job_spec(
 def test_agent_submit_name_is_stripped_and_truncated(
     monkeypatch: pytest.MonkeyPatch, captured_spec,
 ) -> None:
+    """任务名去除首尾空白并截断到 200 字符上限。"""
     with F.sdk_call_context(
         caller_plugin_id="agent-core",
         callable_name="training.job.submit",
@@ -109,6 +127,7 @@ def test_agent_submit_empty_name_yields_auto(
 def test_agent_submit_forwards_priority_and_idempotency_key(
     monkeypatch: pytest.MonkeyPatch, captured_spec,
 ) -> None:
+    """优先级与幂等键从 config 正确转发到 JobSpec。"""
     with F.sdk_call_context(
         caller_plugin_id="agent-core",
         callable_name="training.job.submit",

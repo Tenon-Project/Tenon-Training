@@ -1,3 +1,4 @@
+"""托管仓库开通规格读取测试，覆盖项目策略、成员推导与身份防伪。"""
 from datetime import datetime, timezone
 
 import pytest
@@ -10,6 +11,14 @@ from test_managed_repository_requests import environment, request
 
 
 def setup(monkeypatch):
+    """搭建已认领的托管仓库开通规格执行环境。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        tuple: 依次为被测服务模块、宿主替身、绑定插件与调用载荷。
+    """
     from backend.services import managed_repository_spec as service
 
     host, repository, project_id = environment()
@@ -29,6 +38,7 @@ def setup(monkeypatch):
 
 
 def test_spec_reads_current_project_policy_and_stored_intent(monkeypatch):
+    """开通规格按当前项目策略解析仓库名与成员，且未绑定远端时 has_remote 为假。"""
     service, _, _, payload = setup(monkeypatch)
     result = service.api_provisioning_spec(payload)
     assert result['actor_user_id'] == 7
@@ -38,6 +48,7 @@ def test_spec_reads_current_project_policy_and_stored_intent(monkeypatch):
 
 
 def test_spec_rechecks_permission_after_queueing(monkeypatch):
+    """入队后权限被收回时，读取开通规格再次校验并拒绝。"""
     service, _, bound, payload = setup(monkeypatch)
     bound.ctx.users.check_permission = lambda **_kwargs: UserPermissionCheckResponse(False)
     with pytest.raises(PluginPermissionError):
@@ -46,6 +57,7 @@ def test_spec_rechecks_permission_after_queueing(monkeypatch):
 
 @pytest.mark.parametrize('changed', ['actor', 'scope', 'caller'])
 def test_spec_rejects_cross_user_project_or_plugin(monkeypatch, changed):
+    """调用身份、项目范围或调用方插件任一不匹配时拒绝读取开通规格。"""
     service, _, _, payload = setup(monkeypatch)
     if changed == 'actor':
         monkeypatch.setattr(service, 'get_actor_user_id', lambda default=None: 8)
@@ -58,6 +70,7 @@ def test_spec_rejects_cross_user_project_or_plugin(monkeypatch, changed):
 
 
 def test_spec_old_claim_cannot_run_after_version_change(monkeypatch):
+    """认领版本已变化时，旧认领的开通规格请求按冲突拒绝。"""
     service, _, _, payload = setup(monkeypatch)
     with pytest.raises(PluginConflictError):
         service.api_provisioning_spec({**payload, 'claim_version': payload['claim_version'] + 1})

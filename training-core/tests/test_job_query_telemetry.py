@@ -1,4 +1,4 @@
-"""Telemetry-port regression tests for training job GPU series."""
+"""训练任务 GPU 序列的遥测端口回归测试。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 
 def test_gpu_series_queries_host_telemetry_port(monkeypatch):
+    """GPU 序列经宿主遥测端口查询，非法 UUID 被过滤且采样值取均值。"""
     import backend as training_backend
     from backend.services import job_query
     from src.plugin_sdk.telemetry import TelemetryRow
@@ -17,7 +18,21 @@ def test_gpu_series_queries_host_telemetry_port(monkeypatch):
     calls = []
 
     class FakePlugin:
+        """替身插件：捕获遥测查询参数并返回预置遥测行。"""
+
         def host_query_telemetry(self, actor_context, super_table, *, filters=(), time_range=None, aggregation=None):
+            """记录查询参数并返回预置的遥测行。
+
+            Args:
+                actor_context: 调用方身份上下文。
+                super_table: 目标超级表名。
+                filters: 过滤条件序列。
+                time_range: 时间范围对象。
+                aggregation: 聚合配置。
+
+            Returns:
+                list[TelemetryRow]: 含目标节点两帧与越界帧的遥测行。
+            """
             calls.append({
                 "actor_context": actor_context,
                 "super_table": super_table,

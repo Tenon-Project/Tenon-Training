@@ -1,3 +1,4 @@
+"""实验分析测试，覆盖指标对比、差异项、Checkpoint 推荐与跨实验越权。"""
 from __future__ import annotations
 
 import uuid
@@ -11,10 +12,34 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_data_plugin(monkeypatch):
+    """绑定已声明的 worker 插件数据网关。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        None: 不返回夹具产物，仅在测试期间完成绑定。
+    """
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _make_job(*, project, exp, env, user_id: int, state='completed', entrypoint='train.py', gpu_count=1, actual='1.0', image='sha256:a'):
+    """创建一个已完成并带复现信息的训练任务。
+
+    Args:
+        project: 所属项目模型实例。
+        exp: 所属实验模型实例。
+        env: 引用的环境预设版本模型实例。
+        user_id: 提交人用户标识。
+        state: 任务状态，默认 completed。
+        entrypoint: 任务入口脚本，默认 train.py。
+        gpu_count: 申请的 GPU 数量。
+        actual: 实际消耗 GPU 小时数的字符串值。
+        image: 提交时的镜像摘要标识。
+
+    Returns:
+        TrainingJob: 新建的训练任务模型实例。
+    """
     TrainingJob = F.get_model('TrainingJob')
     now = dj_timezone.now()
     return TrainingJob.objects.create(
@@ -44,6 +69,16 @@ def _make_job(*, project, exp, env, user_id: int, state='completed', entrypoint=
 
 
 def _add_metrics(job, *, name='loss', values=(0.9, 0.5, 0.3)):
+    """为指定任务按步序批量写入训练指标。
+
+    Args:
+        job: 目标训练任务模型实例。
+        name: 指标名称，默认 loss。
+        values: 按步序排列的指标值序列。
+
+    Returns:
+        None: 只写库，不返回结果。
+    """
     TrainingJobMetric = F.get_model('TrainingJobMetric')
     for step, value in enumerate(values):
         TrainingJobMetric.objects.create(
@@ -57,6 +92,7 @@ def _add_metrics(job, *, name='loss', values=(0.9, 0.5, 0.3)):
 
 @pytest.mark.django_db(transaction=True)
 def test_experiment_analysis_compares_metrics_diffs_and_checkpoints():
+    """分析结果包含指标序列、最小化排名、配置差异与最优 Checkpoint 推荐。"""
     user_id = 810
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -90,6 +126,7 @@ def test_experiment_analysis_compares_metrics_diffs_and_checkpoints():
 
 @pytest.mark.django_db(transaction=True)
 def test_experiment_analysis_rejects_cross_experiment_job_id():
+    """分析请求携带其他实验的任务 ID 时抛出 IDOR 异常。"""
     user_id = 811
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -106,6 +143,7 @@ def test_experiment_analysis_rejects_cross_experiment_job_id():
 
 @pytest.mark.django_db(transaction=True)
 def test_experiment_analysis_accepts_uuid_format_variants():
+    """无连字符或大写的 UUID 与规范形式等价，但不放宽实验边界。"""
     user_id = 813
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -139,6 +177,7 @@ def test_experiment_analysis_accepts_uuid_format_variants():
 
 @pytest.mark.django_db(transaction=True)
 def test_job_list_filters_by_experiment_id():
+    """任务列表按实验 ID 过滤，只返回该实验下的任务。"""
     user_id = 812
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -157,6 +196,7 @@ def test_job_list_filters_by_experiment_id():
 
 @pytest.mark.django_db(transaction=True)
 def test_experiment_analysis_includes_tracking_param_diffs_and_checkpoint_logical_path():
+    """差异项只列取值不同的 Tracking 参数，Checkpoint 推荐带名称与逻辑路径。"""
     user_id = 814
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')

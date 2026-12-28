@@ -1,3 +1,4 @@
+"""托管代码快照凭证源测试，覆盖意图幂等、清理竞态、成员鉴权与代次栅栏。"""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -10,6 +11,17 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def environment(monkeypatch, *, actor_user_id=7, role=None):
+    """搭建快照凭证源执行环境：预置项目、托管仓库与运行中的代码快照。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+        actor_user_id: 当前调用者用户标识。
+        role: 以该身份加入项目时使用的角色；为 None 时不建成员关系。
+
+    Returns:
+        tuple: 依次为被测服务模块、宿主替身、绑定插件、快照、远端仓库、
+            凭证源仓储与已准备好的凭证源记录。
+    """
     from backend.model_definitions import DATABASE_MODELS_BY_NAME
     from backend.repositories.code_delivery import CodeDeliveryRepository
     from backend.repositories.managed_snapshot_sources import ManagedSnapshotSources
@@ -57,6 +69,7 @@ def environment(monkeypatch, *, actor_user_id=7, role=None):
 
 
 def test_source_intent_replays_with_fixed_deadline_and_one_durable_audit(monkeypatch):
+    """重复准备同一快照返回同一意图且到期时间不变，只落一条不含认领令牌的审计。"""
     _, host, _, snapshot, remote, store, source = environment(monkeypatch)
     assert store.prepare(snapshot, remote, now=datetime.now(timezone.utc) + timedelta(seconds=20)) == source
     assert len(host.gateway.declared_v3_models['ManagedSnapshotSource'].rows) == 1
@@ -68,12 +81,22 @@ def test_source_intent_replays_with_fixed_deadline_and_one_durable_audit(monkeyp
 
 
 def ready_source(store, source):
+    """把凭证源推进到 ready 状态并返回就绪记录。
+
+    Args:
+        store: 托管快照凭证源仓储。
+        source: 处于 preparing 状态的凭证源记录。
+
+    Returns:
+        tuple: 依次为就绪记录、认领回执替身与授权标识。
+    """
     accepted = SimpleNamespace(claim_token='delegation-token', claim_id=str(uuid4()), claim_generation=1)
     grant_id = str(uuid4())
     return store.ready(source, accepted, grant_id=grant_id, fingerprint='SHA256:public'), accepted, grant_id
 
 
 def test_ready_receipt_replay_has_no_version_or_audit_side_effect(monkeypatch):
+    """就绪回执重放不产生版本或审计副作用，指纹不一致时按冲突拒绝。"""
     from backend.exceptions import Conflict
 
     _, host, _, _, _, store, source = environment(monkeypatch)
@@ -88,11 +111,21 @@ def test_ready_receipt_replay_has_no_version_or_audit_side_effect(monkeypatch):
 
 
 def test_cleanup_snapshot_fence_and_audit_roll_back_together(monkeypatch):
+    """清理时审计写入失败，凭证源状态与快照版本一起回滚。"""
     from backend.repositories.code_delivery import CodeDeliveryRepository
 
     _, host, _, snapshot, _, store, source = environment(monkeypatch)
 
     def reject_audit(_transaction, _source):
+        """在清理审计写入处注入故障。
+
+        Args:
+            _transaction: 未被使用的数据库事务。
+            _source: 未被使用的凭证源记录。
+
+        Raises:
+            RuntimeError: 固定抛出审计不可用错误。
+        """
         raise RuntimeError('audit outbox unavailable')
 
     monkeypatch.setattr(store, '_audit', reject_audit)
@@ -103,6 +136,7 @@ def test_cleanup_snapshot_fence_and_audit_roll_back_together(monkeypatch):
 
 
 def test_cleanup_fences_the_snapshot_before_releasing_source(monkeypatch):
+    """清理凭证源时先栅栏化快照，使快照版本号递增。"""
     from backend.repositories.code_delivery import CodeDeliveryRepository
 
     _, host, _, snapshot, _, store, source = environment(monkeypatch)
@@ -111,12 +145,18 @@ def test_cleanup_fences_the_snapshot_before_releasing_source(monkeypatch):
 
 
 def test_remote_cleanup_failure_does_not_skip_target_secret_revocation(monkeypatch):
+    """远端清理失败也不跳过目标密钥撤销，状态仍停在 cleanup。"""
     service, _, plugin, _, _, store, source = environment(monkeypatch)
     ready, _, _ = ready_source(store, source)
     calls = []
     plugin.host_delete_claimed_secret = lambda *_args: calls.append('target') or {'deleted': True, 'replayed': False, 'stale': False}
 
     def fail_remote(*_args):
+        """让 SCM 提供方调用固定失败。
+
+        Raises:
+            RuntimeError: 记录调用顺序后抛出提供方不可用错误。
+        """
         calls.append('native')
         raise RuntimeError('provider unavailable')
 
@@ -128,6 +168,7 @@ def test_remote_cleanup_failure_does_not_skip_target_secret_revocation(monkeypat
 
 
 def test_completed_cleanup_replay_does_not_repeat_remote_calls_or_reopen_state(monkeypatch):
+    """已完成清理重放不重复调用远端，也不允许把状态回退到 cleanup。"""
     from backend.exceptions import Conflict
 
     service, _, plugin, _, _, store, source = environment(monkeypatch)
@@ -148,6 +189,7 @@ def test_completed_cleanup_replay_does_not_repeat_remote_calls_or_reopen_state(m
     {'deleted': False, 'replayed': False, 'stale': True},
 ])
 def test_invalid_target_delete_receipt_still_attempts_native_cleanup(monkeypatch, receipt):
+    """目标密钥删除回执无效时仍继续执行远端原生清理。"""
     service, _, plugin, _, _, store, source = environment(monkeypatch)
     ready, _, _ = ready_source(store, source)
     calls = []
@@ -171,6 +213,11 @@ def test_reconcile_does_not_remark_row_already_cleaned_up(monkeypatch):
     plugin.host_delete_claimed_secret = lambda *_args: {'deleted': True, 'replayed': False, 'stale': False}
 
     def boom(*_args):
+        """让 SCM 提供方调用固定失败。
+
+        Raises:
+            RuntimeError: 抛出提供方不可用错误。
+        """
         raise RuntimeError('provider unavailable')
 
     plugin.host_call_scm_provider = boom
@@ -185,6 +232,7 @@ def test_reconcile_does_not_remark_row_already_cleaned_up(monkeypatch):
 
 
 def test_spec_uses_actual_user_project_repository_and_claim_version(monkeypatch):
+    """开通规格取真实的用户、项目、仓库外部标识与到期时间，且不含认领令牌。"""
     service, _, _, snapshot, remote, _, source = environment(monkeypatch)
     value = service.api_source_spec({'snapshot_id': snapshot.id, 'snapshot_version': snapshot.version, 'cleanup': False})
     assert value['repository_id'] == remote.external_id
@@ -196,6 +244,7 @@ def test_spec_uses_actual_user_project_repository_and_claim_version(monkeypatch)
 
 @pytest.mark.parametrize('role,allowed', [('developer', True), ('viewer', False), (None, False)])
 def test_source_spec_requires_current_write_membership_for_ordinary_users(monkeypatch, role, allowed):
+    """普通用户需具备当前项目的写成员身份才能读取开通规格。"""
     service, _, _, snapshot, _, _, _ = environment(monkeypatch, actor_user_id=8, role=role)
     payload = {'snapshot_id': snapshot.id, 'snapshot_version': snapshot.version, 'cleanup': False}
     if allowed:
@@ -206,6 +255,7 @@ def test_source_spec_requires_current_write_membership_for_ordinary_users(monkey
 
 
 def test_nonmember_system_admin_cannot_inherit_a_private_snapshot_key(monkeypatch):
+    """非项目成员的系统管理员不能凭超管身份继承他人私有快照凭证。"""
     from dataclasses import replace
 
     service, _, plugin, snapshot, _, _, _ = environment(monkeypatch, actor_user_id=8)
@@ -217,6 +267,7 @@ def test_nonmember_system_admin_cannot_inherit_a_private_snapshot_key(monkeypatc
 
 @pytest.mark.parametrize('changed', ['actor', 'scope', 'caller', 'permission', 'archived', 'version'])
 def test_spec_rejects_changed_identity_access_or_snapshot(monkeypatch, changed):
+    """身份、项目范围、调用方插件、权限或归档变化被拒，快照版本不符按冲突拒绝。"""
     service, host, plugin, snapshot, _, _, _ = environment(monkeypatch)
     payload = {'snapshot_id': snapshot.id, 'snapshot_version': snapshot.version, 'cleanup': False}
     if changed == 'actor':
@@ -237,6 +288,7 @@ def test_spec_rejects_changed_identity_access_or_snapshot(monkeypatch, changed):
 
 
 def test_cleanup_spec_does_not_need_a_live_user_but_requires_a_persisted_cleanup_state(monkeypatch):
+    """清理规格不依赖存活用户，但必须先有已落库的 cleanup 状态。"""
     service, _, plugin, snapshot, _, store, _ = environment(monkeypatch)
     payload = {'snapshot_id': snapshot.id, 'snapshot_version': 0, 'cleanup': True}
     with pytest.raises(PluginPermissionError):
@@ -249,6 +301,7 @@ def test_cleanup_spec_does_not_need_a_live_user_but_requires_a_persisted_cleanup
 
 @pytest.mark.parametrize('changed', [{'actor_user_id': 99}, {'cleanup': 'false'}, {'snapshot_version': True}, {'snapshot_id': '../foreign'}])
 def test_spec_rejects_unknown_and_malformed_fields(monkeypatch, changed):
+    """规格入参含未声明字段或类型非法、路径越界时按校验错误拒绝。"""
     from src.plugin_sdk.errors import PluginValidationError
 
     service, _, _, snapshot, _, _, _ = environment(monkeypatch)
@@ -257,6 +310,7 @@ def test_spec_rejects_unknown_and_malformed_fields(monkeypatch, changed):
 
 
 def test_old_worker_finish_cannot_revoke_a_new_snapshot_claim(monkeypatch):
+    """旧 worker 的 finish 不得撤销新一次快照认领，凭证源保持 preparing。"""
     service, host, plugin, snapshot, _, store, _ = environment(monkeypatch)
     records = host.context().data.repository('CodeSnapshot')
     records.update(RecordKey(snapshot.id), UpdateRecord({'error_message': ''}), expected_version=snapshot.version)
@@ -267,6 +321,7 @@ def test_old_worker_finish_cannot_revoke_a_new_snapshot_claim(monkeypatch):
 
 @pytest.mark.parametrize('retain_source', [True, 1])
 def test_broker_accepts_only_a_scoped_short_copy_and_persists_the_complete_claim(monkeypatch, retain_source):
+    """中转侧只接受作用域受限的精简副本；retain_source 非真时拒绝并留 preparing。"""
     import json
     import base64
     import hashlib
@@ -289,6 +344,18 @@ def test_broker_accepts_only_a_scoped_short_copy_and_persists_the_complete_claim
         'metadata': accepted.metadata, 'key_version': accepted.key_version}
     calls = []
     def provider(operation, payload):
+        """替身 SCM 提供方：返回克隆策略与凭证签发结果。
+
+        Args:
+            operation: 提供方操作名。
+            payload: 调用载荷。
+
+        Returns:
+            dict: 密钥策略或原生凭证签发结果。
+
+        Raises:
+            AssertionError: 操作名或载荷不符合预期时失败。
+        """
         calls.append((operation, payload))
         if operation == 'training.snapshot.key.policy':
             return {'project_id': source.project_id, 'code_repository_id': source.repository_id,
@@ -304,6 +371,21 @@ def test_broker_accepts_only_a_scoped_short_copy_and_persists_the_complete_claim
     issued = []
     plugin.host_issue_invocation_delegation = lambda **kwargs: issued.append(kwargs) or SimpleNamespace(reference='native-delegation')
     def delegated(target, api, reference, purpose, payload):
+        """校验委派调用的目标与最终用户后转入原生准备流程。
+
+        Args:
+            target: 目标插件标识。
+            api: 被委派的插件 API 名。
+            reference: 委派引用标识。
+            purpose: 委派用途说明。
+            payload: 调用载荷。
+
+        Returns:
+            object: 原生准备流程的执行结果。
+
+        Raises:
+            AssertionError: 目标插件或委派身份不符合预期时失败。
+        """
         assert target == 'training-core' and api == 'training.code_snapshot.native_prepare'
         assert issued[-1]['final_user_id'] == source.actor_user_id and issued[-1]['project_ids'] == (source.project_id,)
         return service.native_prepare(payload)
@@ -328,6 +410,7 @@ def test_broker_accepts_only_a_scoped_short_copy_and_persists_the_complete_claim
 
 
 def test_legacy_empty_snapshot_ref_uses_the_same_default_branch_as_the_worker(monkeypatch):
+    """历史空 ref 的快照按原值读取，不在此处回填默认分支。"""
     service, host, plugin, snapshot, remote, _, _ = environment(monkeypatch)
     changed = host.context().data.repository('CodeSnapshot').update(RecordKey(snapshot.id), UpdateRecord({'ref': ''}), expected_version=snapshot.version)
     claim = SimpleNamespace(snapshot_id=snapshot.id, project_id=snapshot.project_id, repository_url=remote.url,
@@ -338,6 +421,7 @@ def test_legacy_empty_snapshot_ref_uses_the_same_default_branch_as_the_worker(mo
 
 @pytest.mark.parametrize('archive_failure', [False, True])
 def test_existing_worker_resolves_and_finishes_managed_source_without_an_editor(archive_failure):
+    """既有 worker 走托管凭证路径物化快照，不选取用户密钥；归档失败时置 failed。"""
     from backend.services.code_snapshot_worker_v3 import CodeSnapshotWorkerDependencies, CodeSnapshotWorkerV3Service, CredentialBinding, SourceArchive
     from test_v3_code_snapshot_materialization import _host, _git_snapshot, NOW
 
@@ -348,6 +432,18 @@ def test_existing_worker_resolves_and_finishes_managed_source_without_an_editor(
     calls = []
 
     def archive(**kwargs):
+        """替身归档器：校验凭证归属并按开关返回结果或抛错。
+
+        Args:
+            **kwargs: 归档参数，含凭证命名空间与键名。
+
+        Returns:
+            SourceArchive: 归档对象键、摘要、大小与提交号。
+
+        Raises:
+            AssertionError: 凭证命名空间或键名不符时失败。
+            RuntimeError: archive_failure 为真时抛出归档不可用错误。
+        """
         assert kwargs['credential_namespace'] == 'snapshot-source'
         assert kwargs['credential_key'] == snapshot_id
         if archive_failure:

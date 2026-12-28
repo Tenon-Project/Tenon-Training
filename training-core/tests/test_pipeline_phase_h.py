@@ -18,6 +18,11 @@ from training_core_manifest_utils import effective_manifest
 
 @pytest.fixture(autouse=True)
 def declared_pipeline_data(monkeypatch):
+    """为每个用例绑定声明式数据上下文的 worker 插件。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+    """
     bind_declared_worker_plugin(monkeypatch)
 
 
@@ -32,6 +37,11 @@ class TestPhaseHManifest:
     @pytest.fixture(scope='class')
     @classmethod
     def manifest(cls):
+        """整个类共享一份生效后的插件 manifest。
+
+        Returns:
+            dict: 聚合了路由、权限、模型、调度任务与前端声明的 manifest。
+        """
         return effective_manifest()
 
     def test_phase_h_routes_declared(self, manifest):
@@ -175,7 +185,7 @@ class TestPipelineCRUD:
             list_pipelines(999, project_id=str(project.id))
 
     def test_pipeline_detail_keeps_latest_run_after_history_grows(self):
-        """Latest-run projection must not fail once a pipeline has history."""
+        """流水线累积多次运行后，详情与列表仍能正确投影最近一次运行。"""
         from backend.services.pipeline import create_pipeline, get_pipeline, list_pipelines, trigger_pipeline_run
 
         project, exp, env = make_dispatch_ready_project(1)
@@ -305,6 +315,7 @@ class TestPipelineCRUD:
             parse_pipeline_job_spec({'unexpected_runtime_flag': True})
 
     def test_validate_pipeline_definition_returns_machine_readable_readiness(self):
+        """校验结果以机器可读结构返回：非法步骤缺失时给出告警码但不阻止 DAG。"""
         from backend.services.pipeline import create_pipeline, validate_pipeline_definition
 
         project, _, env = make_dispatch_ready_project(1)

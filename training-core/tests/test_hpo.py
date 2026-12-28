@@ -26,6 +26,14 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _bind_hpo_declared_data(monkeypatch: pytest.MonkeyPatch):
+    """把 HPO 服务与控制器指向同一个已声明插件的数据网关。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        已绑定 SDK 上下文的插件对象。
+    """
     plugin = F.bind_declared_worker_plugin(monkeypatch)
     from backend.services import hpo, hpo_controller
 
@@ -35,25 +43,56 @@ def _bind_hpo_declared_data(monkeypatch: pytest.MonkeyPatch):
 
 
 def _searchers():
+    """延迟导入搜索器模块。
+
+    Returns:
+        module: hpo_searchers 模块对象。
+    """
     from backend.services import hpo_searchers
     return hpo_searchers
 
 
 def _hpo():
+    """延迟导入 HPO 服务模块。
+
+    Returns:
+        module: hpo 服务模块对象。
+    """
     from backend.services import hpo
     return hpo
 
 
 def _exc():
+    """延迟导入插件异常模块。
+
+    Returns:
+        module: backend.exceptions 模块对象。
+    """
     from backend import exceptions
     return exceptions
 
 
 def _make_project(user_id: int = 2001):
+    """创建带配额与阈值的测试项目。
+
+    Args:
+        user_id: 项目归属用户标识，默认 2001。
+
+    Returns:
+        Project: 新建的项目模型实例。
+    """
     return F.make_project(owner_user_id=user_id, pool_total='100', threshold='100')
 
 
 def _make_experiment(project_id):
+    """在指定项目下创建实验。
+
+    Args:
+        project_id: 所属项目标识。
+
+    Returns:
+        Experiment: 新建的实验模型实例。
+    """
     return F.make_experiment(project_id=project_id, created_by_id=2001)
 
 
@@ -61,43 +100,51 @@ class TestSearchSpace:
     """搜索空间校验测试。"""
 
     def test_const(self):
+        """常量类型超参保留固定值。"""
         s = _searchers()
         space = s.validate_search_space({'lr': {'type': 'const', 'val': 0.01}})
         assert space['lr'].type == 'const'
         assert space['lr'].val == 0.01
 
     def test_int(self):
+        """整型超参正确解析上下界。"""
         s = _searchers()
         space = s.validate_search_space({'batch_size': {'type': 'int', 'minval': 16, 'maxval': 256}})
         assert space['batch_size'].minval == 16
         assert space['batch_size'].maxval == 256
 
     def test_double(self):
+        """浮点型超参类型解析正确。"""
         s = _searchers()
         space = s.validate_search_space({'lr': {'type': 'double', 'minval': 0.0001, 'maxval': 0.1}})
         assert space['lr'].type == 'double'
 
     def test_log(self):
+        """对数型超参保留底数设置。"""
         s = _searchers()
         space = s.validate_search_space({'lr': {'type': 'log', 'minval': -4, 'maxval': -1, 'base': 10}})
         assert space['lr'].base == 10
 
     def test_categorical(self):
+        """分类型超参完整保留候选值列表。"""
         s = _searchers()
         space = s.validate_search_space({'optimizer': {'type': 'categorical', 'vals': ['adam', 'sgd', 'rmsprop']}})
         assert len(space['optimizer'].vals) == 3
 
     def test_empty_rejected(self):
+        """空搜索空间被拒绝。"""
         s = _searchers()
         with pytest.raises(Exception):
             s.validate_search_space({})
 
     def test_unknown_type_rejected(self):
+        """未知超参类型被拒绝。"""
         s = _searchers()
         with pytest.raises(Exception):
             s.validate_search_space({'x': {'type': 'unknown'}})
 
     def test_int_minval_gt_maxval_rejected(self):
+        """整型下界大于上界时被拒绝。"""
         s = _searchers()
         with pytest.raises(Exception):
             s.validate_search_space({'x': {'type': 'int', 'minval': 100, 'maxval': 10}})
@@ -146,12 +193,14 @@ class TestSampling:
     """参数采样测试。"""
 
     def test_const_sample(self):
+        """常量类型采样始终返回固定值。"""
         import random
         s = _searchers()
         spec = s.HparamSpec(type='const', val=42)
         assert s.sample_one(spec, random.Random(42)) == 42
 
     def test_int_sample_in_range(self):
+        """整型采样结果始终落在闭区间内。"""
         import random
         s = _searchers()
         spec = s.HparamSpec(type='int', minval=1, maxval=10)
@@ -160,6 +209,7 @@ class TestSampling:
             assert 1 <= val <= 10
 
     def test_double_sample_in_range(self):
+        """浮点型采样结果始终落在闭区间内。"""
         import random
         s = _searchers()
         spec = s.HparamSpec(type='double', minval=0.0, maxval=1.0)
@@ -168,6 +218,7 @@ class TestSampling:
             assert 0.0 <= val <= 1.0
 
     def test_categorical_sample_in_vals(self):
+        """分类型采样结果始终来自候选值集合。"""
         import random
         s = _searchers()
         spec = s.HparamSpec(type='categorical', vals=['a', 'b', 'c'])
@@ -176,6 +227,7 @@ class TestSampling:
             assert val in ['a', 'b', 'c']
 
     def test_sample_all(self):
+        """整体采样覆盖搜索空间中的全部超参键。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -191,6 +243,7 @@ class TestGridSearch:
     """网格搜索测试。"""
 
     def test_grid_all_combinations(self):
+        """网格生成取各超参的笛卡尔积。"""
         s = _searchers()
         space = s.validate_search_space({
             'lr': {'type': 'double', 'minval': 0.1, 'maxval': 0.3, 'count': 3},
@@ -200,6 +253,7 @@ class TestGridSearch:
         assert len(grid) == 6  # 3 * 2
 
     def test_grid_const(self):
+        """常量超参在网格中只产生一个取值。"""
         s = _searchers()
         space = s.validate_search_space({'x': {'type': 'const', 'val': 42}})
         grid = s.grid_all(space)
@@ -207,6 +261,7 @@ class TestGridSearch:
         assert grid[0]['x'] == 42
 
     def test_grid_too_large_rejected(self):
+        """网格规模超过上限时被拒绝。"""
         s = _searchers()
         space = s.validate_search_space({f'p{i}': {'type': 'categorical', 'vals': list(range(20))} for i in range(5)})
         with pytest.raises(Exception):
@@ -225,6 +280,7 @@ class TestRandomSearcher:
         assert isinstance(searcher.sampler, optuna.samplers.RandomSampler)
 
     def test_initial_trials(self):
+        """初始试验数取总上限与并发数的较小值。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -238,6 +294,7 @@ class TestRandomSearcher:
         assert searcher.pending_trials == 2
 
     def test_on_trial_completed_creates_new(self):
+        """单个试验完成后立即补位创建新试验。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -250,6 +307,7 @@ class TestRandomSearcher:
         assert isinstance(actions[0], s.CreateTrialAction)
 
     def test_max_trials_reached(self):
+        """达到总试验上限后不再补位并标记完成。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -263,6 +321,7 @@ class TestRandomSearcher:
         assert searcher.is_done()
 
     def test_snapshot_restore(self):
+        """快照恢复后已创建与待处理试验数保持一致。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -314,6 +373,7 @@ class TestGridSearcher:
         assert isinstance(searcher.sampler, optuna.samplers.GridSampler)
 
     def test_initial_trials_from_grid(self):
+        """初始试验按网格顺序派发，剩余额度相应扣减。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -326,6 +386,7 @@ class TestGridSearcher:
         assert len(searcher.remaining) == 4  # 6 - 2
 
     def test_on_trial_completed_consumes_remaining(self):
+        """试验完成后从剩余网格中取下一个组合继续。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -356,6 +417,7 @@ class TestAshaSearcher:
         assert isinstance(searcher.pruner, optuna.pruners.SuccessiveHalvingPruner)
 
     def test_initial_trials(self):
+        """初始试验数等于配置的并发上限。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -415,11 +477,12 @@ class TestAshaSearcher:
             searcher.on_trial_created(f'trial-{i}')
         for i in range(5):
             searcher.on_trial_completed(f'trial-{i}', float(i) * 0.1, step=100)
-        # With divisor=2 and 5 metrics, num_continue = max(5//2, 1) = 2
-        # So top 2 continue, bottom 3 are pruned
+        # divisor=2 且有 5 个中间指标时 num_continue = max(5//2, 1) = 2
+        # 因此前 2 名继续，后 3 名被裁剪
         assert searcher.created_trials >= 5
 
     def test_snapshot_restore(self):
+        """ASHA 快照恢复后保留 trial 计数与 rung 结构。"""
         import random
         s = _searchers()
         space = s.validate_search_space({
@@ -433,7 +496,7 @@ class TestAshaSearcher:
         restored = s.AshaSearcher.restore(snapshot)
         assert restored.created_trials == searcher.created_trials
         assert len(restored.rungs) == 3
-        # trial_rungs may be empty after restore if keys are string-based
+        # 若 rung 的键是字符串形态，恢复后 trial_rungs 可能为空
         assert isinstance(restored.rungs[0].get('metrics', []), list)
 
 
@@ -442,6 +505,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_create_and_get(self):
+        """创建 Study 后初始状态为 draft，且可按 ID 读回。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -465,6 +529,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_list(self):
+        """列出项目下的全部 Study。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -480,6 +545,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_duplicate_name_rejected(self):
+        """同一项目内重名 Study 在创建时被拒绝。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -499,6 +565,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_concurrent_duplicate_create_has_one_winner(self):
+        """并发创建同名 Study 时只有一条成功，另一条报冲突。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         F.get_model('HpoProjectAdmissionGate').objects.create(
@@ -510,6 +577,14 @@ class TestHpoStudy:
         barrier = threading.Barrier(2)
 
         def create(index: int) -> str:
+            """在屏障同步后并发创建 Study，并归类成功或冲突结果。
+
+            Args:
+                index: 用于区分两个线程的序号，作为常量超参取值。
+
+            Returns:
+                str: 以 created: 或 conflict: 为前缀的结果描述。
+            """
             barrier.wait(timeout=5)
             try:
                 result = _hpo().create_study(
@@ -533,6 +608,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_start_and_pause(self):
+        """启动后状态转 running，暂停后转 paused。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -549,6 +625,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_start_pending_approval_can_resume_after_approval(self, monkeypatch):
+        """启动需审批时进入待审态，审批过期/不可用报错，通过后恢复运行。"""
         project = F.make_project(owner_user_id=2001, pool_total='100', threshold=None)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -593,6 +670,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_cancel(self):
+        """取消运行中的 Study 后状态转 cancelled。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -608,6 +686,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_start_non_draft_rejected(self):
+        """非 draft 状态的 Study 不能重复启动。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -623,6 +702,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_cross_project(self):
+        """跨项目用户列出 Study 时抛出 IDOR 异常。"""
         project = _make_project(2001)
         F.make_project(owner_user_id=2002, pool_total='100')
         hpo = _hpo()
@@ -631,6 +711,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_invalid_strategy_rejected(self):
+        """未定义的搜索策略在创建时被拒绝。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -656,6 +737,7 @@ class TestHpoStudy:
         ),
     )
     def test_create_rejects_invalid_numeric_types_and_ranges(self, field, value):
+        """数值型配置项的类型错误与越界取值一律被拒。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         values = {
@@ -677,6 +759,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_concurrent_gt_max_trials_rejected(self):
+        """并发数大于总试验上限时被拒绝。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -691,6 +774,7 @@ class TestHpoStudy:
 
     @pytest.mark.django_db(transaction=True)
     def test_empty_search_space_rejected(self):
+        """空搜索空间在创建 Study 时被拒绝。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -708,6 +792,7 @@ class TestHpoTrials:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_trials_empty(self):
+        """新建 Study 尚无试验时列表为空。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()
@@ -722,6 +807,7 @@ class TestHpoTrials:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_list_trials(self):
+        """跨项目用户列出试验时抛出 IDOR 异常。"""
         project = _make_project(2001)
         exp = _make_experiment(project.id)
         hpo = _hpo()

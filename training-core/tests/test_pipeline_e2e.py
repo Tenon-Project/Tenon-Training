@@ -1,4 +1,4 @@
-"""Pipeline API E2E tests — 覆盖所有身份和所有场景.
+"""流水线 API 端到端测试，覆盖所有身份与所有场景。
 
 运行: cd /Volumes/Projects/Tenon && pytest plugins/training-core/tests/test_pipeline_e2e.py -v
 """
@@ -13,11 +13,21 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def declared_pipeline_data(monkeypatch):
+    """为每个用例绑定声明式数据上下文的 worker 插件。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+    """
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 @pytest.fixture
 def actor():
+    """准备带资源池的超管操作者上下文。
+
+    Returns:
+        ActorContext: 用户 1001 的超管身份上下文。
+    """
     from backend.dtos import ActorContext
     pool = F.make_user_pool(user_id=1001, total='1000')
     return ActorContext(user_id=1001, username='e2e-user', is_superuser=True)
@@ -25,12 +35,20 @@ def actor():
 
 @pytest.fixture
 def project(actor):
+    """为操作者创建一个项目。
+
+    Args:
+        actor: 项目归属的操作者上下文。
+
+    Returns:
+        Project: 已入库的项目记录。
+    """
     return F.make_project(owner_user_id=actor.user_id, pool_total='100')
 
 
 @pytest.mark.django_db(transaction=True)
 def test_pipeline_crud_and_run(actor, project):
-    """E2E: create pipeline → get detail → trigger run → get run → cancel run → list."""
+    """端到端覆盖创建流水线、读详情、触发运行、读运行与取消运行。"""
     from backend.services import pipeline as pipeline_service
     from backend.services import _common as _C
 
@@ -97,7 +115,7 @@ def test_pipeline_crud_and_run(actor, project):
 
 @pytest.mark.django_db(transaction=True)
 def test_pipeline_list_empty_project(actor, project):
-    """E2E: List pipelines on empty project returns empty."""
+    """空项目下查询流水线返回空结果。"""
     from backend.services import _common as _C
     Pipeline = F.get_model('Pipeline')
     pipelines = list(Pipeline.objects.filter(project_id=project.id))
@@ -106,7 +124,7 @@ def test_pipeline_list_empty_project(actor, project):
 
 @pytest.mark.django_db(transaction=True)
 def test_pipeline_dag_validation(actor, project):
-    """E2E: Circular DAG is detected and pipeline is created with is_valid=False."""
+    """环形依赖被识别为非法，流水线仍创建但 is_valid 为假。"""
     from backend.services import pipeline as pipeline_service
 
     env = F.make_env_preset_version(project_id=project.id, created_by_id=actor.user_id)

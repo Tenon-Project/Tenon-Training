@@ -1,3 +1,4 @@
+"""外部数据集树导入测试，覆盖租约签发、回执校验、派生条目物化与 GC 回收。"""
 from __future__ import annotations
 
 import hashlib
@@ -20,6 +21,14 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_plugin(monkeypatch):
+    """绑定已声明插件，并接入真实的外部归档结果验签适配器。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        已绑定 SDK 上下文并挂载验签能力的插件对象。
+    """
     from src.apps.plugin.ports.external_archive_import import ExternalArchiveResultVerification
     plugin = F.bind_declared_worker_plugin(monkeypatch)
     monkeypatch.setattr(plugin, 'host_verify_external_archive_result',
@@ -29,15 +38,29 @@ def _declared_plugin(monkeypatch):
 
 
 def _proof_adapter():
+    """构造使用固定测试密钥的外部归档导入端口适配器。
+
+    Returns:
+        ExternalArchiveImportPortAdapter: 用于编解码结果回执的适配器实例。
+    """
     from src.apps.plugin.core.external_archive_import_adapter import ExternalArchiveImportPortAdapter
     return ExternalArchiveImportPortAdapter(downloader=None, storage=None,
         signing_key=b'external-import-test-proof-key', clock=time.time)
 
 
 def _attest(payload):
+    """为导入载荷附加与租约绑定的合法结果回执。
+
+    Args:
+        payload: 含 lease_id、entries 与 created_blob_hashes 的导入载荷。
+
+    Returns:
+        dict: 追加 original_entries 与签名 receipt 后的载荷副本。
+    """
     lease = F.get_model('DatasetExternalImportLease').objects.get(id=payload['lease_id'])
     originals = normalize_import_entries(payload['entries'])
     def digest(value):
+        """对任意可 JSON 序列化的值计算规范化摘要。"""
         return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
     proof = {'purpose': 'external-archive-result-v1', 'lease_id': str(lease.id),
         'caller_plugin_id': lease.caller_plugin_id, 'target_plugin_id': 'training-core',
@@ -49,6 +72,7 @@ def _attest(payload):
 
 
 def test_external_tree_import_models_are_declared():
+    """清单声明了租约与 blob 引用模型，且关键字段的唯一性与主键约束正确。"""
     models = {
         item["name"]: item
         for item in effective_manifest().get("database_models") or []
@@ -61,6 +85,7 @@ def test_external_tree_import_models_are_declared():
 
 
 def test_external_tree_import_plugin_apis_and_contract_are_declared():
+    """清单声明了四个导入插件 API，且 JSON Schema 契约的操作集合一致。"""
     manifest = effective_manifest()
     api_names = {item["name"] for item in manifest.get("plugin_apis") or []}
     assert {
@@ -85,6 +110,7 @@ def test_external_tree_import_plugin_apis_and_contract_are_declared():
 
 
 def test_external_tree_import_start_is_strict_and_frozen():
+    """导入启动请求为冻结 DTO，构造后不可再修改字段。"""
     request = ExternalTreeImportStart(
         project_id="11111111-1111-1111-1111-111111111111",
         dataset_name="external-cars",
@@ -99,6 +125,7 @@ def test_external_tree_import_start_is_strict_and_frozen():
 
 
 def test_normalize_import_entries_rejects_duplicate_and_unsafe_paths():
+    """条目归一化拒绝重复路径与含回溯的非法路径。"""
     valid = {
         "path": "labels/train/a.txt",
         "sha256": "a" * 64,
@@ -114,21 +141,28 @@ def test_normalize_import_entries_rejects_duplicate_and_unsafe_paths():
 
 
 def test_materialize_derived_text_entry_appends_inside_training_core_cas():
+    """派生条目在源文本后追加内容，并写入 training-core 自己的 CAS 前缀。"""
     source = b"path: ./\ntrain: train.txt\nnames:\n  0: road-sign\n"
     source_hash = hashlib.sha256(source).hexdigest()
 
     class _StoragePlugin:
+        """替身存储插件：只放行源对象的 CAS 读取并记录写入。"""
+
         def __init__(self):
+            """初始化写入记录列表。"""
             self.writes = []
 
         def host_storage_read(self, key, **_kwargs):
+            """断言只读取指定源对象并返回其原始字节。"""
             assert key == f"cas/{source_hash[:2]}/{source_hash}"
             return source
 
         def host_storage_head(self, _key):
+            """始终返回 None，表示目标对象尚不存在。"""
             return None
 
         def host_storage_write(self, key, data, **kwargs):
+            """记录一次对象写入的键、内容与元数据。"""
             self.writes.append((key, bytes(data), kwargs))
 
     plugin = _StoragePlugin()
@@ -158,21 +192,28 @@ def test_materialize_derived_text_entry_appends_inside_training_core_cas():
 
 
 def test_materialize_derived_text_entry_applies_exact_replacements_before_append():
+    """派生条目先执行精确文本替换，再追加内容，顺序不可颠倒。"""
     source = b"names:\n  0: road-sign\npath: .\ntrain: train.txt\n"
     source_hash = hashlib.sha256(source).hexdigest()
 
     class _StoragePlugin:
+        """替身存储插件：只放行源对象的 CAS 读取并记录写入。"""
+
         def __init__(self):
+            """初始化写入记录列表。"""
             self.writes = []
 
         def host_storage_read(self, key, **_kwargs):
+            """断言只读取指定源对象并返回其原始字节。"""
             assert key == f"cas/{source_hash[:2]}/{source_hash}"
             return source
 
         def host_storage_head(self, _key):
+            """始终返回 None，表示目标对象尚不存在。"""
             return None
 
         def host_storage_write(self, key, data, **kwargs):
+            """记录一次对象写入的键、内容与元数据。"""
             self.writes.append((key, bytes(data), kwargs))
 
     plugin = _StoragePlugin()
@@ -195,20 +236,27 @@ def test_materialize_derived_text_entry_applies_exact_replacements_before_append
 
 
 def test_materialize_derived_text_entry_replaces_exact_declared_count():
+    """替换次数与声明的 expected_count 不符时按精确计数校验通过。"""
     source = b"data/images/train/a.jpg\ndata/images/train/b.jpg\n"
     source_hash = hashlib.sha256(source).hexdigest()
 
     class _StoragePlugin:
+        """替身存储插件：无条件返回源内容并记录写入。"""
+
         def __init__(self):
+            """初始化写入记录列表。"""
             self.writes = []
 
         def host_storage_read(self, _key, **_kwargs):
+            """返回源对象的原始字节，不校验键名。"""
             return source
 
         def host_storage_head(self, _key):
+            """始终返回 None，表示目标对象尚不存在。"""
             return None
 
         def host_storage_write(self, key, data, **kwargs):
+            """记录一次对象写入的键、内容与元数据。"""
             self.writes.append((key, bytes(data), kwargs))
 
     plugin = _StoragePlugin()
@@ -230,6 +278,16 @@ def test_materialize_derived_text_entry_replaces_exact_declared_count():
 
 
 def _entry(path: str, blob_hash: str = "a" * 64, size_bytes: int = 10):
+    """构造一条指向 CAS 对象key 的导入条目。
+
+    Args:
+        path: 条目在数据集中的相对路径。
+        blob_hash: 内容的 SHA-256 十六进制串。
+        size_bytes: 内容字节数。
+
+    Returns:
+        dict: 含路径、哈希、大小、对象 key 与 MIME 类型的条目字典。
+    """
     return {
         "path": path,
         "sha256": blob_hash,
@@ -240,6 +298,14 @@ def _entry(path: str, blob_hash: str = "a" * 64, size_bytes: int = 10):
 
 
 def _content_hash(entries) -> str:
+    """按路径排序聚合条目，计算导入内容的整体哈希。
+
+    Args:
+        entries: 导入条目序列。
+
+    Returns:
+        str: 聚合后的 SHA-256 十六进制串。
+    """
     digest = hashlib.sha256()
     for item in sorted(entries, key=lambda row: row["path"]):
         digest.update(item["path"].encode("utf-8"))
@@ -253,6 +319,7 @@ def _content_hash(entries) -> str:
 
 @pytest.mark.django_db(transaction=True)
 def test_finalize_creates_one_version_and_deduplicated_blob_refs(monkeypatch):
+    """完成导入只建一个版本，blob 引用去重计数，各类伪造回执均被拒。"""
     project = F.make_project(owner_user_id=801, pool_total="10")
     monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
         "token": "signed-lease-token",
@@ -318,6 +385,7 @@ def test_finalize_creates_one_version_and_deduplicated_blob_refs(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_finalize_rejects_wrong_actor_and_content_hash(monkeypatch):
+    """完成导入校验发起用户身份与 content_hash 一致性，不符即拒绝。"""
     project = F.make_project(owner_user_id=802, pool_total="10")
     monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
         "token": "signed-lease-token",
@@ -355,6 +423,7 @@ def test_finalize_rejects_wrong_actor_and_content_hash(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_version_decrements_blob_refs_and_removes_file_rows(monkeypatch):
+    """删除数据集版本时同步删除文件行并把 blob 引用计数减到零。"""
     project = F.make_project(owner_user_id=805, pool_total="10")
     monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
         "token": f"signed-{kwargs['lease_id']}",
@@ -406,6 +475,7 @@ def test_delete_version_decrements_blob_refs_and_removes_file_rows(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_finalize_rolls_back_rows_and_retains_gc_candidates_on_file_conflict(monkeypatch):
+    """写文件行冲突时整体回滚，租约转 aborted 并保留待回收的 blob 候选。"""
     project = F.make_project(owner_user_id=806, pool_total="10")
     monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
         "token": f"signed-{kwargs['lease_id']}",
@@ -434,6 +504,7 @@ def test_finalize_rolls_back_rows_and_retains_gc_candidates_on_file_conflict(mon
     original_create = PluginDataRepository._create
 
     def fail_dataset_file_create(repository, grant, request):
+        """让 DatasetFile 的落库抛错，其余授权照常走原实现。"""
         if grant.name == "DatasetFile":
             raise RuntimeError("file conflict")
         return original_create(repository, grant, request)
@@ -463,6 +534,7 @@ def test_finalize_rolls_back_rows_and_retains_gc_candidates_on_file_conflict(mon
 
 @pytest.mark.django_db(transaction=True)
 def test_gc_never_deletes_blob_still_referenced_by_dataset_file(monkeypatch, _declared_plugin):
+    """GC 不删除仍被 DatasetFile 引用的 blob，仅计为保留。"""
     DatasetFile = F.get_model("DatasetFile")
     DatasetFile.objects.create(
         id=uuid.uuid4(),
@@ -487,6 +559,7 @@ def test_gc_never_deletes_blob_still_referenced_by_dataset_file(monkeypatch, _de
 
 @pytest.mark.django_db(transaction=True)
 def test_gc_deletes_unreferenced_aborted_lease_candidates(monkeypatch, _declared_plugin):
+    """已中止且无引用的租约候选 blob 被 GC 删除并清空候选列表。"""
     project = F.make_project(owner_user_id=807, pool_total="10")
     monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
         "token": f"signed-{kwargs['lease_id']}",
@@ -540,6 +613,7 @@ def test_gc_deletes_unreferenced_aborted_lease_candidates(monkeypatch, _declared
 
 @pytest.mark.django_db(transaction=True)
 def test_update_external_import_keeps_dataset_branch_and_old_version(monkeypatch):
+    """更新导入沿用同一数据集与分支，保留旧版本文件并推进分支头。"""
     project = F.make_project(owner_user_id=801, pool_total="10")
     monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
         "token": f"signed-lease-token-{kwargs['lease_id']}", "lease_id": kwargs["lease_id"],
@@ -555,6 +629,7 @@ def test_update_external_import_keeps_dataset_branch_and_old_version(monkeypatch
         source_uri="cvat://connection/00000000-0000-0000-0000-000000000123/task/47")
 
     def complete(version, entries, **target):
+        """串起申请租约、构造证明载荷到 finalize 落库的完整流程。"""
         start = service.start_external_tree_import(actor, ExternalTreeImportStart(
             version=version, **common, **target))
         payload = _attest({"lease_id": start["lease_id"], "entries": entries,
@@ -595,6 +670,7 @@ def test_update_external_import_keeps_dataset_branch_and_old_version(monkeypatch
 
 @pytest.mark.django_db(transaction=True)
 def test_update_external_import_bootstraps_branch_atomically(monkeypatch):
+    """无分支的历史数据集在首次更新时原子地引导出 main 分支。"""
     project = F.make_project(owner_user_id=801, pool_total="10")
     monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
         "token": f"signed-lease-token-{kwargs['lease_id']}", "lease_id": kwargs["lease_id"],
@@ -610,6 +686,7 @@ def test_update_external_import_bootstraps_branch_atomically(monkeypatch):
         source_uri="cvat://connection/00000000-0000-0000-0000-000000000123/task/47")
 
     def complete(version, entries, **target):
+        """串起申请租约、构造证明载荷到 finalize 落库的完整流程。"""
         start = service.start_external_tree_import(actor, ExternalTreeImportStart(
             version=version, **common, **target))
         payload = _attest({"lease_id": start["lease_id"], "entries": entries,

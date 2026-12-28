@@ -28,11 +28,21 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def declared_pipeline_data(monkeypatch):
+    """为每个用例绑定声明式数据上下文的 worker 插件。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+    """
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 @pytest.fixture
 def actor():
+    """准备带资源池的普通用户操作者上下文。
+
+    Returns:
+        ActorContext: 用户 3001 的非超管身份上下文。
+    """
     from backend.dtos import ActorContext
     pool = F.make_user_pool(user_id=3001, total='1000')
     return ActorContext(user_id=3001, username='scenario-user', is_superuser=False)
@@ -40,6 +50,14 @@ def actor():
 
 @pytest.fixture
 def project(actor):
+    """创建场景项目并把操作者登记为属主成员。
+
+    Args:
+        actor: 项目归属的操作者上下文。
+
+    Returns:
+        Project: 已入库并带属主成员关系的项目记录。
+    """
     Project = F.get_model('Project')
     project = Project.objects.create(
         id=uuid_mod.uuid4(),
@@ -73,7 +91,18 @@ def _step_spec(env_version) -> dict:
 
 
 def _step_id_from_key(pipeline_id, step_key):
-    """Helper: 从 pipeline detail 中查找 step_id。"""
+    """从流水线详情中按 step_key 查找步骤标识。
+
+    Args:
+        pipeline_id: 流水线标识。
+        step_key: 步骤键名。
+
+    Returns:
+        str: 匹配的步骤标识。
+
+    Raises:
+        ValueError: 流水线中不存在该步骤键时抛出。
+    """
     detail = get_pipeline(pipeline_id)
     for s in detail['steps']:
         if s['step_key'] == step_key:
@@ -121,7 +150,7 @@ def test_linear_pipeline_all_success(actor, project, experiment, env_version):
     detail = get_pipeline_run(run_id)
     step_states = {s['step_key']: s['state'] for s in detail['steps']}
     assert step_states['pre'] == 'completed'
-    assert step_states['train'] == 'pending'  # Now unblocked
+    assert step_states['train'] == 'pending'  # 依赖已解除阻塞
     assert step_states['eval'] == 'waiting_deps'
 
     train_step_id = _step_id_from_key(pipeline_id, 'train')
@@ -129,7 +158,7 @@ def test_linear_pipeline_all_success(actor, project, experiment, env_version):
     detail = get_pipeline_run(run_id)
     step_states = {s['step_key']: s['state'] for s in detail['steps']}
     assert step_states['train'] == 'completed'
-    assert step_states['eval'] == 'pending'  # Now unblocked
+    assert step_states['eval'] == 'pending'  # 依赖已解除阻塞
 
     eval_step_id = _step_id_from_key(pipeline_id, 'eval')
     advance_pipeline_run(run_id=run_id, completed_step_id=eval_step_id)
@@ -189,7 +218,7 @@ def test_pipeline_failure_skips_downstream(actor, project, experiment, env_versi
     step_states = {s['step_key']: s['state'] for s in detail['steps']}
     assert step_states['pre'] == 'failed'
     assert step_states['train'] == 'skipped'
-    # Pipeline run should be failed since all steps are now terminal
+    # 所有步骤均已进入终态，流水线运行应判为 failed
     assert detail['state'] == 'failed'
 
 
@@ -217,22 +246,22 @@ def test_pipeline_step_retry_then_success(actor, project, experiment, env_versio
 
     pre_step_id = _step_id_from_key(pipeline_id, 'pre')
 
-    # First failure — should trigger retry (state stays pending, retry_attempt=1)
+    # 首次失败应触发重试（状态保持 pending，retry_attempt=1）
     retry_result = mark_step_failed(run_id=run_id, step_id=pre_step_id, error_message='Disk full')
     assert retry_result['action'] == 'retry'
     assert retry_result['retry_attempt'] == 1
 
     detail = get_pipeline_run(run_id)
     step_states = {s['step_key']: s['state'] for s in detail['steps']}
-    assert step_states['pre'] == 'pending'  # Retried
+    assert step_states['pre'] == 'pending'  # 已重试
     assert step_states['train'] == 'waiting_deps'
 
-    # Now succeed the retried step
+    # 让重试后的步骤成功
     advance_pipeline_run(run_id=run_id, completed_step_id=pre_step_id)
     detail = get_pipeline_run(run_id)
     step_states = {s['step_key']: s['state'] for s in detail['steps']}
     assert step_states['pre'] == 'completed'
-    assert step_states['train'] == 'pending'  # Unblocked
+    assert step_states['train'] == 'pending'  # 依赖已解除阻塞
 
     train_step_id = _step_id_from_key(pipeline_id, 'train')
     advance_pipeline_run(run_id=run_id, completed_step_id=train_step_id)
@@ -289,9 +318,9 @@ def test_empty_pipeline_trigger_rejected(actor, project, experiment):
         edges=[],
     )
     pipeline_id = result['pipeline_id']
-    assert result['is_valid'] is False  # Empty DAG is invalid
+    assert result['is_valid'] is False  # 空 DAG 属于非法定义
 
-    # Trigger should raise (catch any exception since class identity may differ across imports)
+    # 触发应抛异常（跨模块导入时异常类身份可能不同，故捕获任意异常）
     try:
         trigger_pipeline_run(
             actor_user_id=actor.user_id, pipeline_id=pipeline_id,
@@ -328,7 +357,7 @@ def test_diamond_pipeline_waits_for_both_branches(actor, project, experiment, en
         experiment_id=str(experiment.id))
     run_id = run['run_id']
 
-    # Complete A first
+    # 先完成 A
     a_step_id = _step_id_from_key(pipeline_id, 'a')
     advance_pipeline_run(run_id=run_id, completed_step_id=a_step_id)
     detail = get_pipeline_run(run_id)
@@ -337,14 +366,14 @@ def test_diamond_pipeline_waits_for_both_branches(actor, project, experiment, en
     assert step_states['c'] == 'pending'
     assert step_states['d'] == 'waiting_deps'
 
-    # Complete B only — D should still wait for C
+    # 只完成 B，D 仍应等待 C
     b_step_id = _step_id_from_key(pipeline_id, 'b')
     advance_pipeline_run(run_id=run_id, completed_step_id=b_step_id)
     detail = get_pipeline_run(run_id)
     step_states = {s['step_key']: s['state'] for s in detail['steps']}
-    assert step_states['d'] == 'waiting_deps'  # Still waiting for C
+    assert step_states['d'] == 'waiting_deps'  # 仍在等待 C
 
-    # Complete C — now D unblocks
+    # 完成 C，D 才解锁
     c_step_id = _step_id_from_key(pipeline_id, 'c')
     advance_pipeline_run(run_id=run_id, completed_step_id=c_step_id)
     detail = get_pipeline_run(run_id)

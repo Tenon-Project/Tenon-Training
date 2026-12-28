@@ -24,6 +24,14 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _bind_model_registry_declared_data(monkeypatch: pytest.MonkeyPatch):
+    """为全部用例绑定声明式数据上下文的 worker 插件与审批客户端。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        object: 已绑定的插件替身。
+    """
     plugin = F.bind_declared_worker_plugin(monkeypatch)
     from training_core_approval_fixtures import bind_review_client
     bind_review_client(plugin.ctx)
@@ -61,9 +69,18 @@ class _ModelStoragePlugin:
     """模型版本下载 URL 测试用对象存储宿主适配器。"""
 
     def __init__(self) -> None:
+        """初始化预签名请求的收集容器。"""
         self.presigned_requests: list[tuple[str, int]] = []
 
     def host_storage_head(self, key: str) -> dict[str, str] | None:
+        """探测对象是否存在，仅测试用的模型对象键返回存在。
+
+        Args:
+            key: 对象存储键。
+
+        Returns:
+            dict | None: 存在时返回含键名的字典，否则返回 None。
+        """
         return {'key': key} if key == 'models/m1/v1/model.bin' else None
 
     def host_storage_presigned_get(self, key: str, *, expires_seconds: int) -> str:
@@ -73,16 +90,34 @@ class _ModelStoragePlugin:
 
 
 def _svc():
+    """取回模型注册表服务模块。
+
+    Returns:
+        module: backend.services.model_registry 模块对象。
+    """
     from backend.services import model_registry
     return model_registry
 
 
 def _exc():
+    """取回插件异常模块。
+
+    Returns:
+        module: backend.exceptions 模块对象。
+    """
     from backend import exceptions
     return exceptions
 
 
 def _make_project(user_id: int = 1001):
+    """创建归属指定用户且带资源池配额的项目。
+
+    Args:
+        user_id: 项目归属用户标识。
+
+    Returns:
+        Project: 已入库的项目记录。
+    """
     return F.make_project(owner_user_id=user_id, pool_total='100')
 
 
@@ -144,9 +179,11 @@ def _make_source_context(project, user_id: int = 1001):
 
 
 class TestRegisteredModel:
+    """注册模型 CRUD、唯一约束、归档过滤与跨项目 IDOR 用例。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_create_and_get(self):
+        """创建注册模型后可按项目读回，版本号初始为空。"""
         project = _make_project(1001)
         svc = _svc()
         created = svc.create_registered_model(
@@ -161,6 +198,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_list(self):
+        """列表返回项目内全部注册模型，并带归属人显示名。"""
         project = _make_project(1001)
         svc = _svc()
         svc.create_registered_model(F.actor(1001), str(project.id), name='model-a')
@@ -171,6 +209,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_exposes_latest_version_number_from_registry_sequence(self):
+        """列表暴露的最新版本号取自注册表序列，与版本创建次数一致。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='versioned-model')
@@ -181,6 +220,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_exposes_project_scoped_latest_version_summary(self):
+        """列表内联最新版本摘要，含阶段、状态与指标且按项目隔离。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='summary-model')
@@ -201,6 +241,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_duplicate_name_rejected(self):
+        """同项目内重名的注册模型被拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         svc.create_registered_model(F.actor(1001), str(project.id), name='dup')
@@ -209,6 +250,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_update(self):
+        """更新描述与归档标记后返回最新值。"""
         project = _make_project(1001)
         svc = _svc()
         created = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -246,6 +288,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_cascades_all_version_metadata(self):
+        """删除注册模型级联清理版本、别名、签名、模型卡与晋级请求。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -277,10 +320,19 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_concurrent_duplicate_model_create_has_one_winner(self):
+        """并发创建同名模型只有一个成功，另一个按冲突失败。"""
         project = _make_project(1001)
         barrier = threading.Barrier(2)
 
         def create_model(_index: int) -> str:
+            """对齐起跑后创建模型，冲突时返回 conflict 标记。
+
+            Args:
+                _index: 未被使用的线程序号。
+
+            Returns:
+                str: 成功时返回 created: 前缀加模型 ID，冲突时返回 conflict。
+            """
             barrier.wait(timeout=5)
             try:
                 result = _svc().create_registered_model(
@@ -301,6 +353,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_cross_project(self):
+        """他项目用户无法列出本项目注册模型，按越权拒绝。"""
         project = _make_project(1001)
         F.make_project(owner_user_id=1002, pool_total='100')
         svc = _svc()
@@ -309,6 +362,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_invalid_name_rejected(self):
+        """空名称与含非法字符的名称都被拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         with pytest.raises(_exc().ValidationError):
@@ -318,6 +372,7 @@ class TestRegisteredModel:
 
     @pytest.mark.django_db(transaction=True)
     def test_archived_model_excluded_from_list(self):
+        """已归档模型默认不出现在列表，显式要求时才返回。"""
         project = _make_project(1001)
         svc = _svc()
         svc.create_registered_model(F.actor(1001), str(project.id), name='active')
@@ -331,9 +386,11 @@ class TestRegisteredModel:
 
 
 class TestModelVersion:
+    """模型版本创建、来源血缘、阶段筛选与下载 URL 用例。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_create_version_auto_increment(self):
+        """版本号在同一注册模型内自增。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -344,6 +401,7 @@ class TestModelVersion:
 
     @pytest.mark.django_db(transaction=True)
     def test_concurrent_version_create_retries_cas_without_duplicate(self):
+        """并发创建版本经 CAS 重试全部成功，版本号连续且不重复。"""
         project = _make_project(1001)
         model = _svc().create_registered_model(
             F.actor(1001), str(project.id), name='concurrent-versions',
@@ -351,6 +409,14 @@ class TestModelVersion:
         barrier = threading.Barrier(2)
 
         def create_version(_index: int) -> dict[str, object] | str:
+            """对齐起跑后创建模型版本，冲突时返回 conflict 标记。
+
+            Args:
+                _index: 未被使用的线程序号。
+
+            Returns:
+                dict | str: 成功时返回版本字典，冲突时返回 conflict。
+            """
             barrier.wait(timeout=5)
             try:
                 return _svc().create_model_version(
@@ -370,6 +436,7 @@ class TestModelVersion:
 
     @pytest.mark.django_db(transaction=True)
     def test_create_with_source(self):
+        """带来源运行时创建版本，记录来源并在详情中带出任务入口。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -387,6 +454,7 @@ class TestModelVersion:
 
     @pytest.mark.django_db(transaction=True)
     def test_idempotent_source_model_version_id(self):
+        """同一来源模型版本重复创建返回同一版本记录。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -403,6 +471,7 @@ class TestModelVersion:
 
     @pytest.mark.django_db(transaction=True)
     def test_source_references_are_project_scoped(self):
+        """引用其他项目的运行时与任务作为来源被拒绝。"""
         project = _make_project(1001)
         other_project = _make_project(1002)
         svc = _svc()
@@ -420,6 +489,7 @@ class TestModelVersion:
 
     @pytest.mark.django_db(transaction=True)
     def test_source_run_and_job_must_match(self):
+        """来源运行时与来源任务必须属于同一次执行，交叉引用被拒。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -436,6 +506,7 @@ class TestModelVersion:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_by_stage(self):
+        """版本列表可按阶段筛选，只返回处于该阶段的版本。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -450,6 +521,7 @@ class TestModelVersion:
 
     @pytest.mark.django_db(transaction=True)
     def test_archived_model_blocks_version_creation(self):
+        """注册模型已归档时不再接受新版本创建。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -459,6 +531,7 @@ class TestModelVersion:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_cross_project_version(self):
+        """他项目用户无法读取本项目的模型版本，按越权拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -510,9 +583,11 @@ class TestModelVersion:
 
 @pytest.mark.usefixtures('confirmed_host_decision')
 class TestStageTransition:
+    """阶段转换用例：低风险直通、高风险审批门控与重放语义。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_low_risk_direct_transition(self):
+        """低风险转换直接生效，无需审批。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -522,6 +597,7 @@ class TestStageTransition:
 
     @pytest.mark.django_db(transaction=True)
     def test_same_stage_noop(self):
+        """转换到当前阶段是空操作，不产生副作用。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -532,6 +608,7 @@ class TestStageTransition:
 
     @pytest.mark.django_db(transaction=True)
     def test_invalid_stage_rejected(self):
+        """目标阶段不在合法枚举内时按校验错误拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -651,9 +728,11 @@ class TestStageTransition:
 
 
 class TestModelAlias:
+    """模型别名 CRUD 用例，含 champion 别名指向切换与归属校验。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_set_and_list_alias(self):
+        """设置别名后可列出该别名及其指向的版本。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -669,6 +748,7 @@ class TestModelAlias:
 
     @pytest.mark.django_db(transaction=True)
     def test_update_alias_pointing_to_new_version(self):
+        """同名别名改指向新版本时更新而非新建。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -680,6 +760,7 @@ class TestModelAlias:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_alias(self):
+        """删除别名后列表不再返回该别名。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -691,6 +772,7 @@ class TestModelAlias:
 
     @pytest.mark.django_db(transaction=True)
     def test_invalid_alias_name(self):
+        """含非法字符的别名被拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -700,6 +782,7 @@ class TestModelAlias:
 
     @pytest.mark.django_db(transaction=True)
     def test_alias_version_not_belonging_to_model(self):
+        """别名不能指向不属于该模型的版本，按未找到拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         model_a = svc.create_registered_model(F.actor(1001), str(project.id), name='a')
@@ -710,9 +793,11 @@ class TestModelAlias:
 
 
 class TestModelSignature:
+    """模型签名 upsert 用例，覆盖输入输出契约、参数校验与非法值拒绝。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_set_and_get(self):
+        """设置签名后可读回输入输出的名称、类型与形状。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -732,6 +817,7 @@ class TestModelSignature:
 
     @pytest.mark.django_db(transaction=True)
     def test_update_existing(self):
+        """同一版本重复设置签名覆盖为新的输入输出列表。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -748,6 +834,7 @@ class TestModelSignature:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_returns_none_when_absent(self):
+        """版本未设置签名时读取返回 None。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -866,9 +953,11 @@ class TestModelSignature:
 
 
 class TestModelCard:
+    """模型卡 upsert 用例，覆盖正文、风险条目与长度上限。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_set_and_get(self):
+        """设置模型卡后可读回正文与风险条目。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -885,6 +974,7 @@ class TestModelCard:
 
     @pytest.mark.django_db(transaction=True)
     def test_update(self):
+        """重复设置模型卡覆盖为新正文。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -895,6 +985,7 @@ class TestModelCard:
 
     @pytest.mark.django_db(transaction=True)
     def test_body_too_long_rejected(self):
+        """模型卡正文超出长度上限时按校验错误拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -905,9 +996,11 @@ class TestModelCard:
 
 @pytest.mark.usefixtures('confirmed_host_decision')
 class TestPromotionRequest:
+    """晋级请求的列表、详情、审批、驳回与跨项目 IDOR 用例。"""
 
     @pytest.mark.django_db(transaction=True)
     def test_list_promotion_requests(self):
+        """发起高风险转换后可列出晋级请求。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -923,6 +1016,7 @@ class TestPromotionRequest:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_promotion_request(self):
+        """产生 pending 请求时可按标识读回同一条记录。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -939,6 +1033,7 @@ class TestPromotionRequest:
 
     @pytest.mark.django_db(transaction=True)
     def test_approve_pending_request(self):
+        """审批通过后请求转 approved，版本同步进入 prod。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -998,6 +1093,7 @@ class TestPromotionRequest:
 
     @pytest.mark.django_db(transaction=True)
     def test_reject_pending_request(self):
+        """驳回 pending 请求后状态转为 rejected。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -1017,6 +1113,7 @@ class TestPromotionRequest:
 
     @pytest.mark.django_db(transaction=True)
     def test_approve_non_pending_rejected(self):
+        """已审批过的请求再次审批按冲突拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
@@ -1034,6 +1131,7 @@ class TestPromotionRequest:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_cross_project_promotion(self):
+        """他项目用户无法读取本项目的晋级请求，按越权拒绝。"""
         project = _make_project(1001)
         svc = _svc()
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')

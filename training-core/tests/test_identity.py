@@ -6,6 +6,7 @@ import pytest
 
 
 def test_user_summary_does_not_turn_internal_id_into_display_name():
+    """摘要缺失时展示名留空，不得把内部用户编号当作展示名。"""
     from backend.services.identity import _normalize_user_summary
 
     result = _normalize_user_summary(190732, {})
@@ -35,11 +36,20 @@ def test_user_summary_map_uses_one_scoped_batch_and_keeps_denied_users_redacted(
 
 
 def test_commit_author_summary_uses_explicit_display_name_but_never_email(monkeypatch):
+    """提交作者摘要只取显式展示名，邮箱与未请求的用户一律不返回。"""
     import backend
     from backend.services.identity import commit_author_summary_map
 
     calls = []
     def summaries(ids):
+        """记录被请求的用户标识并返回可控的用户摘要。
+
+        Args:
+            ids: 待查询的用户标识列表。
+
+        Returns:
+            dict[int, dict[str, object]]: 按用户标识索引的摘要字典。
+        """
         calls.extend(ids)
         return {
             7: {'username': 'alice', 'email': 'private@example.invalid', 'avatar': '/avatar/alice'},
@@ -71,6 +81,14 @@ def test_project_detail_batches_distinct_identity_summaries(monkeypatch):
     calls = []
 
     def summaries(ids):
+        """记录被请求的用户标识并返回仅含归属人的摘要。
+
+        Args:
+            ids: 待查询的用户标识序列。
+
+        Returns:
+            dict[int, dict[str, object]]: 按用户标识索引的摘要字典。
+        """
         calls.append(tuple(ids))
         return {7: {'userName': 'owner'}}
 

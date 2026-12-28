@@ -29,6 +29,7 @@ def _declared_plugin(monkeypatch):
     monkeypatch.setattr(git_credentials.delivery, '_get_plugin', lambda: plugin)
     native = {}
     def call(operation, payload):
+        """按操作后缀模拟原生 SCM 通路的 ensure/status/revoke 行为。"""
         identity = (payload["actor"]["user_id"], payload["key_id"])
         if operation.endswith(".ensure"):
             native[identity] = {"native_key_id": len(native) + 1, "managed": True}
@@ -281,6 +282,7 @@ def test_probe_repository_access_requires_project_membership(monkeypatch, projec
 
 
 def test_platform_git_token_checks_live_repository_binding(monkeypatch, project, _declared_plugin):
+    """Git HTTP 鉴权按令牌作用域映射读写操作，并拒绝跨仓库与已吊销令牌。"""
     import uuid
     from backend.services import git_access_http
 
@@ -295,6 +297,7 @@ def test_platform_git_token_checks_live_repository_binding(monkeypatch, project,
     calls = []
 
     def provider(operation, payload):
+        """模拟 SCM 插件的仓库查询与 Git 访问授权响应。"""
         calls.append((operation, payload))
         if operation == 'training.repository.get':
             assert payload['code_repository_id'] == external_id
@@ -310,6 +313,7 @@ def test_platform_git_token_checks_live_repository_binding(monkeypatch, project,
     monkeypatch.setattr(_declared_plugin, 'host_call_scm_provider', provider)
     token = git_credentials.create_token(_actor(), project_id=str(project.id), name='cli', scope='write')
     def authorize(secret, uri='/team/repo.git/info/refs?service=git-upload-pack', method='GET'):
+        """用给定令牌走一次 Git HTTP 授权并返回归属用户。"""
         return git_access_http.authorize(secret, authority='git.example.test', uri=uri, method=method)
     assert authorize(token['token']) == 7
     assert calls[-1][1]['operation'] == 'read'
@@ -323,7 +327,9 @@ def test_platform_git_token_checks_live_repository_binding(monkeypatch, project,
 
 
 def test_ssh_uncertain_create_never_claims_success_or_deletes(monkeypatch, _declared_plugin):
+    """原生通道不可用时公钥停留在 syncing，不谎报成功也不允许删除。"""
     def unavailable(operation, payload):
+        """模拟原生通道不可用，任何操作都抛出运行时错误。"""
         raise RuntimeError('native transport unavailable')
     monkeypatch.setattr(_declared_plugin, 'host_call_scm_provider', unavailable)
     created = git_credentials.add_ssh_key(_actor(), title='pending', public_key=_ed25519_key())
@@ -335,8 +341,10 @@ def test_ssh_uncertain_create_never_claims_success_or_deletes(monkeypatch, _decl
 
 
 def test_list_tokens_includes_only_verified_own_git_config(monkeypatch, _declared_plugin):
+    """Git 身份仅在归属校验通过且字段完整时回显，否则整项省略。"""
     calls = []
     def provider(operation, payload):
+        """返回 SCM 侧的 Git 身份字段供归属校验。"""
         calls.append((operation, payload))
         return {'name': 'sm-u-7', 'email': 'actual@example.test'}
     monkeypatch.setattr(_declared_plugin, 'host_call_scm_provider', provider)

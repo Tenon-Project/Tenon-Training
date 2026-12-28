@@ -1,4 +1,4 @@
-"""EnvPreset versioning tests."""
+"""环境预设版本管理测试，覆盖版本递增、幂等重放与跨项目越权。"""
 from __future__ import annotations
 
 import pytest
@@ -12,11 +12,20 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_plugin(monkeypatch):
+    """绑定已声明的 worker 插件，为服务层提供数据网关上下文。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        已绑定 SDK 上下文的插件对象。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 @pytest.mark.django_db(transaction=True)
 def test_new_version_creates_new_row_and_keeps_prior_intact():
+    """新增版本创建独立数据行，原有版本内容保持不变。"""
     F.make_user_pool(user_id=300, total=None)
     project = F.make_project(owner_user_id=300, pool_total='100')
 
@@ -34,6 +43,7 @@ def test_new_version_creates_new_row_and_keeps_prior_intact():
 
 @pytest.mark.django_db(transaction=True)
 def test_version_numbers_are_monotonic_per_preset():
+    """同一预设的版本号单调递增，从 1 开始连续编号。"""
     F.make_user_pool(user_id=301, total=None)
     project = F.make_project(owner_user_id=301, pool_total='100')
 
@@ -50,6 +60,7 @@ def test_version_numbers_are_monotonic_per_preset():
 
 @pytest.mark.django_db(transaction=True)
 def test_env_preset_and_version_replay_are_idempotent(_declared_plugin):
+    """相同幂等键重放返回同一记录，且不产生重复的版本事件。"""
     F.make_user_pool(user_id=311, total=None)
     project = F.make_project(owner_user_id=311, pool_total='100')
     from backend.services.envpreset import create_env_preset, create_env_preset_version
@@ -83,6 +94,7 @@ def test_env_preset_and_version_replay_are_idempotent(_declared_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_env_version_with_historical_job_rolls_back(_declared_plugin):
+    """版本仍被历史任务引用时删除失败并回滚，不留下删除事件。"""
     F.make_user_pool(user_id=312, total=None)
     project = F.make_project(owner_user_id=312, pool_total='100')
     experiment = F.make_experiment(project_id=project.id, created_by_id=312)
@@ -117,6 +129,7 @@ def test_delete_env_version_with_historical_job_rolls_back(_declared_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_duplicate_preset_name_rejected():
+    """同一项目内重名的环境预设在创建时被拒绝。"""
     F.make_user_pool(user_id=302, total=None)
     project = F.make_project(owner_user_id=302, pool_total='100')
 
@@ -130,6 +143,7 @@ def test_duplicate_preset_name_rejected():
 
 @pytest.mark.django_db(transaction=True)
 def test_existing_job_keeps_pointing_at_old_version_after_new_version_created(monkeypatch):
+    """新版本创建后，已有任务仍指向提交时绑定的旧版本。"""
     F.bind_declared_worker_plugin(monkeypatch)
     F.make_user_pool(user_id=303, total=None)
     project = F.make_project(owner_user_id=303, pool_total='100')
@@ -151,6 +165,7 @@ def test_existing_job_keeps_pointing_at_old_version_after_new_version_created(mo
 
 @pytest.mark.django_db(transaction=True)
 def test_cross_project_user_cannot_create_version():
+    """跨项目用户为他人预设创建版本时抛出 IDOR 异常。"""
     F.make_user_pool(user_id=304, total=None)
     F.make_user_pool(user_id=305, total=None)
     project = F.make_project(owner_user_id=304, pool_total='100')
@@ -165,6 +180,7 @@ def test_cross_project_user_cannot_create_version():
 
 @pytest.mark.django_db(transaction=True)
 def test_venv_insecure_fallback_requires_project_admin_or_owner():
+    """弱隔离回退需项目管理员或所有者，并自动固化审批凭据。"""
     F.make_user_pool(user_id=308, total=None)
     F.make_user_pool(user_id=309, total=None)
     project = F.make_project(owner_user_id=308, pool_total='100')
@@ -206,6 +222,7 @@ def test_venv_insecure_fallback_requires_project_admin_or_owner():
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_version_denies_cross_project():
+    """解析版本时跨项目访问被拒绝，抛出 IDOR 异常。"""
     F.make_user_pool(user_id=306, total=None)
     F.make_user_pool(user_id=307, total=None)
     project = F.make_project(owner_user_id=306, pool_total='100')

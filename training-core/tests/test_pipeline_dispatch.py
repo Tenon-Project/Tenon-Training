@@ -22,6 +22,11 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def declared_pipeline_data(monkeypatch):
+    """为每个用例绑定声明式数据上下文的 worker 插件。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+    """
     F.bind_declared_worker_plugin(monkeypatch)
 
 
@@ -51,6 +56,14 @@ def _create_two_step_pipeline(user_id: int, project, env, name: str, *, pre_retr
 
 
 def _job_ids_in_project(project) -> set[str]:
+    """收集指定项目内的全部训练任务标识。
+
+    Args:
+        project: 目标项目记录。
+
+    Returns:
+        set: 项目内任务 ID 的字符串集合。
+    """
     TrainingJob = F.get_model('TrainingJob')
     return {str(job.id) for job in TrainingJob.objects.filter(project_id=project.id)}
 
@@ -297,6 +310,7 @@ def test_step_error_conceals_raw_exception():
 
 
 def test_step_error_redacts_urls_ips_tokens():
+    """异常原文中的 URL 与内网地址被替换为占位标记，不泄漏网络细节。"""
     exc = RuntimeError('连接 http://10.0.0.5:9000/s3 失败，请检查网络')
     text = human_step_error('任务提交失败，请检查任务配置后重试', exc)
     assert '10.0.0.5' not in text
@@ -338,6 +352,7 @@ def test_step_error_redacts_multi_segment_short_tail_and_padding():
 
 
 def test_step_error_truncates_long_detail():
+    """过长的异常细节被截断并加省略号，整体长度受限。"""
     # 用短词拼接（含空格分隔）构造长文本，避免整段被 [令牌] 脱敏吞掉
     text = human_step_error('任务提交失败，请检查任务配置后重试',
                             ValueError(' '.join(['step', 'node', 'failed'] * 60)))
@@ -346,6 +361,7 @@ def test_step_error_truncates_long_detail():
 
 
 def test_step_error_falls_back_to_prefix_when_detail_empty():
+    """异常细节为空白时只返回前缀文案，不追加多余内容。"""
     assert human_step_error('任务提交失败，请检查任务配置后重试', ValueError('   ')) == (
         '任务提交失败，请检查任务配置后重试'
     )

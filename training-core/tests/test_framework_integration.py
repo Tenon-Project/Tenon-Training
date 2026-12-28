@@ -20,6 +20,7 @@ from typing import Mapping
 
 import pytest
 
+# SDK 源码目录：测试需要直接导入未打包的 tenon_training 包，故显式插入模块搜索路径。
 SDK_SRC = Path(__file__).resolve().parents[1] / 'sdk' / 'src'
 if str(SDK_SRC) not in sys.path:
     sys.path.insert(0, str(SDK_SRC))
@@ -27,6 +28,14 @@ if str(SDK_SRC) not in sys.path:
 
 @pytest.fixture(autouse=True)
 def _declared_submission_plugin(monkeypatch):
+    """绑定已声明的 worker 插件，为提交与追踪服务提供数据网关上下文。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        已绑定 SDK 上下文的插件对象。
+    """
     import training_core_test_factories as F
 
     return F.bind_declared_worker_plugin(monkeypatch)
@@ -133,6 +142,7 @@ class TestPyTorchIntegration:
 
         # 模拟训练开始（model 位置参数用于推断 model_name/model_class）
         class _FakeModel:
+            """仅供回调推断 model_name/model_class 的占位模型对象。"""
             pass
         callback.on_train_begin(_FakeModel(), epochs=10, lr=0.001, batch_size=32)
         client.flush(batch_id='pytorch-init')
@@ -244,7 +254,7 @@ class TestYoloIntegration:
 
         run_id = tracking_setup['run_id']
         metrics = TrackingMetricSample.objects.filter(run_id=run_id)
-        assert metrics.count() >= 4  # mAP50, mAP50-95, precision, recall
+        assert metrics.count() >= 4  # 覆盖 mAP50、mAP50-95、precision、recall
 
         metric_names = {m.name for m in metrics}
         assert 'mAP50' in metric_names
@@ -394,5 +404,5 @@ class TestFrameworkIdempotency:
         run_id = tracking_setup['run_id']
         metrics = TrackingMetricSample.objects.filter(run_id=run_id, name='loss').order_by('step')
         assert metrics.count() == 2
-        assert metrics[0].step == 1  # step = epoch + 1
+        assert metrics[0].step == 1  # step 等于 epoch 加 1
         assert metrics[1].step == 2

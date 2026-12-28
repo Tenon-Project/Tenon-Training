@@ -1,4 +1,4 @@
-"""Tests for the outbox publisher worker handler."""
+"""Outbox 发布 worker 处理器测试，覆盖批量排空、重试、死信与审计镜像。"""
 from __future__ import annotations
 
 import uuid
@@ -11,25 +11,64 @@ import training_core_test_factories as F
 
 
 class _OutboxPlugin:
+    """记录审计与任务入队调用的插件替身，供 Outbox 处理器绑定使用。"""
+
     def __init__(self) -> None:
+        """初始化审计记录与入队记录的收集容器。"""
         self.audits: list[tuple[int, str, str, str]] = []
         self.enqueued: list[tuple[str, str, dict[str, object], str]] = []
 
     def publish_event_strict(self, event_type: str, payload: dict[str, object]):
+        """严格发布领域事件。
+
+        Args:
+            event_type: 领域事件类型名。
+            payload: 事件载荷。
+
+        Returns:
+            object: 领域事件总线的发布结果。
+        """
         import backend
 
         return backend.publish_domain_event(event_type, payload)
 
     def write_audit(self, user_id: int, action: str, module: str, content: str) -> None:
+        """记录一次宿主审计写入。
+
+        Args:
+            user_id: 审计归属用户标识。
+            action: 审计动作名。
+            module: 审计所属模块名。
+            content: 审计正文。
+        """
         self.audits.append((int(user_id), str(action), str(module), str(content)))
 
     def host_enqueue_task(self, queue, task_type, payload, *, idempotency_key):
+        """记录一次宿主任务入队并返回任务标识。
+
+        Args:
+            queue: 目标队列名。
+            task_type: 任务类型名。
+            payload: 任务载荷。
+            idempotency_key: 幂等键。
+
+        Returns:
+            dict: 含自增 task_id 的入队回执。
+        """
         self.enqueued.append((str(queue), str(task_type), dict(payload), str(idempotency_key)))
         return {"task_id": f"task-{len(self.enqueued)}"}
 
 
 @pytest.fixture(autouse=True)
 def _bound_outbox_plugin(monkeypatch):
+    """将插件替身绑定到后端上下文，供全部 Outbox 测试自动使用。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        _OutboxPlugin: 已绑定的插件替身。
+    """
     import backend
 
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_OutboxPlugin()))
@@ -38,11 +77,28 @@ def _bound_outbox_plugin(monkeypatch):
 
 
 def _get_model(name: str):
+    """按名称取回测试用的模型类。
+
+    Args:
+        name: 模型名称。
+
+    Returns:
+        type: 对应的 Django 模型类。
+    """
     from training_core_test_factories import get_model
     return get_model(name)
 
 
 def _create_outbox_event(event_type: str = 'training.job.state_changed', **kwargs):
+    """创建一条未发布的 Outbox 事件记录。
+
+    Args:
+        event_type: 领域事件类型名。
+        **kwargs: 需要覆盖的默认字段，如 published、failure_count。
+
+    Returns:
+        JobOutboxEvent: 已入库的 Outbox 事件记录。
+    """
     JobOutboxEvent = _get_model('JobOutboxEvent')
     defaults = {
         'id': uuid.uuid4(),
@@ -57,6 +113,7 @@ def _create_outbox_event(event_type: str = 'training.job.state_changed', **kwarg
 
 @pytest.mark.django_db
 def test_outbox_drains_unpublished_events():
+    """未发布的 Outbox 事件被全部排空，逐条标记发布时间并清空错误。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     e1 = _create_outbox_event()
@@ -82,6 +139,7 @@ def test_outbox_drains_unpublished_events():
 
 @pytest.mark.django_db
 def test_publish_outbox_event_publishes_only_requested_row():
+    """按事件标识发布只处理指定那一行，其它行保持未发布。"""
     from backend.services.outbox import publish_outbox_event
 
     target = _create_outbox_event(event_type='training.job.cancel_requested')
@@ -104,6 +162,7 @@ def test_publish_outbox_event_publishes_only_requested_row():
 
 @pytest.mark.django_db
 def test_outbox_worker_event_id_publishes_only_requested_row():
+    """worker 载荷指定 event_id 时只发布该行，不影响其它待发布事件。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     target = _create_outbox_event(event_type='training.job.cancel_requested')
@@ -179,6 +238,7 @@ def test_outbox_projects_only_the_published_event_to_unified_timeline(
 
 @pytest.mark.django_db
 def test_webhook_audit_outbox_retries_audit_failure_without_losing_event(_bound_outbox_plugin):
+    """Webhook 事件审计首次失败时整轮失败且不丢事件，重试后发布成功且审计仅一条。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     event = _create_outbox_event(
@@ -193,6 +253,11 @@ def test_webhook_audit_outbox_retries_audit_failure_without_losing_event(_bound_
     calls = 0
 
     def flaky_audit(*args):
+        """首次写入审计失败、其后转调原始实现。
+
+        Args:
+            *args: 透传给原始 write_audit 的参数。
+        """
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -223,6 +288,7 @@ def test_webhook_audit_outbox_retries_audit_failure_without_losing_event(_bound_
 @pytest.mark.django_db
 @pytest.mark.parametrize('event_type', ['training.code_repository.requested', 'training.code_repository.provisioned', 'training.code_repository.ready', 'training.code_repository.failed', 'training.code_repository.retry_requested'])
 def test_managed_repository_audit_retries_before_publication_and_never_materializes_job_timeline(_bound_outbox_plugin, event_type):
+    """托管仓库事件先审计后发布，审计重试成功后不发布领域事件也不投影时间线。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     event = _create_outbox_event(event_type=event_type, aggregate_id=uuid.uuid4(), payload_json={
@@ -233,6 +299,14 @@ def test_managed_repository_audit_retries_before_publication_and_never_materiali
     attempts = []
 
     def audit(*args):
+        """首次写入审计失败、其后转调原始实现。
+
+        Args:
+            *args: 透传给原始 write_audit 的参数。
+
+        Returns:
+            None: 首次抛错，其余返回原始实现的返回值。
+        """
         attempts.append(args)
         if len(attempts) == 1:
             raise RuntimeError('audit unavailable')
@@ -252,6 +326,7 @@ def test_managed_repository_audit_retries_before_publication_and_never_materiali
 
 @pytest.mark.django_db
 def test_outbox_skips_already_published():
+    """已标记发布的事件被跳过，只处理剩余未发布行。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     _create_outbox_event(published=True)
@@ -272,6 +347,7 @@ def test_outbox_skips_already_published():
 
 @pytest.mark.django_db
 def test_outbox_continues_on_publish_failure():
+    """单条发布失败不中断整批，失败行累加计数并记录错误类型且不进死信。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     e1 = _create_outbox_event()
@@ -281,6 +357,12 @@ def test_outbox_continues_on_publish_failure():
     call_count = 0
 
     def _mock_publish_event(event_name, data=None):
+        """替身领域事件总线：第二次调用抛错模拟总线不可用。
+
+        Args:
+            event_name: 领域事件类型名。
+            data: 事件载荷。
+        """
         nonlocal call_count
         call_count += 1
         if call_count == 2:
@@ -306,6 +388,7 @@ def test_outbox_continues_on_publish_failure():
 
 @pytest.mark.django_db
 def test_outbox_batch_limit_100():
+    """单轮最多处理 100 条，超出部分留待下一轮。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     for _ in range(150):
@@ -325,6 +408,7 @@ def test_outbox_batch_limit_100():
 
 @pytest.mark.django_db
 def test_outbox_ordering_by_created_at():
+    """发布顺序按创建时间先后，保证事件保序。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     created = []
@@ -338,6 +422,12 @@ def test_outbox_ordering_by_created_at():
     published_order = []
 
     def _tracking_publish(event_name, data=None):
+        """按发布顺序记录事件载荷中的序号。
+
+        Args:
+            event_name: 领域事件类型名。
+            data: 事件载荷，取其中的 index 字段。
+        """
         published_order.append(data.get('index'))
 
     with patch('backend.publish_domain_event', side_effect=_tracking_publish):
@@ -348,6 +438,7 @@ def test_outbox_ordering_by_created_at():
 
 @pytest.mark.django_db
 def test_outbox_dead_letters_after_max_attempts_and_skips_dlq():
+    """达到最大重试次数后转入死信，死信行不再被后续轮次处理。"""
     from backend.services.outbox import publish_outbox_events_handler
 
     event = _create_outbox_event()
@@ -373,6 +464,7 @@ def test_outbox_dead_letters_after_max_attempts_and_skips_dlq():
 
 @pytest.mark.django_db
 def test_replay_dead_letter_event_resets_publish_state():
+    """超管重放死信事件后发布状态、失败计数与错误信息被全部重置。"""
     from backend.services.outbox import replay_dead_letter_event
     import training_core_test_factories as F
 
@@ -398,6 +490,7 @@ def test_replay_dead_letter_event_resets_publish_state():
 
 @pytest.mark.django_db
 def test_replay_outbox_event_rejects_non_superuser_and_published_event():
+    """非超管无权重放死信，已发布的事件重放按冲突拒绝。"""
     from backend.exceptions import Conflict, Forbidden
     from backend.services.outbox import replay_dead_letter_event
     import training_core_test_factories as F
