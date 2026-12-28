@@ -1,3 +1,8 @@
+"""Workspace Runtime Agent 的进程装配与主循环。
+
+本模块把配置装载、部署自检、启动对账、反向隧道、租约看门狗、卷用量上报与扩展回执
+重放串成一个进程；配置全部来自受信宿主注入的环境变量，缺失或越界即 fail-fast。
+"""
 from __future__ import annotations
 
 import argparse
@@ -71,6 +76,16 @@ async def _deliver_volume_usage_once(
     volume_controller,
     report_volume_usage,
 ) -> tuple[int, int]:
+    """扫描一轮全部工作区的卷用量并上报，单个失败不影响其余。
+
+    Args:
+        state_store: Agent 本地状态存储。
+        volume_controller: 工作区卷控制器。
+        report_volume_usage: 上报回调。
+
+    Returns:
+        (成功上报数, 失败数)。
+    """
     records = await asyncio.to_thread(state_store.list_volume_usage_candidates)
     delivered = 0
     failed = 0
@@ -105,6 +120,8 @@ async def _deliver_volume_usage_once(
 
 
 class _AgentVolumeUsageReporter:
+    """把卷用量以运行时事件形式经控制隧道上报给 Gateway。"""
+
     # Gateway 和 Panel 都拒绝超过自身当前时钟 30 秒的事件。不能把客户端
     # deadline 恰好置为这个上限，否则任意正向时钟偏差都会使首次卷扫描
     # 触发协议拒绝；15 秒仍为一次本地 IPC/隧道往返保留了充分预算。
@@ -120,6 +137,19 @@ class _AgentVolumeUsageReporter:
         clock_milliseconds=None,
         nonce_factory=None,
     ) -> None:
+        """记录状态存储、隧道端点提供者与宿主身份。
+
+        Args:
+            state_store: Agent 本地状态存储。
+            endpoint_provider: 返回当前隧道端点的回调，未就绪时返回 None。
+            host_id: 宿主 ID。
+            host_instance_id: 宿主实例 ID。
+            clock_milliseconds: 毫秒时钟回调，缺省用系统时间。
+            nonce_factory: nonce 生成回调，缺省用 UUID4。
+
+        Raises:
+            TypeError: endpoint_provider 不可调用。
+        """
         if not callable(endpoint_provider):
             raise TypeError("Runtime event endpoint provider is invalid")
         self._state = state_store
@@ -130,6 +160,17 @@ class _AgentVolumeUsageReporter:
         self._nonce_factory = nonce_factory or (lambda: str(uuid.uuid4()))
 
     async def __call__(self, workspace_id, fencing_epoch, usage) -> None:
+        """上报一次卷用量，并先确认本地绑定仍与传入代次一致。
+
+        Args:
+            workspace_id: 工作区 ID。
+            fencing_epoch: 该用量的围栏代次。
+            usage: 卷用量字典。
+
+        Raises:
+            RuntimeIpcUnavailable: 控制隧道不可用，或本地绑定缺失、代次不符、
+                租约或放置版本不合规。
+        """
         endpoint = self._endpoint_provider()
         if endpoint is None:
             raise RuntimeIpcUnavailable("Runtime control tunnel is unavailable")
@@ -170,6 +211,17 @@ def _lease_loss_stop_command(
     *,
     request_id: str,
 ) -> RuntimeStopCommand:
+    """由租约绑定构造一次「租约丢失」的强制停止命令。
+
+    幂等键绑定到租约与代次，因此同一代次的重复围栏不会重复产生副作用。
+
+    Args:
+        binding: 运行时绑定。
+        request_id: 本次请求 ID。
+
+    Returns:
+        宽限为 0 秒的停止命令。
+    """
     return RuntimeStopCommand(
         request_id=request_id,
         idempotency_key=(
@@ -186,11 +238,17 @@ def _lease_loss_stop_command(
 
 @dataclass(frozen=True)
 class AgentConfig:
+    """从环境变量装载的 Agent 启动配置。"""
+
+    # 安全模式：trusted_single_tenant 或 hostile_multi_tenant。
     security_mode: str
     gateway_host: str
     gateway_port: int
+    # TLS SNI 用的 Gateway 主机名。
     gateway_server_name: str
+    # 固定的 Gateway 证书指纹，用于防中间人。
     gateway_fingerprint: str
+    # 运行时上游地址，只允许回环或 host.docker.internal。
     runtime_upstream_host: str
     local_git_host_gateway_host: str | None
     local_storage_host_gateway_host: str | None
@@ -200,12 +258,14 @@ class AgentConfig:
     agent_digest: str
     agent_image_reference: str
     data_root: Path
+    # Agent 与子运行时共享 IPC 所用的 Docker 卷名。
     ipc_volume_name: str
     maximum_recovery_bytes: int
     image_catalog_file: Path
     ca_file: Path
     certificate_file: Path
     private_key_file: Path
+    # 就绪标记文件，健康检查据此判断存活。
     ready_file: Path
     managed_image_repository: str = ""
     volume_backend: str = "named"
@@ -213,6 +273,20 @@ class AgentConfig:
 
 
 def _integer_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    """读取整型环境变量并校验区间。
+
+    Args:
+        name: 环境变量名。
+        default: 缺省值。
+        minimum: 允许的最小值。
+        maximum: 允许的最大值。
+
+    Returns:
+        区间内的整数值。
+
+    Raises:
+        ValueError: 取值无法解析或越界。
+    """
     try:
         value = int(os.environ.get(name, str(default)))
     except ValueError as error:
@@ -223,6 +297,17 @@ def _integer_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
 
 
 def _required(name: str) -> str:
+    """读取必填环境变量，要求非空且无首尾空白。
+
+    Args:
+        name: 环境变量名。
+
+    Returns:
+        环境变量取值。
+
+    Raises:
+        ValueError: 变量缺失、为空或含首尾空白。
+    """
     value = os.environ.get(name, "")
     if not value or value != value.strip():
         raise ValueError(f"{name} is required")
@@ -230,6 +315,14 @@ def _required(name: str) -> str:
 
 
 def _runtime_upstream_host_env() -> str:
+    """读取运行时上游地址，只允许回环地址或 host.docker.internal。
+
+    Returns:
+        上游主机名。
+
+    Raises:
+        ValueError: 取值不在允许集合内。
+    """
     value = os.environ.get("WORKSPACE_RUNTIME_UPSTREAM_HOST", "127.0.0.1")
     if value not in {"127.0.0.1", "host.docker.internal"}:
         raise ValueError("WORKSPACE_RUNTIME_UPSTREAM_HOST is invalid")
@@ -237,6 +330,18 @@ def _runtime_upstream_host_env() -> str:
 
 
 def _local_git_host_gateway_host_env(*, security_mode: str, upstream_host: str) -> str | None:
+    """读取本机 Git 宿主网关主机名。
+
+    Args:
+        security_mode: 当前安全模式。
+        upstream_host: 运行时上游地址。
+
+    Returns:
+        主机名；未配置时返回 None。
+
+    Raises:
+        ValueError: 未处于本机可信运行时，或主机名形态非法。
+    """
     return _local_host_gateway_host_env(
         "WORKSPACE_RUNTIME_LOCAL_GIT_HOST_GATEWAY_HOST",
         security_mode=security_mode,
@@ -245,6 +350,18 @@ def _local_git_host_gateway_host_env(*, security_mode: str, upstream_host: str) 
 
 
 def _local_storage_host_gateway_host_env(*, security_mode: str, upstream_host: str) -> str | None:
+    """读取本机存储宿主网关主机名。
+
+    Args:
+        security_mode: 当前安全模式。
+        upstream_host: 运行时上游地址。
+
+    Returns:
+        主机名；未配置时返回 None。
+
+    Raises:
+        ValueError: 未处于本机可信运行时，或主机名形态非法。
+    """
     return _local_host_gateway_host_env(
         "WORKSPACE_RUNTIME_LOCAL_STORAGE_HOST_GATEWAY_HOST",
         security_mode=security_mode,
@@ -255,6 +372,20 @@ def _local_storage_host_gateway_host_env(*, security_mode: str, upstream_host: s
 def _local_host_gateway_host_env(
     name: str, *, security_mode: str, upstream_host: str
 ) -> str | None:
+    """读取「本机可信运行时」专属的宿主网关主机名并校验其域名形态。
+
+    Args:
+        name: 环境变量名。
+        security_mode: 当前安全模式。
+        upstream_host: 运行时上游地址。
+
+    Returns:
+        主机名；未配置时返回 None。
+
+    Raises:
+        ValueError: 安全模式不是 trusted_single_tenant、上游不是
+            host.docker.internal，或主机名不是合规的小写域名。
+    """
     value = os.environ.get(name, "")
     if not value:
         return None
@@ -278,6 +409,17 @@ def _local_host_gateway_host_env(
 
 
 def _docker_volume_name_env(name: str) -> str:
+    """读取必填的 Docker 卷名并校验其形态。
+
+    Args:
+        name: 环境变量名。
+
+    Returns:
+        合规的卷名。
+
+    Raises:
+        ValueError: 变量缺失、为空，或不符合 Docker 卷名规则。
+    """
     value = _required(name)
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value) is None:
         raise ValueError(f"{name} is invalid")
@@ -285,6 +427,19 @@ def _docker_volume_name_env(name: str) -> str:
 
 
 def _path_env(name: str, default: str, *, must_exist: bool) -> Path:
+    """读取路径型环境变量。
+
+    Args:
+        name: 环境变量名。
+        default: 缺省路径。
+        must_exist: 是否要求该路径是已存在的普通文件。
+
+    Returns:
+        解析出的路径。
+
+    Raises:
+        ValueError: 路径不是绝对路径，或要求存在却不是非符号链接的普通文件。
+    """
     path = Path(os.environ.get(name, default))
     if not path.is_absolute():
         raise ValueError(f"{name} must be an absolute path")
@@ -294,6 +449,14 @@ def _path_env(name: str, default: str, *, must_exist: bool) -> Path:
 
 
 def _secure_directory(path: Path) -> None:
+    """以 0700 创建目录，并拒绝符号链接。
+
+    Args:
+        path: 目标目录。
+
+    Raises:
+        ValueError: 路径本身是符号链接，或创建后仍不是普通目录。
+    """
     if path.is_symlink():
         raise ValueError("Workspace Runtime data directory cannot be a symlink")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -303,7 +466,17 @@ def _secure_directory(path: Path) -> None:
 
 
 def _install_storage_recovery_script(control_root: Path) -> Path:
-    """原子发布 Agent 自带恢复程序，不从工作区或构建镜像加载脚本。"""
+    """原子发布 Agent 自带恢复程序，不从工作区或构建镜像加载脚本。
+
+    Args:
+        control_root: 控制面目录，作为脚本的落盘位置。
+
+    Returns:
+        发布后的脚本路径。
+
+    Raises:
+        ValueError: 控制目录不安全、目标已是符号链接，或源文件读取失败。
+    """
     _secure_directory(control_root)
     source = Path(__file__).with_name("storage_recovery.py")
     target = control_root / "storage-recovery.py"
@@ -328,6 +501,15 @@ def _install_storage_recovery_script(control_root: Path) -> Path:
 
 
 def load_config() -> AgentConfig:
+    """从环境变量装载并校验全部 Agent 配置。
+
+    Returns:
+        校验通过的配置对象。
+
+    Raises:
+        ValueError: 安全模式、卷后端、Agent 摘要与镜像引用、数据根、Gateway 参数、
+            宿主身份、恢复配额或证书路径不合规；或 ZFS 后端与敌意多租户模式冲突。
+    """
     mode = os.environ.get("WORKSPACE_RUNTIME_SECURITY_MODE", "")
     if mode not in {"trusted_single_tenant", "hostile_multi_tenant"}:
         raise ValueError("Workspace Runtime Agent security mode is invalid")
@@ -412,6 +594,17 @@ def load_config() -> AgentConfig:
 
 
 def load_image_catalog(path: Path) -> tuple[tuple[str, str], ...]:
+    """装载并校验受管镜像目录（摘要到引用的映射）。
+
+    Args:
+        path: 目录文件路径。
+
+    Returns:
+        (摘要, 引用) 元组序列。
+
+    Raises:
+        ValueError: 文件超过 1 MiB、结构或版本不合规、条目数越界，或条目字段不符。
+    """
     if path.stat().st_size > 1024 * 1024:
         raise ValueError("Runtime image catalog exceeds the hard size limit")
     value = json.loads(path.read_text(encoding="utf-8"))
@@ -432,6 +625,14 @@ def load_image_catalog(path: Path) -> tuple[tuple[str, str], ...]:
 
 
 def _docker_executable() -> str:
+    """定位 docker 可执行文件的绝对路径。
+
+    Returns:
+        docker 的绝对路径。
+
+    Raises:
+        ValueError: PATH 中找不到 docker，或解析结果不是名为 docker 的绝对路径。
+    """
     candidate = shutil.which("docker")
     if candidate is None:
         raise ValueError("Docker executable is unavailable")
@@ -448,11 +649,19 @@ def _docker_daemon_data_root(
     container_id: str | None = None,
     run=subprocess.run,
 ) -> Path:
-    """Translate the Agent's own mount to the path visible to Docker daemon.
+    """把 Agent 自己的挂载路径翻译成 Docker daemon 可见的路径。
 
-    Host deployments use the configured data root directly. Containerized Agents
-    discover their own bind or volume source through the Docker socket so control
-    sockets and one-shot secret files can be mounted into Runtime containers.
+    宿主部署直接使用配置的数据根。容器化部署则通过 Docker socket 找出自身的 bind
+    或卷来源，使控制 socket 与一次性 secret 文件能被挂进运行时容器。
+
+    Args:
+        data_root: Agent 视角的数据根。
+        docker_executable: docker 可执行文件路径。
+        container_id: 显式指定的容器 ID；缺省时用 HOSTNAME 推断。
+        run: 子进程执行回调，便于测试注入。
+
+    Returns:
+        daemon 视角的数据根；无法唯一确定时回退为 Agent 视角的路径。
     """
     identifier = container_id if container_id is not None else os.environ.get("HOSTNAME", "")
     identifiers: list[str] = []
@@ -512,12 +721,27 @@ def _docker_daemon_data_root(
 
 
 async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
+    """装配全部组件并运行主循环，直到收到停止信号或某个任务先结束。
+
+    启动阶段依次完成：目录安全化、迁移未完成校验、后端一致性校验、系统能力探测、
+    恢复脚本发布、部署自检门；随后建立隧道端点、IPC 管理器、卷控制器与生命周期管理
+    器，执行启动对账，最后并发跑隧道、看门狗、卷用量与扩展回执四个循环。
+
+    Args:
+        config: 已校验的 Agent 配置。
+        ipc_root: IPC 根目录覆盖值，缺省用标准路径。
+
+    Raises:
+        ValueError: 目录、后端状态、系统能力或配置不合规。
+        StartupGateError: 部署自检门失败。
+        RuntimeError: 对账后的运行时无法被唯一观测。
+    """
     layout = ManagedVolumeLayout.from_data_root(config.data_root)
     state_database = layout.control_root / "agent.sqlite3"
     secret_root = layout.control_root / "secrets"
-    # The Agent and child Runtimes share IPC through a Docker-managed Linux
-    # volume.  Docker Desktop bind mounts can create Unix sockets on macOS but
-    # reject chown(2) on those sockets with EINVAL.
+    # Agent 与子运行时通过 Docker 托管的 Linux 卷共享 IPC。Docker Desktop 的 bind
+    # 挂载可以在 macOS 上创建 Unix socket，但会对这些 socket 的 chown(2) 返回
+    # EINVAL，因此这里默认使用受 Docker 管理的卷。
     ipc_root = ipc_root or Path("/run/workspace-runtime-agent/ipc")
     for directory in (
         layout.data_root,
@@ -597,6 +821,21 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
     endpoint_ref: dict[str, AgentTunnelEndpoint] = {}
 
     async def forward_runtime_event(binding, event_type, payload, nonce, deadline):
+        """把运行时事件经当前控制隧道转发给 Gateway。
+
+        Args:
+            binding: 运行时事件绑定。
+            event_type: 事件类型名。
+            payload: 事件载荷。
+            nonce: 幂等 nonce。
+            deadline: 截止时间戳（毫秒）。
+
+        Returns:
+            控制面返回的响应。
+
+        Raises:
+            RuntimeIpcUnavailable: 控制隧道尚未就绪。
+        """
         endpoint = endpoint_ref.get("endpoint")
         if endpoint is None:
             raise RuntimeIpcUnavailable("Runtime control tunnel is unavailable")
@@ -616,6 +855,21 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
     bindings = AgentRuntimeBindingRegistry()
 
     async def _forward_broker_event(binding, payload, nonce, deadline, action_name):
+        """把 Broker 的 IPC 请求以动作事件形式转发给控制面。
+
+        Args:
+            binding: Broker 侧的绑定身份。
+            payload: 请求载荷。
+            nonce: 幂等 nonce。
+            deadline: 截止时间戳（毫秒）。
+            action_name: 对应的控制面动作名。
+
+        Returns:
+            控制面返回的响应。
+
+        Raises:
+            BrokerIpcUnavailable: 控制隧道或路由不可用，或绑定已过期。
+        """
         endpoint = endpoint_ref.get("endpoint")
         route = bindings.route(binding.workspace_id)
         if endpoint is None or route is None:
@@ -632,9 +886,11 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         )
 
     async def forward_broker_admission(binding, payload, nonce, deadline):
+        """转发一次 Broker 准入请求。"""
         return await _forward_broker_event(binding, payload, nonce, deadline, "inference_broker_admit")
 
     async def forward_broker_settlement(binding, payload, nonce, deadline):
+        """转发一次 Broker 结算请求。"""
         return await _forward_broker_event(binding, payload, nonce, deadline, "inference_broker_settle")
 
     broker_ipcs = AgentBrokerIpcManager(
@@ -675,6 +931,16 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         architecture=platform.machine().lower(), reference_for_digest=policy.image_reference,
         runner=SubprocessCommandRunner())
     async def verify_renderer_authority(binding, writer):
+        """确认 code-server 权威进程的对端确实属于该受管运行时。
+
+        Args:
+            binding: 运行时 IPC 绑定。
+            writer: 已建立的连接。
+
+        Returns:
+            校验通过时返回 (对端 PID, 进程启动时间)；绑定与本地状态不符或校验
+            失败时返回 None。
+        """
         pid = peer_process(writer, binding.uid)
         if pid is None:
             return None
@@ -700,6 +966,17 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         return identity
 
     async def verify_renderer_extension(binding, writer, server_identity, expected_process):
+        """确认扩展侧对端的进程身份与已授权的权威进程一致。
+
+        Args:
+            binding: 运行时 IPC 绑定。
+            writer: 已建立的连接。
+            server_identity: 已校验通过的权威进程身份。
+            expected_process: 期望的进程身份。
+
+        Returns:
+            一致返回 True；取不到对端 PID 或不一致时返回 False。
+        """
         pid = peer_process(writer, binding.uid)
         if pid is None:
             return False
@@ -740,9 +1017,19 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         image_preparer=image_preparer,
     )
     async def revoke_route(binding) -> None:
+        """租约丢失时的路由吊销钩子；路由随绑定注销自然失效，故为空实现。
+
+        Args:
+            binding: 运行时绑定。
+        """
         return None
 
     async def fence_runtime(binding) -> None:
+        """租约丢失后强制围栏该运行时，并注销其绑定。
+
+        Args:
+            binding: 运行时绑定。
+        """
         result = await lifecycle.stop(
             _lease_loss_stop_command(
                 binding,
@@ -797,6 +1084,11 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
             )
             raise
     async def persist_lease_renewal(renewed_lease) -> None:
+        """把续租后的到期时间落回本地状态存储。
+
+        Args:
+            renewed_lease: 已续租的租约信息。
+        """
         await asyncio.to_thread(
             state_store.renew_lease,
             workspace_id=renewed_lease.workspace_id,
@@ -812,6 +1104,20 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
     async def deliver_extension_receipt(
         *, workspace_id: str, lease_id: str, fencing_epoch: int, placement_version: int,
     ) -> bool:
+        """把待下发的扩展回执经控制面送达工作区，同一修订版只成功送达一次。
+
+        Args:
+            workspace_id: 工作区 ID。
+            lease_id: 租约 ID。
+            fencing_epoch: 围栏代次。
+            placement_version: 放置版本。
+
+        Returns:
+            送达完成或本就无需送达时返回 True。
+
+        Raises:
+            RuntimeError: 控制面响应结构不合规，或未确认已应用。
+        """
         receipt = await volume_controller.read_extension_receipt(workspace_id)
         if receipt is None:
             return True
@@ -838,6 +1144,16 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         return True
 
     async def start_runtime(command):
+        """启动运行时，并在成功后尽力下发扩展回执。
+
+        回执下发失败只记警告不改启动结论，由周期任务继续重放。
+
+        Args:
+            command: 启动命令。
+
+        Returns:
+            生命周期管理器返回的启动结果。
+        """
         result = await lifecycle.start(command)
         try:
             await deliver_extension_receipt(
@@ -878,6 +1194,17 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
     )
 
     async def refresh_runtime_port(binding: AgentRuntimeBinding) -> int:
+        """在新建入口流前重新确认运行时身份，并返回当前已发布的回环端口。
+
+        Args:
+            binding: 运行时绑定。
+
+        Returns:
+            当前宿主回环侧端口。
+
+        Raises:
+            RuntimeError: 受管运行时不可用，或本地状态与观测在任一字段上与绑定不符。
+        """
         record = await asyncio.to_thread(state_store.get, binding.workspace_id)
         observation = await runtime_adapter.inspect_workspace(binding.workspace_id)
         if record is None or observation is None:
@@ -944,6 +1271,7 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
     stopped = asyncio.Event()
 
     async def tunnel_loop() -> None:
+        """反向隧道主循环：断线后按指数退避重连，直到收到停止信号。"""
         delay = 1
         while not stopped.is_set():
             try:
@@ -951,8 +1279,8 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
             except asyncio.CancelledError:
                 raise
             except (OSError, ValueError, asyncio.IncompleteReadError) as error:
-                # Control payloads deliberately never include secret values.  Keep the
-                # reconnect loop alive, but make validation failures diagnosable.
+                # 控制载荷刻意不含任何 secret 取值。这里保持重连循环存活，但让校验
+                # 失败可被诊断。
                 logger.warning(
                     "Workspace Runtime control tunnel disconnected: %s: %s",
                     type(error).__name__,
@@ -965,12 +1293,14 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
                 await asyncio.sleep(delay)
 
     async def watchdog_loop() -> None:
+        """每秒推进一次租约看门狗，并刷新就绪标记文件。"""
         while not stopped.is_set():
             await watchdog.tick()
             config.ready_file.touch(mode=0o600, exist_ok=True)
             await asyncio.sleep(1)
 
     async def volume_usage_loop() -> None:
+        """每 60 秒扫描一轮卷用量并上报，单轮失败不影响后续轮次。"""
         while not stopped.is_set():
             await asyncio.sleep(60)
             if stopped.is_set():
@@ -990,6 +1320,7 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
                 )
 
     async def extension_receipt_loop() -> None:
+        """每 5 秒为全部运行中的绑定重放扩展回执。"""
         while not stopped.is_set():
             await asyncio.sleep(5)
             for binding in bindings.snapshot():
@@ -1037,6 +1368,11 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
 
 
 def healthcheck() -> int:
+    """按就绪标记文件的年龄判断 Agent 是否健康。
+
+    Returns:
+        标记文件存在且年龄不超过 10 秒返回 0；否则返回 1。
+    """
     ready_file = _path_env(
         "WORKSPACE_RUNTIME_AGENT_READY_FILE",
         "/run/workspace-runtime-agent/ready",
@@ -1050,6 +1386,14 @@ def healthcheck() -> int:
 
 
 def main() -> int:
+    """命令行入口：健康检查、配置自检或持部署锁运行 Agent。
+
+    Returns:
+        进程退出码，正常路径为 0。
+
+    Raises:
+        ValueError: 配置或镜像目录不合规。
+    """
     parser = argparse.ArgumentParser(description="Workspace Runtime Agent")
     parser.add_argument("--healthcheck", action="store_true")
     parser.add_argument("--check-config", action="store_true")

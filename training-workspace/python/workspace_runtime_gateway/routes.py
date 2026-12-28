@@ -1,3 +1,8 @@
+"""Gateway 路由注册表：路由发布、吊销、宿主隔离与重连对账的持久化状态机。
+
+发布与吊销都在单事务内完成，配合幂等键、水位单调递增与替换必须更新的要求，保证
+同一工作区最多一条活跃路由，且旧 fencing epoch 或旧 route_version 无法回灌。
+"""
 from __future__ import annotations
 
 import re
@@ -11,21 +16,30 @@ from .store import GatewaySessionStore
 
 
 class RouteValidationError(ValueError):
+    """路由指令的字段或取值不合规。"""
+
     pass
 
 
 class RouteConflict(RuntimeError):
+    """路由状态与指令冲突，如宿主已隔离或 route_id 重复。"""
+
     pass
 
 
 class RouteIdempotencyConflict(RouteConflict):
+    """幂等键被以不同输入复用。"""
+
     pass
 
 
 class StaleRouteError(RouteConflict):
+    """路由绑定或时间戳已过期、回退。"""
+
     pass
 
 
+# 发布与吊销指令允许的字段集合，字段集必须精确匹配。
 _PUBLISH_FIELDS = frozenset(
     {
         "schema_version",
@@ -56,9 +70,11 @@ _REVOKE_FIELDS = frozenset(
         "idempotency_key",
     }
 )
+# spec 摘要、幂等键的词形约束与允许的传输方式。
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
 _TRANSPORTS = frozenset({"direct", "reverse_tunnel"})
+# 吊销原因词表，覆盖排空、租约失效、面板对账、隔离与安全更新等场景。
 _REVOKE_REASONS = frozenset(
     {
         "host_drain",
@@ -71,6 +87,7 @@ _REVOKE_REASONS = frozenset(
         "security_update",
     }
 )
+# 宿主对账绑定条目允许的字段集合。
 _RECONCILE_BINDING_FIELDS = frozenset(
     {
         "workspace_id",
@@ -82,6 +99,19 @@ _RECONCILE_BINDING_FIELDS = frozenset(
 
 
 def _record(value: object, *, fields: frozenset[str], label: str) -> dict[str, object]:
+    """把入参规范成字典，并要求字段集与给定白名单精确一致。
+
+    Args:
+        value: 待校验的入参对象。
+        fields: 允许的字段集合。
+        label: 用于错误消息的报文名称。
+
+    Returns:
+        复制后的字典。
+
+    Raises:
+        RouteValidationError: 入参不是对象、含未知字段或缺少必填字段。
+    """
     if not isinstance(value, Mapping):
         raise RouteValidationError(f"{label} must be an object")
     payload = dict(value)
@@ -95,12 +125,38 @@ def _record(value: object, *, fields: frozenset[str], label: str) -> dict[str, o
 
 
 def _integer(value: object, *, field: str, minimum: int = 1) -> int:
+    """校验取值是不小于下界的整数，显式排除 bool。
+
+    Args:
+        value: 待校验取值。
+        field: 用于错误消息的字段名。
+        minimum: 允许的最小值。
+
+    Returns:
+        原样返回的整数。
+
+    Raises:
+        RouteValidationError: 取值是 bool、类型不符或低于下界。
+    """
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise RouteValidationError(f"{field} must be a positive integer")
     return value
 
 
 def _text(value: object, *, field: str, maximum: int = 255) -> str:
+    """校验文本字段：非空、无首尾空白、长度受限且不含控制字符。
+
+    Args:
+        value: 待校验取值。
+        field: 用于错误消息的字段名。
+        maximum: 允许的最大长度。
+
+    Returns:
+        原样返回的文本。
+
+    Raises:
+        RouteValidationError: 取值不满足任一约束。
+    """
     if (
         not isinstance(value, str)
         or not value
@@ -113,6 +169,18 @@ def _text(value: object, *, field: str, maximum: int = 255) -> str:
 
 
 def _uuid(value: object, *, field: str) -> str:
+    """校验取值是小写规范 UUID。
+
+    Args:
+        value: 待校验取值。
+        field: 用于错误消息的字段名。
+
+    Returns:
+        规范写法的小写 UUID 字符串。
+
+    Raises:
+        RouteValidationError: 取值不是文本、无法解析或书写不规范。
+    """
     text = _text(value, field=field, maximum=36)
     try:
         parsed = uuid.UUID(text)
@@ -124,6 +192,17 @@ def _uuid(value: object, *, field: str) -> str:
 
 
 def _idempotency_key(value: object) -> str:
+    """校验幂等键的词形。
+
+    Args:
+        value: 待校验的幂等键。
+
+    Returns:
+        原样返回的幂等键。
+
+    Raises:
+        RouteValidationError: 键不是合规文本或词形不符。
+    """
     text = _text(value, field="idempotency_key", maximum=128)
     if not _IDEMPOTENCY_KEY.fullmatch(text):
         raise RouteValidationError("idempotency_key is invalid")
@@ -132,48 +211,66 @@ def _idempotency_key(value: object) -> str:
 
 @dataclass(frozen=True)
 class RoutePublishCommand:
+    """一次路由发布指令，含身份、绑定四元组与端点信息。"""
+
+    # 协议版本与路由标识。
     schema_version: int
     route_id: str
+    # 目标工作区、宿主与宿主实例标识。
     workspace_id: str
     host_id: str
     host_instance_id: str
+    # 租约标识、fencing epoch 与放置标识、版本。
     lease_id: str
     fencing_epoch: int
     placement_id: str
     placement_version: int
+    # 路由版本、spec 摘要与端点引用。
     route_version: int
     spec_sha256: str
     endpoint_ref: str
+    # 传输方式与幂等键。
     transport: str
     idempotency_key: str
 
 
 @dataclass(frozen=True)
 class RouteRevokeCommand:
+    """一次路由吊销指令，按工作区与路由版本定位目标。"""
+
+    # 协议版本与目标工作区、租约标识。
     schema_version: int
     workspace_id: str
     lease_id: str
+    # 绑定三元组中的三项版本信息。
     fencing_epoch: int
     placement_version: int
     route_version: int
+    # 吊销原因与幂等键。
     reason: str
     idempotency_key: str
 
 
 @dataclass(frozen=True)
 class GatewayRoute:
+    """一条已持久化的网关路由记录。"""
+
+    # 路由标识与目标工作区、宿主、宿主实例标识。
     route_id: str
     workspace_id: str
     host_id: str
     host_instance_id: str
+    # 租约标识与绑定版本三元组。
     lease_id: str
     fencing_epoch: int
     placement_id: str
     placement_version: int
     route_version: int
+    # spec 摘要、端点引用与传输方式。
     spec_sha256: str
     endpoint_ref: str
     transport: str
+    # 路由状态、发布与吊销时间、吊销原因及被哪条路由取代。
     state: str
     published_at: int
     revoked_at: int | None
@@ -183,24 +280,49 @@ class GatewayRoute:
 
 @dataclass(frozen=True)
 class RoutePublishResult:
+    """发布结果：路由记录与本次是否新建。"""
+
+    # 落库后的路由记录。
     route: GatewayRoute
+    # 是否本次新建；False 表示命中幂等键复用。
     created: bool
 
 
 @dataclass(frozen=True)
 class RouteRevokeResult:
+    """吊销结果：路由记录与本次是否发生状态变更。"""
+
+    # 落库后的路由记录。
     route: GatewayRoute
+    # 是否本次实际吊销；False 表示幂等重复请求。
     changed: bool
 
 
 @dataclass(frozen=True)
 class HostRouteReconcileResult:
+    """宿主对账结果：保留、吊销与被拒绝的工作区。"""
+
+    # 绑定完全匹配、继续保留的路由。
     matched: tuple[GatewayRoute, ...]
+    # 本次被吊销的路由。
     revoked: tuple[GatewayRoute, ...]
+    # 上报了但未被接受的宿主实例路由对应的工作区 ID。
     rejected_workspace_ids: tuple[str, ...]
 
 
 def parse_route_publish_command(value: object) -> RoutePublishCommand:
+    """严格解析并校验路由发布指令。
+
+    Args:
+        value: 待解析的发布报文。
+
+    Returns:
+        校验通过的发布指令。
+
+    Raises:
+        RouteValidationError: 字段集不符、版本不支持、端点引用与宿主工作区绑定
+            不一致、spec 摘要词形非法、传输方式非法或各标识不合规。
+    """
     payload = _record(value, fields=_PUBLISH_FIELDS, label="route_publish")
     schema_version = _integer(payload["schema_version"], field="schema_version")
     if schema_version != 1:
@@ -238,6 +360,18 @@ def parse_route_publish_command(value: object) -> RoutePublishCommand:
 
 
 def parse_route_revoke_command(value: object) -> RouteRevokeCommand:
+    """严格解析并校验路由吊销指令。
+
+    Args:
+        value: 待解析的吊销报文。
+
+    Returns:
+        校验通过的吊销指令。
+
+    Raises:
+        RouteValidationError: 字段集不符、版本不支持、吊销原因不在词表内或
+            各标识不合规。
+    """
     payload = _record(value, fields=_REVOKE_FIELDS, label="route_revoke")
     schema_version = _integer(payload["schema_version"], field="schema_version")
     if schema_version != 1:
@@ -260,6 +394,14 @@ def parse_route_revoke_command(value: object) -> RouteRevokeCommand:
 
 
 def _route_from_row(row: sqlite3.Row) -> GatewayRoute:
+    """把数据库行映射为路由记录对象。
+
+    Args:
+        row: gateway_routes 表的一行。
+
+    Returns:
+        路由记录对象。
+    """
     return GatewayRoute(
         route_id=row["route_id"],
         workspace_id=row["workspace_id"],
@@ -282,6 +424,15 @@ def _route_from_row(row: sqlite3.Row) -> GatewayRoute:
 
 
 def _publish_matches(command: RoutePublishCommand, row: sqlite3.Row) -> bool:
+    """判断已有记录与发布指令的全部业务字段是否逐项一致。
+
+    Args:
+        command: 本次发布指令。
+        row: 命中幂等键的已有记录。
+
+    Returns:
+        除幂等键外全部字段一致时返回 True。
+    """
     return (
         command.route_id == row["route_id"]
         and command.workspace_id == row["workspace_id"]
@@ -299,10 +450,32 @@ def _publish_matches(command: RoutePublishCommand, row: sqlite3.Row) -> bool:
 
 
 class GatewayRouteRegistry:
+    """网关路由注册表，复用会话存储的库连接与表结构。"""
+
     def __init__(self, database: str | Path) -> None:
+        """复用会话存储打开指定库。
+
+        Args:
+            database: SQLite 库文件路径。
+        """
         self._store = GatewaySessionStore(database)
 
     def publish(self, value: object, *, now: int) -> RoutePublishResult:
+        """在单事务内发布路由：幂等复用、隔离与水位校验、替换旧路由并推进水位。
+
+        Args:
+            value: 发布报文，须经严格校验。
+            now: 发布时间戳，Unix 秒。
+
+        Returns:
+            发布结果；created 为 False 表示命中幂等键复用。
+
+        Raises:
+            RouteValidationError: 发布报文字段或取值不合规。
+            RouteIdempotencyConflict: 幂等键被以不同输入复用。
+            RouteConflict: 宿主实例已隔离，或 route_id 已存在。
+            StaleRouteError: 绑定低于工作区水位、发布时间回退，或替换未按要求推进版本。
+        """
         command = parse_route_publish_command(value)
         published_at = _integer(now, field="now")
         connection = self._store._connect()
@@ -385,6 +558,21 @@ class GatewayRouteRegistry:
         current: sqlite3.Row,
         published_at: int,
     ) -> None:
+        """断言新路由确实是当前活跃路由的更新版本，否则拒绝替换。
+
+        要求发布时间、fencing epoch、placement_version 不回退，route_version 必须
+        严格前进；fencing epoch 相同时租约、放置与宿主身份都不得变化，fencing epoch
+        升高时必须换用新租约。
+
+        Args:
+            command: 本次发布指令。
+            current: 当前活跃路由记录。
+            published_at: 本次发布时间戳。
+
+        Raises:
+            StaleRouteError: 任一时间或版本回退、版本未前进，或绑定变更与
+                fencing epoch 的高低关系不匹配。
+        """
         if published_at < current["published_at"]:
             raise StaleRouteError("route publish time regressed")
         if command.fencing_epoch < current["fencing_epoch"]:
@@ -416,6 +604,13 @@ class GatewayRouteRegistry:
         command: RoutePublishCommand,
         published_at: int,
     ) -> None:
+        """在调用方事务内插入一条 active 状态的路由记录。
+
+        Args:
+            connection: 已开启事务的数据库连接。
+            command: 发布指令。
+            published_at: 发布时间戳。
+        """
         connection.execute(
             """
             INSERT INTO gateway_routes(
@@ -450,6 +645,13 @@ class GatewayRouteRegistry:
         command: RoutePublishCommand,
         updated_at: int,
     ) -> None:
+        """在调用方事务内单调推进该工作区的并发水位。
+
+        Args:
+            connection: 已开启事务的数据库连接。
+            command: 发布指令，提供新的三元组版本。
+            updated_at: 水位更新时间戳。
+        """
         connection.execute(
             """
             INSERT INTO workspace_watermarks(
@@ -472,6 +674,22 @@ class GatewayRouteRegistry:
         )
 
     def revoke(self, value: object, *, now: int) -> RouteRevokeResult:
+        """在单事务内吊销指定版本的路由，并把水位推进到 route_version + 1。
+
+        对已吊销的路由按幂等键与原因做重复请求判定，一致时原样返回不变更。
+
+        Args:
+            value: 吊销报文，须经严格校验。
+            now: 吊销时间戳，Unix 秒。
+
+        Returns:
+            吊销结果；changed 为 False 表示幂等重复请求。
+
+        Raises:
+            RouteValidationError: 吊销报文字段或取值不合规。
+            RouteIdempotencyConflict: 已吊销但幂等键或原因不一致。
+            StaleRouteError: 路由不存在、绑定不匹配，或吊销时间早于发布时间。
+        """
         command = parse_route_revoke_command(value)
         revoked_at = _integer(now, field="now")
         connection = self._store._connect()
@@ -553,6 +771,23 @@ class GatewayRouteRegistry:
         reason: str,
         now: int,
     ) -> tuple[GatewayRoute, ...]:
+        """吊销该宿主实例的全部活跃路由并同步推进各工作区水位。
+
+        幂等键按「宿主断连 + 实例 + 时间」合成，重复执行不会重复计数。
+
+        Args:
+            host_id: 宿主 ID。
+            host_instance_id: 宿主实例 ID。
+            reason: 吊销原因，须在词表内。
+            now: 吊销时间戳，Unix 秒。
+
+        Returns:
+            更新后的路由记录元组。
+
+        Raises:
+            RouteValidationError: 标识不合规或原因不在词表内。
+            StaleRouteError: 某条路由的发布时间晚于本次吊销时间。
+        """
         host = _uuid(host_id, field="host_id")
         instance = _uuid(host_instance_id, field="host_instance_id")
         normalized_reason = _text(reason, field="reason", maximum=64)
@@ -652,6 +887,18 @@ class GatewayRouteRegistry:
         host_id: str,
         host_instance_id: str,
     ) -> bool:
+        """判断该宿主实例是否处于隔离状态。
+
+        Args:
+            host_id: 宿主 ID。
+            host_instance_id: 宿主实例 ID。
+
+        Returns:
+            已隔离时返回 True。
+
+        Raises:
+            RouteValidationError: 标识不是规范 UUID。
+        """
         host = _uuid(host_id, field="host_id")
         instance = _uuid(host_instance_id, field="host_instance_id")
         connection = self._store._connect()
@@ -675,6 +922,26 @@ class GatewayRouteRegistry:
         request_id: str,
         now: int,
     ) -> tuple[GatewayRoute, ...]:
+        """隔离宿主实例：登记隔离记录并吊销其全部活跃路由。
+
+        同一 request_id 重复提交要求宿主、实例与原因完全一致，否则按幂等冲突拒绝；
+        已隔离或重复请求时返回空元组。
+
+        Args:
+            host_id: 宿主 ID。
+            host_instance_id: 宿主实例 ID。
+            reason: 隔离原因，仅允许 admin_forced 或 security_update。
+            request_id: 请求标识，作为幂等键，须为规范 UUID。
+            now: 隔离时间戳，Unix 秒。
+
+        Returns:
+            被吊销的路由记录元组；幂等重复时为空。
+
+        Raises:
+            RouteValidationError: 标识不合规或原因不在允许集合内。
+            RouteIdempotencyConflict: 同 request_id 的身份信息不一致。
+            StaleRouteError: 某条路由的发布时间晚于本次隔离时间。
+        """
         host = _uuid(host_id, field="host_id")
         instance = _uuid(host_instance_id, field="host_instance_id")
         request = _uuid(request_id, field="request_id")
@@ -800,6 +1067,26 @@ class GatewayRouteRegistry:
         bindings: tuple[Mapping[str, object], ...],
         now: int,
     ) -> HostRouteReconcileResult:
+        """宿主重连对账：保留绑定完全匹配的路由，吊销其余活跃路由。
+
+        绑定按工作区去重校验；未被宿主上报或绑定不一致的活跃路由会被吊销并把水位
+        推进到 route_version + 1。隔离中的宿主实例直接拒绝。
+
+        Args:
+            host_id: 宿主 ID。
+            host_instance_id: 宿主实例 ID。
+            bindings: 宿主上报的绑定元组，最多 1024 条。
+            now: 对账时间戳，Unix 秒。
+
+        Returns:
+            含保留、吊销与被拒绝工作区列表的对账结果。
+
+        Raises:
+            RouteValidationError: 标识不合规、绑定不是元组或超过 1024 条、
+                绑定字段集不符或工作区重复。
+            RouteConflict: 宿主实例已隔离。
+            StaleRouteError: 某条待吊销路由的发布时间晚于本次对账时间。
+        """
         host = _uuid(host_id, field="host_id")
         instance = _uuid(host_instance_id, field="host_instance_id")
         if self.is_host_instance_quarantined(
@@ -945,6 +1232,15 @@ class GatewayRouteRegistry:
 
     @staticmethod
     def _assert_revoke_identity(command: RouteRevokeCommand, route: sqlite3.Row) -> None:
+        """断言吊销指令的租约与绑定三元组和路由记录一致。
+
+        Args:
+            command: 吊销指令。
+            route: 目标路由记录。
+
+        Raises:
+            StaleRouteError: 任一绑定字段不一致。
+        """
         if (
             command.lease_id != route["lease_id"]
             or command.fencing_epoch != route["fencing_epoch"]
@@ -953,6 +1249,17 @@ class GatewayRouteRegistry:
             raise StaleRouteError("route revoke binding does not match")
 
     def current_route(self, workspace_id: str) -> GatewayRoute | None:
+        """取回该工作区当前唯一活跃的路由。
+
+        Args:
+            workspace_id: 工作区 ID。
+
+        Returns:
+            活跃路由记录；无活跃路由时返回 None。
+
+        Raises:
+            RouteValidationError: 工作区 ID 不是规范 UUID。
+        """
         workspace = _uuid(workspace_id, field="workspace_id")
         connection = self._store._connect()
         try:
@@ -968,6 +1275,17 @@ class GatewayRouteRegistry:
         return None if row is None else _route_from_row(row)
 
     def route_history(self, workspace_id: str) -> tuple[GatewayRoute, ...]:
+        """按版本与发布时间升序返回该工作区的全部路由历史。
+
+        Args:
+            workspace_id: 工作区 ID。
+
+        Returns:
+            路由记录元组，按 route_version、published_at、route_id 升序。
+
+        Raises:
+            RouteValidationError: 工作区 ID 不是规范 UUID。
+        """
         workspace = _uuid(workspace_id, field="workspace_id")
         connection = self._store._connect()
         try:

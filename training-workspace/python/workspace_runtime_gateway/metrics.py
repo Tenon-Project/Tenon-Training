@@ -1,3 +1,8 @@
+"""Gateway 的 Prometheus 指标注册表：标签词表冻结、无第三方依赖。
+
+每个记录方法都先校验标签与取值，非法标签一律拒绝，避免高基数或脏数据污染指标。
+所有计数器与直方图都在同一把可重入锁下更新，render 输出标准 Prometheus 文本格式。
+"""
 from __future__ import annotations
 
 import math
@@ -7,6 +12,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 
 
+# 指标标签的合法取值词表：协议、结论、错误类型、方向与 WebSocket 关闭码。
 _PROTOCOLS = frozenset({"http", "websocket", "tunnel", "control"})
 _RESULTS = frozenset(
     {
@@ -40,6 +46,7 @@ _ERROR_TYPES = frozenset(
 )
 _DIRECTIONS = frozenset({"ingress", "egress"})
 _CLOSE_CODES = frozenset({"normal", "1000", "1001", "1006", "1009", "1011", "1013"})
+# 启动阶段、启动结论与启动模式词表。
 _STARTUP_PHASES = frozenset(
     {
         "placement",
@@ -63,10 +70,12 @@ _STARTUP_MODES = frozenset(
         "unknown",
     }
 )
+# 缓存种类、缓存结论与回滚作用域词表。
 _CACHE_KINDS = frozenset({"image", "volume", "git_mirror"})
 _CACHE_RESULTS = frozenset({"hit", "miss", "unknown"})
 _ROLLBACK_SCOPES = frozenset({"agent", "gateway_reconcile", "route"})
 _USAGE_KINDS = frozenset({"logical", "physical"})
+# 时长与隧道 RTT 的直方图桶边界（秒）。
 _DURATION_BUCKETS = (
     0.01,
     0.05,
@@ -85,6 +94,17 @@ _RTT_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 
 
 def _host(value: object) -> str:
+    """校验宿主标签是规范 UUID，或允许的特殊值 unassigned。
+
+    Args:
+        value: 待校验取值。
+
+    Returns:
+        原样返回的宿主标签。
+
+    Raises:
+        ValueError: 取值既不是 unassigned 也不是规范 UUID。
+    """
     if value == "unassigned":
         return "unassigned"
     if not isinstance(value, str):
@@ -99,6 +119,18 @@ def _host(value: object) -> str:
 
 
 def _identity(value: object, label: str) -> str:
+    """校验身份标签是规范书写的 UUID 字符串。
+
+    Args:
+        value: 待校验取值。
+        label: 用于错误消息的标签名称。
+
+    Returns:
+        原样返回的身份标签。
+
+    Raises:
+        ValueError: 取值不是字符串、无法解析，或不是规范写法。
+    """
     if not isinstance(value, str):
         raise ValueError(f"metric {label} identity is invalid")
     try:
@@ -111,12 +143,38 @@ def _identity(value: object, label: str) -> str:
 
 
 def _enum(value: object, allowed: frozenset[str], label: str) -> str:
+    """校验枚举标签属于给定词表。
+
+    Args:
+        value: 待校验取值。
+        allowed: 允许取值的词表。
+        label: 用于错误消息的标签名称。
+
+    Returns:
+        原样返回的标签取值。
+
+    Raises:
+        ValueError: 取值不是字符串或不在词表内。
+    """
     if not isinstance(value, str) or value not in allowed:
         raise ValueError(f"metric {label} label is invalid")
     return value
 
 
 def _number(value: object, label: str, *, integer: bool = False) -> float | int:
+    """校验数值标签是非负的有限数（显式排除 bool）。
+
+    Args:
+        value: 待校验取值。
+        label: 用于错误消息的数值名称。
+        integer: 是否要求整数。
+
+    Returns:
+        按 integer 归一化后的 int 或 float。
+
+    Raises:
+        ValueError: 取值是 bool、类型不符、为负，或非整数时不是有限数。
+    """
     expected = int if integer else (int, float)
     if isinstance(value, bool) or not isinstance(value, expected) or value < 0:
         raise ValueError(f"metric {label} value is invalid")
@@ -126,15 +184,36 @@ def _number(value: object, label: str, *, integer: bool = False) -> float | int:
 
 
 def _labels(values: Mapping[str, str]) -> str:
+    """把标签映射渲染成 Prometheus 的 {k="v",...} 形式。
+
+    Args:
+        values: 有序标签映射。
+
+    Returns:
+        渲染后的标签串。
+    """
     return "{" + ",".join(f'{key}="{value}"' for key, value in values.items()) + "}"
 
 
 class _Histogram:
+    """按标签键累积的直方图状态：各桶累计计数、总和与样本数。"""
+
     def __init__(self, buckets: tuple[float, ...]) -> None:
+        """记录桶边界并初始化空的样本表。
+
+        Args:
+            buckets: 升序的桶上界。
+        """
         self.buckets = buckets
         self.values: dict[tuple[str, ...], list[float]] = {}
 
     def observe(self, key: tuple[str, ...], value: float) -> None:
+        """记录一个观测值，更新所有覆盖它的桶以及总和与计数。
+
+        Args:
+            key: 标签键元组。
+            value: 观测值。
+        """
         state = self.values.setdefault(key, [0.0] * (len(self.buckets) + 2))
         for index, bound in enumerate(self.buckets):
             if value <= bound:
@@ -143,11 +222,17 @@ class _Histogram:
         state[len(self.buckets) + 1] += 1
 
     def quantile(self, key: tuple[str, ...], p: float) -> float | None:
-        """按 Prometheus ``histogram_quantile`` 算法计算分位数。
+        """按 Prometheus histogram_quantile 算法计算分位数。
 
-        :param key: 标签键元组。
-        :param p: 分位数（0.0-1.0）。
-        :returns: 插值分位数；无样本时返回 None。
+        Args:
+            key: 标签键元组。
+            p: 分位数，取值 0.0 到 1.0。
+
+        Returns:
+            桶内线性插值后的分位数；无样本时返回 None。
+
+        Raises:
+            ValueError: 分位数不是 0.0 到 1.0 之间的数。
         """
         if not isinstance(p, (int, float)) or isinstance(p, bool) or not 0.0 <= p <= 1.0:
             raise ValueError("quantile must be between 0.0 and 1.0")
@@ -173,9 +258,10 @@ class _Histogram:
 
 
 class GatewayMetrics:
-    """Small dependency-free Prometheus registry with a frozen label vocabulary."""
+    """标签词表冻结的轻量 Prometheus 注册表，不依赖任何第三方指标库。"""
 
     def __init__(self) -> None:
+        """初始化全部计数器、直方图与保护它们的可重入锁。"""
         self._lock = threading.RLock()
         self._active: defaultdict[tuple[str, str], int] = defaultdict(int)
         self._connections: defaultdict[tuple[str, str, str, str], int] = defaultdict(int)
@@ -205,6 +291,15 @@ class GatewayMetrics:
         self._startup_phase_duration = _Histogram(_DURATION_BUCKETS)
 
     def connection_started(self, *, host_id: str, protocol: str) -> None:
+        """登记一次连接开始：活跃数加一，并计一次 accepted。
+
+        Args:
+            host_id: 宿主 ID。
+            protocol: 协议标签。
+
+        Raises:
+            ValueError: 宿主或协议标签不合规。
+        """
         key = (_host(host_id), _enum(protocol, _PROTOCOLS, "protocol"))
         with self._lock:
             self._active[key] += 1
@@ -219,6 +314,19 @@ class GatewayMetrics:
         error_type: str,
         duration_seconds: float,
     ) -> None:
+        """登记一次连接结束：活跃数减一，并记录结论与持续时长。
+
+        Args:
+            host_id: 宿主 ID。
+            protocol: 协议标签。
+            result: 结论标签。
+            error_type: 错误类型标签。
+            duration_seconds: 连接持续秒数。
+
+        Raises:
+            ValueError: 任一标签或时长不合规。
+            RuntimeError: 活跃连接计数下溢，说明结束事件多于开始事件。
+        """
         host = _host(host_id)
         protocol = _enum(protocol, _PROTOCOLS, "protocol")
         result = _enum(result, _RESULTS, "result")
@@ -238,6 +346,16 @@ class GatewayMetrics:
     def connection_rejected(
         self, *, host_id: str, protocol: str, error_type: str
     ) -> None:
+        """登记一次连接被拒绝：只累加 rejected 计数，不触碰活跃数。
+
+        Args:
+            host_id: 宿主 ID。
+            protocol: 协议标签。
+            error_type: 拒绝原因的错误类型标签。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (
             _host(host_id),
             _enum(protocol, _PROTOCOLS, "protocol"),
@@ -255,6 +373,17 @@ class GatewayMetrics:
         direction: str,
         size: int,
     ) -> None:
+        """累加已过准入的负载字节数。
+
+        Args:
+            host_id: 宿主 ID。
+            protocol: 协议标签。
+            direction: 方向标签，ingress 或 egress。
+            size: 字节数，非负整数。
+
+        Raises:
+            ValueError: 任一标签或字节数不合规。
+        """
         key = (
             _host(host_id),
             _enum(protocol, _PROTOCOLS, "protocol"),
@@ -272,6 +401,17 @@ class GatewayMetrics:
         pending_bytes_delta: int,
         queue_depth_delta: int,
     ) -> None:
+        """按增量更新待处理字节与队列深度的当前值，归零时删除该序列。
+
+        Args:
+            host_id: 宿主 ID。
+            protocol: 协议标签。
+            pending_bytes_delta: 待处理字节增量，可为负。
+            queue_depth_delta: 队列深度增量，可为负。
+
+        Raises:
+            ValueError: 标签不合规、增量不是 int，或累加后出现负值下溢。
+        """
         key = (_host(host_id), _enum(protocol, _PROTOCOLS, "protocol"))
         for value, label in (
             (pending_bytes_delta, "pending delta"),
@@ -294,6 +434,16 @@ class GatewayMetrics:
     def observe_backpressure(
         self, *, host_id: str, protocol: str, seconds: float
     ) -> None:
+        """累加因带宽或待处理字节背压而等待的时长。
+
+        Args:
+            host_id: 宿主 ID。
+            protocol: 协议标签。
+            seconds: 本次等待秒数，非负。
+
+        Raises:
+            ValueError: 标签或时长不合规。
+        """
         key = (_host(host_id), _enum(protocol, _PROTOCOLS, "protocol"))
         duration = float(_number(seconds, "backpressure"))
         with self._lock:
@@ -307,6 +457,17 @@ class GatewayMetrics:
         status: int,
         error_type: str,
     ) -> None:
+        """记录一次过载或不可用响应，状态码只允许 429 与 503。
+
+        Args:
+            host_id: 宿主 ID。
+            protocol: 协议标签。
+            status: HTTP 状态码，仅 429 或 503。
+            error_type: 错误类型标签。
+
+        Raises:
+            ValueError: 状态码不在白名单内，或任一标签不合规。
+        """
         if status not in {429, 503}:
             raise ValueError("metric response status is invalid")
         key = (
@@ -321,6 +482,16 @@ class GatewayMetrics:
     def websocket_closed(
         self, *, host_id: str, close_code: str, result: str
     ) -> None:
+        """记录一次 WebSocket 关闭结果，按关闭码与结论分类计数。
+
+        Args:
+            host_id: 宿主 ID。
+            close_code: 关闭码标签，取值须在有界关闭码词表内。
+            result: 结论标签。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (
             _host(host_id),
             _enum(close_code, _CLOSE_CODES, "close code"),
@@ -330,11 +501,29 @@ class GatewayMetrics:
             self._websocket_closes[key] += 1
 
     def aborted_upload(self, *, host_id: str, error_type: str) -> None:
+        """记录一次在上游请求完成前被中止的上传。
+
+        Args:
+            host_id: 宿主 ID。
+            error_type: 中止原因的错误类型标签。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (_host(host_id), _enum(error_type, _ERROR_TYPES, "error type"))
         with self._lock:
             self._aborted_uploads[key] += 1
 
     def traffic_report_failed(self, *, host_id: str, error_type: str) -> None:
+        """记录一次工作区流量用量记录落库失败。
+
+        Args:
+            host_id: 宿主 ID。
+            error_type: 失败原因的错误类型标签。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (_host(host_id), _enum(error_type, _ERROR_TYPES, "error type"))
         with self._lock:
             self._traffic_report_failures[key] += 1
@@ -342,6 +531,16 @@ class GatewayMetrics:
     def tunnel_reconnected(
         self, *, host_id: str, result: str, error_type: str = "none"
     ) -> None:
+        """记录一次已认证运行时宿主隧道的重连结果。
+
+        Args:
+            host_id: 宿主 ID。
+            result: 结论标签。
+            error_type: 错误类型标签，缺省为 none。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (
             _host(host_id),
             _enum(result, _RESULTS, "result"),
@@ -353,6 +552,16 @@ class GatewayMetrics:
     def tunnel_disconnected(
         self, *, host_id: str, result: str, error_type: str
     ) -> None:
+        """记录一次已认证运行时宿主隧道的断开结果。
+
+        Args:
+            host_id: 宿主 ID。
+            result: 结论标签。
+            error_type: 错误类型标签。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (
             _host(host_id),
             _enum(result, _RESULTS, "result"),
@@ -371,6 +580,19 @@ class GatewayMetrics:
         error_type: str,
         seconds: float,
     ) -> None:
+        """记录一个有界启动阶段的耗时样本。
+
+        Args:
+            host_id: 宿主 ID。
+            phase: 启动阶段名称。
+            mode: 启动模式（new_cached/hot_restore 等）。
+            result: 启动结论标签，success 或 error。
+            error_type: 错误类型标签。
+            seconds: 该阶段耗时秒数。
+
+        Raises:
+            ValueError: 任一标签或耗时不合规。
+        """
         key = (
             _host(host_id),
             _enum(phase, _STARTUP_PHASES, "startup phase"),
@@ -394,15 +616,21 @@ class GatewayMetrics:
         error_type: str = "none",
         p: float = 0.95,
     ) -> float | None:
-        """计算指定启动阶段分位数。
+        """计算指定启动阶段耗时的分位数。
 
-        :param host_id: 宿主 ID。
-        :param phase: 启动阶段名称。
-        :param mode: 启动模式（hot_restore/new_cached 等）。
-        :param result: 结果标签（默认 success）。
-        :param error_type: 错误类型标签（默认 none）。
-        :param p: 分位数（默认 0.95）。
-        :returns: 分位数秒数；无样本时返回 None。
+        Args:
+            host_id: 宿主 ID。
+            phase: 启动阶段名称。
+            mode: 启动模式（new_cached/hot_restore 等）。
+            result: 结果标签，默认 success。
+            error_type: 错误类型标签，默认 none。
+            p: 分位数，默认 0.95。
+
+        Returns:
+            分位数秒数；无样本时返回 None。
+
+        Raises:
+            ValueError: 任一标签不合规，或分位数越界。
         """
         key = (
             _host(host_id),
@@ -417,6 +645,17 @@ class GatewayMetrics:
     def startup_finished(
         self, *, host_id: str, mode: str, result: str, error_type: str
     ) -> None:
+        """记录一次工作区运行时启动的整体结论。
+
+        Args:
+            host_id: 宿主 ID。
+            mode: 启动模式（new_cached/new_uncached/hot_restore 等）。
+            result: 启动结论标签，success 或 error。
+            error_type: 错误类型标签。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (
             _host(host_id),
             _enum(result, _STARTUP_RESULTS, "result"),
@@ -434,6 +673,17 @@ class GatewayMetrics:
         result: str,
         error_type: str,
     ) -> None:
+        """记录一次启动回滚结果。
+
+        Args:
+            host_id: 宿主 ID。
+            scope: 回滚作用域，agent、gateway_reconcile 或 route。
+            result: 回滚结论标签，success 或 error。
+            error_type: 错误类型标签。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (
             _host(host_id),
             _enum(scope, _ROLLBACK_SCOPES, "rollback scope"),
@@ -446,6 +696,16 @@ class GatewayMetrics:
     def cache_observed(
         self, *, host_id: str, cache_kind: str, result: str
     ) -> None:
+        """记录一次有界缓存的命中结论。
+
+        Args:
+            host_id: 宿主 ID。
+            cache_kind: 缓存种类，image、volume 或 git_mirror。
+            result: 缓存结论，hit、miss 或 unknown。
+
+        Raises:
+            ValueError: 任一标签不合规。
+        """
         key = (
             _host(host_id),
             _enum(cache_kind, _CACHE_KINDS, "cache kind"),
@@ -465,6 +725,23 @@ class GatewayMetrics:
         inodes: int,
         measured_at: int,
     ) -> bool:
+        """记录一次托管卷用量观测，并按 usage_generation 去重避免重复计数。
+
+        Args:
+            host_id: 宿主 ID。
+            workspace_id: 工作区 ID，须为规范 UUID。
+            generation: 用量采集的世代号，须为正整数且不得回退。
+            logical_bytes: 逻辑字节数。
+            physical_bytes: 物理字节数。
+            inodes: inode 数量，须为正整数。
+            measured_at: 采集时间戳，须为正整数。
+
+        Returns:
+            True 表示这是新的世代并已计数；False 表示同世代重复上报，已忽略。
+
+        Raises:
+            ValueError: 标签或数值不合规、世代回退，或同世代重复上报但数值不一致。
+        """
         host = _host(host_id)
         workspace = _identity(workspace_id, "workspace")
         usage_generation = int(
@@ -511,6 +788,17 @@ class GatewayMetrics:
         error_type: str,
         seconds: float,
     ) -> None:
+        """记录一次隧道保活探测的往返时延样本。
+
+        Args:
+            host_id: 宿主 ID。
+            result: 结论标签。
+            error_type: 错误类型标签。
+            seconds: 往返时延秒数。
+
+        Raises:
+            ValueError: 任一标签或时延不合规。
+        """
         key = (
             _host(host_id),
             _enum(result, _RESULTS, "result"),
@@ -527,6 +815,17 @@ class GatewayMetrics:
         error_type: str,
         seconds: float,
     ) -> None:
+        """记录一次租约与控制帧往返的耗时样本。
+
+        Args:
+            host_id: 宿主 ID。
+            result: 结论标签。
+            error_type: 错误类型标签。
+            seconds: 耗时秒数。
+
+        Raises:
+            ValueError: 任一标签或耗时不合规。
+        """
         key = (
             _host(host_id),
             _enum(result, _RESULTS, "result"),
@@ -538,6 +837,11 @@ class GatewayMetrics:
             )
 
     def render(self) -> str:
+        """在锁内渲染全部指标为标准 Prometheus 文本格式。
+
+        Returns:
+            以换行结尾的完整指标文本。
+        """
         with self._lock:
             lines: list[str] = []
             self._render_simple(
@@ -588,6 +892,16 @@ class GatewayMetrics:
 
     @staticmethod
     def _render_simple(lines, name, help_text, kind, values, label_names) -> None:
+        """渲染一个非直方图指标：写入 HELP/TYPE 头，再按标签序输出各序列。
+
+        Args:
+            lines: 累积输出行的列表，就地追加。
+            name: 指标名称。
+            help_text: HELP 行的英文说明。
+            kind: 指标类型，gauge 或 counter。
+            values: 标签键到取值的映射。
+            label_names: 与标签键顺序对应的标签名元组。
+        """
         lines.extend((f"# HELP {name} {help_text}", f"# TYPE {name} {kind}"))
         for key, value in sorted(values.items()):
             labels = _labels(dict(zip(label_names, key, strict=True)))
@@ -595,6 +909,15 @@ class GatewayMetrics:
 
     @staticmethod
     def _render_histogram(lines, name, help_text, histogram, label_names) -> None:
+        """渲染一个直方图指标：逐桶输出计数，再补 +Inf 桶、sum 与 count。
+
+        Args:
+            lines: 累积输出行的列表，就地追加。
+            name: 指标名称。
+            help_text: HELP 行的英文说明。
+            histogram: 直方图状态。
+            label_names: 与标签键顺序对应的标签名元组。
+        """
         lines.extend((f"# HELP {name} {help_text}", f"# TYPE {name} histogram"))
         for key, state in sorted(histogram.values.items()):
             base = dict(zip(label_names, key, strict=True))

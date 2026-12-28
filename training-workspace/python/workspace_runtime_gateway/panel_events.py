@@ -1,3 +1,9 @@
+"""Gateway 向面板上报运行时事件的 HTTP 客户端：请求体与响应体双重限额。
+
+每次调用都用共享密钥对「方法 + 路径 + 时间戳 + nonce + 正文摘要」做 HMAC-SHA256
+签名，面板侧据此校验来源与防重放；非 200 响应只允许携带受限错误码，避免把面板的
+响应正文或上下文带入 Gateway 的日志与诊断链路。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -13,26 +19,42 @@ import aiohttp
 
 
 class PanelRuntimeEventError(RuntimeError):
+    """面板运行时事件上报失败。"""
+
     pass
 
 
 class PanelRuntimeEventRejected(PanelRuntimeEventError):
+    """面板以受限错误码显式拒绝了本次事件上报。"""
+
     def __init__(self, error_code: str) -> None:
+        """校验并保存面板返回的拒绝错误码。
+
+        Args:
+            error_code: 面板返回的错误码，须匹配小写下划线词形。
+
+        Raises:
+            ValueError: 错误码词形不合规。
+        """
         if not _ERROR_CODE.fullmatch(error_code):
             raise ValueError("Panel runtime event rejection code is invalid")
         self.error_code = error_code
         super().__init__(f"Panel runtime event endpoint rejected: {error_code}")
 
 
+# 面板侧事件与宿主心跳入口路径，以及请求/响应的硬上限。
 _EVENT_PATH = "/_internal/runtime/events"
 _HOST_HEARTBEAT_PATH = "/_internal/runtime/hosts/heartbeat"
 _MAX_BODY_BYTES = 256 * 1024
 _MAX_RESPONSE_BYTES = 256 * 1024
+# nonce 与错误码的词形约束：前者限定字符集与长度，后者限定小写下划线标识。
 _NONCE = re.compile(r"^[A-Za-z0-9._:-]{24,128}$")
 _ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class PanelRuntimeEventClient:
+    """面向面板固定入口的签名事件客户端，构造时严格校验 URL 与密钥。"""
+
     def __init__(
         self,
         *,
@@ -42,6 +64,21 @@ class PanelRuntimeEventClient:
         clock: Callable[[], int] | None = None,
         nonce_factory: Callable[[], str] | None = None,
     ) -> None:
+        """校验端点 URL 与共享密钥并缓存请求所需的常量。
+
+        URL 必须是显式带端口的 http 地址、路径恰为事件入口、且不含凭据、查询串
+        或片段；密钥必须是长度 32 到 256 的可打印字节串。
+
+        Args:
+            url: 面板事件入口的完整 URL。
+            secret: HMAC 共享密钥。
+            timeout_seconds: 单次请求总超时，取值 0 到 30 秒。
+            clock: 返回当前 Unix 秒的时钟函数，缺省用 time.time。
+            nonce_factory: 生成 nonce 的函数，缺省用 URL 安全的 32 字节随机串。
+
+        Raises:
+            ValueError: URL、密钥或超时不合规。
+        """
         parsed = urlsplit(str(url or ""))
         try:
             port = parsed.port
@@ -74,14 +111,57 @@ class PanelRuntimeEventClient:
         self._nonce_factory = nonce_factory or (lambda: secrets.token_urlsafe(32))
 
     async def deliver(self, event: Mapping[str, object]) -> dict[str, object]:
+        """向面板事件入口上报一条运行时事件。
+
+        Args:
+            event: 事件对象，须可 JSON 序列化。
+
+        Returns:
+            面板响应中的 data 字段。
+
+        Raises:
+            TypeError: 事件不是映射类型。
+            ValueError: 事件不可序列化、超出体积上限或 nonce 不合规。
+            PanelRuntimeEventRejected: 面板以受限错误码拒绝。
+            PanelRuntimeEventError: 网络、超时或响应结构异常。
+        """
         return await self._request(_EVENT_PATH, event)
 
     async def heartbeat(self, event: Mapping[str, object]) -> dict[str, object]:
+        """向面板宿主心跳入口上报一次心跳事件。
+
+        Args:
+            event: 心跳事件对象，须可 JSON 序列化。
+
+        Returns:
+            面板响应中的 data 字段。
+
+        Raises:
+            TypeError: 事件不是映射类型。
+            ValueError: 事件不可序列化、超出体积上限或 nonce 不合规。
+            PanelRuntimeEventRejected: 面板以受限错误码拒绝。
+            PanelRuntimeEventError: 网络、超时或响应结构异常。
+        """
         return await self._request(_HOST_HEARTBEAT_PATH, event)
 
     async def _request(
         self, path: str, event: Mapping[str, object]
     ) -> dict[str, object]:
+        """序列化事件、签名并发起一次受限请求，校验响应结构与体积。
+
+        Args:
+            path: 面板侧入口路径，参与签名。
+            event: 事件对象。
+
+        Returns:
+            面板响应中的 data 字段。
+
+        Raises:
+            TypeError: 事件不是映射类型。
+            ValueError: 事件不可序列化、超出体积上限或 nonce 不合规。
+            PanelRuntimeEventRejected: 面板以受限错误码拒绝。
+            PanelRuntimeEventError: 网络、超时、响应超限或响应结构异常。
+        """
         if not isinstance(event, Mapping):
             raise TypeError("Panel runtime event must be an object")
         try:

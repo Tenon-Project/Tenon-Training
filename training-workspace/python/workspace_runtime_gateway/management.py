@@ -1,3 +1,9 @@
+"""Gateway 内部管理面 API：HMAC 签名的运行时启停、续期、卷操作与宿主信任管理。
+
+每个处理器都先做签名与 nonce 防重放认证，再用字段集精确匹配的 JSON 校验入参，
+最后经上游解析器下发到宿主；启动失败会尽力回滚（停运行时或确认运行时缺席），
+回滚也失败时隔离宿主实例，并把结果写入启动指标。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -52,19 +58,36 @@ logger = logging.getLogger(__name__)
 
 
 class ManagementAuthenticationError(ValueError):
+    """管理面请求的签名、时间戳、nonce 或请求体校验失败。"""
+
     pass
 
 
 class ManagementReplayError(RuntimeError):
+    """管理面 nonce 被重放。"""
+
     pass
 
 
+# nonce 与签名的词形约束。
 _NONCE = re.compile(r"^[A-Za-z0-9._:-]{24,128}$")
 _SIGNATURE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class GatewayManagementAuthenticator:
+    """管理面请求的 HMAC 认证与 nonce 防重放。"""
+
     def __init__(self, *, database: str | Path, secret: bytes, clock) -> None:
+        """校验共享密钥并建 nonce 表。
+
+        Args:
+            database: 用于存放 nonce 的 SQLite 库路径。
+            secret: HMAC 共享密钥，至少 32 字节。
+            clock: 返回当前 Unix 秒的时钟函数。
+
+        Raises:
+            ValueError: 密钥不是字节串或不足 32 字节。
+        """
         if not isinstance(secret, bytes) or len(secret) < 32:
             raise ValueError("Gateway management secret must contain at least 32 bytes")
         self._database = str(database)
@@ -73,11 +96,17 @@ class GatewayManagementAuthenticator:
         self._initialize()
 
     def _connect(self):
+        """建立带忙等超时的短连接。
+
+        Returns:
+            新建立的 SQLite 连接，调用方负责关闭。
+        """
         connection = sqlite3.connect(self._database, timeout=5)
         connection.execute("PRAGMA busy_timeout=5000")
         return connection
 
     def _initialize(self) -> None:
+        """幂等地创建 nonce 防重放表。"""
         connection = self._connect()
         try:
             connection.execute(
@@ -93,6 +122,18 @@ class GatewayManagementAuthenticator:
             connection.close()
 
     async def authenticate(self, request: web.Request, body: bytes) -> None:
+        """校验时间戳窗口、nonce 词形与 HMAC 签名，通过后再核销 nonce。
+
+        签名输入是「版本 + 方法 + 路径 + 时间戳 + nonce + 请求体摘要」的规范化串。
+
+        Args:
+            request: 待认证的请求。
+            body: 已读取的请求体字节。
+
+        Raises:
+            ManagementAuthenticationError: 时间戳无法解析、超出 30 秒窗口、
+                nonce 或签名词形非法，或签名不匹配。
+        """
         timestamp_text = request.headers.get("X-SM-Control-Timestamp", "")
         nonce = request.headers.get("X-SM-Control-Nonce", "")
         supplied = request.headers.get("X-SM-Control-Signature", "")
@@ -115,6 +156,15 @@ class GatewayManagementAuthenticator:
         await asyncio.to_thread(self._consume_nonce, nonce, now)
 
     def _consume_nonce(self, nonce: str, now: int) -> None:
+        """在事务内清理过期 nonce 并写入本次 nonce，重复即判为重放。
+
+        Args:
+            nonce: 请求携带的 nonce。
+            now: 当前 Unix 秒，用于过期清理与 90 秒有效期计算。
+
+        Raises:
+            ManagementReplayError: 该 nonce 在有效期内已被使用。
+        """
         digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
         connection = self._connect()
         try:
@@ -138,6 +188,8 @@ class GatewayManagementAuthenticator:
 
 
 class GatewayManagementApi:
+    """管理面 HTTP 处理器集合，所有路由都以 HMAC 签名认证。"""
+
     def __init__(
         self,
         *,
@@ -149,6 +201,21 @@ class GatewayManagementApi:
         metrics: GatewayMetrics | None = None,
         monotonic_clock=time.monotonic,
     ) -> None:
+        """初始化路由注册表、上游解析器、认证器与指标注册表。
+
+        Args:
+            database: 主库路径，供路由注册表与认证器使用。
+            resolver: 上游解析器，负责把指令下发到宿主。
+            secret: 管理面 HMAC 共享密钥。
+            clock: 返回当前 Unix 秒的时钟函数。
+            trusted_host_store: 受信宿主存储；为 None 时信任与吊销端点不可用。
+            metrics: 指标注册表，缺省新建一个。
+            monotonic_clock: 返回单调递增秒数的时钟，用于耗时测量。
+
+        Raises:
+            TypeError: 单调时钟不可调用。
+            ValueError: 共享密钥不合规。
+        """
         if not callable(monotonic_clock):
             raise TypeError("monotonic_clock must be callable")
         self._routes = GatewayRouteRegistry(database)
@@ -164,6 +231,14 @@ class GatewayManagementApi:
         )
 
     async def prepare_image(self, request: web.Request) -> web.Response:
+        """准备运行时镜像：隔离态宿主拒绝，下发失败按不可用返回。
+
+        Args:
+            request: 已认证的镜像准备请求。
+
+        Returns:
+            成功返回镜像准备状态与结果；请求非法返回 400，下游不可用返回 503。
+        """
         body = await self._authenticated_body(request)
         try:
             command = RuntimeImagePrepareRequest.parse(json.loads(body))
@@ -179,6 +254,18 @@ class GatewayManagementApi:
         return web.json_response({"status": "image_preparation", **result})
 
     async def start(self, request: web.Request) -> web.Response:
+        """启动运行时：解析指令与路由、下发启动、发布路由，失败时按阶段回滚。
+
+        回滚有两条路径：路由发布失败时立即停止运行时；其他失败时确认运行时缺席，
+        若缺席确认也失败则隔离宿主实例。全过程按启动阶段与模式写入指标。
+
+        Args:
+            request: 已认证的启动请求。
+
+        Returns:
+            成功返回 running；请求非法返回 400 并附字段级原因；
+            启动失败返回 503，并按是否已确认缺席给出不同错误码。
+        """
         body = await self._authenticated_body(request)
         metric_host_id: str | None = None
         startup_started = float(self._monotonic())
@@ -322,12 +409,9 @@ class GatewayManagementApi:
             startup_metric_finished = True
             return web.json_response({"status": "running"})
         except (ValueError, TypeError, KeyError, binascii.Error) as error:
-            # This endpoint is HMAC-authenticated and the validation messages are
-            # deliberately authored as field-level contract descriptions; none of
-            # them contain submitted secret values.  Returning that bounded
-            # description lets the control-plane caller distinguish a contract
-            # drift from a transient Gateway failure without exposing request
-            # contents or credentials.
+            # 该端点已经过 HMAC 认证，且校验消息刻意写成字段级契约描述，其中不含
+            # 任何提交的密钥明文。回传这份有界描述能让控制面调用方区分契约漂移与
+            # Gateway 瞬时故障，同时不暴露请求内容或凭据。
             reason = " ".join(str(error).split())[:256]
             return web.json_response(
                 {
@@ -432,6 +516,20 @@ class GatewayManagementApi:
     def _parse_panel_start(
         self, value: object
     ) -> tuple[tuple[tuple[str, float], ...], float]:
+        """校验并归一化面板回传的可观测性数据。
+
+        要求恰有 placement 与 lease 两个阶段、无缓存条目，且面板总耗时不小于
+        各阶段之和。
+
+        Args:
+            value: 待校验的 observability 对象。
+
+        Returns:
+            阶段耗时元组与面板总耗时秒数组成的元组。
+
+        Raises:
+            ValueError: 字段集不符、阶段缺失或重复、耗时越界，或总耗时小于阶段之和。
+        """
         if not isinstance(value, Mapping) or set(value) != {
             "startup_phases",
             "cache",
@@ -481,6 +579,13 @@ class GatewayManagementApi:
         *,
         mode: str,
     ) -> None:
+        """把面板回传的各阶段耗时逐条写入启动阶段指标。
+
+        Args:
+            host_id: 宿主 ID。
+            observations: 阶段名与耗时秒数组成的元组。
+            mode: 启动模式标签。
+        """
         for phase, duration in observations:
             self._metrics.observe_startup_phase(
                 host_id=host_id,
@@ -496,6 +601,15 @@ class GatewayManagementApi:
         panel_elapsed_seconds: float,
         gateway_started_at: float,
     ) -> float:
+        """用面板耗时加上 Gateway 侧已耗时，算出到就绪的总时长。
+
+        Args:
+            panel_elapsed_seconds: 面板侧上报的耗时秒数。
+            gateway_started_at: Gateway 侧开始时刻的单调时钟读数。
+
+        Returns:
+            非负的总耗时秒数。
+        """
         return panel_elapsed_seconds + max(
             0.0,
             float(self._monotonic()) - gateway_started_at,
@@ -507,6 +621,15 @@ class GatewayManagementApi:
         *,
         default: str,
     ) -> str:
+        """把异常归类为启动指标使用的错误类型标签。
+
+        Args:
+            error: 待归类的异常。
+            default: 无法归类时使用的默认标签。
+
+        Returns:
+            错误类型标签；超时归为 timeout，连接类异常归为 disconnected。
+        """
         if isinstance(error, asyncio.TimeoutError):
             return "timeout"
         if isinstance(error, (ConnectionError, asyncio.IncompleteReadError)):
@@ -514,6 +637,15 @@ class GatewayManagementApi:
         return default
 
     async def stop(self, request: web.Request) -> web.Response:
+        """停止运行时：核对指令与路由绑定，先停运行时再吊销路由。
+
+        Args:
+            request: 已认证的停止请求。
+
+        Returns:
+            成功返回 stopped 与是否存在未保存数据风险；保存被阻止返回 409；
+            请求非法返回 400；下游失败返回 503。
+        """
         body = await self._authenticated_body(request)
         try:
             payload = self._json(body, fields={"command", "route"})
@@ -573,10 +705,17 @@ class GatewayManagementApi:
             return web.json_response({"code": "runtime_stop_failed"}, status=503)
 
     async def stop_notice(self, request: web.Request) -> web.Response:
-        """处理 ``POST /_internal/runtime/stop-notice`` 请求。
+        """处理停止预警请求，把倒计时通知经隧道转发给 Agent。
 
-        将 120 秒倒计时预警经隧道转发给 Agent。best-effort：Agent 不可达
-        或扩展未回 ack 时返回 notified=false，不阻塞 reconcile。
+        best-effort 语义：Agent 不可达或未回 ack 时返回 notified=false，
+        不阻塞后续 reconcile。
+
+        Args:
+            request: 已认证的停止预警请求。
+
+        Returns:
+            成功返回 notified 与工作区绑定信息；请求非法返回 400；
+            下游失败返回 503。
         """
         body = await self._authenticated_body(request)
         try:
@@ -631,6 +770,14 @@ class GatewayManagementApi:
             )
 
     async def renew(self, request: web.Request) -> web.Response:
+        """续期运行时租约：校验到期时间推进合理且与当前路由绑定一致。
+
+        Args:
+            request: 已认证的续期请求。
+
+        Returns:
+            成功返回 renewed；请求非法或绑定过期返回 400；下游失败返回 503。
+        """
         body = await self._authenticated_body(request)
         try:
             payload = self._json(
@@ -695,9 +842,26 @@ class GatewayManagementApi:
             return web.json_response({"code": "runtime_renew_failed"}, status=503)
 
     async def create_recovery_point(self, request: web.Request) -> web.Response:
+        """创建卷恢复点。
+
+        Args:
+            request: 已认证的卷操作请求。
+
+        Returns:
+            卷操作结果响应。
+        """
         return await self._volume_operation(request, "recovery.create")
 
     async def trust_host(self, request: web.Request) -> web.Response:
+        """信任或更新一条运行时宿主证书记录。
+
+        Args:
+            request: 已认证的信任请求。
+
+        Returns:
+            成功返回 trusted 与宿主标识；请求非法返回 400；
+            存储不可用或写入失败返回 503。
+        """
         body = await self._authenticated_body(request)
         try:
             if self._trusted_hosts is None:
@@ -742,6 +906,15 @@ class GatewayManagementApi:
             return web.json_response({"code": "host_trust_failed"}, status=503)
 
     async def revoke_host_certificate(self, request: web.Request) -> web.Response:
+        """吊销宿主证书信任，并立即隔离该宿主实例。
+
+        Args:
+            request: 已认证的吊销请求。
+
+        Returns:
+            成功返回 revoked 与宿主标识；请求非法返回 400；
+            存储不可用或下游失败返回 503。
+        """
         body = await self._authenticated_body(request)
         try:
             if self._trusted_hosts is None:
@@ -785,6 +958,17 @@ class GatewayManagementApi:
             return web.json_response({"code": "host_revoke_failed"}, status=503)
 
     async def quarantine_host(self, request: web.Request) -> web.Response:
+        """隔离宿主实例：吊销其活跃路由并通知上游停止派发。
+
+        同一 request_id 重复提交要求身份与原因一致。
+
+        Args:
+            request: 已认证的隔离请求。
+
+        Returns:
+            成功返回 quarantined 与被吊销的路由数；请求非法返回 400；
+            下游失败返回 503。
+        """
         body = await self._authenticated_body(request)
         try:
             payload = self._json(
@@ -840,6 +1024,15 @@ class GatewayManagementApi:
         self,
         request: web.Request,
     ) -> web.Response:
+        """确认运行时在指定宿主上缺席，必要时同步吊销活跃路由。
+
+        Args:
+            request: 已认证的对账请求。
+
+        Returns:
+            缺席确认成功返回 absent 与工作区绑定信息；请求或响应不符返回 400；
+            下游失败返回 503。
+        """
         body = await self._authenticated_body(request)
         try:
             payload = self._json(
@@ -895,10 +1088,8 @@ class GatewayManagementApi:
                         "fencing_epoch": route.fencing_epoch,
                         "placement_version": route.placement_version,
                         "route_version": route.route_version,
-                        # The Panel's reconciliation reason is meaningful to
-                        # the browser lifecycle endpoint.  In particular, an
-                        # expired lease can be reissued and must not be
-                        # presented as an explicit user stop.
+                        # 面板的对账原因对浏览器生命周期端点有实际语义：过期的租约
+                        # 可以被重新签发，不能被呈现成用户显式停止。
                         "reason": command.reason,
                         "idempotency_key": (
                             f"absence:{command.request_id}:{route.route_version}"
@@ -926,15 +1117,47 @@ class GatewayManagementApi:
             )
 
     async def migrate_volume(self, request: web.Request) -> web.Response:
+        """迁移工作区卷到新的存储后端。
+
+        Args:
+            request: 已认证的卷操作请求。
+
+        Returns:
+            卷操作结果响应。
+        """
         return await self._volume_operation(request, "migrate")
 
     async def restore_recovery_point(self, request: web.Request) -> web.Response:
+        """从恢复点还原工作区卷。
+
+        Args:
+            request: 已认证的卷操作请求。
+
+        Returns:
+            卷操作结果响应。
+        """
         return await self._volume_operation(request, "recovery.restore")
 
     async def delete_recovery_point(self, request: web.Request) -> web.Response:
+        """删除指定的卷恢复点。
+
+        Args:
+            request: 已认证的卷操作请求。
+
+        Returns:
+            卷操作结果响应。
+        """
         return await self._volume_operation(request, "recovery.delete")
 
     async def delete_volume(self, request: web.Request) -> web.Response:
+        """删除工作区卷。
+
+        Args:
+            request: 已认证的卷操作请求。
+
+        Returns:
+            卷操作结果响应。
+        """
         return await self._volume_operation(request, "delete")
 
     async def _volume_operation(
@@ -942,6 +1165,20 @@ class GatewayManagementApi:
         request: web.Request,
         operation: str,
     ) -> web.Response:
+        """执行卷操作的公共流程：校验绑定、下发指令、核对响应字段并转换身份域。
+
+        Agent 侧结果使用插件域身份 workspace_id（及 workspace-* 引用前缀），返回
+        Panel 前必须在宿主边界统一转成 resource_id，否则 Panel 的 gateway_client
+        按宿主域字段名校验会拒绝整个响应，使删除等卷操作终态失败。
+
+        Args:
+            request: 已认证的卷操作请求。
+            operation: 卷操作名，决定期望的响应字段集与状态标签。
+
+        Returns:
+            成功返回对应状态与转换后的结果；请求或响应不符返回 400；
+            下游失败返回 503。
+        """
         body = await self._authenticated_body(request)
         try:
             payload = self._json(
@@ -1039,6 +1276,18 @@ class GatewayManagementApi:
             )
 
     async def _authenticated_body(self, request: web.Request) -> bytes:
+        """读取请求体、校验体积并完成签名认证。
+
+        Args:
+            request: 待认证的请求。
+
+        Returns:
+            已认证的请求体字节。
+
+        Raises:
+            web.HTTPConflict: nonce 重放，返回 409 与 management_replay。
+            web.HTTPUnauthorized: 认证失败或请求体为空、超限，返回 401。
+        """
         try:
             body = await request.read()
             if not body or len(body) > 96 * 1024:
@@ -1052,6 +1301,18 @@ class GatewayManagementApi:
 
     @staticmethod
     def _json(body: bytes, *, fields: set[str]) -> dict[str, object]:
+        """解析 JSON 请求体并要求字段集与白名单精确一致。
+
+        Args:
+            body: 请求体字节。
+            fields: 允许的字段集合。
+
+        Returns:
+            解析出的字典。
+
+        Raises:
+            ValueError: 顶层不是对象或字段集不匹配。
+        """
         value = json.loads(body)
         if not isinstance(value, dict) or set(value) != fields:
             raise ValueError("management payload fields are invalid")
@@ -1059,6 +1320,15 @@ class GatewayManagementApi:
 
     @staticmethod
     def _assert_start_binding(command, route) -> None:
+        """断言启动指令的租约与 spec 摘要和路由发布指令逐项一致。
+
+        Args:
+            command: 运行时启动指令。
+            route: 路由发布指令。
+
+        Raises:
+            ValueError: 任一绑定字段不一致。
+        """
         lease = command.lease
         if (
             route.workspace_id != command.spec.workspace_id
@@ -1073,6 +1343,19 @@ class GatewayManagementApi:
 
     @staticmethod
     def _decode_secrets(command, value: object) -> dict[str, bytes]:
+        """解码 base64 密钥映射，要求与 spec 声明的引用集合一致且总量受限。
+
+        Args:
+            command: 运行时启动指令，提供 spec 声明的密钥引用。
+            value: 引用到 base64 字符串的映射。
+
+        Returns:
+            引用到明文字节的映射。
+
+        Raises:
+            ValueError: 映射不是对象、引用集合不一致、编码非法、单项为空或超过
+                16 KiB，或总量超过 32 KiB。
+        """
         if not isinstance(value, dict):
             raise ValueError("secret values must be an object")
         refs = tuple(item.secret_ref for item in command.spec.secret_files)
@@ -1095,6 +1378,18 @@ class GatewayManagementApi:
 
     @staticmethod
     def _uuid(value: object, field: str) -> str:
+        """校验取值是规范写法的 UUID 字符串。
+
+        Args:
+            value: 待校验取值。
+            field: 用于错误消息的字段名。
+
+        Returns:
+            归一化后的 UUID 字符串。
+
+        Raises:
+            ValueError: 取值不是字符串、无法解析或书写不规范。
+        """
         if not isinstance(value, str):
             raise ValueError(f"{field} must be a UUID")
         try:
@@ -1107,6 +1402,18 @@ class GatewayManagementApi:
 
     @staticmethod
     def _positive_integer(value: object, field: str) -> int:
+        """校验取值是不小于 1 的整数，显式排除 bool。
+
+        Args:
+            value: 待校验取值。
+            field: 用于错误消息的字段名。
+
+        Returns:
+            原样返回的整数。
+
+        Raises:
+            ValueError: 取值是 bool、类型不符或小于 1。
+        """
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{field} must be a positive integer")
         return value

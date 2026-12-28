@@ -1,3 +1,9 @@
+"""Gateway 的 aiohttp 应用装配：注册代理、指标、流量上报与管理面路由。
+
+应用启动时构造一次代理与指标对象放入 AppKey，代理与流量上报器的生命周期由
+cleanup_ctx 托管；只有显式提供管理 Secret 时才挂载 `/_internal/runtime/*`
+管理路由，其余请求全部落到代理的 catch-all 分发。
+"""
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
@@ -12,6 +18,7 @@ from .security import GatewayTicketVerifier
 from .traffic import GatewayTrafficReporter
 
 
+# 应用在 AppKey 上暴露的共享对象键，供各处理器取用同一实例。
 GATEWAY_PROXY_KEY = web.AppKey("gateway_proxy", GatewayProxy)
 GATEWAY_METRICS_KEY = web.AppKey("gateway_metrics", GatewayMetrics)
 GATEWAY_TRAFFIC_REPORTER_KEY = web.AppKey(
@@ -38,6 +45,27 @@ def create_gateway_app(
         Callable[[Mapping[str, object]], Awaitable[Mapping[str, object]]] | None
     ) = None,
 ) -> web.Application:
+    """装配 Gateway 应用：构造代理与指标，按配置挂载管理路由与 catch-all 分发。
+
+    Args:
+        database: 主库连接串，代理与管理面共用。
+        ticket_verifier: 票据校验器，用于验证会话票据。
+        upstream_resolver: 上游解析器，决定请求转发到哪个宿主与工作区。
+        limit_policy: 限额策略，约束并发、速率与带宽。
+        public_origin: 面板对外基址。
+        session_ttl_seconds: 会话有效期秒数。
+        clock: 返回当前 Unix 秒的时钟函数。
+        workspace_origin: 工作区独立域名；子域名模式下必填。
+        workspace_url_style: 工作区 URL 风格，subdomain 或 path。
+        workspace_base_path: 路径模式下的工作区基路径。
+        panel_workspace_path: 面板侧工作区路径前缀。
+        management_secret: 管理面共享密钥；为 None 时不挂载任何管理路由。
+        trusted_host_store: 受信宿主存储，供管理面校验宿主身份；缺省为 None。
+        traffic_event_handler: 流量事件投递回调；为 None 时不启用流量上报器。
+
+    Returns:
+        已注册全部路由与生命周期钩子的 aiohttp 应用。
+    """
     metrics = GatewayMetrics()
     traffic_reporter = (
         GatewayTrafficReporter(
@@ -72,6 +100,14 @@ def create_gateway_app(
         app[GATEWAY_TRAFFIC_REPORTER_KEY] = traffic_reporter
 
     async def lifecycle(_: web.Application):
+        """托管代理与流量上报器的启动与关闭。
+
+        Args:
+            _: 被托管的应用实例，未使用。
+
+        Yields:
+            无；yield 之前的启动逻辑与之后的清理逻辑由 aiohttp 驱动。
+        """
         await proxy.start()
         if traffic_reporter is not None:
             await traffic_reporter.start()
@@ -83,9 +119,25 @@ def create_gateway_app(
                 await traffic_reporter.close()
 
     async def health(_: web.Request) -> web.Response:
+        """健康检查探针，不做鉴权。
+
+        Args:
+            _: 当前请求，未使用。
+
+        Returns:
+            固定返回 status 为 ok 的 JSON 响应。
+        """
         return web.json_response({"status": "ok"})
 
     async def prometheus_metrics(_: web.Request) -> web.Response:
+        """以 Prometheus 文本格式暴露指标。
+
+        Args:
+            _: 当前请求，未使用。
+
+        Returns:
+            文本类型的指标正文响应。
+        """
         return web.Response(
             body=metrics.render().encode("utf-8"),
             content_type="text/plain",
@@ -146,7 +198,7 @@ def create_gateway_app(
             management.delete_recovery_point,
         )
         app.router.add_post("/_internal/runtime/volume/purge", management.delete_volume)
-    # Workspace identity is either the exact wildcard subdomain or the strict
-    # /workspaces/<uuid>/ide/ base path.  Private management routes are above.
+    # 工作区身份只允许两种形态：精确的通配子域名，或严格的
+    # /workspaces/<uuid>/ide/ 基路径；私有管理路由已在上方注册。
     app.router.add_route("*", "/{tail:.*}", proxy.dispatch)
     return app

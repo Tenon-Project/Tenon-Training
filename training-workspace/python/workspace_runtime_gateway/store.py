@@ -1,3 +1,9 @@
+"""Gateway 会话与路由的本地持久层：票据一次性兑换、会话解析与工作区水位。
+
+会话令牌只以 SHA-256 摘要落库，明文令牌仅返回给调用方；票据兑换与工作区水位推进
+都在单事务内完成，配合唯一索引与水位单调递增，保证重放、过期绑定与路由失效都能
+被拒。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -12,30 +18,37 @@ from pathlib import Path
 from .security import GatewayTicketVerifier
 
 
+# 本地持久层的结构版本号，高于本版本的库拒绝打开。
 STORE_SCHEMA_VERSION = 4
 
 
 class TicketReplayError(ValueError):
-    """Raised when a one-time Gateway ticket was already exchanged."""
+    """一次性 Gateway 票据已被兑换过。"""
 
 
 class SessionRejectedError(ValueError):
-    """Raised when a Gateway session is absent, expired, revoked, or fenced."""
+    """Gateway 会话不存在、已过期、已吊销或已被 fencing。"""
 
 
 class GatewayStoreSchemaError(RuntimeError):
-    """Raised when the local durable store cannot be safely opened."""
+    """本地持久层结构无法安全打开。"""
 
 
 @dataclass(frozen=True)
 class IssuedGatewaySession:
+    """一次票据兑换产出的会话结果，含明文令牌与绑定信息。"""
+
+    # 明文会话令牌，仅此处返回，库内只存摘要。
     token: str
+    # 工作区、用户与租约标识。
     workspace_id: str
     user_id: int
     lease_id: str
+    # fencing epoch、placement_version、route_version 并发三元组。
     fencing_epoch: int
     placement_version: int
     route_version: int
+    # 授权 scope、路由命名空间与过期时间。
     scopes: tuple[str, ...]
     route_namespace: str | None
     expires_at: int
@@ -43,12 +56,17 @@ class IssuedGatewaySession:
 
 @dataclass(frozen=True)
 class ActiveGatewaySession:
+    """一次成功解析出的活跃会话，不含明文令牌。"""
+
+    # 会话绑定的工作区、用户与租约。
     workspace_id: str
     user_id: int
     lease_id: str
+    # 会话绑定的并发三元组。
     fencing_epoch: int
     placement_version: int
     route_version: int
+    # 授权 scope、路由命名空间与创建、过期时间。
     scopes: tuple[str, ...]
     route_namespace: str | None
     created_at: int
@@ -56,10 +74,32 @@ class ActiveGatewaySession:
 
 
 def _secret_hash(domain: bytes, value: str) -> bytes:
+    """按域分隔前缀对取值做 SHA-256 摘要，避免跨域碰撞。
+
+    Args:
+        domain: 域分隔前缀字节。
+        value: 待摘要的字符串。
+
+    Returns:
+        32 字节摘要。
+    """
     return hashlib.sha256(domain + value.encode("utf-8")).digest()
 
 
 def _positive_integer(value: object, *, field: str, maximum: int | None = None) -> int:
+    """校验取值是不小于 1 的整数，可选上界。
+
+    Args:
+        value: 待校验取值。
+        field: 用于错误消息的字段名。
+        maximum: 允许的最大值，None 表示不设上界。
+
+    Returns:
+        原样返回的整数。
+
+    Raises:
+        ValueError: 取值是 bool、类型不符、小于 1 或超过上界。
+    """
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{field} must be a positive integer")
     if maximum is not None and value > maximum:
@@ -68,6 +108,17 @@ def _positive_integer(value: object, *, field: str, maximum: int | None = None) 
 
 
 def _workspace_id(value: str) -> str:
+    """校验工作区 ID 是小写规范 UUID。
+
+    Args:
+        value: 待校验的工作区 ID。
+
+    Returns:
+        规范写法的工作区 ID。
+
+    Raises:
+        ValueError: 无法解析为 UUID 或书写不规范。
+    """
     try:
         parsed = uuid.UUID(value)
     except (ValueError, AttributeError) as exc:
@@ -78,18 +129,31 @@ def _workspace_id(value: str) -> str:
 
 
 class GatewaySessionStore:
+    """Gateway 会话、票据 nonce、工作区水位与路由的 SQLite 存储。"""
+
     def __init__(
         self,
         database: str | Path,
         *,
         token_factory: Callable[[], str] | None = None,
     ) -> None:
+        """准备库目录、令牌工厂并初始化表结构。
+
+        Args:
+            database: SQLite 库文件路径。
+            token_factory: 生成会话明文随机部分的函数，缺省用 URL 安全的 32 字节随机串。
+        """
         self._database = Path(database)
         self._database.parent.mkdir(parents=True, exist_ok=True)
         self._token_factory = token_factory or (lambda: secrets.token_urlsafe(32))
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
+        """建立自动提交、启用外键与忙等超时的短连接。
+
+        Returns:
+            新建立的 SQLite 连接，行以 Row 形式访问，调用方负责关闭。
+        """
         connection = sqlite3.connect(
             self._database,
             timeout=5,
@@ -101,6 +165,11 @@ class GatewaySessionStore:
         return connection
 
     def _initialize(self) -> None:
+        """切 WAL、建表建索引并写入结构版本，拒绝由更新版本创建的库。
+
+        Raises:
+            GatewayStoreSchemaError: 库的结构版本高于当前实现或低于受支持范围。
+        """
         connection = self._connect()
         try:
             connection.execute("PRAGMA journal_mode = WAL")
@@ -226,6 +295,23 @@ class GatewaySessionStore:
         now: int,
         session_ttl_seconds: int,
     ) -> IssuedGatewaySession:
+        """验签票据并在单事务内完成水位校验、防重放登记与会话落库。
+
+        Args:
+            ticket: 完整票据字符串。
+            verifier: 票据校验器。
+            now: 当前 Unix 秒。
+            session_ttl_seconds: 会话有效期，上限 86400 秒。
+
+        Returns:
+            含明文令牌与绑定信息的会话结果。
+
+        Raises:
+            ValueError: 时间或 TTL 不合规，或令牌工厂返回了不合规的随机串。
+            TicketReplayError: 该票据 nonce 已被消费。
+            SessionRejectedError: 票据绑定被水位判旧、与工作区活跃路由不一致，
+                或票据签发早于工作区吊销时刻。
+        """
         current_time = _positive_integer(now, field="now")
         ttl = _positive_integer(
             session_ttl_seconds, field="session_ttl_seconds", maximum=86_400
@@ -341,6 +427,19 @@ class GatewaySessionStore:
         )
 
     def resolve_session(self, token: str, *, now: int) -> ActiveGatewaySession:
+        """解析会话令牌，联合校验水位、吊销状态与工作区活跃路由绑定。
+
+        Args:
+            token: 明文会话令牌，须以 wrs1_ 开头且不超过 300 字符。
+            now: 当前 Unix 秒。
+
+        Returns:
+            解析出的活跃会话。
+
+        Raises:
+            SessionRejectedError: 令牌格式非法、会话不存在、已过期、已吊销、
+                绑定被水位判旧、工作区无活跃路由、路由绑定不一致或记录损坏。
+        """
         current_time = _positive_integer(now, field="now")
         if not isinstance(token, str) or not token.startswith("wrs1_") or len(token) > 300:
             raise SessionRejectedError("session token is invalid")
@@ -414,13 +513,21 @@ class GatewaySessionStore:
         )
 
     def resolve_lifecycle_session(self, token: str, *, now: int) -> ActiveGatewaySession:
-        """Resolve a read-only lifecycle session after its data route was revoked.
+        """在数据路由被吊销后解析只读的生命周期会话。
 
-        The normal data-plane resolver intentionally rejects a session as soon
-        as the route watermark advances.  A stopped IDE still needs a final,
-        same-session handoff to the Panel, so this narrower lookup retains
-        token expiry, explicit session revocation and scope checks without
-        reviving any data-plane authority.
+        常规数据面解析器会在水位推进后立即拒绝会话；但已停止的 IDE 仍需要一次
+        同会话的最后交接回到面板，因此这个更窄的查询只保留令牌过期、显式会话吊销
+        与 scope 校验，不会恢复任何数据面权限。
+
+        Args:
+            token: 明文会话令牌，须以 wrs1_ 开头且不超过 300 字符。
+            now: 当前 Unix 秒。
+
+        Returns:
+            解析出的会话。
+
+        Raises:
+            SessionRejectedError: 令牌格式非法、会话不存在、已过期、已吊销或记录损坏。
         """
         current_time = _positive_integer(now, field="now")
         if not isinstance(token, str) or not token.startswith("wrs1_") or len(token) > 300:
@@ -474,6 +581,18 @@ class GatewaySessionStore:
         minimum_route_version: int,
         now: int,
     ) -> None:
+        """在事务内单调推进工作区的并发水位，只增不减。
+
+        Args:
+            workspace_id: 工作区 ID。
+            minimum_fencing_epoch: 最小的 fencing epoch。
+            minimum_placement_version: 最小的 placement_version。
+            minimum_route_version: 最小的 route_version。
+            now: 当前 Unix 秒。
+
+        Raises:
+            ValueError: 工作区 ID 不是规范 UUID，或任一取值不是正整数。
+        """
         workspace = _workspace_id(workspace_id)
         epoch = _positive_integer(minimum_fencing_epoch, field="minimum_fencing_epoch")
         placement = _positive_integer(
@@ -507,6 +626,15 @@ class GatewaySessionStore:
             connection.close()
 
     def revoke_workspace(self, workspace_id: str, *, now: int) -> None:
+        """在事务内吊销工作区：记录吊销水位并批量标记现存会话。
+
+        Args:
+            workspace_id: 工作区 ID。
+            now: 当前 Unix 秒，作为吊销时刻。
+
+        Raises:
+            ValueError: 工作区 ID 不是规范 UUID，或时间不是正整数。
+        """
         workspace = _workspace_id(workspace_id)
         current_time = _positive_integer(now, field="now")
         connection = self._connect()

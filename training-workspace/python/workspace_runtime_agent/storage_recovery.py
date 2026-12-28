@@ -27,8 +27,12 @@ class RecoveryError(ValueError):
 
 @dataclass(frozen=True)
 class Entry:
+    """恢复页面上呈现的单个条目。"""
+
+    # 指向该条目的不透明签名令牌。
     token: str
     name: str
+    # directory、symlink 或 file 之一。
     kind: str
     size: int
 
@@ -37,6 +41,14 @@ class RecoveryFiles:
     """固定卷根，使用目录描述符和不透明条目 ID 进行访问。"""
 
     def __init__(self, root: Path):
+        """打开固定卷根并生成本次会话的条目签名密钥与 CSRF 令牌。
+
+        Args:
+            root: 工作区卷根目录，必须是已存在的真实目录。
+
+        Raises:
+            OSError: 卷根无法以只读目录方式打开。
+        """
         self.root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.device = os.fstat(self.root_fd).st_dev
         self.secret = secrets.token_bytes(32)
@@ -50,12 +62,31 @@ class RecoveryFiles:
 
     @staticmethod
     def _part(name: object) -> str:
+        """校验单个路径段合法：非空、非 . 与 ..、不含分隔符与控制字符且长度有界。
+
+        Args:
+            name: 待校验的路径段。
+
+        Returns:
+            原样返回的路径段。
+
+        Raises:
+            RecoveryError: 路径段不合规。
+        """
         if (type(name) is not str or name in {"", ".", ".."} or "/" in name or "\x00" in name
                 or len(os.fsencode(name)) > 255 or any(ord(c) < 32 for c in name)):
             raise RecoveryError("invalid entry")
         return name
 
     def _check(self, value: os.stat_result) -> None:
+        """确认条目仍在同一设备上，且类型属于目录、普通文件或符号链接。
+
+        Args:
+            value: 条目的 stat 结果。
+
+        Raises:
+            RecoveryError: 设备不匹配（跨挂载）或类型不受支持。
+        """
         if value.st_dev != self.device:
             raise RecoveryError("mount boundary")
         if not (stat.S_ISDIR(value.st_mode) or stat.S_ISREG(value.st_mode) or stat.S_ISLNK(value.st_mode)):
@@ -63,6 +94,17 @@ class RecoveryFiles:
 
     @contextmanager
     def _directory(self, parts: tuple[str, ...]) -> Iterator[int]:
+        """逐段下钻到目标目录并交出其描述符，全程不跟随符号链接。
+
+        Args:
+            parts: 相对卷根的路径段序列。
+
+        Yields:
+            目标目录的描述符。
+
+        Raises:
+            RecoveryError: 层级超限、某段不合法、跨挂载或类型不受支持。
+        """
         if len(parts) > 64:
             raise RecoveryError("entry depth limit")
         fd = os.dup(self.root_fd)
@@ -78,14 +120,42 @@ class RecoveryFiles:
 
     @staticmethod
     def _identity(meta: os.stat_result) -> tuple[int, ...]:
+        """采集用于检测条目变化的六元组身份指纹。
+
+        Args:
+            meta: 条目的 stat 结果。
+
+        Returns:
+            (设备号, inode, 模式, 大小, mtime 纳秒, ctime 纳秒)。
+        """
         return (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
 
     def _token(self, parts: tuple[str, ...], meta: os.stat_result) -> str:
+        """为路径与其身份指纹签发带 HMAC 的不透明条目 ID。
+
+        Args:
+            parts: 相对卷根的路径段序列。
+            meta: 条目的 stat 结果。
+
+        Returns:
+            URL 安全的 base64 令牌。
+        """
         payload = json.dumps((parts, self._identity(meta)), ensure_ascii=True, separators=(",", ":")).encode()
         sig = hmac.digest(self.secret, payload, "sha256")
         return base64.urlsafe_b64encode(sig + payload).decode().rstrip("=")
 
     def _decode(self, token: str) -> tuple[tuple[str, ...], tuple[int, ...]]:
+        """验签并还原条目 ID 中的路径段与身份指纹。
+
+        Args:
+            token: 待解析的条目 ID。
+
+        Returns:
+            (路径段元组, 身份指纹元组)。
+
+        Raises:
+            RecoveryError: 令牌长度越界、验签失败或结构不合规。
+        """
         if type(token) is not str or not 45 <= len(token) <= 12_000:
             raise RecoveryError("invalid entry id")
         try:
@@ -102,6 +172,17 @@ class RecoveryFiles:
 
     @contextmanager
     def _entry(self, token: str) -> Iterator[tuple[int, str, os.stat_result, tuple[str, ...]]]:
+        """定位条目并确认其身份未变，然后交出父目录描述符与条目信息。
+
+        Args:
+            token: 不透明条目 ID。
+
+        Yields:
+            (父目录描述符, 条目名, stat 结果, 路径段)。
+
+        Raises:
+            RecoveryError: 令牌无效、跨挂载、类型不受支持，或条目在签发后已变化。
+        """
         parts, identity = self._decode(token)
         with self._directory(parts[:-1]) as fd:
             name = parts[-1]
@@ -113,10 +194,29 @@ class RecoveryFiles:
 
     @staticmethod
     def _kind(meta: os.stat_result) -> str:
+        """把 stat 结果归类为 directory、symlink 或 file。
+
+        Args:
+            meta: 条目的 stat 结果。
+
+        Returns:
+            条目类型名称。
+        """
         return "directory" if stat.S_ISDIR(meta.st_mode) else "symlink" if stat.S_ISLNK(meta.st_mode) else "file"
 
     def list(self, parent: str = "root", offset: int = 0) -> tuple[tuple[Entry, ...], bool]:
-        """列出单个目录的一页；不可跟随链接或穿越挂载。"""
+        """列出单个目录的一页；不可跟随链接或穿越挂载。
+
+        Args:
+            parent: 父目录的条目 ID，root 表示卷根。
+            offset: 起始偏移，取值 0 到 200000。
+
+        Returns:
+            (本页条目元组, 是否还有下一页)。
+
+        Raises:
+            RecoveryError: 偏移越界、父目录不是目录，或目录条目数超过上限。
+        """
         if type(offset) is not int or not 0 <= offset <= 200_000:
             raise RecoveryError("invalid page")
         with self.lock:
@@ -143,11 +243,32 @@ class RecoveryFiles:
                 return tuple(result), offset + 100 < len(names)
 
     def describe(self, token: str) -> Entry:
-        """确认令牌仍指向所见条目。"""
+        """确认令牌仍指向所见条目。
+
+        Args:
+            token: 不透明条目 ID。
+
+        Returns:
+            该条目当前的呈现信息。
+
+        Raises:
+            RecoveryError: 令牌无效或条目已变化。
+        """
         with self.lock, self._entry(token) as (_fd, name, meta, _parts):
             return Entry(token, name, self._kind(meta), meta.st_size)
 
     def _delete_entry(self, fd: int, name: str, *, depth: int, count: list[int]) -> None:
+        """递归删除条目；目录先清空子项再移除，全程受深度与数量上限约束。
+
+        Args:
+            fd: 父目录描述符。
+            name: 待删除的条目名。
+            depth: 当前递归深度。
+            count: 已累计处理的条目计数，跨层共享。
+
+        Raises:
+            RecoveryError: 超出深度或数量上限、跨挂载或类型不受支持。
+        """
         if depth > 64 or count[0] >= 200_000:
             raise RecoveryError("delete limit")
         count[0] += 1
@@ -167,7 +288,15 @@ class RecoveryFiles:
             os.unlink(name, dir_fd=fd)
 
     def delete(self, token: str, csrf: str) -> None:
-        """仅删除已确认、未变化的条目，重复提交不再删除。"""
+        """仅删除已确认、未变化的条目，重复提交不再删除。
+
+        Args:
+            token: 不透明条目 ID。
+            csrf: 会话级 CSRF 令牌，必须与本会话一致。
+
+        Raises:
+            RecoveryError: CSRF 不匹配、条目无效或已变化，或目标是受保护目录。
+        """
         if type(csrf) is not str or not hmac.compare_digest(csrf.encode(), self.csrf.encode()):
             raise RecoveryError("confirmation required")
         with self.lock:
@@ -189,7 +318,17 @@ class RecoveryFiles:
 
     @contextmanager
     def open_file(self, token: str) -> Iterator[BinaryIO]:
-        """以只读描述符打开普通文件，禁止沿链接访问。"""
+        """以只读描述符打开普通文件，禁止沿链接访问。
+
+        Args:
+            token: 不透明条目 ID。
+
+        Yields:
+            已打开的二进制文件对象。
+
+        Raises:
+            RecoveryError: 条目不是普通文件，或在打开过程中发生变化。
+        """
         with self.lock, self._entry(token) as (fd, name, meta, _parts):
             if not stat.S_ISREG(meta.st_mode):
                 raise RecoveryError("not a regular file")
@@ -200,6 +339,19 @@ class RecoveryFiles:
                 yield file
 
     def _archive(self, archive: tarfile.TarFile, fd: int, name: str, relative: str, *, depth: int, count: list[int]) -> None:
+        """把条目递归写入 tar 流；符号链接只写元数据，普通文件流式拷贝。
+
+        Args:
+            archive: 目标 tar 归档。
+            fd: 父目录描述符。
+            name: 当前条目名。
+            relative: 归档内的相对路径。
+            depth: 当前递归深度。
+            count: 已累计处理的条目计数，跨层共享。
+
+        Raises:
+            RecoveryError: 超出深度或数量上限、跨挂载、类型不受支持，或文件已变化。
+        """
         if depth > 64 or count[0] >= 200_000:
             raise RecoveryError("export limit")
         count[0] += 1
@@ -232,7 +384,15 @@ class RecoveryFiles:
                 archive.addfile(item, file)
 
     def archive(self, token: str, output: BinaryIO) -> None:
-        """直接流式导出文件夹或链接，不在用户卷内创建临时文件。"""
+        """直接流式导出文件夹或链接，不在用户卷内创建临时文件。
+
+        Args:
+            token: 不透明条目 ID。
+            output: 接收 tar 字节流的二进制输出。
+
+        Raises:
+            RecoveryError: 条目无效、已变化或超出导出上限。
+        """
         with self.lock, self._entry(token) as (fd, name, _meta, _parts):
             with tarfile.open(fileobj=output, mode="w|") as archive:
                 self._archive(archive, fd, name, name, depth=0, count=[0])
@@ -240,16 +400,33 @@ class RecoveryFiles:
 
 class RecoveryServer(ThreadingHTTPServer):
     """每个受限运行时中的有界 HTTP 服务。"""
+
     daemon_threads = True
     request_queue_size = 8
 
     def __init__(self, port: int, files: RecoveryFiles, desired: int):
+        """绑定端口并建立并发上限为 4 的接入闸门。
+
+        Args:
+            port: 监听端口。
+            files: 恢复用的文件访问服务。
+            desired: 页面展示的目标配额（字节）。
+
+        Raises:
+            OSError: 端口无法绑定。
+        """
         super().__init__(("0.0.0.0", port), RecoveryHandler)
         self.files = files
         self.desired = desired
         self.slots = threading.BoundedSemaphore(4)
 
     def process_request(self, request, client_address) -> None:
+        """接入新连接；闸门已满时直接关闭该连接而不排队。
+
+        Args:
+            request: 已接入的请求对象。
+            client_address: 客户端地址。
+        """
         if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
@@ -260,6 +437,12 @@ class RecoveryServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address) -> None:
+        """在工作线程中处理请求，无论成败都归还闸门名额。
+
+        Args:
+            request: 已接入的请求对象。
+            client_address: 客户端地址。
+        """
         try:
             super().process_request_thread(request, client_address)
         finally:
@@ -268,14 +451,25 @@ class RecoveryServer(ThreadingHTTPServer):
 
 class RecoveryHandler(BaseHTTPRequestHandler):
     """仅允许列表、下载和一次确认后删除；不提供编辑、上传或命令接口。"""
+
+    # 所属服务实例，由 ThreadingHTTPServer 注入。
     server: RecoveryServer
+    # 单请求读写超时秒数。
     timeout = 30
 
     def log_message(self, format: str, *args: object) -> None:
+        """丢弃标准访问日志，避免条目 ID 与访问材料落盘。"""
         # 禁止把包含条目 ID、路径或访问材料的 URL 写入日志。
         return
 
     def _headers(self, status: int, content_type: str, *, length: int | None = None) -> None:
+        """写出状态行与安全响应头（禁缓存、nosniff、严格 CSP）。
+
+        Args:
+            status: HTTP 状态码。
+            content_type: 响应内容类型。
+            length: 响应体字节数；None 表示不写 Content-Length。
+        """
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
@@ -286,15 +480,37 @@ class RecoveryHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(length))
 
     def _text(self, status: int, value: str, *, content_type: str = "text/plain; charset=utf-8") -> None:
+        """以纯文本形式写出一个完整响应。
+
+        Args:
+            status: HTTP 状态码。
+            value: 响应正文。
+            content_type: 响应内容类型。
+        """
         payload = value.encode("utf-8")
         self._headers(status, content_type, length=len(payload))
         self.end_headers()
         self.wfile.write(payload)
 
     def _localized(self, zh: str, en: str) -> str:
+        """按 Accept-Language 选择中文或英文文案。
+
+        Args:
+            zh: 中文文案。
+            en: 英文文案。
+
+        Returns:
+            以 zh 开头则返回中文，否则返回英文。
+        """
         return zh if self.headers.get("Accept-Language", "").lower().startswith("zh") else en
 
     def _page(self, body: str, *, status: int = 200) -> None:
+        """渲染带内联样式的完整 HTML 页面。
+
+        Args:
+            body: 页面主体 HTML 片段。
+            status: HTTP 状态码。
+        """
         title = self._localized("工作区存储恢复", "Workspace storage recovery")
         self._text(status, f"<!doctype html><html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
                    f"<title>{title}</title><style>body{{font:16px system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem}}"
@@ -303,6 +519,14 @@ class RecoveryHandler(BaseHTTPRequestHandler):
                    f"<h1>{title}</h1>{body}</html>", content_type="text/html; charset=utf-8")
 
     def _list(self, query: dict[str, list[str]]) -> None:
+        """渲染目录浏览页：分页条目、目标配额与只读的导出/删除入口。
+
+        Args:
+            query: 已解析的查询参数，支持 parent 与 offset。
+
+        Raises:
+            RecoveryError: 分页或目录参数不合规。
+        """
         parent = query.get("parent", ["root"])[0]
         offset = int(query.get("offset", ["0"])[0])
         entries, more = self.server.files.list(parent, offset)
@@ -324,6 +548,14 @@ class RecoveryHandler(BaseHTTPRequestHandler):
         self._page("".join(rows))
 
     def _confirm(self, token: str) -> None:
+        """渲染删除二次确认页，并把 CSRF 令牌随隐藏字段一起下发。
+
+        Args:
+            token: 不透明条目 ID。
+
+        Raises:
+            RecoveryError: 令牌无效或条目已变化。
+        """
         entry = self.server.files.describe(token)
         warning = self._localized("此操作将永久删除所选条目（文件夹包含全部子文件）。请先导出所需数据。",
                                   "This permanently deletes the selected entry, including all descendants of a folder. Export important data first.")
@@ -334,6 +566,10 @@ class RecoveryHandler(BaseHTTPRequestHandler):
                    f"<a href='./'>{self._localized('取消','Cancel')}</a></form>")
 
     def do_GET(self) -> None:
+        """处理只读请求：健康检查、目录浏览、删除确认页与条目导出。
+
+        一旦响应头已发出再出错，就只断开连接而不再改写响应体。
+        """
         if len(self.path) > 16_384:
             self._text(400, "Invalid request")
             return
@@ -374,6 +610,11 @@ class RecoveryHandler(BaseHTTPRequestHandler):
                 self._page(f"<p>{self._localized('条目无效或已变化，请刷新。','Entry unavailable or changed. Refresh and try again.')}</p><a href='./'>↩</a>", status=409)
 
     def do_POST(self) -> None:
+        """只处理带 CSRF 的确认删除表单，其余方法与内容类型一律拒绝。
+
+        Raises:
+            RecoveryError: 请求体长度、字段集合或 CSRF 不合规。
+        """
         try:
             if self.path != "/delete" or self.headers.get_content_type() != "application/x-www-form-urlencoded":
                 self._text(405, "Only confirmed deletion is allowed")
@@ -393,7 +634,12 @@ class RecoveryHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    """启动独立受限恢复页面，配置仅由受信 Agent 注入。"""
+    """启动独立受限恢复页面，配置仅由受信 Agent 注入。
+
+    Raises:
+        SystemExit: 端口或恢复配额配置不合规。
+        KeyError: 必需的环境变量缺失。
+    """
     port = int(os.environ["SM_STORAGE_RECOVERY_PORT"])
     target = int(os.environ["SM_WORKSPACE_RECOVERY_LIMIT_BYTES"])
     if not 1 <= port <= 65535 or not 1 <= target <= 10 * 1024**4:

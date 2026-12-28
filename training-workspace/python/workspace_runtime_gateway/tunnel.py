@@ -1,3 +1,9 @@
+"""工作区运行时隧道的多路复用协议实现：帧编解码、流注册表与流量控制。
+
+单条 TLS 连接上承载多条逻辑流，每条流独立做窗口流量控制；OPEN/DATA/WINDOW_UPDATE/
+CLOSE 走串行有序路径，控制帧走有界队列加协议专属快路径，PING/PONG 用于保活。
+所有帧引用未知流或超限时按 fail-closed 处理。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -15,40 +21,57 @@ logger = logging.getLogger(__name__)
 
 
 class TunnelProtocolError(ValueError):
+    """隧道协议帧或载荷不合规。"""
+
     pass
 
 
 class TunnelStreamRejected(RuntimeError):
-    """A valid stream cannot reach its local upstream without aborting the tunnel."""
+    """合法流无法到达其本地上游，但不必中断整条隧道。"""
 
 
 class TunnelStreamReplay(RuntimeError):
+    """隧道流 ID 重复使用。"""
+
     pass
 
 
 class StaleTunnelStream(RuntimeError):
+    """流的租约或放置绑定已过时。"""
+
     pass
 
 
 class TunnelBindingError(RuntimeError):
+    """流声明的宿主、端口或传输方式与路由绑定不一致。"""
+
     pass
 
 
 class TunnelCapacityExceeded(RuntimeError):
+    """宿主或工作区的隧道流容量已耗尽。"""
+
     pass
 
 
 class TunnelFlowControlError(RuntimeError):
+    """隧道流控违规，如窗口耗尽或增量越界。"""
+
     pass
 
 
 @dataclass(frozen=True)
 class TunnelFrame:
+    """一个已解码的隧道帧。"""
+
+    # 帧类型编号与载荷字节。
     frame_type: int
     payload: bytes
 
 
 class TunnelFrameCodec:
+    """隧道帧的读写编解码器，负责魔数、版本、类型与体积校验。"""
+
     MAGIC = b"WRT1"
     VERSION = 1
     OPEN = 1
@@ -61,6 +84,14 @@ class TunnelFrameCodec:
     _HEADER = struct.Struct("!4sBBI")
 
     def __init__(self, *, maximum_payload_bytes: int) -> None:
+        """记录载荷硬上限并初始化写锁。
+
+        Args:
+            maximum_payload_bytes: 单帧载荷上限，取值 1 KiB 到 16 MiB。
+
+        Raises:
+            ValueError: 上限不是合规整数或越界。
+        """
         if (
             isinstance(maximum_payload_bytes, bool)
             or not isinstance(maximum_payload_bytes, int)
@@ -71,6 +102,17 @@ class TunnelFrameCodec:
         self._write_lock = asyncio.Lock()
 
     async def read(self, reader: asyncio.StreamReader) -> TunnelFrame:
+        """从读取流中解析一个完整帧。
+
+        Args:
+            reader: 连接读取流。
+
+        Returns:
+            解码后的帧。
+
+        Raises:
+            TunnelProtocolError: 魔数或版本不符、帧类型非法或载荷超限。
+        """
         header = await reader.readexactly(self._HEADER.size)
         magic, version, frame_type, length = self._HEADER.unpack(header)
         if magic != self.MAGIC or version != self.VERSION:
@@ -96,6 +138,16 @@ class TunnelFrameCodec:
         frame_type: int,
         payload: bytes,
     ) -> None:
+        """在写锁保护下原子写出一帧的头部与载荷。
+
+        Args:
+            writer: 连接写入流。
+            frame_type: 帧类型编号。
+            payload: 帧载荷，不得超过硬上限。
+
+        Raises:
+            TunnelProtocolError: 载荷不是字节串或超出硬上限。
+        """
         if not isinstance(payload, bytes) or len(payload) > self._maximum:
             raise TunnelProtocolError("tunnel frame payload exceeds hard limit")
         header = self._HEADER.pack(self.MAGIC, self.VERSION, frame_type, len(payload))
@@ -105,6 +157,7 @@ class TunnelFrameCodec:
             await writer.drain()
 
 
+# stream_open 报文允许的字段集合，字段集必须精确匹配。
 _FIELDS = frozenset(
     {
         "schema_version",
@@ -121,10 +174,23 @@ _FIELDS = frozenset(
         "initial_window_bytes",
     }
 )
+# 流 ID 的词形约束。
 _STREAM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验取值是规范写法的 UUID 字符串。
+
+    Args:
+        value: 待校验取值。
+        field: 用于错误消息的字段名。
+
+    Returns:
+        原样返回的 UUID 字符串。
+
+    Raises:
+        TunnelProtocolError: 取值不是字符串、无法解析或书写不规范。
+    """
     if not isinstance(value, str):
         raise TunnelProtocolError(f"{field} must be a UUID")
     try:
@@ -137,6 +203,19 @@ def _uuid(value: object, field: str) -> str:
 
 
 def _integer(value: object, field: str, *, maximum: int) -> int:
+    """校验取值是落在 1 到上界闭区间内的整数。
+
+    Args:
+        value: 待校验取值。
+        field: 用于错误消息的字段名。
+        maximum: 允许的最大值。
+
+    Returns:
+        原样返回的整数。
+
+    Raises:
+        TunnelProtocolError: 取值是 bool、类型不符或越界。
+    """
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
         raise TunnelProtocolError(f"{field} is outside the allowed range")
     return value
@@ -144,33 +223,56 @@ def _integer(value: object, field: str, *, maximum: int) -> int:
 
 @dataclass(frozen=True)
 class RuntimeRouteBinding:
+    """工作区当前生效的运行时路由绑定。"""
+
+    # 目标工作区与宿主标识。
     workspace_id: str
     host_id: str
     host_instance_id: str
+    # 租约标识与并发三元组中的前两项。
     lease_id: str
     fencing_epoch: int
     placement_version: int
+    # 上游容器端口与传输方式。
     container_port: int
     transport: str
 
 
 @dataclass(frozen=True)
 class TunnelStreamOpen:
+    """一条隧道流的 OPEN 报文，含身份、绑定与初始窗口。"""
+
+    # 协议版本与协议名。
     schema_version: int
     protocol: str
+    # 流 ID 与宿主、宿主实例、工作区、租约标识。
     stream_id: str
     host_id: str
     host_instance_id: str
     workspace_id: str
     lease_id: str
+    # fencing epoch、placement_version 与上游容器端口。
     fencing_epoch: int
     placement_version: int
     container_port: int
+    # 所属平面（data 或 control）与初始发送窗口字节数。
     plane: str
     initial_window_bytes: int
 
 
 def parse_tunnel_stream_open(value: object) -> TunnelStreamOpen:
+    """严格解析并校验 stream_open 报文。
+
+    Args:
+        value: 待解析的报文对象。
+
+    Returns:
+        校验通过的流开启指令。
+
+    Raises:
+        TunnelProtocolError: 报文不是对象、字段越界或短缺、版本或协议不符、
+            流 ID 词形非法、平面非法，或各标识与数值不合规。
+    """
     if not isinstance(value, Mapping):
         raise TunnelProtocolError("stream_open must be an object")
     payload = dict(value)
@@ -207,6 +309,8 @@ def parse_tunnel_stream_open(value: object) -> TunnelStreamOpen:
 
 
 class ManagedTunnelStream:
+    """受管理的单条隧道流，持有剩余发送额度并支持窗口等待与唤醒。"""
+
     def __init__(
         self,
         registry,
@@ -215,6 +319,14 @@ class ManagedTunnelStream:
         maximum_window_bytes: int,
         maximum_frame_bytes: int,
     ) -> None:
+        """以初始窗口额度初始化流状态与条件变量。
+
+        Args:
+            registry: 所属流注册表，关闭时回调其回收逻辑。
+            command: 流开启指令。
+            maximum_window_bytes: 窗口硬上限。
+            maximum_frame_bytes: 单帧硬上限。
+        """
         self.command = command
         self.send_credit = command.initial_window_bytes
         self._registry = registry
@@ -224,6 +336,14 @@ class ManagedTunnelStream:
         self._closed = False
 
     async def consume_send_credit(self, size: int) -> None:
+        """非阻塞地扣减发送额度，额度不足即失败。
+
+        Args:
+            size: 待扣减的字节数，须在 1 到单帧上限之间。
+
+        Raises:
+            TunnelFlowControlError: 帧尺寸非法、流已关闭或剩余额度不足。
+        """
         if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= self._maximum_frame:
             raise TunnelFlowControlError("tunnel frame size is invalid")
         async with self._condition:
@@ -234,6 +354,15 @@ class ManagedTunnelStream:
             self.send_credit -= size
 
     async def acquire_send_credit(self, size: int, *, timeout: float) -> None:
+        """等待足够发送额度后扣减，超时即失败。
+
+        Args:
+            size: 待扣减的字节数，须在 1 到单帧上限之间。
+            timeout: 最长等待秒数。
+
+        Raises:
+            TunnelFlowControlError: 帧尺寸非法、流已关闭或等待超时。
+        """
         if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= self._maximum_frame:
             raise TunnelFlowControlError("tunnel frame size is invalid")
 
@@ -252,6 +381,14 @@ class ManagedTunnelStream:
             raise TunnelFlowControlError("tunnel send window timed out") from error
 
     async def update_send_window(self, increment: int) -> None:
+        """按对端上报的增量扩充发送额度并唤醒等待者。
+
+        Args:
+            increment: 额度增量，须为正整数。
+
+        Raises:
+            TunnelFlowControlError: 增量非法、流已关闭或扩充后超出窗口硬上限。
+        """
         if isinstance(increment, bool) or not isinstance(increment, int) or increment < 1:
             raise TunnelFlowControlError("window increment is invalid")
         async with self._condition:
@@ -263,6 +400,7 @@ class ManagedTunnelStream:
             self._condition.notify_all()
 
     async def close(self) -> None:
+        """置关闭标记、唤醒全部等待者并向注册表登记回收，可重复调用。"""
         async with self._condition:
             if self._closed:
                 return
@@ -272,6 +410,8 @@ class ManagedTunnelStream:
 
 
 class TunnelStreamRegistry:
+    """隧道流注册表：校验路由绑定、防流 ID 重放并强制宿主与工作区容量上限。"""
+
     def __init__(
         self,
         *,
@@ -282,6 +422,19 @@ class TunnelStreamRegistry:
         maximum_frame_bytes: int,
         maximum_control_streams_per_host: int = 8,
     ) -> None:
+        """校验各项上限并初始化空的流表与计数。
+
+        Args:
+            route_resolver: 按工作区 ID 解析当前生效路由的回调。
+            maximum_streams_per_host: 单宿主数据面流上限。
+            maximum_streams_per_workspace: 单工作区数据面流上限。
+            maximum_window_bytes: 单流窗口硬上限。
+            maximum_frame_bytes: 单帧硬上限。
+            maximum_control_streams_per_host: 单宿主控制面流上限。
+
+        Raises:
+            ValueError: 任一上限不是正整数，或单帧上限超过窗口上限。
+        """
         values = (
             maximum_streams_per_host,
             maximum_streams_per_workspace,
@@ -309,9 +462,25 @@ class TunnelStreamRegistry:
 
     @property
     def active_streams(self) -> int:
+        """当前活动流数量。"""
         return len(self._active)
 
     async def open(self, command: TunnelStreamOpen) -> ManagedTunnelStream:
+        """校验路由绑定与容量后登记一条新流。
+
+        Args:
+            command: 流开启指令。
+
+        Returns:
+            新登记的受管理流。
+
+        Raises:
+            StaleTunnelStream: 工作区无活跃路由，或租约、放置绑定已过时。
+            TunnelBindingError: 宿主、宿主实例、端口不一致或路由传输方式非法。
+            TunnelFlowControlError: 初始窗口超出硬上限。
+            TunnelStreamReplay: 流 ID 已被使用过。
+            TunnelCapacityExceeded: 宿主或工作区的流容量已耗尽。
+        """
         binding = self._resolver(command.workspace_id)
         if binding is None:
             raise StaleTunnelStream("Workspace has no active Runtime route")
@@ -349,6 +518,11 @@ class TunnelStreamRegistry:
             return stream
 
     async def _close(self, command: TunnelStreamOpen) -> None:
+        """从活动表移除流并回退宿主与工作区计数，重复调用安全。
+
+        Args:
+            command: 被关闭流的开启指令。
+        """
         async with self._lock:
             if self._active.pop(command.stream_id, None) is None:
                 return
@@ -362,6 +536,8 @@ class TunnelStreamRegistry:
 
 
 class TunnelMultiplexer:
+    """单连接多路复用器：驱动帧循环、维护流表并派发数据、控制与保活事件。"""
+
     def __init__(
         self,
         *,
@@ -379,6 +555,27 @@ class TunnelMultiplexer:
         maximum_control_pending_bytes: int | None = None,
         send_credit_timeout_seconds: float = 30,
     ) -> None:
+        """校验各项上限并初始化流表、控制队列与帧编解码器。
+
+        Args:
+            reader: 连接读取流。
+            writer: 连接写入流。
+            registry: 流注册表。
+            on_data: 数据处理回调，接收流指令与载荷。
+            on_open: 对端开启流时的回调，缺省为 None。
+            on_close: 流关闭完成后的回调，缺省为 None。
+            on_control: 宿主控制帧的串行处理回调。
+            on_control_fast_path: 控制帧快路径回调，返回是否已处理；缺省为 None。
+            on_pong: PONG 回调，缺省为 None。
+            maximum_frame_bytes: 单帧硬上限，不小于 1 KiB。
+            maximum_pending_bytes_per_stream: 单流待处理字节上限，缺省为单帧的四倍。
+            maximum_control_pending_bytes: 控制队列待处理字节上限，缺省按四帧槽位取。
+            send_credit_timeout_seconds: 等待发送额度的超时秒数。
+
+        Raises:
+            ValueError: 帧上限过小、待处理上限或控制队列上限不合规，或超时为非正数。
+            TypeError: 快路径或 PONG 回调不可调用。
+        """
         if maximum_frame_bytes < 1024:
             raise ValueError("maximum_frame_bytes is too small")
         self._reader = reader
@@ -411,12 +608,9 @@ class TunnelMultiplexer:
         if send_credit_timeout_seconds <= 0:
             raise ValueError("send credit timeout is invalid")
         self._send_credit_timeout = send_credit_timeout_seconds
-        # Control frames can form a short request/response burst.  In
-        # particular, an Agent sends the start result immediately after it
-        # receives the response to its volume-usage event.  A 64 KiB frame
-        # limit therefore must not silently turn the control queue into a
-        # single-frame queue.  Keep the queue bounded, but reserve four frame
-        # slots by default (subject to the existing 16 MiB hard ceiling).
+        # 控制帧会形成短的请求响应突发：Agent 在收到用量事件响应后立刻发送启动
+        # 结果。因此 64 KiB 的单帧上限不能把控制队列悄悄压成单帧队列；队列保持
+        # 有界，但默认预留四个帧槽位（仍受 16 MiB 硬上限约束）。
         control_pending_limit = maximum_control_pending_bytes
         if control_pending_limit is None:
             control_pending_limit = min(
@@ -449,6 +643,20 @@ class TunnelMultiplexer:
         self._close_task: asyncio.Task[None] | None = None
 
     async def open_stream(self, command: TunnelStreamOpen) -> ManagedTunnelStream:
+        """向对端开启一条流，失败时回滚本地登记与消费者。
+
+        Args:
+            command: 流开启指令。
+
+        Returns:
+            已登记的受管理流。
+
+        Raises:
+            TunnelProtocolError: 隧道连接已关闭。
+            StaleTunnelStream: 路由绑定缺失或已过时。
+            TunnelStreamReplay: 流 ID 重复。
+            TunnelCapacityExceeded: 容量已耗尽。
+        """
         if self._closed:
             raise TunnelProtocolError("tunnel connection is closed")
         stream = await self._registry.open(command)
@@ -482,6 +690,16 @@ class TunnelMultiplexer:
         return stream
 
     async def send_data(self, stream_id: str, payload: bytes) -> None:
+        """在取得发送额度后向指定流发送一个数据帧。
+
+        Args:
+            stream_id: 目标流 ID。
+            payload: 数据载荷，非空且不超过单帧上限。
+
+        Raises:
+            TunnelProtocolError: 流不存在或载荷非法。
+            TunnelFlowControlError: 等待发送额度超时。
+        """
         stream = self._streams.get(stream_id)
         if stream is None:
             raise TunnelProtocolError("unknown tunnel stream")
@@ -497,6 +715,14 @@ class TunnelMultiplexer:
         )
 
     async def send_control(self, payload: bytes) -> None:
+        """立即发送一个宿主控制帧，不经过控制队列。
+
+        Args:
+            payload: 控制帧载荷，非空且不超过单帧上限。
+
+        Raises:
+            TunnelProtocolError: 隧道连接已关闭或载荷非法。
+        """
         if self._closed:
             raise TunnelProtocolError("tunnel connection is closed")
         if not payload or len(payload) > self._maximum_data:
@@ -508,6 +734,15 @@ class TunnelMultiplexer:
         )
 
     async def send_ping(self, payload: bytes) -> None:
+        """发送 16 字节的保活 PING。
+
+        Args:
+            payload: 16 字节的探测载荷，对端以 PONG 原样回传。
+
+        Raises:
+            ValueError: 载荷长度不是 16 字节。
+            TunnelProtocolError: 隧道连接已关闭。
+        """
         if not isinstance(payload, bytes) or len(payload) != 16:
             raise ValueError("tunnel PING payload must be 16 bytes")
         if self._closed:
@@ -538,6 +773,7 @@ class TunnelMultiplexer:
             await self._finalize_stream_close(stream_id, stream, initiator=initiator)
 
     async def serve(self) -> None:
+        """启动控制消费者并进入帧读取循环，连接结束或异常时关闭整个多路复用器。"""
         if self._control_worker is None:
             self._control_worker = asyncio.create_task(self._consume_control())
         try:
@@ -550,6 +786,16 @@ class TunnelMultiplexer:
             await self.close()
 
     async def _handle(self, frame: TunnelFrame) -> None:
+        """按帧类型派发：开流、数据、窗口更新、关闭、保活与控制。
+
+        引用未知流但处于关闭中的帧被静默忽略，其余未知流引用按协议错误处理。
+
+        Args:
+            frame: 已解码的帧。
+
+        Raises:
+            TunnelProtocolError: 帧载荷非法、引用未知流，或控制队列超限。
+        """
         if frame.frame_type == TunnelFrameCodec.OPEN:
             try:
                 payload = json.loads(frame.payload)
@@ -618,11 +864,9 @@ class TunnelMultiplexer:
         if frame.frame_type == TunnelFrameCodec.CONTROL:
             if self._on_control is None:
                 raise TunnelProtocolError("Host control handler is unavailable")
-            # Runtime-event responses unblock an Agent that can be executing a
-            # long-lived start/stop control command on the serial control
-            # worker.  A bounded fast path lets a protocol-specific, fully
-            # validated response wake that waiter without allowing general
-            # control commands to bypass ordering or queue limits.
+            # 运行时事件的响应要唤醒可能正卡在串行控制工作线程上执行长耗时
+            # 启停命令的 Agent。有界快路径允许协议专属且已完整校验的响应唤醒该
+            # 等待者，同时不让通用控制命令绕过顺序与队列上限。
             if self._on_control_fast_path is not None:
                 handled = await self._on_control_fast_path(frame.payload)
                 if not isinstance(handled, bool):
@@ -670,6 +914,10 @@ class TunnelMultiplexer:
         await self._close_streams()
 
     async def _consume_control(self) -> None:
+        """串行消费控制队列，任何处理异常都 fail-closed 中断传输。
+
+        每条载荷无论成功与否都回退待处理字节并标记任务完成，避免计数泄漏。
+        """
         try:
             while True:
                 payload = await self._control_queue.get()
@@ -681,8 +929,8 @@ class TunnelMultiplexer:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            # Keep the fail-closed disconnect, while exposing a bounded error
-            # summary that cannot contain a control payload or secret value.
+            # 保持 fail-closed 断连，同时只输出有界的错误摘要，确保其中不会
+            # 出现控制载荷或密钥明文。
             logger.warning(
                 "Workspace Runtime control frame rejected: %s: %s",
                 type(error).__name__,
@@ -693,6 +941,7 @@ class TunnelMultiplexer:
                 transport.abort()
 
     async def _close_streams(self) -> None:
+        """取消在途的远端关闭任务，并逐一回收全部活动流直至清理干净。"""
         close_tasks = tuple(self._remote_close_tasks)
         self._remote_close_tasks.clear()
         for task in close_tasks:
@@ -715,6 +964,11 @@ class TunnelMultiplexer:
         task.add_done_callback(self._stream_cleanup_tasks.discard)
 
     async def _notify_close(self, command: TunnelStreamOpen) -> None:
+        """对流 ID 只发一次关闭通知，避免重复回调消费者。
+
+        Args:
+            command: 被关闭流的开启指令。
+        """
         if command.stream_id in self._close_notified:
             return
         self._close_notified.add(command.stream_id)
@@ -724,6 +978,12 @@ class TunnelMultiplexer:
     async def _finish_remote_close(
         self, stream_id: str, stream: ManagedTunnelStream
     ) -> None:
+        """等待该流消费者排空队列（最多 5 秒），随后收尾回收，屏蔽外部取消。
+
+        Args:
+            stream_id: 被关闭的流 ID。
+            stream: 对应的受管理流。
+        """
         try:
             worker = self._inbound_workers.get(stream_id)
             if worker is not None:
@@ -760,6 +1020,15 @@ class TunnelMultiplexer:
         worker.task = asyncio.create_task(self._consume_inbound(worker, initialize=initialize))
 
     async def _enqueue_inbound(self, stream_id: str, payload: bytes) -> None:
+        """把入站载荷排入该流的有界队列，超限则关闭该流。
+
+        Args:
+            stream_id: 目标流 ID。
+            payload: 入站数据载荷。
+
+        Raises:
+            TunnelProtocolError: 该流的消费者不可用。
+        """
         worker = self._inbound_workers.get(stream_id)
         if worker is None:
             raise TunnelProtocolError("tunnel stream worker is unavailable")
@@ -817,6 +1086,17 @@ class TunnelMultiplexer:
         await asyncio.gather(worker.task, return_exceptions=True)
 
     def _required_stream(self, stream_id: str) -> ManagedTunnelStream:
+        """取回指定流，不存在时按协议错误拒绝。
+
+        Args:
+            stream_id: 目标流 ID。
+
+        Returns:
+            对应的受管理流。
+
+        Raises:
+            TunnelProtocolError: 流不存在。
+        """
         stream = self._streams.get(stream_id)
         if stream is None:
             raise TunnelProtocolError("frame references an unknown tunnel stream")
@@ -824,6 +1104,18 @@ class TunnelMultiplexer:
 
     @staticmethod
     def _encode_stream_payload(stream_id: str, payload: bytes) -> bytes:
+        """把流 ID 以单字节长度前缀的形式前置到载荷上。
+
+        Args:
+            stream_id: ASCII 流 ID，长度不超过 128 字节。
+            payload: 待前置的载荷。
+
+        Returns:
+            长度前缀 + 流 ID + 载荷。
+
+        Raises:
+            TunnelProtocolError: 流 ID 超过 128 字节。
+        """
         identifier = stream_id.encode("ascii")
         if len(identifier) > 128:
             raise TunnelProtocolError("stream id is too long")
@@ -831,6 +1123,18 @@ class TunnelMultiplexer:
 
     @staticmethod
     def _decode_stream_payload(payload: bytes) -> tuple[str, bytes]:
+        """从载荷中解出长度前缀的流 ID 与剩余数据。
+
+        Args:
+            payload: 编码后的载荷。
+
+        Returns:
+            流 ID 与剩余载荷组成的元组。
+
+        Raises:
+            TunnelProtocolError: 载荷为空、长度前缀为 0 或越界、流 ID 非 ASCII，
+                或流 ID 词形非法。
+        """
         if not payload or payload[0] == 0 or len(payload) < payload[0] + 1:
             raise TunnelProtocolError("stream frame binding is invalid")
         try:
@@ -844,7 +1148,12 @@ class TunnelMultiplexer:
 
 @dataclass
 class _InboundStreamWorker:
+    """单流入站消费者的可变状态。"""
+
+    # 对应的流开启指令。
     command: TunnelStreamOpen
+    # 有界载荷队列与当前待处理字节数。
     queue: asyncio.Queue[bytes]
     pending_bytes: int = 0
+    # 消费任务句柄，回收时据此取消。
     task: asyncio.Task | None = None

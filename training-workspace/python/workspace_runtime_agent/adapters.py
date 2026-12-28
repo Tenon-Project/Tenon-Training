@@ -1,3 +1,9 @@
+"""容器运行时适配器：把不可变的启动计划落成受管的 Docker/Podman 容器事实。
+
+本模块只负责「执行与观测」：计划校验、网络与代理编排、cgroup 内存软限、启动后
+标签复核，以及按标签回收。所有容器身份都来自 sm.* 标签，观测结果与计划不一致时
+一律拒绝，不做宽容降级。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -16,6 +22,7 @@ from .image_pull_progress import PullStreamSummary, aggregate_pull_stream
 from .renderer_process import container_listener_source, namespace_identity, verify_listener
 
 
+# 容器 ID、镜像 ID、网络名前缀的形态约束，以及打开文件时禁止跟随符号链接的标志。
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{12,64}$")
 _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _NETWORK_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -23,11 +30,15 @@ _OPEN_NOFOLLOW = os.O_NOFOLLOW
 
 
 class RuntimeCommandError(RuntimeError):
+    """容器运行时命令执行失败时抛出的错误。"""
+
     pass
 
 
 @dataclass(frozen=True)
 class CommandResult:
+    """一次容器运行时命令执行的结果快照。"""
+
     returncode: int
     stdout: str
     stderr: str
@@ -35,29 +46,60 @@ class CommandResult:
 
 @dataclass(frozen=True)
 class _EgressProxyObservation:
+    """出口代理或推理伴生容器的观测快照。
+
+    这类容器不承载用户运行时，只需要身份标签与运行状态即可参与围栏与对账判定。
+    """
+
     workspace_id: str
     container_id: str
     fencing_epoch: int
     spec_sha256: str
     running: bool
+    # 容器内监听端口。
     container_port: int | None = None
+    # 宿主回环侧发布的端口；未发布时为 None。
     local_port: int | None = None
 
 
 class CommandRunner(Protocol):
+    """命令执行器的最小协议，便于注入受限或测试实现。"""
+
     async def run(
         self, argv: Sequence[str], *, timeout: float, input_bytes: bytes | None = None
     ) -> CommandResult: ...
 
 
 class SubprocessCommandRunner:
+    """以子进程方式执行命令，输出与输入都有硬上限。"""
+
     def __init__(self, *, maximum_output_bytes: int = 1024 * 1024) -> None:
+        """记录单条命令允许的最大输出字节数。
+
+        Args:
+            maximum_output_bytes: 单路输出的上限，最小 1024 字节。
+
+        Raises:
+            ValueError: 上限小于 1024 字节。
+        """
         if maximum_output_bytes < 1024:
             raise ValueError("maximum_output_bytes is too small")
         self._maximum_output_bytes = maximum_output_bytes
 
     @staticmethod
     def validate(argv: Sequence[str]) -> tuple[str, ...]:
+        """校验命令向量：可执行文件必须是绝对路径，且禁止任何 shell 与 NUL。
+
+        Args:
+            argv: 待执行的命令向量。
+
+        Returns:
+            原样转成元组的命令向量。
+
+        Raises:
+            RuntimeCommandError: 向量为空、含空串、可执行文件非绝对路径、属于
+                shell，或含 NUL 字节。
+        """
         normalized = tuple(argv)
         if not normalized or not all(isinstance(item, str) and item for item in normalized):
             raise RuntimeCommandError("runtime command argv is invalid")
@@ -73,6 +115,22 @@ class SubprocessCommandRunner:
     async def run(
         self, argv: Sequence[str], *, timeout: float, input_bytes: bytes | None = None
     ) -> CommandResult:
+        """在超时内执行命令并收集有界的 stdout/stderr。
+
+        任何异常路径都会先杀进程、取消读写任务并丢弃残余管道，避免子进程与描述
+        符泄漏。
+
+        Args:
+            argv: 命令向量。
+            timeout: 超时秒数，必须为正。
+            input_bytes: 需要写入 stdin 的字节，上限 64 KiB。
+
+        Returns:
+            含返回码与已解码输出的结果快照。
+
+        Raises:
+            RuntimeCommandError: 命令向量、超时或输入不合规，或输出超出上限。
+        """
         normalized = self.validate(argv)
         if timeout <= 0:
             raise RuntimeCommandError("runtime command timeout is invalid")
@@ -147,6 +205,17 @@ class SubprocessCommandRunner:
 
     @staticmethod
     async def _collect(process, stdout_task, stderr_task, stdin_task):
+        """并发等待两路输出、进程退出与 stdin 写入完成。
+
+        Args:
+            process: 已启动的子进程。
+            stdout_task: 读取 stdout 的任务。
+            stderr_task: 读取 stderr 的任务。
+            stdin_task: 写入 stdin 的任务。
+
+        Returns:
+            (stdout 字节, stderr 字节, 返回码)。
+        """
         stdout, stderr, returncode, _ = await asyncio.gather(
             stdout_task,
             stderr_task,
@@ -157,18 +226,43 @@ class SubprocessCommandRunner:
 
 
 class CgroupV2MemoryHighController:
+    """把容器的 cgroup v2 memory.high 写到目标值并回读校验。"""
+
     def __init__(
         self,
         *,
         proc_root: Path = Path("/proc"),
         cgroup_root: Path = Path("/sys/fs/cgroup"),
     ) -> None:
+        """记录 /proc 与 cgroup 根路径，便于测试注入。
+
+        Args:
+            proc_root: /proc 挂载点。
+            cgroup_root: cgroup v2 统一层级挂载点。
+
+        Raises:
+            RuntimePolicyError: 任一根路径不是绝对路径。
+        """
         if not proc_root.is_absolute() or not cgroup_root.is_absolute():
             raise RuntimePolicyError("cgroup controller roots must be absolute")
         self._proc_root = proc_root
         self._cgroup_root = cgroup_root
 
     def apply(self, *, container_id: str, pid: int, memory_high_bytes: int) -> None:
+        """从 PID 反查统一层级 cgroup，校验归属后写入并回读 memory.high。
+
+        写入前要求 memory.high 严格小于 memory.max，且目标目录必须落在 cgroup 根
+        之内、路径中包含该容器 ID，避免误改宿主或其它容器的限制。
+
+        Args:
+            container_id: 目标容器的完整 ID。
+            pid: 容器 init 进程 PID。
+            memory_high_bytes: 目标 memory.high 字节数，上限 8 GiB。
+
+        Raises:
+            RuntimePolicyError: 请求参数不合规、cgroup 身份不可用或路径非法、
+                memory.high 与 memory.max 关系不成立、写入不完整或回读不一致。
+        """
         if (
             re.fullmatch(r"[0-9a-f]{64}", container_id) is None
             or isinstance(pid, bool)
@@ -239,6 +333,8 @@ class CgroupV2MemoryHighController:
 
 
 class DockerRuntimeAdapter:
+    """Docker/Podman 运行时适配器，负责启动计划落地、观测与回收。"""
+
     def __init__(
         self,
         *,
@@ -253,6 +349,23 @@ class DockerRuntimeAdapter:
         memory_high_controller: CgroupV2MemoryHighController | None = None,
         image_pull_lines: Callable[[], Awaitable[Iterable[str]]] | None = None,
     ) -> None:
+        """校验可执行文件、网络前缀与超时，并记录各类策略开关。
+
+        Args:
+            runtime_executable: docker 或 podman 的绝对路径。
+            network_prefix: 工作区网络名前缀。
+            runner: 命令执行器，缺省使用子进程实现。
+            command_timeout_seconds: 单条命令的超时秒数。
+            health_timeout_seconds: 健康检查总超时秒数。
+            health_poll_seconds: 轮询间隔秒数。
+            require_egress_proxy: 是否强制经出口代理暴露入口。
+            observe_image_cache: 是否观测镜像缓存命中情况。
+            memory_high_controller: memory.high 写入器。
+            image_pull_lines: 拉取逐层进度流钩子。
+
+        Raises:
+            RuntimePolicyError: 可执行文件、网络前缀或超时不合规。
+        """
         executable = Path(runtime_executable)
         if not executable.is_absolute() or executable.name not in {"docker", "podman"}:
             raise RuntimePolicyError("container runtime executable is invalid")
@@ -275,6 +388,16 @@ class DockerRuntimeAdapter:
         self._image_pull_lines = image_pull_lines
 
     async def fence_workspace(self, workspace_id: str, accepted_epoch: int) -> None:
+        """强制终止该工作区的全部受管容器、出口代理与推理伴生容器。
+
+        Args:
+            workspace_id: 工作区 ID。
+            accepted_epoch: 本次将要接受的围栏代次。
+
+        Raises:
+            RuntimePolicyError: 存在代次相同或更新的运行时、出口代理或推理伴生
+                容器，此时拒绝围栏以免误杀更新的世代。
+        """
         observations = await self._observations(workspace_id)
         proxies = (
             await self._egress_observations(workspace_id)
@@ -306,6 +429,21 @@ class DockerRuntimeAdapter:
             await self._terminate(companion.container_id, grace_seconds=2)
 
     async def start(self, plan: RuntimeLaunchPlan) -> RuntimeObservation:
+        """按启动计划创建并启动运行时，任一步失败即回滚已建容器。
+
+        顺序为：校验计划、备齐网络、启出口代理与推理伴生、create 运行时、应用
+        memory.high、等待入口端口发布，最后复核观测标签与计划完全一致。
+
+        Args:
+            plan: 编译期绑定的启动计划。
+
+        Returns:
+            与计划一致的运行时观测结果，含镜像缓存命中与下载字节数。
+
+        Raises:
+            RuntimePolicyError: 计划不合规、观测与计划不一致，或标签复核失败。
+            RuntimeCommandError: 容器运行时命令失败或返回非法 ID。
+        """
         self._validate_plan(plan)
         image_cache_hit = None
         if self._observe_image_cache:
@@ -403,11 +541,14 @@ class DockerRuntimeAdapter:
         plan: RuntimeLaunchPlan,
         container_ref: str,
     ) -> None:
-        """Allow an environment adapter to finish bounded container wiring.
+        """留给环境适配器的有界接线钩子，位于 create 与 start 之间。
 
-        Production has no extra wiring.  Keeping the hook between ``create``
-        and ``start`` lets a test-only adapter establish a required network
-        before an image entrypoint can issue any network request.
+        生产实现不做任何额外接线。把钩子放在这两个动作之间，可以让仅测试用的适配
+        器在镜像入口脚本发出任何网络请求之前，先建立好所需的网络。
+
+        Args:
+            plan: 启动计划。
+            container_ref: 已创建的容器 ID。
         """
         del plan, container_ref
 
@@ -416,6 +557,16 @@ class DockerRuntimeAdapter:
         plan: RuntimeLaunchPlan,
         container_ref: str,
     ) -> None:
+        """查出容器 init PID 并把 memory.high 应用到该容器。
+
+        Args:
+            plan: 启动计划，memory_high_bytes 为 None 时直接返回。
+            container_ref: 容器 ID。
+
+        Raises:
+            RuntimePolicyError: PID 输出不合规、容器在启动过程中已退出，或写入器
+                拒绝应用。
+        """
         if plan.memory_high_bytes is None:
             return
         inspected = await self._checked(
@@ -446,6 +597,17 @@ class DockerRuntimeAdapter:
         )
 
     async def _image_cache_hit(self, image_reference: str) -> bool:
+        """判断本机是否已缓存该镜像。
+
+        Args:
+            image_reference: 镜像引用。
+
+        Returns:
+            已缓存返回 True；运行时明确报告镜像不存在时返回 False。
+
+        Raises:
+            RuntimeCommandError: 检查失败或返回的镜像 ID 形态非法。
+        """
         inspected = await self._run(
             (
                 self._executable,
@@ -466,11 +628,14 @@ class DockerRuntimeAdapter:
     async def _collect_pull_progress(
         self, image_reference: str
     ) -> PullStreamSummary | None:
-        """订阅 ``docker pull`` 的 JSON-lines 流并聚合逐层进度。
+        """订阅 docker pull 的 JSON-lines 流并聚合逐层进度。
 
-        :param image_reference: 镜像引用。
-        :returns: 聚合结果；未配置拉取流钩子或聚合失败时返回 None，
-            调用方回退到 ``_image_size_bytes`` 近似值。
+        Args:
+            image_reference: 镜像引用。
+
+        Returns:
+            聚合后的拉取进度；未配置拉取流钩子或聚合失败时返回 None，调用方回退
+            到镜像大小近似值。
         """
         if self._image_pull_lines is None:
             return None
@@ -483,8 +648,14 @@ class DockerRuntimeAdapter:
     async def _image_size_bytes(self, image_reference: str) -> int | None:
         """查询镜像拉取完成后的总字节数。
 
-        `docker image inspect` 在 miss 拉取完成后返回 `Size` 字段；解析失败
-        或镜像不存在时返回 None，不阻断启动流程。
+        docker image inspect 在 miss 拉取完成后返回 Size 字段；解析失败或镜像不
+        存在时返回 None，不阻断启动流程。
+
+        Args:
+            image_reference: 镜像引用。
+
+        Returns:
+            镜像总字节数；无法确定时返回 None。
         """
         inspected = await self._run(
             (
@@ -508,6 +679,18 @@ class DockerRuntimeAdapter:
         plan: RuntimeLaunchPlan,
         container_ref: str,
     ) -> RuntimeObservation:
+        """轮询直到该容器的观测可唯一确定，必要时等待入口端口发布。
+
+        Args:
+            plan: 启动计划。
+            container_ref: 已启动的容器 ID。
+
+        Returns:
+            该容器的运行时观测结果。
+
+        Raises:
+            RuntimePolicyError: 无法唯一确定该容器，或入口端口发布超时。
+        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._command_timeout
         while True:
@@ -533,6 +716,14 @@ class DockerRuntimeAdapter:
             await asyncio.sleep(self._health_poll)
 
     async def wait_healthy(self, observation: RuntimeObservation) -> None:
+        """在健康超时内轮询直到该运行时报告健康。
+
+        Args:
+            observation: 待等待的运行时观测结果。
+
+        Raises:
+            RuntimePolicyError: 运行时在变健康前消失，或健康检查超时。
+        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._health_timeout
         while True:
@@ -548,6 +739,16 @@ class DockerRuntimeAdapter:
     async def stop_workspace(
         self, workspace_id: str, fencing_epoch: int, grace_seconds: int
     ) -> None:
+        """优雅停止该工作区的运行时、出口代理与推理伴生容器，并删除其网络。
+
+        Args:
+            workspace_id: 工作区 ID。
+            fencing_epoch: 本次停止针对的围栏代次。
+            grace_seconds: 优雅停止的等待秒数。
+
+        Raises:
+            RuntimePolicyError: 存在代次更新的运行时、出口代理或推理伴生容器。
+        """
         observations = await self._observations(workspace_id)
         proxies = (
             await self._egress_observations(workspace_id)
@@ -577,6 +778,16 @@ class DockerRuntimeAdapter:
         await self._remove_network(workspace_id)
 
     async def assert_absent(self, workspace_id: str, maximum_epoch: int) -> None:
+        """断言该工作区在给定代次上限内已无任何受管容器残留。
+
+        Args:
+            workspace_id: 工作区 ID。
+            maximum_epoch: 参与判定的最大围栏代次。
+
+        Raises:
+            RuntimePolicyError: 仍存在代次在该上限内的受管运行时、出口代理或推理
+                伴生容器。
+        """
         remaining = [
             item
             for item in await self._observations(workspace_id)
@@ -599,6 +810,18 @@ class DockerRuntimeAdapter:
             raise RuntimePolicyError("fenced inference companion still exists")
 
     async def verify_renderer_server(self, record, peer_pid: int, uid: int, gid: int) -> tuple[int, int] | None:
+        """用内核身份校验确认 code-server 监听器的对端确实属于该受管容器。
+
+        Args:
+            record: 本地运行时状态记录。
+            peer_pid: 待校验的对端进程 PID。
+            uid: 容器内校验用的 uid。
+            gid: 容器内校验用的 gid。
+
+        Returns:
+            校验通过时返回 (对端 PID, 进程启动时间)；运行时不受管、未运行、身份
+            不符或校验失败时返回 None。
+        """
         observation = await self.inspect_workspace(record.workspace_id)
         if (
             observation is None or not observation.managed or not observation.running
@@ -624,8 +847,8 @@ class DockerRuntimeAdapter:
         )
         if identity is not None:
             return identity
-        # Agent deliberately has no CAP_SYS_PTRACE. Read the exact listener
-        # via the immutable runtime interpreter under the same workspace UID.
+        # Agent 刻意不持有 CAP_SYS_PTRACE，因此改由同一工作区 uid 下的不可变运行
+        # 时解释器读取那个精确的监听器。
         if any(type(item) is not int or item < 0 for item in (uid, gid)):
             return None
         namespace = await asyncio.to_thread(
@@ -653,6 +876,18 @@ class DockerRuntimeAdapter:
         return (peer_pid, started) if current == namespace else None
 
     async def inspect_workspace(self, workspace_id: str) -> RuntimeObservation | None:
+        """读取单个工作区的受管运行时观测，并校验其入口链路完整。
+
+        Args:
+            workspace_id: 工作区 ID。
+
+        Returns:
+            运行时观测结果；该工作区尚无受管容器时返回 None。
+
+        Raises:
+            RuntimePolicyError: 同一工作区存在多个受管运行时、入口代理不可用，
+                或必需的推理伴生容器不可用。
+        """
         observations = await self._observations(workspace_id)
         if len(observations) > 1:
             raise RuntimePolicyError("multiple managed runtimes exist for one workspace")
@@ -694,6 +929,17 @@ class DockerRuntimeAdapter:
     async def reconcile(
         self, valid_bindings: Mapping[str, tuple[int, str]]
     ) -> tuple[str, ...]:
+        """对账全部受管容器，强杀与有效绑定不符的那些并返回其工作区 ID。
+
+        判定为无效的情形包括：受管容器数量不等于 1、缺少对应绑定、出口代理数量或
+        身份不符、推理伴生容器数量或身份不符，以及代次或规格摘要与绑定不一致。
+
+        Args:
+            valid_bindings: 工作区 ID 到 (围栏代次, 规格摘要) 的有效绑定映射。
+
+        Returns:
+            本次被清理的工作区 ID 元组，按字典序排列。
+        """
         observations = await self._observations(None)
         proxies = (
             await self._egress_observations(None)
@@ -763,6 +1009,16 @@ class DockerRuntimeAdapter:
         return tuple(sorted(removed))
 
     def _validate_plan(self, plan: RuntimeLaunchPlan) -> None:
+        """校验启动计划是「编译期绑定」的：标签、网络、端口与出口隔离都对得上。
+
+        Args:
+            plan: 待校验的启动计划。
+
+        Raises:
+            RuntimePolicyError: 计划与工作区身份、必需标签、网络名、内存软限、入口
+                端口发布、出口代理或推理伴生容器任一约束不符；或工作区 ID 不是
+                合法 UUID。
+        """
         UUID(plan.workspace_id)
         expected_network = f"{self._network_prefix}-{plan.workspace_id}"
         required = {
@@ -921,6 +1177,17 @@ class DockerRuntimeAdapter:
         *,
         internal: bool,
     ) -> None:
+        """确保工作区专属网络存在，且确由本 Agent 管理。
+
+        Args:
+            workspace_id: 工作区 ID。
+            network_name: 目标网络名。
+            internal: 是否要求该网络为内部网络（强制经出口代理时为真）。
+
+        Raises:
+            RuntimePolicyError: 已存在的网络不是内部网络、标签不合规或不由本
+                Agent 管理；或创建命令失败。
+        """
         format_value = "{{json .}}" if internal else "{{json .Labels}}"
         inspected = await self._run(
             (
@@ -964,6 +1231,12 @@ class DockerRuntimeAdapter:
             raise RuntimePolicyError("workspace network is not Agent-managed")
 
     async def _ensure_egress_network(self) -> None:
+        """确保共享出口网络存在，且确为外部可见并由本 Agent 标记。
+
+        Raises:
+            RuntimeCommandError: 运行时既查不到也建不出该网络。
+            RuntimePolicyError: 已存在的网络不是外部网络或标签不合规。
+        """
         inspected = await self._run((
             self._executable,
             "network",
@@ -1012,6 +1285,18 @@ class DockerRuntimeAdapter:
     async def _start_egress_proxy(
         self, plan: RuntimeLaunchPlan
     ) -> tuple[str, int]:
+        """创建并启动出口代理，接入出口网络后等待其回环端口发布完成。
+
+        Args:
+            plan: 启动计划。
+
+        Returns:
+            (出口代理容器 ID, 宿主回环侧已发布端口)。
+
+        Raises:
+            RuntimePolicyError: 代理无法被验证，或端口发布超时。
+            RuntimeCommandError: 运行时命令失败或返回非法 ID。
+        """
         created = await self._checked(
             plan.egress_proxy_argv,
             action="create egress proxy",
@@ -1056,6 +1341,21 @@ class DockerRuntimeAdapter:
     async def _start_companion(
         self, argv: tuple[str, ...], *, action: str, connect_egress: bool,
     ) -> str:
+        """创建并启动一个推理伴生容器，失败即尽力回收。
+
+        Args:
+            argv: 伴生容器的创建命令向量。
+            action: 用于错误消息的动作描述。
+            connect_egress: 是否需要接入共享出口网络。
+
+        Returns:
+            已启动的容器 ID。
+
+        Raises:
+            RuntimeCommandError: 运行时命令失败、返回非法 ID，或伴生容器在启动
+                过程中退出。
+            RuntimePolicyError: 启动状态无法解析。
+        """
         created = await self._checked(argv, action=f"create {action}")
         container_id = created.stdout.strip()
         if not _CONTAINER_ID.fullmatch(container_id):
@@ -1094,6 +1394,19 @@ class DockerRuntimeAdapter:
     async def _companion_observations(
         self, workspace_id: str | None, label_name: str,
     ) -> tuple[_EgressProxyObservation, ...]:
+        """按伴生标签观测推理伴生容器（broker 与其出口代理）。
+
+        Args:
+            workspace_id: 限定查询的工作区 ID；None 表示全量。
+            label_name: 伴生标签名，只允许两个已知取值。
+
+        Returns:
+            伴生容器的观测元组。
+
+        Raises:
+            RuntimePolicyError: 标签名不受支持、返回非法 ID，或身份与 inspect
+                结果不一致。
+        """
         if label_name not in {"sm.workspace.inference_broker", "sm.workspace.inference_egress_proxy"}:
             raise RuntimePolicyError("inference companion label is invalid")
         argv = [self._executable, "ps", "-a", "--no-trunc", "--filter", f"label={label_name}=true"]
@@ -1127,6 +1440,18 @@ class DockerRuntimeAdapter:
         self,
         workspace_id: str | None,
     ) -> tuple[_EgressProxyObservation, ...]:
+        """观测全部出口代理容器，并校验其入口只绑定在宿主回环地址上。
+
+        Args:
+            workspace_id: 限定查询的工作区 ID；None 表示全量。
+
+        Returns:
+            出口代理的观测元组，含已发布端口。
+
+        Raises:
+            RuntimePolicyError: 返回非法 ID、入口未绑定回环、端口越界，或身份与
+                inspect 结果不一致。
+        """
         argv = [
             self._executable,
             "ps",
@@ -1187,6 +1512,17 @@ class DockerRuntimeAdapter:
     async def _observations(
         self, workspace_id: str | None
     ) -> tuple[RuntimeObservation, ...]:
+        """按受管标签列出容器并逐个 inspect 成观测结果。
+
+        Args:
+            workspace_id: 限定查询的工作区 ID；None 表示全量。
+
+        Returns:
+            受管运行时的观测元组。
+
+        Raises:
+            RuntimePolicyError: 返回了非法的容器 ID。
+        """
         argv = [
             self._executable,
             "ps",
@@ -1207,6 +1543,18 @@ class DockerRuntimeAdapter:
         return tuple(observations)
 
     async def _inspect(self, container_id: str) -> RuntimeObservation:
+        """把单个容器的 inspect 结果解析成观测对象。
+
+        Args:
+            container_id: 容器 ID。
+
+        Returns:
+            该容器的运行时观测结果。
+
+        Raises:
+            RuntimePolicyError: inspect 输出无法解析、身份或规格摘要不合规、端口
+                绑定非法，或容器并未标记为受管。
+        """
         result = await self._checked(
             (self._executable, "inspect", "--format", "{{json .}}", container_id),
             action="inspect runtime",
@@ -1282,6 +1630,16 @@ class DockerRuntimeAdapter:
         )
 
     async def _terminate(self, container_id: str, *, grace_seconds: int) -> None:
+        """停止并删除容器；stop 失败则 kill，rm 失败则轮询确认其已消失。
+
+        Args:
+            container_id: 容器 ID。
+            grace_seconds: 优雅停止等待秒数，会被夹到 0 至 300。
+
+        Raises:
+            RuntimePolicyError: 确认删除时返回了非法 ID。
+            RuntimeCommandError: 运行时无法确认或删除该容器。
+        """
         grace = max(0, min(grace_seconds, 300))
         stopped = await self._run(
             (self._executable, "stop", "--time", str(grace), container_id)
@@ -1293,6 +1651,15 @@ class DockerRuntimeAdapter:
             await self._confirm_container_absent(container_id)
 
     async def _confirm_container_absent(self, container_id: str) -> None:
+        """轮询确认容器已彻底消失。
+
+        Args:
+            container_id: 容器 ID。
+
+        Raises:
+            RuntimeCommandError: 运行时无法确认删除，或超时仍存在。
+            RuntimePolicyError: 确认结果返回了除该容器之外的其它 ID。
+        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._command_timeout
         while True:
@@ -1324,12 +1691,25 @@ class DockerRuntimeAdapter:
             await asyncio.sleep(self._health_poll)
 
     async def _best_effort_remove(self, container_ref: str) -> None:
+        """尽力删除容器，忽略一切失败（用于回滚路径）。
+
+        Args:
+            container_ref: 容器 ID 或名称。
+        """
         try:
             await self._run((self._executable, "rm", "--force", container_ref))
         except Exception:
             return
 
     async def _remove_network(self, workspace_id: str) -> None:
+        """删除该工作区的专属网络，网络本就不存在时视为成功。
+
+        Args:
+            workspace_id: 工作区 ID。
+
+        Raises:
+            RuntimeCommandError: 删除失败且原因不是「网络不存在」。
+        """
         network_name = f"{self._network_prefix}-{workspace_id}"
         result = await self._run(
             (self._executable, "network", "rm", network_name)
@@ -1340,6 +1720,19 @@ class DockerRuntimeAdapter:
     async def _checked(
         self, argv: Sequence[str], *, action: str, input_bytes: bytes | None = None
     ) -> CommandResult:
+        """执行命令并要求返回码为 0，否则以稳定的动作描述报错。
+
+        Args:
+            argv: 命令向量。
+            action: 用于错误消息的动作描述。
+            input_bytes: 需要写入 stdin 的字节。
+
+        Returns:
+            返回码为 0 的命令结果。
+
+        Raises:
+            RuntimeCommandError: 返回码非 0，错误消息附截断后的 stderr 摘要。
+        """
         result = (await self._run(argv) if input_bytes is None else
                   await self._runner.run(argv, timeout=self._command_timeout, input_bytes=input_bytes))
         if result.returncode != 0:
@@ -1351,4 +1744,12 @@ class DockerRuntimeAdapter:
         return result
 
     async def _run(self, argv: Sequence[str]) -> CommandResult:
+        """以标准命令超时执行一次命令，不校验返回码。
+
+        Args:
+            argv: 命令向量。
+
+        Returns:
+            命令执行结果。
+        """
         return await self._runner.run(argv, timeout=self._command_timeout)
