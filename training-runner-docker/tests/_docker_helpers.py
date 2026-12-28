@@ -1,13 +1,20 @@
-"""Shared test factories for training-runner-docker (importable separately).
+"""training-runner-docker 测试共享的工厂函数（可被单独导入）。
 
-Keep separate from ``conftest.py`` to avoid clashing with the project-root
-conftest (pytest imports the nearest conftest by name, but other tests
-``from conftest import …`` would shadow the wrong module).
+刻意与 ``conftest.py`` 分开存放：pytest 会按名称就近导入 conftest，
+但其它测试 ``from conftest import …`` 会遮蔽到错误的模块。
 """
 from __future__ import annotations
 
 
 def make_job_spec(**overrides):
+    """构造一个默认的 docker 作业规格，并应用关键字覆盖。
+
+    Args:
+        overrides: 需要覆盖默认值的 JobSpecForRunner 字段。
+
+    Returns:
+        JobSpecForRunner: 填充好默认 docker 预设的作业规格对象。
+    """
     from src.apps.plugin.ports.workload_runner import JobSpecForRunner
 
     defaults = dict(
@@ -32,6 +39,14 @@ def make_job_spec(**overrides):
 
 
 def make_allocation(**overrides):
+    """构造一个默认的 GPU 分配对象，并应用关键字覆盖。
+
+    Args:
+        overrides: 需要覆盖默认值的 node_uuid、gpu_indices、job_id 字段。
+
+    Returns:
+        GpuAllocationForRunner: 包含单节点 GPU 分配的作业分配对象。
+    """
     from src.apps.plugin.ports.workload_runner import (
         GpuAllocationForRunner,
         NodeGpuAssignment,

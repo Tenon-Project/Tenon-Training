@@ -17,6 +17,7 @@ class _Recorder:
 
     def __init__(self, *, read_result=None, read_error=None,
                  enable_error=None, disable_error=None, busy=False):
+        """初始化记录器并设定读取结果与各类失败注入。"""
         self.read_result = read_result
         self.read_error = read_error
         self.enable_error = enable_error
@@ -28,22 +29,26 @@ class _Recorder:
         self.busy_checks: list[tuple] = []
 
     def read(self, actor, node_uuid):
+        """记录读取调用并按需抛出注入的异常。"""
         self.reads.append((actor, node_uuid))
         if self.read_error is not None:
             raise self.read_error
         return self.read_result
 
     def enable(self, actor, node_uuid, **kwargs):
+        """记录启用调用并按需抛出注入的异常。"""
         self.enables.append((actor, node_uuid, kwargs))
         if self.enable_error is not None:
             raise self.enable_error
 
     def disable(self, actor, node_uuid):
+        """记录关闭调用并按需抛出注入的异常。"""
         self.disables.append((actor, node_uuid))
         if self.disable_error is not None:
             raise self.disable_error
 
     def busy_check(self, node_uuid, job_id):
+        """记录忙闲检查调用并返回预设结果。"""
         self.busy_checks.append((node_uuid, job_id))
         return self.busy
 
@@ -165,6 +170,7 @@ def test_release_keeps_sampling_when_other_job_runs(docker_sampling):
 
 
 def test_release_failure_is_non_blocking(docker_sampling):
+    """关闭采样失败只返回未释放，不向任务派发链路抛错。"""
     rec = _Recorder(busy=False, disable_error=RuntimeError("node offline"))
     released = docker_sampling.release_sampling(
         actor_context=ACTOR, node_uuid=NODE, job_id=JOB,
@@ -175,6 +181,7 @@ def test_release_failure_is_non_blocking(docker_sampling):
 
 
 def test_release_without_adapter_is_noop(docker_sampling):
+    """缺少关闭适配器时静默跳过。"""
     assert docker_sampling.release_sampling(
         actor_context=ACTOR, node_uuid=NODE, job_id=JOB,
         disable=None, is_node_busy=lambda n, j: False,
@@ -182,6 +189,7 @@ def test_release_without_adapter_is_noop(docker_sampling):
 
 
 def test_node_has_other_active_job_detects_same_node_other_job(docker_sampling, monkeypatch):
+    """同节点上存在其它活跃任务时判定为占用。"""
     from backend.services import state_cache
 
     states = {
@@ -195,6 +203,7 @@ def test_node_has_other_active_job_detects_same_node_other_job(docker_sampling, 
 
 
 def test_node_has_other_active_job_ignores_other_nodes(docker_sampling, monkeypatch):
+    """其它节点上的活跃任务不影响本节点的占用判定。"""
     from backend.services import state_cache
 
     states = {"h-1": {"node_uuid": "other-node", "job_id": "job-x"}}
@@ -209,6 +218,7 @@ def test_node_has_other_active_job_fails_closed(docker_sampling, monkeypatch):
     from backend.services import state_cache
 
     def boom():
+        """模拟活跃索引缓存不可读。"""
         raise RuntimeError("cache unavailable")
 
     monkeypatch.setattr(state_cache, "list_active_execs", boom)

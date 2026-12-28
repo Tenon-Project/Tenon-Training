@@ -1,3 +1,4 @@
+"""Venv Runner 生命周期服务的派发、状态与失败归类测试。"""
 from __future__ import annotations
 
 import json
@@ -9,6 +10,7 @@ from _venv_helpers import make_allocation, make_job_spec
 
 
 def _make_deps(*, command_responses, result_responses=None, **overrides):
+    """构造带预置响应序列的生命周期依赖，并返回调用记录容器。"""
     from backend.services.lifecycle import LifecycleDeps
 
     commands = iter(command_responses)
@@ -21,6 +23,7 @@ def _make_deps(*, command_responses, result_responses=None, **overrides):
     streams_closed = []
 
     def execute_command_on_node(**kwargs):
+        """按预置序列返回节点命令响应，并校验清理载荷字段集合。"""
         command = json.loads(shlex.split(kwargs["shell"])[1])
         if command["action"] == "plugin:training-runner-venv:cleanup":
             assert set(command["payload"]) == {
@@ -36,6 +39,7 @@ def _make_deps(*, command_responses, result_responses=None, **overrides):
         return dict(response)
 
     def get_result(actor, request_id):
+        """按请求标识返回预置结果序列，耗尽后返回空结果。"""
         result_calls.append({"actor": dict(actor), "request_id": request_id})
         iterator = result_iters.get(request_id)
         if iterator is None:
@@ -46,6 +50,7 @@ def _make_deps(*, command_responses, result_responses=None, **overrides):
             return {"status": "completed", "result": {}}
 
     def publish(name, data):
+        """记录发布的领域事件。"""
         published.append((name, dict(data)))
 
     deps = LifecycleDeps(
@@ -68,6 +73,7 @@ def _make_deps(*, command_responses, result_responses=None, **overrides):
 
 
 def _command_payload(shell: str) -> dict:
+    """从命令行中解出节点动作的 payload。"""
     raw = shlex.split(shell)[1]
     return json.loads(raw)["payload"]
 
@@ -85,6 +91,7 @@ def _command_payload(shell: str) -> dict:
     ("unexpected failure", "generic"),
 ])
 def test_prepare_failure_log_contains_only_known_diagnostic_category(detail, category):
+    """准备失败日志只输出已知诊断分类，不携带原始异常里的预签名 URL。"""
     from backend.services.lifecycle import _prepare_failure_label, _prep_record
 
     sensitive = "https://objects.invalid/private?token=secret-value"
@@ -94,6 +101,7 @@ def test_prepare_failure_log_contains_only_known_diagnostic_category(detail, cat
 
 
 def test_prepare_saves_prep_state_and_dispatches(in_memory_cache):
+    """准备阶段落盘 prep 状态并派发 prepare 动作，载荷不含入口命令。"""
     from backend.services import state_cache
     from backend.services.lifecycle import do_prepare
     deps, rec = _make_deps(command_responses=[{"request_id": "req-prep"}])
@@ -110,6 +118,7 @@ def test_prepare_saves_prep_state_and_dispatches(in_memory_cache):
 
 
 def test_prepare_dispatches_presigned_dataset_refs(in_memory_cache):
+    """数据集版本引用（含预签名 URL）原样进入 prepare 载荷。"""
     from backend.services.lifecycle import do_prepare
 
     dataset_refs = ({
@@ -144,6 +153,7 @@ def test_prepare_dispatches_presigned_dataset_refs(in_memory_cache):
 
 
 def test_launch_saves_exec_state_and_adds_active_exec(in_memory_cache):
+    """启动阶段落盘执行状态、注册活动执行并清理 prep 状态。"""
     from backend.services import state_cache
     from backend.services.lifecycle import do_launch, do_prepare
     from backend.services.monitor import list_active_execs
@@ -198,6 +208,7 @@ def test_v3_dispatch_uses_distinct_operation_request_ids_for_prepare_and_launch(
 
 
 def test_launch_with_secret_refs_fails_closed_when_runtime_payload_missing(in_memory_cache):
+    """运行时 Secret 载荷缺失时启动失败关闭，prep 状态只留脱敏占位。"""
     from backend.services import lifecycle, state_cache
     from backend.services.lifecycle import VenvDispatchError, do_launch, do_prepare
 
@@ -251,6 +262,7 @@ def test_launch_reports_deterministic_rejection_as_recoverable_error(in_memory_c
 
 
 def test_launch_missing_prep_raises(in_memory_cache):
+    """prep 句柄不存在时启动直接报错，不下发任何节点命令。"""
     from backend.services.lifecycle import VenvDispatchError, do_launch
     deps, _rec = _make_deps(command_responses=[])
     with pytest.raises(VenvDispatchError, match="prep handle not found"):
@@ -258,6 +270,7 @@ def test_launch_missing_prep_raises(in_memory_cache):
 
 
 def test_signal_validates_allowed_signals(in_memory_cache):
+    """不在允许集合内的信号被拒绝。"""
     from backend.services.lifecycle import do_signal
     deps, _rec = _make_deps(command_responses=[])
     with pytest.raises(ValueError):
@@ -265,6 +278,7 @@ def test_signal_validates_allowed_signals(in_memory_cache):
 
 
 def test_signal_dispatches_term(in_memory_cache):
+    """TERM 信号派发到节点，且 request_id 与执行句柄区分开。"""
     from backend.services.lifecycle import do_launch, do_prepare, do_signal
     deps, rec = _make_deps(
         command_responses=[{"request_id": "req-prep"}, {"request_id": "req-launch"}, {"request_id": "req-term"}],
@@ -280,6 +294,7 @@ def test_signal_dispatches_term(in_memory_cache):
 
 
 def test_signal_terminal_is_idempotent(in_memory_cache):
+    """已处于终态的执行不再重复下发信号。"""
     from backend.services import state_cache
     from backend.services.lifecycle import do_signal
     state_cache.save_exec_state("e1", {"node_uuid": "node-1", "process_id": "pid:1", "last_known_state": "completed"})
@@ -289,6 +304,7 @@ def test_signal_terminal_is_idempotent(in_memory_cache):
 
 
 def test_probe_returns_probe_result_dict(in_memory_cache):
+    """probe 返回归一化的探测字典，重复调用结论一致。"""
     from backend.services import state_cache
     from backend.services.lifecycle import do_probe
     state_cache.save_exec_state("e1", {"node_uuid": "node-1", "process_id": "pid:1", "job_id": "job-1", "last_known_state": "running"})
@@ -341,6 +357,7 @@ def test_probe_returns_failed_workload_result_even_when_ok_is_false(in_memory_ca
 
 
 def test_collect_logs_returns_chunk(in_memory_cache):
+    """日志采集从缓存返回分块并推进偏移游标，不额外下发节点命令。"""
     from backend.services import state_cache
     from backend.services.lifecycle import do_collect_logs
     state_cache.save_exec_state("e1", {"node_uuid": "node-1", "process_id": "pid:1", "job_id": "job-1", "last_known_state": "running"})
@@ -352,6 +369,7 @@ def test_collect_logs_returns_chunk(in_memory_cache):
 
 
 def test_collect_logs_missing_job_id_fails_closed(in_memory_cache):
+    """执行状态缺少 job_id 时日志采集失败关闭，不下发节点命令。"""
     from backend.services import state_cache
     from backend.services.lifecycle import VenvDispatchError, do_collect_logs
     state_cache.save_exec_state("e1", {"node_uuid": "node-1", "process_id": "pid:1", "last_known_state": "running"})
@@ -362,6 +380,7 @@ def test_collect_logs_missing_job_id_fails_closed(in_memory_cache):
 
 
 def test_cleanup_removes_active_exec_and_state(in_memory_cache):
+    """清理成功后摘除活动执行与执行状态，并发出带完整归属的完成事件。"""
     from backend.services import state_cache
     from backend.services.lifecycle import do_cleanup
     from backend.services.monitor import add_active_exec, list_active_execs
@@ -397,6 +416,7 @@ def test_cleanup_removes_active_exec_and_state(in_memory_cache):
     {"status": "failed", "error": "permission denied"},
 ])
 def test_cleanup_dispatch_failure_publishes_failed_event(in_memory_cache, response):
+    """清理派发失败时保留执行状态并只发失败事件，不发完成事件。"""
     from backend.services import state_cache
     from backend.services.lifecycle import do_cleanup
     from backend.services.monitor import add_active_exec
@@ -432,6 +452,7 @@ def test_cleanup_dispatch_failure_publishes_failed_event(in_memory_cache, respon
 
 
 def test_cleanup_unknown_handle_idempotent(in_memory_cache):
+    """清理未知句柄是幂等操作，不下发命令也不发事件。"""
     from backend.services.lifecycle import do_cleanup
     deps, rec = _make_deps(command_responses=[])
     do_cleanup("ghost", retain_artifacts=False, deps=deps)
@@ -443,6 +464,7 @@ def test_cleanup_unknown_handle_idempotent(in_memory_cache):
 
 
 def test_replay_cleanup_uses_failed_event_payload_without_exec_state(in_memory_cache):
+    """重放清理不依赖执行状态，事件带上重放标记与原审批信息。"""
     from backend.services.lifecycle import do_replay_cleanup
 
     deps, rec = _make_deps(command_responses=[{"request_id": "req-clean"}])
@@ -481,6 +503,7 @@ def test_replay_cleanup_uses_failed_event_payload_without_exec_state(in_memory_c
 
 
 def test_replay_cleanup_failure_publishes_failed_event(in_memory_cache):
+    """重放清理失败时结论为未重放，并只发失败事件。"""
     from backend.services.lifecycle import do_replay_cleanup
 
     deps, rec = _make_deps(
@@ -539,9 +562,11 @@ def test_prepare_waits_past_30_seconds_when_node_still_runs_pip() -> None:
     ])
 
     def get_result(_actor, _request_id):
+        """按预置序列返回轮询结果。"""
         return next(responses)
 
     def sleep(seconds):
+        """推进模拟时钟而不真正等待。"""
         now[0] += seconds
 
     deps, _rec = _make_deps(command_responses=[{"request_id": "req-prep"}])

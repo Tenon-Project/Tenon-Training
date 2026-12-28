@@ -10,10 +10,16 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _manifest() -> dict:
+    """读取插件清单。
+
+    Returns:
+        dict: plugin.yaml 解析后的字典。
+    """
     return yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
 
 def test_manifest_declares_only_bounded_v3_cache_namespaces():
+    """清单只声明有界缓存命名空间，且不再保留 cache_keys 与缓存读写权限。"""
     manifest = _manifest()
 
     assert manifest["api_version"] == 2
@@ -89,6 +95,7 @@ def test_manifest_declares_only_bounded_v3_cache_namespaces():
 
 
 def test_runner_cache_service_cannot_construct_or_access_physical_keys():
+    """缓存服务源码不得出现物理键前缀或直接引用 SDK 缓存后端。"""
     source = (PLUGIN_ROOT / "backend/services/state_cache.py").read_text(encoding="utf-8")
     monitor_source = (PLUGIN_ROOT / "backend/services/monitor.py").read_text(encoding="utf-8")
 

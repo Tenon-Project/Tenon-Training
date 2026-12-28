@@ -1,4 +1,4 @@
-"""Defensive unit tests for Venv Runner P0/P1 log refactoring."""
+"""Venv Runner P0/P1 日志重构的防御性单元测试。"""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -18,6 +18,7 @@ from backend.services.monitor import (
 
 
 def test_p1_3_venv_terminal_waits_for_tail_frame_ack_within_grace(monkeypatch):
+    """尾帧未被 ACK 时终态提交在宽限期内挂起，ACK 齐后备份并干净提交。"""
     now = [1_000.0]
     monkeypatch.setattr("backend.services.monitor.time.time", lambda: now[0])
 
@@ -72,14 +73,14 @@ def test_p1_3_venv_terminal_waits_for_tail_frame_ack_within_grace(monkeypatch):
         },
     )
 
-    # Tick 1: ack_seq < final_seq -> defers terminal commit within grace
+    # 第 1 次轮询：ack_seq < final_seq，宽限期内推迟终态提交。
     first = poll_once(ctx, deps)
     assert first["terminal_committed"] is False
     assert first["reliable_output_ack_pending"] is True
     assert ctx.terminal_log_failed_since_ms == 1_000_000
     assert events == []
 
-    # Tick 2: tail frames ACKed -> commits cleanly with logs_incomplete absent/False
+    # 第 2 次轮询：尾帧已被 ACK，干净提交且不再带 logs_incomplete。
     now[0] += 5.0
     second = poll_once(ctx, deps)
     assert second["terminal_committed"] is True
@@ -92,6 +93,7 @@ def test_p1_3_venv_terminal_waits_for_tail_frame_ack_within_grace(monkeypatch):
 
 
 def test_p1_3_venv_terminal_ack_stall_retains_execution_after_grace(monkeypatch):
+    """ACK 长期停滞超过宽限期后仍保留执行记录，且不发布完成事件。"""
     now = [2_000.0]
     monkeypatch.setattr("backend.services.monitor.time.time", lambda: now[0])
 
@@ -144,6 +146,7 @@ def test_p1_3_venv_terminal_ack_stall_retains_execution_after_grace(monkeypatch)
 
 
 def test_p0_3_venv_missing_redaction_context_retains_execution_without_leaking_secret(in_memory_cache):
+    """脱敏上下文缺失时不轮询、不落日志也不发事件，执行记录保持运行中。"""
     state_cache.configure_cache_namespace(in_memory_cache.namespace)
     event_handlers._SECRET_REDACTIONS.clear()
     event_handlers._LOG_REDACTORS.clear()
@@ -152,38 +155,48 @@ def test_p0_3_venv_missing_redaction_context_retains_execution_without_leaking_s
     secret_canary = "SUPER_SECRET_TOKEN_XYZ_999"
 
     class _Plugin(SecretStore):
+        """记录事件、日志落盘与任务入队的桩插件。"""
+
         plugin_id = "training-runner-venv"
 
         def __init__(self):
+            """继承密钥存储并初始化三类调用记录。"""
             super().__init__()
             self.published = []
             self.stored_logs = []
             self.enqueued = []
 
         def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+            """记录日志分块落盘调用，其余 API 返回空。"""
             if api_name == "training.logs.store_chunk":
                 self.stored_logs.append(kwargs)
                 return {"stored": True}
             return None
 
         def host_execute_command_on_node(self, *_args, **_kwargs):
+            """节点命令执行返回空结果。"""
             return {}
 
         def host_dispatch_node_action(self, actor, node_uuid, action, payload):
+            """所有节点动作派发统一返回固定请求标识。"""
             return {"request_id": "req-probe"}
 
         def host_get_node_operation_result(self, actor, req_id):
+            """探测请求返回已完成终态，其余请求返回空结果。"""
             if req_id == "req-probe":
                 return {"status": "completed", "result": {"status": "completed", "exit_code": 0, "pid": 42}}
             return {"status": "completed"}
 
         def publish_event_strict(self, name, data):
+            """记录严格模式发布的事件。"""
             self.published.append((name, data))
 
         def publish_event(self, name, data):
+            """记录普通模式发布的事件。"""
             self.published.append((name, data))
 
         def host_enqueue_task(self, queue, task_type, payload, **kwargs):
+            """记录入队的后台任务。"""
             self.enqueued.append((queue, task_type, payload))
 
     handle_id = "venv-legacy-missing-redaction"
@@ -198,13 +211,13 @@ def test_p0_3_venv_missing_redaction_context_retains_execution_without_leaking_s
         "last_known_state": "running",
     })
     state_cache.add_active_exec(handle_id)
-    # Plant raw output containing secret canary in state_cache
+    # 在 state_cache 中植入含密钥金丝雀的原始输出。
     state_cache.append_node_output(handle_id, "stdout", f"leaked={secret_canary}\n".encode())
 
     plugin = _Plugin()
     stats = event_handlers.monitor_tick_handler(plugin, {})
 
-    # Security contract: no monitor/cleanup without the decryptable redactor.
+    # 安全契约：拿不到可解密的脱敏器就不做轮询与清理。
     assert stats["polled"] == 0
     assert stats["terminated"] == 0
     assert stats["errors"] == 1
@@ -216,7 +229,10 @@ def test_p0_3_venv_missing_redaction_context_retains_execution_without_leaking_s
 
 
 def test_p0_3_venv_redaction_context_renew_extends_expiry():
+    """脱敏上下文续期把到期时间重新推远，覆盖长任务的日志脱敏窗口。"""
     class _Plugin(SecretStore):
+        """只提供密钥存储能力的裸桩插件，用于观察脱敏上下文到期时间。"""
+
         plugin_id = "training-runner-venv"
 
     plugin = _Plugin()

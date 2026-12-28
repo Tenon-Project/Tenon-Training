@@ -1,4 +1,4 @@
-"""Tests for training-runner-venv manifest validation."""
+"""training-runner-venv 插件清单的校验测试。"""
 
 import importlib
 import importlib.util
@@ -15,17 +15,17 @@ _BACKEND_PACKAGE_NAME = "training_runner_venv_manifest_test_backend"
 
 @pytest.fixture(scope="module")
 def raw_manifest():
+    """读取未合并 Hook 的原始 plugin.yaml。"""
     with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
 @pytest.fixture(scope="module")
 def backend_module():
-    """Load this plugin's backend under a unique package name.
+    """以唯一包名加载本插件的 backend 包。
 
-    Both Runner test directories contain a top-level ``backend`` package.  A
-    session-wide ``import backend`` therefore makes the effective manifest
-    depend on collection order and can combine declarations from two plugins.
+    两个 Runner 的测试目录都有顶层 ``backend`` 包，会话级 ``import backend``
+    会让生效清单取决于收集顺序，甚至把两个插件的声明混在一起。
     """
     package_dir = Path(PLUGIN_DIR) / "backend"
     spec = importlib.util.spec_from_file_location(
@@ -47,6 +47,7 @@ def backend_module():
 
 @pytest.fixture(scope="module")
 def manifest(raw_manifest, backend_module):
+    """返回合并 Hook 声明后的生效清单。"""
     from src.plugin_sdk.hook_registry import HookRegistry
 
     hook_defs = HookRegistry.collect(backend_module)
@@ -54,44 +55,53 @@ def manifest(raw_manifest, backend_module):
 
 
 def test_manifest_id(manifest):
+    """插件标识固定为 training-runner-venv。"""
     assert manifest["id"] == "training-runner-venv"
 
 
 def test_manifest_name(manifest):
+    """显示名称包含 Venv 关键字。"""
     assert "Venv" in manifest["name"]
 
 
 def test_manifest_version(manifest):
+    """版本号为三段纯数字。"""
     parts = manifest["version"].split(".")
     assert len(parts) == 3
     assert all(part.isdigit() for part in parts)
 
 
 def test_api_version(manifest):
+    """API 版本为 2 且匹配 SDK 3.x 约束。"""
     assert manifest.get("api_version") == 2
     assert manifest.get("sdk_version") == "^3.0"
 
 
 def test_auto_enable_false(manifest):
+    """插件不自动启用，须由用户显式开启。"""
     assert manifest.get("auto_enable") is False
 
 
 def test_runtime_profile(manifest):
+    """运行时档位不得声明为受信内置。"""
     runtime = manifest.get("runtime", {})
     assert runtime.get("profile") != "trusted_builtin"
 
 
 def test_provides_runner_kinds_contains_venv(manifest):
+    """提供的 Runner 类型必须包含 venv。"""
     kinds = manifest.get("provides_runner_kinds", [])
     assert "venv" in kinds, "provides_runner_kinds must include 'venv'"
 
 
 def test_provides_runner_kinds_only_venv(manifest):
+    """只声明 venv 一种 Runner 类型，不越界代管其它 Runner。"""
     kinds = manifest.get("provides_runner_kinds", [])
     assert kinds == ["venv"], f"Expected exactly ['venv'], got {kinds}"
 
 
 def test_dependencies_include_training_core(manifest):
+    """依赖声明中必须包含 training-core。"""
     deps = manifest.get("dependencies", [])
     dep_ids = [d["id"] if isinstance(d, dict) else d for d in deps]
     assert "training-core" in dep_ids
@@ -105,6 +115,7 @@ def test_dependencies_do_not_reference_retired_scheduler_plugin(manifest):
 
 
 def test_permissions_declared(manifest):
+    """清单声明全部实际使用的权限，且不得申请裸缓存读写。"""
     perm_names = {p["permission"] for p in manifest.get("permissions", [])}
     required = {
         "command.execute_node",
@@ -136,6 +147,7 @@ def test_runner_discovery_does_not_request_obsolete_registration_api(manifest):
 
 
 def test_audit_actions_declared(manifest):
+    """准备、启动、信号与清理四类动作都要声明审计项。"""
     actions = {a["action"] for a in manifest.get("audit_actions", [])}
     expected = {
         "runner.venv.prepare",
@@ -148,12 +160,14 @@ def test_audit_actions_declared(manifest):
 
 
 def test_migrated_business_sections_not_kept_in_yaml(raw_manifest, manifest):
+    """事件、审计与调度已迁到 Hook，原始 YAML 不得再保留这些段。"""
     for key in ("events", "audit_actions", "scheduler_jobs"):
         assert key not in raw_manifest
         assert manifest.get(key)
 
 
 def test_events_subscribe_to_scheduler(manifest):
+    """订阅调度器的派发与取消请求事件。"""
     events = manifest.get("events", [])
     names = {e["name"] for e in events if isinstance(e, dict)}
     assert "training.scheduler.job.dispatched" in names
@@ -161,12 +175,14 @@ def test_events_subscribe_to_scheduler(manifest):
 
 
 def test_plugin_apis_declared(manifest):
+    """对外暴露清理重放与 v3 派发两个插件 API。"""
     apis = {item["name"] for item in manifest.get("plugin_apis", [])}
     assert "training.runner.cleanup.replay" in apis
     assert "training.runner.dispatch.v3" in apis
 
 
 def test_v3_dispatch_hook_is_registered_to_local_handler(manifest, backend_module):
+    """v3 派发 API 的 handler 必须指向本插件 hooks 里的实现。"""
     api = next(
         item
         for item in manifest["plugin_apis"]
@@ -178,6 +194,7 @@ def test_v3_dispatch_hook_is_registered_to_local_handler(manifest, backend_modul
 
 
 def test_v3_dispatch_cache_namespace_contract_is_exact(raw_manifest):
+    """派发状态缓存命名空间的操作、TTL、上限与恢复策略逐项固定。"""
     namespace = next(
         item
         for item in raw_manifest["cache_namespaces"]
@@ -199,6 +216,7 @@ def test_v3_dispatch_cache_namespace_contract_is_exact(raw_manifest):
 
 
 def test_v3_dispatch_uses_sdk_sandbox_boundaries_only(raw_manifest):
+    """沙箱保持启用，派发与状态缓存源码不得直连 Redis 或宿主应用。"""
     assert raw_manifest.get("disable_sandbox", False) is False
     for relative_path in (
         "backend/services/dispatch_v3.py",
@@ -328,6 +346,7 @@ def test_node_bundle_version_matches_panel_manifest(raw_manifest):
 
 
 def test_cleanup_replay_payload_rejects_unknown_fields(backend_module):
+    """清理重放载荷严格拒绝未知字段。"""
     hooks = importlib.import_module(f"{backend_module.__name__}.hooks")
 
     with pytest.raises(ValueError, match="unknown cleanup replay fields"):
@@ -340,6 +359,7 @@ def test_cleanup_replay_payload_rejects_unknown_fields(backend_module):
 
 
 def test_event_handlers_match_runner_class_methods(manifest):
+    """事件 handler 名称与调度器派发、取消请求的处理方法一致。"""
     events = manifest.get("events", [])
     handlers = {
         e["handler"].__name__ if callable(e.get("handler")) else e.get("handler")
@@ -351,6 +371,7 @@ def test_event_handlers_match_runner_class_methods(manifest):
 
 
 def test_scheduler_job_declared(manifest):
+    """声明监控轮询与产物清理恢复两个周期任务，后者单实例执行。"""
     jobs = manifest.get("scheduler_jobs", [])
     assert jobs == [{
         "id": "runner-venv-monitor-tick",
@@ -367,22 +388,26 @@ def test_scheduler_job_declared(manifest):
 
 
 def test_icon_is_python(manifest):
+    """图标使用 Python 官方标识。"""
     icon = manifest.get("icon", {})
     assert icon.get("value") == "mdi-language-python"
 
 
 def test_icon_background(manifest):
+    """图标背景色固定为 Python 黄。"""
     icon = manifest.get("icon", {})
     assert icon.get("background") == "#FFD43B"
 
 
 def test_i18n_zh_cn(manifest):
+    """简体中文名称包含 Venv 关键字。"""
     i18n = manifest.get("i18n", {})
     zh = i18n.get("zh-CN", {})
     assert "Venv" in zh.get("name", "")
 
 
 def test_i18n_en(manifest):
+    """英文名称包含 Venv 关键字。"""
     i18n = manifest.get("i18n", {})
     en = i18n.get("en", {})
     assert "Venv" in en.get("name", "")

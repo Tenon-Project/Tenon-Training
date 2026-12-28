@@ -18,6 +18,7 @@ pytestmark = pytest.mark.security
 
 @pytest.mark.django_db(transaction=True)
 def test_docker_runner_loads_and_registers_sandboxed_network_hook():
+    """验证 Docker Runner 在沙箱模式下加载并注册网络预检接口，无可信委托的调用被拒绝。"""
     from src.apps.plugin.core.loader import PluginLoader
     from src.apps.plugin.core.registry import PluginRegistry
     from src.apps.plugin.models import Plugin

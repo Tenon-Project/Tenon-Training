@@ -1,10 +1,9 @@
-"""Tests for TrainingRunnerDocker RunnerPort contract compliance.
+"""TrainingRunnerDocker 对 RunnerPort 契约的合规性测试。
 
-All RunnerPort methods are fully implemented — they no longer raise
-NotImplementedError. We still verify:
-- isinstance(plugin, RunnerPort) — Protocol compliance
-- capabilities() returns the correct RunnerCapability
-- DTO immutability (frozen=True still enforced upstream)
+所有 RunnerPort 方法均已完整实现，不再抛 NotImplementedError。本文件仍验证：
+- isinstance(plugin, RunnerPort) —— Protocol 合规
+- capabilities() 返回正确的 RunnerCapability
+- DTO 不可变性（上游仍强制 frozen=True）
 """
 
 from __future__ import annotations
@@ -26,6 +25,11 @@ from src.plugin_sdk.context import PluginContext
 
 
 def _load_runner_class():
+    """以独立包名加载插件 backend/runner.py 并取出 Runner 类。
+
+    Returns:
+        type: TrainingRunnerDocker 类对象。
+    """
     backend_dir = os.path.abspath(os.path.join(
         os.path.dirname(__file__), os.pardir, "backend",
     ))
@@ -47,24 +51,29 @@ RunnerCls = _load_runner_class()
 
 
 class _StubGateway:
+    """最小网关替身，仅提供 Runner 加载所需的两个属性。"""
+
     is_api_v2 = True
     plugin_dir = ""
 
 
 @pytest.fixture
 def runner_instance():
+    """返回已绑定插件上下文的 Runner 实例。"""
     plugin = RunnerCls()
     plugin.set_context(PluginContext("training-runner-docker", _StubGateway()))
     return plugin
 
 
 def test_runner_implements_runner_port_protocol(runner_instance):
+    """Runner 实例满足 RunnerPort 协议。"""
     assert isinstance(runner_instance, RunnerPort), (
         "TrainingRunnerDocker must satisfy RunnerPort protocol"
     )
 
 
 def test_capabilities_returns_docker_kind(runner_instance):
+    """能力声明返回 docker 类型且不带附加特性。"""
     cap = runner_instance.capabilities()
     assert isinstance(cap, RunnerCapability)
     assert cap.kind == RUNNER_KIND_DOCKER
@@ -72,13 +81,15 @@ def test_capabilities_returns_docker_kind(runner_instance):
 
 
 def test_runner_capability_is_frozen():
+    """RunnerCapability 为冻结数据类，字段不可改写。"""
     cap = RunnerCapability(kind=RUNNER_KIND_DOCKER, features=frozenset())
     with pytest.raises(AttributeError):
         cap.kind = "venv"
 
 
 def test_runner_advertises_all_seven_runnerport_methods(runner_instance):
-    # capabilities + 6 lifecycle methods = 7
+    """Runner 暴露契约要求的全部七个方法。"""
+    # capabilities + 6 个生命周期方法 = 7
     for method in ("capabilities", "prepare", "launch", "signal", "probe",
                    "collect_logs", "cleanup"):
         assert callable(getattr(runner_instance, method)), (
@@ -87,6 +98,7 @@ def test_runner_advertises_all_seven_runnerport_methods(runner_instance):
 
 
 def test_probe_preserves_terminal_finish_time(runner_instance, in_memory_cache, monkeypatch):
+    """探测已结束的执行时保留状态缓存中的终态完成时间。"""
     from training_runner_docker_backend.services import state_cache
 
     monkeypatch.setattr(state_cache, "_namespace_factory", in_memory_cache.namespace)

@@ -26,6 +26,7 @@ class _Plugin:
     """记录 host_complete_node_operation 调用的最小替身。"""
 
     def __init__(self) -> None:
+        """初始化空的 completion 调用记录列表。"""
         self.calls: list[tuple] = []
 
     def host_complete_node_operation(
@@ -45,22 +46,30 @@ class _Plugin:
 def isolated_cache():
     """隔离节点输出缓存命名空间。"""
     class _Namespace:
+        """单命名空间内存视图，键字段排序后归一为可哈希标识。"""
+
         def __init__(self) -> None:
+            """初始化空存储字典。"""
             self.data: dict[tuple, object] = {}
 
         def get(self, *, key, default=None):
+            """按键读取值，缺失时返回默认值。"""
             return self.data.get(tuple(sorted(dict(key.fields).items())), default)
 
         def set(self, *, key, value, ttl_seconds):
+            """写入值并忽略 TTL。"""
             self.data[tuple(sorted(dict(key.fields).items()))] = value
 
         def delete(self, *, key):
+            """按键删除值，缺失时静默忽略。"""
             self.data.pop(tuple(sorted(dict(key.fields).items())), None)
 
         def add(self, *, key, value, ttl_seconds):
+            """集合追加恒成功，用于活动执行注册。"""
             return True
 
     def factory(name: str):
+        """为每个命名名称返回独立的内存命名空间。"""
         return _Namespace()
 
     state_cache.configure_cache_namespace(factory)
@@ -71,6 +80,7 @@ def isolated_cache():
 
 
 def _probe_payload(**extra) -> dict:
+    """构造基础 probe 回传载荷并合并额外字段。"""
     payload = {
         "request_id": "request-1",
         "job_id": "job-1",
@@ -127,6 +137,7 @@ def test_state_changed_rejects_unknown_field_still() -> None:
 
 
 def test_extract_probe_resource_returns_source_venv() -> None:
+    """资源采样完整时整数值归一为浮点，并标记来源为 venv。"""
     resource = _extract_probe_resource({
         "cpu_usage_pct": 12.5,
         "memory_used_bytes": 1024,
@@ -141,11 +152,13 @@ def test_extract_probe_resource_returns_source_venv() -> None:
 
 
 def test_extract_probe_resource_returns_none_without_data() -> None:
+    """没有任何资源数据或全为 None 时返回 None，不产生空资源对象。"""
     assert _extract_probe_resource({}) is None
     assert _extract_probe_resource({"cpu_usage_pct": None, "memory_used_bytes": None}) is None
 
 
 def test_extract_probe_resource_ignores_non_finite() -> None:
+    """NaN 与无穷值不是有效采样，整体丢弃而不是部分上报。"""
     resource = _extract_probe_resource({
         "cpu_usage_pct": float("nan"),
         "memory_used_bytes": float("inf"),
@@ -165,6 +178,7 @@ def test_extract_probe_resource_tolerates_partial_data() -> None:
 
 
 def _deps(events: list) -> MonitorDeps:
+    """构造带资源采样的监控依赖集合，事件写入传入列表。"""
     return MonitorDeps(
         venv_probe=lambda node, proc: {
             "status": "running",
@@ -337,6 +351,7 @@ def test_probe_state_lost_process_reports_infrastructure_failure() -> None:
 
 
 def test_cgroup_resource_heartbeat_keeps_io_and_missing_network_distinct():
+    """cgroup 采样保留磁盘 IO，缺失的网络方向仍为 None 而非 0。"""
     from backend.services.monitor import _extract_probe_resource
     sample = {"resource_scope": "cgroup", "cpu_usage_pct": 250.0, "memory_used_bytes": 4096,
               "disk_read_bytes": 0, "disk_write_bytes": 16384, "network_rx_bytes": None, "network_tx_bytes": 2048}
@@ -346,6 +361,7 @@ def test_cgroup_resource_heartbeat_keeps_io_and_missing_network_distinct():
     assert result["network_rx_bytes"] is None and result["network_tx_bytes"] == 2048
 
 def test_actual_grpc_envelope_resources_in_heartbeat_and_stale_probe_rejected():
+    """真实动作信封只取内层 result 的资源，陈旧或错绑定的信封被拒绝。"""
     from backend.services.monitor import validate_resource_probe_envelope
     events = []
     envelope = {"ok": True, "plugin_id": "training-runner-venv",
@@ -355,6 +371,7 @@ def test_actual_grpc_envelope_resources_in_heartbeat_and_stale_probe_rejected():
                            "cpu_usage_pct": 82, "memory_used_bytes": 69529600, "disk_write_bytes": 16777216,
                            "network_rx_bytes": 3151776, "network_tx_bytes": None}}
     def validate(value, strict=True):
+        """按插件、动作、请求标识与进程号校验信封证明。"""
         return validate_resource_probe_envelope(value, plugin_id="training-runner-venv",
             action="plugin:training-runner-venv:probe", request_id="fresh", pid=123, require_proof=strict)
     ctx = MonitorContext(job_id="job-1",handle_id="handle-1",node_uuid="node-1",

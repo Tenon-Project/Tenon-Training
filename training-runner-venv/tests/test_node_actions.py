@@ -12,6 +12,7 @@ from backend.services import state_cache
 
 
 def test_output_cursor_survives_window_rollover(monkeypatch):
+    """输出窗口滚动后旧游标仍可读，越界游标返回空而不报错。"""
     monkeypatch.setattr(state_cache, "OUTPUT_MAX_BYTES", 6)
     state_cache.append_node_output("req", "stdout", b"abcdef")
     state_cache.append_node_output("req", "stdout", b"gh")
@@ -26,24 +27,32 @@ class _Cache:
     """插件测试用的声明式缓存命名空间工厂。"""
 
     def __init__(self) -> None:
+        """初始化空存储字典。"""
         self.data: dict[tuple[str, tuple[tuple[str, object], ...]], object] = {}
 
     @staticmethod
     def _key(key):
+        """把声明式键字段排序归一为可哈希标识。"""
         return tuple(sorted(dict(key.fields).items()))
 
     def namespace(self, name: str):
+        """返回指定名称的内存命名空间。"""
         outer = self
 
         class _Namespace:
+            """单命名空间内存视图，供插件缓存 seam 使用。"""
+
             def get(self, *, key, default=None):
+                """按键读取值，缺失时返回默认值。"""
                 return outer.data.get((name, outer._key(key)), default)
 
             def set(self, *, key, value, ttl_seconds):
+                """写入值并忽略 TTL。"""
                 del ttl_seconds
                 outer.data[(name, outer._key(key))] = value
 
             def delete(self, *, key):
+                """按键删除值，缺失时静默忽略。"""
                 outer.data.pop((name, outer._key(key)), None)
 
         return _Namespace()
@@ -53,6 +62,7 @@ class _Plugin:
     """记录通用 operation 完成调用。"""
 
     def __init__(self) -> None:
+        """初始化空的完成调用记录列表。"""
         self.calls: list[tuple[object, ...]] = []
 
     def host_complete_node_operation(
@@ -153,6 +163,7 @@ def test_output_rejects_invalid_base64() -> None:
 
 
 def test_code_preparation_result_is_bound_and_cannot_carry_url_or_fake_stage_size():
+    """准备阶段结果按进度令牌绑定，且不接受 URL 或伪造的阶段大小。"""
     handle = "dispatch-" + "a" * 64
     proof = "b" * 32
     job = "job-1"
@@ -162,7 +173,10 @@ def test_code_preparation_result_is_bound_and_cannot_carry_url_or_fake_stage_siz
     events = []
 
     class Plugin(_Plugin):
+        """断言准备阶段日志落盘契约的插件桩。"""
+
         def call_plugin_api(self, plugin_id, api, job_id, **kwargs):
+            """断言日志落盘走 Core 且标记为准备阶段，并记录载荷。"""
             assert (plugin_id, api, job_id) == ("training-core", "training.logs.store_chunk", job)
             assert kwargs["exec_handle_id"] == handle and kwargs["preparation"] is True
             events.append(kwargs)

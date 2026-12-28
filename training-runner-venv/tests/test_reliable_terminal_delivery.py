@@ -1,10 +1,11 @@
-"""Reliable terminal drain must not destroy a successful training output."""
+"""可靠终态排空不得毁掉一次成功的训练输出。"""
 from dataclasses import replace
 
 from backend.services import monitor
 
 
 def test_long_reliable_terminal_drain_recovery(monkeypatch):
+    """ACK 长时间追不上时只发心跳，存储故障恢复后按原时间戳干净提交。"""
     clock = [100000.0]
     ack = [0]
     partial = [False]
@@ -13,11 +14,13 @@ def test_long_reliable_terminal_drain_recovery(monkeypatch):
     saved = []
     final = 4342
     def probe(*_):
+        """按当前 ACK 进度返回探测结果与日志完整性判断。"""
         return {"result": {"status": "completed", "exit_code": 0,
                 "finished_at": 99990, "reliable_output": True, "output_final_seq": final,
                 "output_ack_seq": ack[0], "output_capture_incomplete": partial[0],
                 "logs_incomplete": partial[0] or ack[0] < final}}
     def seal(end, incomplete, acknowledged):
+        """封口输出，可按开关模拟存储不可用。"""
         if seal_failure[0]:
             raise ConnectionError("storage unavailable")
         return {"sealed": True, "final_sequence": end, "ack_global_seq": acknowledged,
@@ -35,7 +38,7 @@ def test_long_reliable_terminal_drain_recovery(monkeypatch):
         out = monitor.poll_once(ctx, deps)
         assert out["reliable_output_ack_pending"] and not out["terminal_committed"]
         assert not out["reliable_output_stalled"]
-        # Scheduler workers reconstruct the same persisted delivery context.
+        # 调度器 worker 会重建同一份持久化投递上下文。
         ctx = replace(ctx)
     assert not saved and all(name=="runner.exec.heartbeat" and "resource" not in payload
                              for name,payload in events)
@@ -54,6 +57,7 @@ def test_long_reliable_terminal_drain_recovery(monkeypatch):
 
 
 def test_explicit_capture_failure_preserves_successful_process_for_artifacts(monkeypatch):
+    """采集显式不完整时仍提交成功终态，但标记 failure_type 供产物判断。"""
     events=[]
     ctx=monitor.MonitorContext("job","handle","node","pid",1000,last_state="running",reliable_output=True)
     deps=monitor.MonitorDeps(lambda *_:{"status":"completed","exit_code":0,
@@ -69,6 +73,7 @@ def test_explicit_capture_failure_preserves_successful_process_for_artifacts(mon
 
 
 def test_unconfirmed_or_changed_final_never_authorizes_cleanup(monkeypatch):
+    """封口未给出证明或 final 序号变动时一律不授权清理。"""
     now=[1000.]
     monkeypatch.setattr(monitor.time,"time",lambda:now[0])
     final=[5]
@@ -90,12 +95,14 @@ def test_unconfirmed_or_changed_final_never_authorizes_cleanup(monkeypatch):
     assert monitor.poll_once(ctx,deps)["terminal_committed"]
 
 def test_node_restart_after_credible_exit_uses_core_late_ack_receipt(monkeypatch):
+    """节点重启丢失进程后，凭已记录的终态回执与 Core 迟到 ACK 完成提交。"""
     now=[1000.]
     monkeypatch.setattr(monitor.time,"time",lambda:now[0])
     restart=[False]
     core_ack=[3]
     events=[]
     def probe(*_):
+        """重启后返回 lost，否则返回带 ACK 进度的完成态。"""
         if restart[0]:
             return {"status":"lost"}
         return {"status":"completed","exit_code":0,"finished_at":990,
@@ -116,6 +123,7 @@ def test_node_restart_after_credible_exit_uses_core_late_ack_receipt(monkeypatch
     assert events[0][1]["state"]=="completed" and events[0][1]["finished_at"]==990
 
 def test_real_monitor_tick_retains_artifacts_until_verified_ack(in_memory_cache, monkeypatch):
+    """真实监控轮询在 ACK 追平前保留产物，追平后才入队输出采集。"""
     from backend import event_handlers
     from backend.services import state_cache
     from test_event_handlers import _StubPlugin
@@ -131,15 +139,18 @@ def test_real_monitor_tick_retains_artifacts_until_verified_ack(in_memory_cache,
         "actor_context":{"user_id":1},"reliable_output":True,"collect_artifacts":True})
     state_cache.add_active_exec(handle)
     def dispatch(actor,node,action,payload):
+        """记录探测动作载荷并返回固定操作标识。"""
         out.update(payload)
         return {"request_id":"operation"}
     def completed(actor,operation):
+        """返回按当前 ACK 进度构造的探测结果。"""
         return {"status":"completed","result":{"ok":True,"plugin_id":plugin.plugin_id,
                 "action":"plugin:training-runner-venv:probe","request_id":out["request_id"],
                 "result":{"ok":True,"pid":123,"status":"completed","exit_code":0,"finished_at":99990,
                 "reliable_output":True,"output_final_seq":4342,"output_ack_seq":ack[0],
                 "output_capture_incomplete":False,"logs_incomplete":ack[0]!=4342}}}
     def api(_target,name,*args,**kwargs):
+        """封口调用校验执行句柄归属，其余 API 不处理。"""
         if name=="training.logs.seal_output":
             assert kwargs["exec_handle_id"]==handle
             return {"sealed":True,"final_sequence":4342,"ack_global_seq":ack[0],
@@ -156,7 +167,7 @@ def test_real_monitor_tick_retains_artifacts_until_verified_ack(in_memory_cache,
         assert not plugin.enqueued_tasks
         cached=state_cache.load_exec_state(handle)
         assert cached["reliable_terminal_ack_seq"]==ack[0] and cached["collect_artifacts"]
-    # Complete the exact protected cursor and only then enqueue output collection.
+    # 追平被保护的精确游标之后，才允许入队输出采集。
     ack[0]=4342
     now[0]+=5
     assert event_handlers.monitor_tick_handler(plugin,{})["terminated"]==1
@@ -168,6 +179,7 @@ def test_real_monitor_tick_retains_artifacts_until_verified_ack(in_memory_cache,
     assert len(terminal)==1 and terminal[0]["finished_at"]==99990
 
 def test_exact_quiescence_proof_forwarded_without_trusting_wrong_binding(monkeypatch):
+    """静默证明的绑定字段必须完全匹配才转发，错绑定的证明不被信任。"""
     now=[1000.]
     monkeypatch.setattr(monitor.time,"time",lambda:now[0])
     handle="dispatch-"+"a"*64
@@ -180,6 +192,7 @@ def test_exact_quiescence_proof_forwarded_without_trusting_wrong_binding(monkeyp
     signed["quiescence_receipt"]={**q,"attempt_id":"wrong"}
     seen=[]
     def seal(end,partial,ack,*,terminal_process=None):
+        """记录转发给封口接口的终态进程载荷。"""
         seen.append(terminal_process)
         return {"sealed":True,"final_sequence":end,"ack_global_seq":ack,
                 "terminal_ack_sequence":ack,"capture_incomplete":partial}

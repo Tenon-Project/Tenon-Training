@@ -1,3 +1,4 @@
+"""TensorBoard 日志采集钩子的调用方校验与路径边界测试。"""
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -5,6 +6,7 @@ import pytest
 
 
 def test_collect_requires_matching_execution(monkeypatch):
+    """采集入口必须校验调用方插件、执行归属字段与文件路径，非法请求被拒绝且不派发节点动作。"""
     from backend import hooks
     from backend.services import state_cache
 

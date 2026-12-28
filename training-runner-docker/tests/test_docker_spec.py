@@ -1,10 +1,11 @@
-"""Tests for backend.services.docker_spec."""
+"""backend.services.docker_spec 容器运行规格构建测试。"""
 from __future__ import annotations
 
 import pytest
 
 
 def test_docker_runner_does_not_export_ide_runtime_group_builder() -> None:
+    """docker_spec 不得导出 IDE 运行时分组规格相关符号。"""
     from backend.services import docker_spec
 
     assert not hasattr(docker_spec, 'DockerRuntimeGroupSpec')
@@ -14,6 +15,7 @@ from _docker_helpers import make_allocation, make_job_spec
 
 
 def test_build_spec_uses_image_digest_when_present():
+    """提交时记录了镜像摘要则按摘要固定镜像。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     job = make_job_spec(repro_bundle={
@@ -26,6 +28,7 @@ def test_build_spec_uses_image_digest_when_present():
 
 
 def test_default_workspace_and_yolo_cli_options():
+    """空工作目录回退到默认工作区，YOLO 训练命令自动补齐绘图开关。"""
     from backend.services.docker_spec import _safe_working_dir, _resolve_process_argv
 
     for directory in (None, "", " ", "/"):
@@ -39,6 +42,7 @@ def test_default_workspace_and_yolo_cli_options():
 
 
 def test_build_spec_falls_back_to_tag_when_no_digest():
+    """没有镜像摘要时回退使用标签，并标记未按摘要固定。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     job = make_job_spec(repro_bundle={})
@@ -59,6 +63,7 @@ def test_build_spec_runs_python_script_entrypoint_with_python() -> None:
 
 
 def test_build_spec_splits_quoted_command_and_keeps_separate_args() -> None:
+    """入口串中的引号参数被正确切分，且与独立 args 合并保序。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     job = make_job_spec(entrypoint='train.py --weights "first run.pt"', args=('--epochs', '2'))
@@ -69,6 +74,7 @@ def test_build_spec_splits_quoted_command_and_keeps_separate_args() -> None:
 
 
 def test_build_spec_rejects_bad_image_digest_format():
+    """镜像摘要格式非法时拒绝构建规格。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     job = make_job_spec(repro_bundle={"image_digest_at_submit": "not-a-digest"})
@@ -77,6 +83,7 @@ def test_build_spec_rejects_bad_image_digest_format():
 
 
 def test_build_spec_rejects_bad_image_tag_format():
+    """镜像名含注入字符时拒绝构建规格。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     job = make_job_spec(env_preset_version_spec={
@@ -88,6 +95,7 @@ def test_build_spec_rejects_bad_image_tag_format():
 
 
 def test_build_spec_requires_docker_image_when_no_digest():
+    """既无摘要又缺镜像名时明确报错。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     job = make_job_spec(env_preset_version_spec={"kind": "docker"})
@@ -96,6 +104,7 @@ def test_build_spec_requires_docker_image_when_no_digest():
 
 
 def test_build_spec_injects_sm_training_job_id_first():
+    """平台系统环境变量注入在用户变量之前且顺序固定。"""
     from backend.services.docker_spec import (
         ENV_COMPAT_JOB_ID_KEY,
         ENV_JOB_ID_KEY,
@@ -114,6 +123,7 @@ def test_build_spec_injects_sm_training_job_id_first():
 
 
 def test_build_spec_user_cannot_override_sm_system_env():
+    """用户无法覆盖 SM_ 系统环境变量，敏感追踪令牌被剔除。"""
     from backend.services.docker_spec import ENV_JOB_ID_KEY, ENV_TRACKING_TOKEN_KEY, build_docker_run_spec
 
     job = make_job_spec(env_vars=((ENV_JOB_ID_KEY, "ATTACKER-JOB-ID"), (ENV_TRACKING_TOKEN_KEY, "evil")))
@@ -139,6 +149,7 @@ def test_build_spec_keeps_hpo_params():
 
 
 def test_build_spec_accepts_internal_tracking_system_env():
+    """内部追踪系统环境变量可经预设显式注入容器。"""
     from backend.services.docker_spec import (
         ENV_RUN_ID_KEY,
         ENV_TRACKING_TOKEN_KEY,
@@ -160,6 +171,7 @@ def test_build_spec_accepts_internal_tracking_system_env():
 
 
 def test_build_spec_gpu_indices_formatted_correctly():
+    """GPU 索引同时写入规格字段、CUDA 环境变量与节点载荷。"""
     from backend.services.docker_spec import (
         ENV_ASSIGNED_GPU_INDICES_KEY,
         build_docker_run_spec,
@@ -177,6 +189,7 @@ def test_build_spec_gpu_indices_formatted_correctly():
 
 
 def test_build_spec_no_gpu_indices_yields_empty_gpus_field():
+    """未分配 GPU 时不注入 CUDA 变量，节点载荷的 gpus 为空串。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     spec = build_docker_run_spec(
@@ -252,6 +265,7 @@ def test_workspace_root_is_mounted_over_the_image_path():
 
 
 def test_build_spec_materializes_declared_datasets_and_expands_workspace_placeholder():
+    """数据集挂载被物化，命令中的工作区占位符展开为容器路径。"""
     from backend.services.docker_spec import (
         DATASET_CONTAINER_PATH,
         ENV_WORKSPACE_ROOT_KEY,
@@ -340,6 +354,7 @@ def test_build_spec_code_snapshot_defaults_working_dir_to_code_mount() -> None:
 
 
 def test_build_spec_labels_set_for_audit():
+    """容器标签写入任务、项目与插件归属，供审计追溯。"""
     from backend.services.docker_spec import (
         LABEL_JOB_ID,
         LABEL_PLUGIN,
@@ -356,6 +371,7 @@ def test_build_spec_labels_set_for_audit():
 
 
 def test_build_spec_memory_and_cpu_limits_pulled_from_env_preset():
+    """内存与 CPU 限额取自环境预设版本规格。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     job = make_job_spec(env_preset_version_spec={
@@ -370,6 +386,7 @@ def test_build_spec_memory_and_cpu_limits_pulled_from_env_preset():
 
 
 def test_build_spec_memory_cpu_optional():
+    """预设未声明限额时内存与 CPU 字段为 None。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     job = make_job_spec(env_preset_version_spec={
@@ -382,6 +399,7 @@ def test_build_spec_memory_cpu_optional():
 
 
 def test_build_spec_rejects_multi_assignment_phase_1a():
+    """单节点阶段拒绝多节点 GPU 分配。"""
     from backend.services.docker_spec import build_docker_run_spec
     from src.apps.plugin.ports.workload_runner import (
         GpuAllocationForRunner,
@@ -400,6 +418,7 @@ def test_build_spec_rejects_multi_assignment_phase_1a():
 
 
 def test_build_spec_rejects_rendezvous_phase_1a():
+    """单节点阶段拒绝携带 rendezvous 的分配。"""
     from backend.services.docker_spec import build_docker_run_spec
     from src.apps.plugin.ports.workload_runner import (
         GpuAllocationForRunner,
@@ -426,19 +445,21 @@ def test_build_spec_rejects_rendezvous_phase_1a():
 
 
 def test_build_spec_container_name_sanitizes_unsafe_chars():
+    """容器名中的不安全字符被替换，拼接进 shell 字符串仍安全。"""
     from backend.services.docker_spec import build_docker_run_spec
 
-    # Even though job_id should be UUID4, this defends against upstream bug.
+    # 尽管 job_id 本应是 UUID4，这里仍防御上游缺陷
     job = make_job_spec(job_id="job;rm-1")
     alloc = make_allocation(job_id="job;rm-1")
     spec = build_docker_run_spec(job, alloc)
-    # No semicolons in container name (shell-safe even when joined to shell strings)
+    # 容器名中不含分号，即使被拼进 shell 字符串也安全
     assert ";" not in spec.container_name
-    # Replaced with dash
+    # 不安全字符被替换为短横线
     assert "rm-1" in spec.container_name
 
 
 def test_to_node_payload_round_trip_keys():
+    """节点载荷包含全部必需键，env 为键值对列表。"""
     from backend.services.docker_spec import build_docker_run_spec
 
     spec = build_docker_run_spec(make_job_spec(), make_allocation())

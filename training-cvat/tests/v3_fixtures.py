@@ -1,3 +1,4 @@
+"""CVAT 插件 v3 测试共用的纯 SDK 数据宿主声明夹具。"""
 from __future__ import annotations
 
 from time import time
@@ -6,7 +7,14 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def declared_data_host(*, user_id: int = 81) -> FakeHost:
-    """与 CVAT V2 清单等价的纯 SDK 数据宿主。"""
+    """构造与 CVAT V2 清单等价的纯 SDK 数据宿主。
+
+    Args:
+        user_id: 宿主内预置操作者的主键，数据网关按其身份判定可见性与写权限。
+
+    Returns:
+        已声明连接、导入任务、审计快照三个模型、四组关联关系与目录分页缓存命名空间的测试宿主；时钟冻结为当前时刻，供 worker 计算停滞与绝对超时。
+    """
     # 导入 worker 用 progress_changed_at/created_at 判定停滞与绝对超时；测试宿主需模拟当前时钟。
     host = (
         FakeHost(plugin_id="training-cvat")

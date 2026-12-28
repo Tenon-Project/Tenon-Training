@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 def test_timeout_waits_for_confirmed_exit_and_retries_kill(monkeypatch):
+    """超时后按 TERM/KILL/KILL 顺序重试终止，直到确认进程退出才提交终态。"""
     from backend.services import monitor
 
     signals, events = [], []
@@ -52,6 +53,7 @@ def _load_fixture_loader():
 
 
 def test_large_log_chunks_fit_sdk_and_preserve_utf8_offsets():
+    """大段多字节日志分块后仍满足 SDK 载荷上限，且偏移连续可完整还原。"""
     import base64
     from backend.services.log_buffer import LogBuffer
     from src.plugin_sdk.validation import validate_payload_size
@@ -61,6 +63,7 @@ def test_large_log_chunks_fit_sdk_and_preserve_utf8_offsets():
         received = bytearray()
 
         def store(stream, offset, data):
+            """校验偏移连续与载荷上限并累积收到的字节。"""
             assert offset == len(received)
             assert len(data) <= limit
             data.decode()
@@ -83,10 +86,12 @@ def _failed_beyond_grace() -> int:
 
 
 def test_terminal_log_failure_keeps_execution_active_until_flush_recovers():
+    """终态日志刷盘失败时任务保持运行态，存储恢复后才结算并清零失败起点。"""
     events, saved, data = [], [], []
     failing = [True]
 
     def flush():
+        """按开关抛异常或返回空结果。"""
         if failing[0]:
             raise ConnectionError("temporary log storage outage")
         return []
@@ -118,6 +123,7 @@ def test_terminal_log_failure_beyond_grace_settles_with_incomplete_logs():
     events, saved = [], []
 
     def flush():
+        """模拟日志存储持续不可用。"""
         raise ConnectionError("persistent log storage outage")
 
     context = MonitorContext(job_id="job", handle_id="handle", node_uuid="node",
@@ -139,9 +145,11 @@ def test_terminal_log_failure_beyond_grace_settles_with_incomplete_logs():
 
 
 def test_terminal_log_fetch_failure_waits_within_grace_and_keeps_wait_start():
+    """终态日志拉取失败时在宽限窗口内等待，恢复后正常结算且不带不完整标记。"""
     events, saved, failing = [], [], [True]
 
     def logs(*_args: object) -> dict:
+        """按开关抛异常或返回已就绪的日志内容。"""
         if failing[0]:
             raise ConnectionError("node output unavailable")
         return {"stdout": b"epoch done\n", "stderr": b""}
@@ -165,9 +173,11 @@ def test_terminal_log_fetch_failure_waits_within_grace_and_keeps_wait_start():
 
 
 def test_running_log_failure_does_not_start_terminal_wait():
+    """运行态的日志缓冲刷盘失败不触发终态等待，仅正常上报 running 状态。"""
     events = []
 
     def flush():
+        """模拟瞬时日志存储故障。"""
         raise ConnectionError("transient log storage outage")
 
     context = MonitorContext(job_id="job", handle_id="handle", node_uuid="node",
@@ -185,6 +195,7 @@ def test_running_log_failure_does_not_start_terminal_wait():
 
 
 def test_monitor_reports_overwritten_output_and_flushes_remaining_tail(in_memory_cache, monkeypatch):
+    """节点输出被环形缓冲覆盖时只刷出剩余尾部，并声明日志不完整。"""
     import base64
     from backend import event_handlers
     from backend.services import state_cache
@@ -193,7 +204,10 @@ def test_monitor_reports_overwritten_output_and_flushes_remaining_tail(in_memory
     chunks = []
 
     class Plugin(fixtures._StubPlugin):
+        """额外记录日志分块内容的监控桩插件。"""
+
         def call_plugin_api(self, target, name, *args, **kwargs):
+            """额外记录解码后的日志分块内容，其余调用沿用父类行为。"""
             if name == 'training.logs.store_chunk':
                 chunks.append(base64.b64decode(kwargs['data_base64']))
             return super().call_plugin_api(target, name, *args, **kwargs)
@@ -216,6 +230,7 @@ def test_monitor_reports_overwritten_output_and_flushes_remaining_tail(in_memory
 
 
 def test_terminal_event_uses_previous_redacted_output_without_duplicate_chunks(in_memory_cache):
+    """终态归因复用已落盘的脱敏输出，不再重复推送日志分块。"""
     from backend import event_handlers
     from backend.services import state_cache
 
@@ -245,7 +260,10 @@ def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cac
     fixtures = _load_fixture_loader().load_test_module('test_event_handlers')
 
     class Plugin(fixtures._StubPlugin):
+        """让日志分块写入始终失败的监控桩插件。"""
+
         def call_plugin_api(self, target, name, *args, **kwargs):
+            """日志分块写入一律抛连接错误，其余调用沿用父类行为。"""
             if name == 'training.logs.store_chunk':
                 raise ConnectionError('log storage outage')
             return super().call_plugin_api(target, name, *args, **kwargs)
@@ -274,10 +292,12 @@ def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cac
 
 
 def test_terminal_event_failure_is_retried_before_state_cache_advances():
+    """终态事件发布失败时先重试，状态缓存不得提前推进到终态。"""
     events, saved = [], []
     failing = [True]
 
     def publish(name, payload):
+        """按开关抛异常或记录事件。"""
         if failing[0]:
             raise ConnectionError("temporary event outage")
         events.append((name, payload))
@@ -298,6 +318,7 @@ def test_terminal_event_failure_is_retried_before_state_cache_advances():
 
 
 def test_partial_consumer_commit_keeps_venv_terminal_retry_in_active_index(in_memory_cache, monkeypatch):
+    """下游消费部分提交失败时终态保留在活跃索引中重试，成功后才入队清理。"""
     from backend import event_handlers
     from backend.services import state_cache
     from src.apps.plugin.core.event_bus import EventBus
@@ -307,16 +328,22 @@ def test_partial_consumer_commit_keeps_venv_terminal_retry_in_active_index(in_me
     core_terminal, consumed = [False], []
 
     class Plugin(fixtures._StubPlugin):
+        """把事件发布接到真实事件总线的监控桩插件。"""
+
         def call_plugin_api(self, target, name, *args, **kwargs):
+            """结算消费后活跃列表返回空，用于确认终态已持久化。"""
             if name == 'training.runner.execution.list_active' and core_terminal[0]:
                 return {'items': [], 'total': 0, 'next_page': None}
             return super().call_plugin_api(target, name, *args, **kwargs)
         def publish_event(self, name, data):
+            """经事件总线同步发布事件。"""
             return bus.publish_sync(name, dict(data), source_plugin=self.plugin_id)
         def publish_event_strict(self, name, data):
+            """经事件总线同步发布事件（严格模式）。"""
             return bus.publish_sync_strict(name, dict(data), source_plugin=self.plugin_id)
 
     def consume(event):
+        """首次消费抛异常模拟结算失败，之后记录状态。"""
         core_terminal[0] = True
         if not consumed:
             consumed.append('settlement-failed')
@@ -388,7 +415,10 @@ def test_short_failed_job_waits_empty_log_grace_and_captures_late_push_output(in
     chunks = []
 
     class Plugin(fixtures._StubPlugin):
+        """记录日志分块内容的监控桩插件。"""
+
         def call_plugin_api(self, target, name, *args, **kwargs):
+            """额外记录日志分块的流名与解码内容，其余调用沿用父类行为。"""
             if name == "training.logs.store_chunk":
                 chunks.append((kwargs["stream"], base64.b64decode(kwargs["data_base64"])))
             return super().call_plugin_api(target, name, *args, **kwargs)

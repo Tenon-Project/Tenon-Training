@@ -20,6 +20,7 @@ NODE_UUID = "11111111-2222-3333-4444-555555555555"
 
 @pytest.fixture()
 def sampling():
+    """导入并返回 Runner 侧的 GPU 采样服务模块。"""
     return importlib.import_module('backend.services.gpu_sampling')
 
 
@@ -79,10 +80,12 @@ def test_enable_uses_scoped_actor(sampling):
     seen: list = []
 
     def read(actor, node_uuid):
+        """记录读配置时收到的 actor，返回空配置。"""
         seen.append(('read', actor))
         return None
 
     def enable(actor, node_uuid, **kwargs):
+        """记录启用采样时收到的 actor。"""
         seen.append(('enable', actor))
 
     sampling.ensure_sampling_enabled(
@@ -106,6 +109,7 @@ def test_release_uses_scoped_actor(sampling):
     seen: list = []
 
     def disable(actor, node_uuid):
+        """记录关闭采样时收到的 actor。"""
         seen.append(actor)
 
     sampling.release_sampling(

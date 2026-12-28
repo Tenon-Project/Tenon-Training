@@ -3,6 +3,7 @@ import time
 
 
 def test_timeout_waits_for_confirmed_exit_and_retries_kill(monkeypatch):
+    """超时后按 TERM/KILL/KILL 顺序重试终止，直到确认容器退出才提交终态。"""
     from backend.services import monitor
 
     signals, events = [], []
@@ -27,6 +28,7 @@ from backend.services.monitor import TERMINAL_LOG_GRACE_SECONDS, MonitorContext,
 
 
 def test_large_log_chunks_fit_sdk_and_preserve_utf8_offsets():
+    """大段多字节日志分块后仍满足 SDK 载荷上限，且偏移连续可完整还原。"""
     import base64
     from backend.services.log_buffer import LogBuffer
     from src.plugin_sdk.validation import validate_payload_size
@@ -36,6 +38,7 @@ def test_large_log_chunks_fit_sdk_and_preserve_utf8_offsets():
         received = bytearray()
 
         def store(stream, offset, data):
+            """校验分块偏移、字节上限、UTF-8 完整性与 SDK 载荷上限后累加。"""
             assert offset == len(received)
             assert len(data) <= limit
             data.decode()
@@ -58,10 +61,12 @@ def _failed_beyond_grace() -> int:
 
 
 def test_terminal_log_failure_keeps_execution_active_until_flush_recovers():
+    """终态日志刷盘失败时任务保持运行态，存储恢复后才结算并清零失败起点。"""
     events, saved, data = [], [], []
     failing = [True]
 
     def flush():
+        """故障开关打开时抛连接错误，恢复后返回空刷盘结果。"""
         if failing[0]:
             raise ConnectionError("temporary log storage outage")
         return []
@@ -93,6 +98,7 @@ def test_terminal_log_failure_beyond_grace_settles_with_incomplete_logs():
     events, saved = [], []
 
     def flush():
+        """模拟日志存储持续不可用。"""
         raise ConnectionError("persistent log storage outage")
 
     context = MonitorContext(job_id="job", handle_id="handle", node_uuid="node",
@@ -114,9 +120,11 @@ def test_terminal_log_failure_beyond_grace_settles_with_incomplete_logs():
 
 
 def test_terminal_log_fetch_failure_waits_within_grace_and_keeps_wait_start():
+    """终态日志拉取失败时在宽限窗口内等待，恢复后正常结算且不带不完整标记。"""
     events, saved, failing = [], [], [True]
 
     def logs(*_args: object) -> dict:
+        """故障开关打开时抛日志流不可用，恢复后返回完整终态日志。"""
         if failing[0]:
             raise ConnectionError("container log stream unavailable")
         return {"stdout": b"epoch done\n", "stderr": b"", "has_more": False}
@@ -140,9 +148,11 @@ def test_terminal_log_fetch_failure_waits_within_grace_and_keeps_wait_start():
 
 
 def test_running_log_failure_does_not_start_terminal_wait():
+    """运行态的日志缓冲刷盘失败不触发终态等待，仅正常上报 running 状态。"""
     events = []
 
     def flush():
+        """模拟运行态缓冲区刷盘的瞬时故障。"""
         raise ConnectionError("transient log storage outage")
 
     context = MonitorContext(job_id="job", handle_id="handle", node_uuid="node",
@@ -160,10 +170,12 @@ def test_running_log_failure_does_not_start_terminal_wait():
 
 
 def test_terminal_event_failure_is_retried_before_state_cache_advances():
+    """终态事件发布失败时先重试，状态缓存不得提前推进到终态。"""
     events, saved = [], []
     failing = [True]
 
     def publish(name, payload):
+        """故障开关打开时抛事件发布失败，恢复后记录事件。"""
         if failing[0]:
             raise ConnectionError("temporary event outage")
         events.append((name, payload))

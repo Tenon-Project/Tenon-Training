@@ -55,17 +55,24 @@ def _load_handler_module():
 
 
 class _ManagedCacheRuntimeStub:
+    """托管缓存运行时桩，仅覆盖插件用到的少数方法。"""
+
     def publish_cache_ready(self, job_id, cache_id, payload):
+        """把就绪标记写入缓存目录。"""
         return self.write_json("cache", cache_id, "runtime.json", payload)
     def assert_workload_open(self, workload_id):
+        """校验工作区已打开，桩实现直接放行。"""
         return None
     def cache_policy(self):
+        """返回默认缓存策略：释放时不丢弃、不指定 uv。"""
         return {"discard_on_release":False,"uv_executable":""}
     def remove(self, scope, resource_id, relative_path=""):
+        """桩实现不做实际删除。"""
         return None
 
 
 def test_signal_ack_is_independent_of_process_exit():
+    """信号 ACK 独立于进程退出：派发成功即回执，端口异常原样上抛。"""
     from unittest.mock import AsyncMock
     module = _load_handler_module()
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -81,6 +88,7 @@ def test_signal_ack_is_independent_of_process_exit():
 
 
 def test_collect_returns_upload_receipts():
+    """collect 动作原样回传运行时的上传回执列表。"""
     from unittest.mock import AsyncMock
     module = _load_handler_module()
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -130,6 +138,7 @@ def test_manifest_owns_all_runtime_actions() -> None:
 
 
 def test_action_deadlines_cover_panel_and_node():
+    """面板与节点两侧的 action 超时都覆盖派发窗口，且不超执行总时长。"""
     import yaml
     from backend.services.lifecycle import _DISPATCH_TIMEOUT_BY_ACTION
 
@@ -170,6 +179,7 @@ def test_prepare_parser_rejects_unknown_fields() -> None:
 
 
 def test_prepare_parser_accepts_strict_dataset_refs_and_rejects_traversal() -> None:
+    """数据集引用按严格 schema 解析，文件路径拒绝目录穿越。"""
     module = _load_handler_module()
     base = {
         "request_id": "request-1",
@@ -198,14 +208,19 @@ def test_prepare_parser_accepts_strict_dataset_refs_and_rejects_traversal() -> N
 
 
 def test_node_materializes_dataset_files_inside_owned_workload_scope() -> None:
+    """数据集文件按版本目录落盘，下载范围限定在自身工作负载内。"""
     module = _load_handler_module()
     calls = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """记录数据集物化调用的运行时桩，不产生真实文件。"""
+
         def ensure_directory(self, scope, resource_id, relative_path=""):
+            """记录一次目录创建请求。"""
             calls.append(("mkdir", scope, resource_id, relative_path))
 
         async def download(self, *, scope, resource_id, relative_path, url, sha256):
+            """记录一次数据集下载请求及其校验摘要。"""
             calls.append(("download", scope, resource_id, relative_path, url, sha256))
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -233,6 +248,7 @@ def test_node_materializes_dataset_files_inside_owned_workload_scope() -> None:
 
 @pytest.mark.parametrize("failure", ["none", "digest", "archive"])
 def test_code_preparation_events_follow_real_download_and_extraction(tmp_path: Path, failure: str) -> None:
+    """代码准备走真实下载与解包，三种失败分别上报对应阶段事件且不泄漏预签名 URL。"""
     from aiohttp import web
     from node_agent.plugins.runtime_port import NodePluginRuntimePort
     from unittest.mock import AsyncMock
@@ -249,8 +265,10 @@ def test_code_preparation_events_follow_real_download_and_extraction(tmp_path: P
             "progress_token": "b" * 32}
 
     async def scenario() -> None:
+        """启动本地对象存储并驱动一次完整的代码准备流程。"""
         app = web.Application()
         async def serve(_request):
+            """对所有请求返回同一份预置响应体。"""
             return web.Response(body=body)
         app.router.add_get("/code.zip", serve)
         runner = web.AppRunner(app)
@@ -302,16 +320,21 @@ def test_code_preparation_events_follow_real_download_and_extraction(tmp_path: P
 
 
 def test_launch_resolves_console_entrypoint_only_from_owned_venv() -> None:
+    """控制台入口只从已拥有的虚拟环境解析，解释器与脚本同源于该环境。"""
     module = _load_handler_module()
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """只在受管缓存内提供 python 与 yolo 入口的运行时桩。"""
+
         def exists(self, scope, resource_id, relative_path=""):
+            """仅受管缓存内的两个入口脚本视为存在。"""
             return (scope, resource_id, relative_path) in {
                 ("cache", "cache-1", "bin/python"),
                 ("cache", "cache-1", "bin/yolo"),
             }
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """把相对入口解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}"
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -333,13 +356,17 @@ def test_launch_accepts_full_command_line_entrypoint() -> None:
     module = _load_handler_module()
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """缓存内有 python、工作负载内有 train.py 的运行时桩。"""
+
         def exists(self, scope, resource_id, relative_path=""):
+            """仅受管缓存的 python 与工作负载脚本视为存在。"""
             return (scope, resource_id, relative_path) in {
                 ("cache", "cache-1", "bin/python"),
                 ("workload", "job-1", "workspace/train.py"),
             }
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """把相对入口解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}"
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -362,10 +389,14 @@ def test_launch_resolves_venv_python_without_script_argument() -> None:
     module = _load_handler_module()
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """只承认受管缓存内 venv python 的运行时桩。"""
+
         def exists(self, scope, resource_id, relative_path=""):
+            """只有受管缓存里的 python 视为存在。"""
             return (scope, resource_id, relative_path) == ("cache", "cache-1", "bin/python")
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """把相对路径解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}"
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -378,23 +409,31 @@ def test_launch_resolves_venv_python_without_script_argument() -> None:
 
 
 def test_missing_entry_releases_prepared_workload() -> None:
+    """训练入口缺失时报错并释放已准备的工作负载，状态置为失败。"""
     module = _load_handler_module()
     cleaned = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """入口缺失场景的运行时桩：缓存元数据可读，任何路径都不存在。"""
+
         def read_json(self, *args):
+            """返回已准备的缓存元数据。"""
             return {"cache_id": "cache-1"}
 
         def write_json(self, *args):
+            """忽略写入。"""
             pass
 
         def exists(self, *args):
+            """任何路径都视为不存在，用于触发入口缺失分支。"""
             return False
 
         async def cleanup_workload(self, job_id, retain_paths):
+            """记录工作负载清理调用及其保留路径。"""
             cleaned.append((job_id, retain_paths))
 
     async def state(*args, **kwargs):
+        """状态回调只接受失败终态。"""
         assert args[2] == "failed"
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -415,10 +454,14 @@ def test_launch_rejects_missing_workspace_script_by_bare_name() -> None:
     module = _load_handler_module()
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """只承认受管缓存内 venv python 的运行时桩。"""
+
         def exists(self, scope, resource_id, relative_path=""):
+            """只有受管缓存里的 python 视为存在。"""
             return (scope, resource_id, relative_path) == ("cache", "cache-1", "bin/python")
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """把相对路径解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}"
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -460,23 +503,30 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace(indices) -> N
     launches: list[dict[str, object]] = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """校验运行元数据并记录启动调用的运行时桩。"""
+
         def write_json(self, scope, resource_id, relative_path, payload):
+            """断言运行元数据把工作目录固定在 workspace 内。"""
             assert payload["working_dir"] == "workspace"
 
         def read_json(self, scope, resource_id, relative_path):
+            """断言只读取工作负载的运行时元数据并返回缓存标识。"""
             assert (scope, resource_id, relative_path) == ("workload", "job-1", "runtime.json")
             return {"cache_id": "cache-1"}
 
         def exists(self, scope, resource_id, relative_path=""):
+            """仅受管缓存内的 python 与 yolo 视为存在。"""
             return (scope, resource_id, relative_path) in {
                 ("cache", "cache-1", "bin/python"),
                 ("cache", "cache-1", "bin/yolo"),
             }
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """解析为受管归属目录下的绝对路径并去掉尾部分隔符。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}".rstrip("/")
 
         async def start_process(self, **kwargs):
+            """记录启动参数并返回固定进程号。"""
             launches.append(kwargs)
             return {"pid": 1234}
 
@@ -484,6 +534,7 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace(indices) -> N
     plugin.set_runtime(Runtime())
 
     async def ignore_state(*args, **kwargs):
+        """丢弃异步状态事件，只校验动作的同步返回值。"""
         del args, kwargs
 
     plugin._send_state = ignore_state
@@ -546,19 +597,26 @@ def test_launch_failure_is_returned_to_panel_instead_of_swallowed(reason, expect
     states: list[str] = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """启动即抛错的运行时桩，用于验证失败原因原样回传面板。"""
+
         def read_json(self, *_args, **_kwargs):
+            """返回已准备的缓存元数据。"""
             return {"cache_id": "cache-1"}
 
         def write_json(self, *_args, **_kwargs):
+            """忽略写入。"""
             return None
 
         def exists(self, *_args, **_kwargs):
+            """任何路径都视为不存在。"""
             return False
 
         def resolve_path(self, scope, resource_id, relative=""):
+            """解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative}".rstrip("/")
 
         async def start_process(self, **_kwargs):
+            """抛出调用方指定的启动失败原因。"""
             raise RuntimeError(reason)
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -566,6 +624,7 @@ def test_launch_failure_is_returned_to_panel_instead_of_swallowed(reason, expect
     plugin._resolve_launch_argv = lambda *args, **kwargs: ("/venv/bin/python3",)
 
     async def state(_request_id, _job_id, status, _phase, **_extra):
+        """记录上报的状态值。"""
         states.append(status)
 
     plugin._send_state = state
@@ -591,31 +650,41 @@ def test_prepare_uses_venv_safe_temporary_cache_id() -> None:
     process_argv: list[tuple[str, ...]] = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """记录缓存租约与解释器探测命令的运行时桩。"""
+
         def exists(self, scope, resource_id, relative_path=""):
+            """只有 bin/python 视为存在。"""
             return relative_path == "bin/python"
 
         def lease_cache(self, job_id, cache_id, **kwargs):
+            """记录租约的缓存标识并返回未持有。"""
             cache_ids.append(cache_id)
             return False
 
         def release_cache(self, *args, **kwargs):
+            """忽略释放。"""
             pass
 
         def host_executable(self, name):
+            """断言只探测 python3.11 并返回宿主路径。"""
             assert name == "python3.11"
             return "/usr/local/bin/python3.11"
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}".rstrip("/")
 
         async def run_process(self, **kwargs):
+            """记录探测命令的 argv 并返回成功退出。"""
             process_argv.append(tuple(kwargs["argv"]))
             return {"exit_code": 0}
 
         def move(self, *args):
+            """忽略移动。"""
             return None
 
         def write_json(self, *args):
+            """忽略写入。"""
             return None
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -656,41 +725,53 @@ def test_environment_rebuild_reuses_existing_temporary_directory() -> None:
     touched: list[str] = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """按临时环境目录是否已存在切换行为的运行时桩，用于验证环境重建复用。"""
+
         def __init__(self, *, temporary_present: bool) -> None:
+            """记录临时环境目录是否已经存在。"""
             self._temporary_present = temporary_present
 
         def exists(self, scope, resource_id, relative_path=""):
-            # The temporary environment is a cache, never a workload receipt.
+            """按临时目录存在性决定缓存内路径是否存在。"""
+            # 临时环境只是缓存，永远不作为工作负载回执。
             if scope != "cache":
                 return False
             return (self._temporary_present and relative_path != "runtime.json") or relative_path == "bin/python"
 
         def lease_cache(self, job_id, cache_id, **kwargs):
+            """临时目录缺失时先记录重建，再记录租约。"""
             if not self._temporary_present:
                 touched.append(f"ensure:{cache_id}")
             touched.append(f"lease:{cache_id}")
             return False
 
         def release_cache(self, job_id, cache_id, discard=False):
+            """记录缓存释放。"""
             touched.append(f"release:{cache_id}")
 
         def remove(self, scope, resource_id, relative_path=""):
+            """记录资源删除。"""
             touched.append(f"remove:{resource_id}")
 
         def host_executable(self, name):
+            """断言只探测 python3.11 并返回宿主路径。"""
             assert name == "python3.11"
             return "/usr/local/bin/python3.11"
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}".rstrip("/")
 
         async def run_process(self, **kwargs):
+            """直接返回成功退出，不真正执行解释器。"""
             return {"exit_code": 0}
 
         def move(self, *args):
+            """忽略移动。"""
             return None
 
         def write_json(self, *args):
+            """忽略写入。"""
             return None
 
     request_id = "dispatch-" + "a" * 64 + "-prepare"
@@ -727,7 +808,10 @@ def test_incompatible_symlink_cache_is_rebuilt() -> None:
     module = _load_handler_module()
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """只对 runtime.json 放行、越界路径立即报错的运行时桩。"""
+
         def exists(self, scope, resource_id, relative_path=""):
+            """runtime.json 存在；其余路径抛错以暴露越界访问。"""
             if relative_path == "runtime.json":
                 return True
             raise RuntimeError("运行时路径越界: 'bin/python'")
@@ -739,24 +823,32 @@ def test_incompatible_symlink_cache_is_rebuilt() -> None:
 
 
 def test_mismatched_venv_never_publishes_ready_marker() -> None:
+    """Python 版本校验失败时不得写入就绪标记，直接抛错终止。"""
     module = _load_handler_module()
     operations = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """版本不匹配环境的运行时桩：写入就绪标记即判定测试失败。"""
+
         def exists(self, scope, resource_id, relative_path=""):
+            """只有 bin/python 视为存在。"""
             return relative_path == "bin/python"
 
         def move(self, *args):
+            """忽略移动。"""
             pass
 
         def host_executable(self, name):
+            """断言只探测 python3.12 并返回宿主路径。"""
             assert name == "python3.12"
             return "/usr/bin/python3.12"
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}"
 
         async def run_process(self, **kwargs):
+            """版本探测命令返回非零退出码，其余命令成功。"""
             argv = kwargs["argv"]
             operations.append(argv)
             if argv[1:3] == ("-I", "-c"):
@@ -764,6 +856,7 @@ def test_mismatched_venv_never_publishes_ready_marker() -> None:
             return {"exit_code": 0}
 
         def write_json(self, *args):
+            """一旦写入就绪标记就直接判定测试失败。"""
             pytest.fail("incompatible environment marked ready")
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -776,15 +869,20 @@ def test_mismatched_venv_never_publishes_ready_marker() -> None:
 
 
 def test_cache_accepts_only_explicitly_verified_python_version():
+    """缓存只有显式验证过目标 Python 版本才算就绪。"""
     module = _load_handler_module()
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """返回固定版本标记的运行时桩，标记内容可由用例改写。"""
+
         marker = {"python_version": "3.12"}
 
         def exists(self, *args):
+            """任何路径都视为存在。"""
             return True
 
         def read_json(self, *args):
+            """返回类属性中的版本标记。"""
             return self.marker
 
     runtime = Runtime()
@@ -882,10 +980,14 @@ def test_parse_failure_reports_failed_state_instead_of_raising(handler_name: str
     sent: list[tuple[str, dict]] = []
 
     class Plugin:
+        """只记录状态上报、丢弃动作回传的插件桩。"""
+
         async def _send_state(self, request_id, job_id, status, phase, **extra):
+            """记录上报的状态与附加载荷。"""
             sent.append((status, {"request_id": request_id, "job_id": job_id, "phase": phase, **extra}))
 
         async def send_to_server(self, action, data):
+            """丢弃动作回传，本用例只校验状态上报。"""
             del action, data
 
     plugin = Plugin()
@@ -905,11 +1007,12 @@ def test_parse_failure_reports_failed_state_instead_of_raising(handler_name: str
 def test_plugin_manager_loads_explicit_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """通用插件管理器应从 manifest 注册 Venv 插件处理器。"""
     if sys.platform == "darwin":
-        # External/APFS test ancestors may not carry Linux production ownership.
-        # Do not mock the new cache root, marker or any actual plugin path.
+        # 外部/APFS 上的测试祖先目录可能不满足 Linux 生产环境的归属要求。
+        # 不要 mock 新的缓存根、就绪标记或任何真实插件路径。
         original_stat = Path.stat
         outer_parents = set(tmp_path.parents)
         def trusted_test_ancestor(path, *args, **kwargs):
+            """对测试祖先目录放宽属主校验，其余路径保持原样。"""
             info = original_stat(path, *args, **kwargs)
             if path in outer_parents:
                 values = list(info)
@@ -919,6 +1022,8 @@ def test_plugin_manager_loads_explicit_handlers(monkeypatch: pytest.MonkeyPatch,
             return info
         monkeypatch.setattr(Path, "stat", trusted_test_ancestor)
     class Websocket:
+        """忽略回传消息的假连接。"""
+
         async def websocket_send_json(self, payload: dict[str, object]) -> None:
             """测试中忽略回传消息。"""
             del payload
@@ -1003,20 +1108,27 @@ def test_launch_strips_operation_suffix_for_output_handle() -> None:
     launches: list[dict] = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """校验运行元数据并记录启动调用的运行时桩。"""
+
         def write_json(self, scope, resource_id, relative_path, payload):
+            """断言工作目录固定在 workspace 内。"""
             assert payload["working_dir"] == "workspace"
 
         def read_json(self, *_args, **_kwargs):
+            """返回已准备的缓存元数据。"""
             return {"cache_id": "cache-1"}
 
         def resolve_path(self, scope, resource_id, relative=""):
+            """忽略 scope，只按资源标识解析绝对路径。"""
             del scope
             return f"/owned/{resource_id}/{relative}".rstrip("/")
 
         def exists(self, *_args, **_kwargs):
+            """任何路径都视为不存在。"""
             return False
 
         async def start_process(self, **kwargs):
+            """记录启动参数并返回固定进程号。"""
             launches.append(kwargs)
             return {"pid": 4321}
 
@@ -1024,6 +1136,7 @@ def test_launch_strips_operation_suffix_for_output_handle() -> None:
     plugin.set_runtime(Runtime())
 
     async def ignore_state(*args, **kwargs):
+        """丢弃异步状态事件，只校验动作的同步返回值。"""
         del args, kwargs
 
     plugin._send_state = ignore_state
@@ -1056,23 +1169,31 @@ def test_launch_ensures_platform_user_and_injects_persistent_home() -> None:
     launches: list[dict[str, object]] = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """返回托管平台用户并记录启动调用的运行时桩。"""
+
         def write_json(self, scope, resource_id, relative_path, payload):
+            """忽略写入。"""
             pass
 
         def remove(self, scope, resource_id, relative_path):
+            """忽略删除。"""
             pass
 
         def read_json(self, scope, resource_id, relative_path):
+            """返回已准备的缓存元数据。"""
             return {"cache_id": "cache-1"}
 
         def exists(self, scope, resource_id, relative_path=""):
+            """只承认受管缓存内的 venv python。"""
             # venv python 必须可解析，否则 launch 在 ensure 之前就失败。
             return (scope, resource_id, relative_path) == ("cache", "cache-1", "bin/python")
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}".rstrip("/")
 
         async def ensure_temporary_user(self, external_key, *, acquire_ref="", **kwargs):
+            """记录用户申请参数与配额，并返回托管用户身份。"""
             ensures.append({"external_key": external_key, "ref": acquire_ref, "quota_bytes": kwargs["quota_bytes"]})
             return {
                 "username": "smu-abc123",
@@ -1083,6 +1204,7 @@ def test_launch_ensures_platform_user_and_injects_persistent_home() -> None:
             }
 
         async def start_process(self, **kwargs):
+            """记录启动参数并返回固定进程号。"""
             launches.append(kwargs)
             return {"pid": 4321}
 
@@ -1090,6 +1212,7 @@ def test_launch_ensures_platform_user_and_injects_persistent_home() -> None:
     plugin.set_runtime(Runtime())
 
     async def ignore_state(*args, **kwargs):
+        """丢弃异步状态事件，只校验动作的同步返回值。"""
         del args, kwargs
 
     plugin._send_state = ignore_state
@@ -1128,35 +1251,46 @@ def test_launch_failure_releases_platform_user_reference() -> None:
     states: list[dict[str, object]] = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """启动即失败且记录平台用户释放的运行时桩。"""
+
         def write_json(self, scope, resource_id, relative_path, payload):
+            """忽略写入。"""
             pass
 
         def remove(self, scope, resource_id, relative_path):
+            """忽略删除。"""
             pass
 
         def read_json(self, scope, resource_id, relative_path):
+            """返回已准备的缓存元数据。"""
             return {"cache_id": "cache-1"}
 
         def exists(self, scope, resource_id, relative_path=""):
+            """只承认受管缓存内的 venv python。"""
             return (scope, resource_id, relative_path) == ("cache", "cache-1", "bin/python")
 
         def resolve_path(self, scope, resource_id, relative_path=""):
+            """解析为受管归属目录下的绝对路径。"""
             return f"/owned/{scope}/{resource_id}/{relative_path}".rstrip("/")
 
         async def ensure_temporary_user(self, external_key, *, acquire_ref="", **kwargs):
+            """返回固定的托管平台用户身份。"""
             return {"username": "smu-abc", "group_name": "smu-abc", "home_path": "/data/home", "uid": 1, "quota_enforced": False}
 
         async def release_temporary_user(self, external_key, *, ref="", **kwargs):
+            """记录用户引用释放并返回成功。"""
             releases.append({"external_key": external_key, "ref": ref})
             return {"released": True}
 
         async def start_process(self, **kwargs):
+            """抛出启动失败，用于验证引用回收。"""
             raise RuntimeError("boom")
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
     plugin.set_runtime(Runtime())
 
     async def collect_state(request_id, job_id, status, phase, **extra):
+        """收集状态与阶段，供最后一条终态断言使用。"""
         states.append({"status": status, "phase": phase})
 
     plugin._send_state = collect_state
@@ -1185,23 +1319,31 @@ def test_cleanup_releases_platform_user_from_metadata() -> None:
     cleanups: list[object] = []
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """从运行元数据还原平台用户身份并释放引用的运行时桩。"""
+
         def exists(self, scope, resource_id, relative_path):
+            """只有工作负载作用域的路径视为存在。"""
             return scope == "workload"
 
         def write_json(self, scope, resource_id, relative_path, payload):
+            """忽略写入。"""
             pass
 
         def remove(self, scope, resource_id, relative_path):
+            """忽略删除。"""
             pass
 
         def read_json(self, scope, resource_id, relative_path):
+            """返回带平台用户身份标识的运行元数据。"""
             return {"cache_id": "cache-1", "user_identity": "panel-user-42-abcd1234"}
 
         async def cleanup_workload(self, workload_id, retain_paths):
+            """记录工作负载清理并返回保留路径为空。"""
             cleanups.append(workload_id)
             return {"workload_id": workload_id, "retained_paths": ()}
 
         async def release_temporary_user(self, external_key, *, ref="", **kwargs):
+            """记录用户引用释放并返回成功。"""
             releases.append({"external_key": external_key, "ref": ref})
             return {"released": True}
 
@@ -1209,6 +1351,7 @@ def test_cleanup_releases_platform_user_from_metadata() -> None:
     plugin.set_runtime(Runtime())
 
     async def ignore_state(*args, **kwargs):
+        """丢弃异步状态事件，只校验动作的同步返回值。"""
         del args, kwargs
 
     plugin._send_state = ignore_state
@@ -1223,6 +1366,7 @@ def test_cleanup_releases_platform_user_from_metadata() -> None:
 
 
 def test_bound_cleanup_only_returns_proof_to_host_supervisor() -> None:
+    """带 attempt 绑定的 cleanup 只向宿主 supervisor 回执，不发广播状态事件。"""
     from unittest.mock import AsyncMock
     module = _load_handler_module()
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -1327,15 +1471,20 @@ def test_cleanup_keeps_reference_recoverable_after_real_workspace_removal(
 
 @pytest.mark.parametrize("working_dir", ["workspace", "jobs/train"])
 def test_cleanup_retains_real_training_outputs_before_workspace_volume_removal(tmp_path, monkeypatch, working_dir) -> None:
+    """保留产物的清理先摘出训练输出，再删除工作区目录。"""
     from node_agent.plugins.runtime_port import NodePluginRuntimePort
 
     module = _load_handler_module()
 
     class Websocket:
+        """本用例不使用真实连接的假 WebSocket。"""
+
         async def websocket_send_json(self, payload):
+            """本用例不使用真实连接。"""
             pass
 
     async def scenario():
+        """在真实 Port 上执行保留产物的清理并校验目录状态。"""
         port = NodePluginRuntimePort(
             plugin_id="training-runner-venv", websocket=Websocket(),
             config_getter=lambda: {"plugin_runtime": {"data_root": str(tmp_path)}},
@@ -1348,6 +1497,7 @@ def test_cleanup_retains_real_training_outputs_before_workspace_volume_removal(t
         released = []
 
         def release(root):
+            """校验保留区已有产物副本后再删除工作区目录。"""
             for name in ("outputs", "checkpoints", "artifacts"):
                 target = Path(port.resolve_path("retained", "job-1", f"{working_dir}/{name}/result.bin"))
                 assert target.read_bytes() == name.encode()
@@ -1361,6 +1511,7 @@ def test_cleanup_retains_real_training_outputs_before_workspace_volume_removal(t
         states = []
 
         async def state(request_id, job_id, status, phase, **extra):
+            """记录清理动作对外给出的状态。"""
             states.append(status)
 
         plugin._send_state = state
@@ -1378,7 +1529,10 @@ def test_probe_returns_terminal_state_synchronously() -> None:
     module = _load_handler_module()
 
     class Runtime(_ManagedCacheRuntimeStub):
+        """同步返回终态的探针运行时桩。"""
+
         async def probe_process(self, workload_id, pid):
+            """断言探测目标为固定工作负载与进程号，并返回已完成终态。"""
             assert (workload_id, pid) == ("job-1", 179)
             return {"status": "completed", "exit_code": 0, "finished_at": 1796830000}
 
@@ -1386,6 +1540,7 @@ def test_probe_returns_terminal_state_synchronously() -> None:
     plugin.set_runtime(Runtime())
 
     async def ignore_state(*args, **kwargs):
+        """丢弃异步状态事件，只校验动作的同步返回值。"""
         del args, kwargs
 
     plugin._send_state = ignore_state
@@ -1404,17 +1559,21 @@ def test_probe_returns_terminal_state_synchronously() -> None:
 
 
 def test_probe_returns_attributed_resource_fields_synchronously():
+    """probe 同步返回带归属的资源用量字段，供监控直接落盘。"""
     module = _load_handler_module()
     resource = {"resource_scope": "cgroup", "cpu_usage_pct": 80.0, "memory_used_bytes": 123456,
                 "memory_limit_bytes": 67108864, "disk_read_bytes": 4096, "disk_write_bytes": 8192,
                 "network_rx_bytes": None, "network_tx_bytes": 123}
     class Runtime(_ManagedCacheRuntimeStub):
+        """运行中状态并附带归属资源字段的探针运行时桩。"""
+
         async def probe_process(self, workload_id, pid):
+            """返回运行中状态并展开被测资源字段。"""
             return {"status": "running", "exit_code": None, **resource}
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
     plugin.set_runtime(Runtime())
     async def ignore_state(*args, **kwargs):
-        # Simulate asynchronous event delivery unavailable.
+        """丢弃异步状态事件，模拟事件通道不可用。"""
         pass
     plugin._send_state = ignore_state
     result = asyncio.run(plugin.handle_probe({"request_id": "request-1", "job_id": "job-1", "pid": 179}))
@@ -1427,7 +1586,10 @@ def test_e146_handle_launch_parse_failure_returns_concrete_validation_message() 
     sent: list[tuple[str, dict]] = []
 
     class _Plugin:
+        """记录状态上报的插件桩，供 _send_parse_failure 绑定。"""
+
         async def _send_state(self, request_id, job_id, status, phase, **extra):
+            """记录上报的状态与附加载荷。"""
             sent.append((status, {"request_id": request_id, "job_id": job_id, "phase": phase, **extra}))
 
     plugin = _Plugin()
@@ -1500,23 +1662,36 @@ def test_process_failure_truncates_long_stderr_tail_to_2048() -> None:
 
 @pytest.mark.parametrize("explicit", [None, "", "0", "1"])
 def test_unbuffered_python_default_survives_restricted_env(explicit):
+    """未显式配置时默认注入 PYTHONUNBUFFERED，且不被受限环境过滤掉。"""
     import select
     import subprocess
     from node_agent.plugins.runtime_port import NodePluginRuntimePort
     module = _load_handler_module()
     launches = []
     class Runtime(_ManagedCacheRuntimeStub):
-        def write_json(self, *_args): pass
-        def read_json(self, *_args): return {"cache_id": "cache-1"}
+        """只记录启动参数的最小运行时桩。"""
+
+        def write_json(self, *_args):
+            """忽略写入。"""
+            pass
+        def read_json(self, *_args):
+            """返回已准备的缓存元数据。"""
+            return {"cache_id": "cache-1"}
         def resolve_path(self, scope, resource_id, relative=""):
+            """忽略 scope，只按资源标识解析绝对路径。"""
             return f"/owned/{resource_id}/{relative}".rstrip("/")
-        def exists(self, *_args): return False
+        def exists(self, *_args):
+            """任何路径都视为不存在。"""
+            return False
         async def start_process(self, **kwargs):
+            """记录启动参数并返回固定进程号。"""
             launches.append(kwargs)
             return {"pid": 4321}
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
     plugin.set_runtime(Runtime())
-    async def ignore_state(*args, **kwargs): pass
+    async def ignore_state(*args, **kwargs):
+        """丢弃异步状态事件，本用例只校验启动环境。"""
+        pass
     plugin._send_state = ignore_state
     plugin._resolve_launch_argv = lambda *args, **kwargs: (sys.executable,)
     env = [{"key":"UNRELATED_SECRET","value":"must-be-filtered"}]
@@ -1530,7 +1705,7 @@ def test_unbuffered_python_default_survives_restricted_env(explicit):
     assert filtered["PYTHONUNBUFFERED"] == ("1" if explicit is None else explicit)
     assert "UNRELATED_SECRET" not in filtered
     if explicit is None and os.name != "nt":
-        # Real Python without -u emits complete formal log while process still alive.
+        # 不带 -u 的真实 Python 会在进程仍存活时就输出完整正式日志。
         with subprocess.Popen([sys.executable,"-c","import time; print('live-stdout'); time.sleep(2)"],env=filtered,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as child:
             try:
                 ready,_,_=select.select([child.stdout],[],[],1.0)
@@ -1542,6 +1717,7 @@ def test_unbuffered_python_default_survives_restricted_env(explicit):
 
 
 def tar_bytes(files, malicious=None):
+    """把给定文件打包成 tar，并按需追加越界路径或链接类型的恶意成员。"""
     out=io.BytesIO()
     with tarfile.open(fileobj=out,mode="w",format=tarfile.PAX_FORMAT) as archive:
         for name,data in files.items():
@@ -1558,16 +1734,19 @@ def tar_bytes(files, malicious=None):
 
 @pytest.mark.parametrize("mode",["good","sha","short","oversize","traversal","symlink","hardlink","untrusted","existing"])
 def test_actual_dataset_tar(tmp_path,mode):
+    """真实分卷 tar 数据集的校验与落盘：成功路径幂等复用，异常路径全部拒绝且不留残留。"""
     from aiohttp import web
     from node_agent.plugins.runtime_port import NodePluginRuntimePort
     module = _load_handler_module()
     async def scenario():
+        """启动本地对象存储并按 mode 驱动一次数据集准备。"""
         files={f"images/train/{i:04}.jpg": f"file-{i}".encode() for i in range(760)}
         files["data.yaml"]=b"train: images/train\n"
         pairs=list(files.items())
         bodies=[tar_bytes(dict(pairs[:400])),tar_bytes(dict(pairs[400:]),mode if mode in ("traversal","symlink","hardlink") else None)]
         requests=[]
         async def serve(request):
+            """按分卷序号返回对应的 tar 响应体。"""
             i=int(request.match_info["index"]);requests.append(i)
             return web.Response(body=bodies[i])
         app=web.Application();app.router.add_get("/{index}",serve)
@@ -1633,6 +1812,7 @@ def test_actual_dataset_tar(tmp_path,mode):
     lambda r:r.update(content_hash="bad"),
 ])
 def test_invalid_descriptor(mutate):
+    """数据集描述符的字段级篡改（索引、路径、哈希、大小、格式、未知字段）全部被拒。"""
     module = _load_handler_module()
     r={"version_id":"v","content_hash":"a"*64,"archive_format":"tar","files":[],"volumes":[
        {"volume_index":i,"object_key_hint":f"volume-{i:05d}.tar","size_bytes":10240,"sha256":"b"*64,"presigned_url":"http://127.0.0.1/object"} for i in range(2)]}

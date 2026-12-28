@@ -1,4 +1,4 @@
-"""Tests for backend.event_handlers — scheduler event subscribers."""
+"""backend.event_handlers 调度事件订阅者的行为测试。"""
 from __future__ import annotations
 
 import base64
@@ -9,6 +9,15 @@ from _docker_helpers import make_allocation, make_job_spec
 
 
 def _dispatched_event_payload(*, runner_kind="docker", **overrides):
+    """构造调度器任务派发事件的载荷。
+
+    Args:
+        runner_kind: 事件声明的 Runner 类型。
+        overrides: 需要覆盖的顶层字段。
+
+    Returns:
+        dict: 含作业规格、GPU 分配与 actor 上下文的派发事件载荷。
+    """
     job_spec = make_job_spec()
     alloc = make_allocation(job_id=job_spec.job_id)
     payload = {
@@ -30,7 +39,15 @@ FORMAL_CONTAINER_ID = "b" * 64
 
 
 def _formal_dispatch(plugin, payload=None):
-    """Exercise the current authenticated singleton dispatch, not the rejected legacy event."""
+    """走当前已认证的正式单例派发路径，而非被拒绝的旧事件形态。
+
+    Args:
+        plugin: 接收宿主调用的桩插件。
+        payload: 可选的派发事件载荷，用于覆盖默认作业字段。
+
+    Returns:
+        派发回执对象。
+    """
     from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
     from test_dispatch_v3 import _payload
     request = _payload()
@@ -55,7 +72,13 @@ def _formal_dispatch(plugin, payload=None):
 
 
 def _project_gang_member(plugin, handle_id, state):
-    """Only already-enrolled gang members use legacy Docker byte-buffer capture."""
+    """把执行句柄登记为 gang 成员，使其走旧的 Docker 字节缓冲采集路径。
+
+    Args:
+        plugin: 桩插件，用于承载 gang 成员列表。
+        handle_id: 执行句柄标识。
+        state: 执行状态字典，会被就地补全并写入状态缓存。
+    """
     state.update(handle_id=handle_id, project_id="project-1", gang_id="gang-1")
     plugin.gang_members = [{
         "job_id": state["job_id"], "project_id": state["project_id"],
@@ -70,9 +93,12 @@ def _project_gang_member(plugin, handle_id, state):
 
 
 class _StubPlugin(SecretStore):
+    """记录全部宿主调用的桩插件，覆盖 Runner 所需的宿主能力。"""
+
     plugin_id = "training-runner-docker"
 
     def __init__(self):
+        """初始化各类调用记录容器与默认密钥项。"""
         self.published = []
         self.realtime_events = []
         self.host_calls = []
@@ -85,17 +111,20 @@ class _StubPlugin(SecretStore):
         self.secret_items = [{"name": "HF_TOKEN", "value": "hf_runtime_token"}]
 
     def publish_event(self, name, data):
+        """记录发布的领域事件。"""
         self.published.append((name, dict(data)))
 
     def publish_event_strict(self, name, data):
+        """严格模式发布同样走记录路径。"""
         return self.publish_event(name, data)
 
     def host_push_realtime_event(self, stream_id, event_type, data, **kwargs):
         """记录 Runner 推送到宿主实时流的日志事件。"""
         self.realtime_events.append((stream_id, event_type, dict(data), dict(kwargs)))
 
-    # Below host_* methods feed LifecycleDeps via _default_build_lifecycle_deps
+    # 以下 host_* 方法经 _default_build_lifecycle_deps 注入 LifecycleDeps
     def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+        """记录 Docker 动作派发并按资源类型返回请求编号。"""
         self.host_calls.append(("dispatch", resource, operation, dict(payload)))
         if (resource, operation) == ("container", "create"):
             return {"request_id": "req-c", "status": "dispatched"}
@@ -106,11 +135,13 @@ class _StubPlugin(SecretStore):
         return {"request_id": "req-x", "status": "dispatched"}
 
     def host_get_node_operation_result(self, actor, request_id):
+        """按请求编号返回节点操作结果，创建请求回填容器标识。"""
         if request_id == "req-c":
             return {"status": "completed", "result": {"container_id": FORMAL_CONTAINER_ID}}
         return {"status": "completed", "result": {}}
 
     def host_dispatch_node_action(self, actor, node_uuid, action, payload):
+        """校验日志跟随动作的参数与前置回执后记录调用。"""
         assert action == "plugin:training-runner-docker:follow"
         assert node_uuid == "node-uuid-1" and payload["container_id"] == FORMAL_CONTAINER_ID
         assert self.output_receipts
@@ -129,9 +160,11 @@ class _StubPlugin(SecretStore):
         return {"task_id": f"task-{len(self.enqueued_tasks)}"}
 
     def host_storage_write(self, key, data, **kwargs):
+        """记录对象存储写入，用于断言日志改走 Core 存储 API。"""
         self.storage_writes.append((key, bytes(data), dict(kwargs)))
 
     def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+        """按目标插件与 API 名返回预置响应，未登记的调用直接报错。"""
         if (target_plugin_id, api_name) == ("training-core", "training.logs.resume_offsets"):
             return {"stdout": 0, "stderr": 0}
         self.plugin_api_calls.append((target_plugin_id, api_name, args, kwargs))
@@ -170,6 +203,7 @@ class _StubPlugin(SecretStore):
         raise AssertionError(f"unexpected plugin api {target_plugin_id}.{api_name}")
 
     def get_setting(self, key, default=None):
+        """返回预置的系统设置，仅 tracking_uri 有值。"""
         if key == "tracking_uri":
             return "https://panel.example.test"
         return default
@@ -183,6 +217,7 @@ class _StubPlugin(SecretStore):
 
 
 def test_lifecycle_host_callbacks_rebind_runner_sdk_context() -> None:
+    """生命周期依赖回调必须绑回 Runner 自身的 SDK 上下文执行。"""
     from types import SimpleNamespace
 
     from backend.event_handlers import _default_build_lifecycle_deps
@@ -193,6 +228,8 @@ def test_lifecycle_host_callbacks_rebind_runner_sdk_context() -> None:
     seen: list[str] = []
 
     class ContextAwarePlugin:
+        """在回调中读取当前 SDK 上下文的感知型桩插件。"""
+
         ctx = runner_context
         host_open_realtime_stream = None
         host_close_realtime_stream = None
@@ -202,16 +239,19 @@ def test_lifecycle_host_callbacks_rebind_runner_sdk_context() -> None:
 
         @staticmethod
         def host_dispatch_docker_action(*_args, **_kwargs):
+            """记录回调时生效的插件上下文标识。"""
             seen.append(get_context().plugin_id)
             return {"request_id": "request-1"}
 
         @staticmethod
         def host_get_node_operation_result(*_args, **_kwargs):
+            """记录回调时生效的插件上下文标识。"""
             seen.append(get_context().plugin_id)
             return {"status": "completed", "result": {}}
 
         @staticmethod
         def publish_event(*_args, **_kwargs):
+            """记录发布事件时生效的插件上下文标识。"""
             seen.append(get_context().plugin_id)
 
     with bind_context(runner_context):
@@ -226,16 +266,18 @@ def test_lifecycle_host_callbacks_rebind_runner_sdk_context() -> None:
 
 
 def test_handler_rejects_non_docker_runner_kind(in_memory_cache):
+    """非 docker 类型的派发事件被忽略，不派发宿主动作也不发事件。"""
     from backend.event_handlers import handle_scheduler_job_dispatched
 
     plugin = _StubPlugin()
     handle_scheduler_job_dispatched(plugin, _dispatched_event_payload(runner_kind="venv"))
-    # No host dispatch, no published events for non-docker
+    # 非 docker 类型：既不派发宿主动作，也不发布事件
     assert plugin.host_calls == []
     assert plugin.published == []
 
 
 def test_handler_rejects_other_runner_plugin_id(in_memory_cache):
+    """指向其它 Runner 插件的派发事件被忽略。"""
     from backend.event_handlers import handle_scheduler_job_dispatched
 
     plugin = _StubPlugin()
@@ -247,6 +289,7 @@ def test_handler_rejects_other_runner_plugin_id(in_memory_cache):
 
 
 def test_handler_full_launch_flow(in_memory_cache):
+    """旧事件不触发启动，正式派发完成创建、启动、登记与状态缓存写入。"""
     from backend.event_handlers import handle_scheduler_job_dispatched
     from backend.services import state_cache
 
@@ -267,6 +310,7 @@ def test_handler_full_launch_flow(in_memory_cache):
 
 
 def test_handler_injects_tracking_env_into_container(in_memory_cache):
+    """追踪运行信息以环境变量注入容器，且状态缓存中的令牌已脱敏。"""
     from backend.event_handlers import handle_scheduler_job_dispatched
 
     plugin = _StubPlugin()
@@ -307,6 +351,7 @@ def test_handler_injects_tracking_env_into_container(in_memory_cache):
 
 
 def test_handler_injects_job_secret_refs_into_container_env(in_memory_cache):
+    """作业声明的密钥引用被解析注入容器，状态缓存中只留脱敏占位。"""
     from backend.event_handlers import handle_scheduler_job_dispatched
 
     plugin = _StubPlugin()
@@ -376,6 +421,7 @@ def test_handler_injects_bound_secret_into_requested_env_name(in_memory_cache):
 
 
 def test_secret_redactor_masks_runtime_values():
+    """注册后按句柄遮蔽运行时密钥值，注销后停止遮蔽。"""
     from backend.event_handlers import (
         _drop_secret_redactions,
         _redact_for_handle,
@@ -388,16 +434,17 @@ def test_secret_redactor_masks_runtime_values():
 
 
 def test_handler_publishes_failed_on_dto_error(in_memory_cache):
+    """DTO 校验失败时发布 failed 状态事件以便前端可见。"""
     from backend.event_handlers import handle_scheduler_job_dispatched
 
     plugin = _StubPlugin()
     bad_payload = {
         "runner_kind": "docker",
-        "job_spec": {"job_id": "j-1"},  # missing required fields
+        "job_spec": {"job_id": "j-1"},  # 缺少必填字段
         "allocation": {"job_id": "j-1", "assignments": ()},
     }
     handle_scheduler_job_dispatched(plugin, bad_payload)
-    # Should publish a failed state_changed for visibility
+    # 应发布一条 failed 的 state_changed 事件用于可见性
     names = [n for n, _ in plugin.published]
     assert any(n == "runner.exec.state_changed" for n in names)
     failed = [d for n, d in plugin.published if n == "runner.exec.state_changed"]
@@ -405,15 +452,17 @@ def test_handler_publishes_failed_on_dto_error(in_memory_cache):
 
 
 def test_handler_ignores_missing_fields(in_memory_cache):
+    """载荷字段缺失时静默忽略，不派发宿主动作也不抛异常。"""
     from backend.event_handlers import handle_scheduler_job_dispatched
 
     plugin = _StubPlugin()
     handle_scheduler_job_dispatched(plugin, {"runner_kind": "docker"})
-    # No host calls, no exception
+    # 无宿主调用，且不抛异常
     assert plugin.host_calls == []
 
 
 def test_cancel_handler_signals_term(in_memory_cache):
+    """取消事件按 job_id 找到活跃执行并下发容器停止。"""
     from backend.event_handlers import (
         configure_start_monitor,
         handle_scheduler_job_cancel_requested,
@@ -421,7 +470,7 @@ def test_cancel_handler_signals_term(in_memory_cache):
     )
 
     plugin = _StubPlugin()
-    # do_launch automatically adds to active set, so cancel can find it by job_id
+    # do_launch 会自动加入活跃集合，因此取消能按 job_id 找到它
     configure_start_monitor(lambda *a, **k: None)
     _formal_dispatch(plugin)
     plugin.host_calls.clear()
@@ -435,6 +484,7 @@ def test_cancel_handler_signals_term(in_memory_cache):
 
 
 def test_cancel_handler_ignores_unknown_runner_kind(in_memory_cache):
+    """非 docker 类型的取消事件被忽略。"""
     from backend.event_handlers import handle_scheduler_job_cancel_requested
 
     plugin = _StubPlugin()
@@ -446,6 +496,7 @@ def test_cancel_handler_ignores_unknown_runner_kind(in_memory_cache):
 
 
 def test_cancel_handler_ignores_missing_job_id(in_memory_cache):
+    """取消事件缺少 job_id 时不派发任何宿主动作。"""
     from backend.event_handlers import handle_scheduler_job_cancel_requested
 
     plugin = _StubPlugin()
@@ -454,16 +505,20 @@ def test_cancel_handler_ignores_missing_job_id(in_memory_cache):
 
 
 def test_handler_handles_event_object_with_data_attr(in_memory_cache):
+    """带 data 属性的事件对象不被当作合法派发，仅正式路径可创建容器。"""
     from backend.event_handlers import handle_scheduler_job_dispatched
 
     class _EventObj:
+        """把载荷包装成事件对象的旧式载体。"""
+
         def __init__(self, data):
+            """把派发载荷存到 data 属性上。"""
             self.data = data
 
     plugin = _StubPlugin()
     event = _EventObj(_dispatched_event_payload())
     handle_scheduler_job_dispatched(plugin, event)
-    # A legacy event, object or mapping, must not fetch credentials or create.
+    # 旧式事件（对象或映射）不得解析凭据或创建容器
     assert plugin.host_calls == [] and plugin.plugin_api_calls == []
     assert any(name == "runner.exec.state_changed" and item["state"] == "failed"
                for name, item in plugin.published)
@@ -474,6 +529,7 @@ def test_handler_handles_event_object_with_data_attr(in_memory_cache):
 
 
 def test_flush_log_uses_training_core_storage_api_before_event():
+    """日志先经 Core 存储 API 落盘，再推送实时流与含指标的事件。"""
     from backend.event_handlers import _flush_log_to_s3
 
     plugin = _StubPlugin()
@@ -505,12 +561,16 @@ def test_flush_log_uses_training_core_storage_api_before_event():
 
 
 def test_monitor_tick_unwraps_node_docker_result_shapes(in_memory_cache):
+    """监控 tick 解开节点 Docker 结果信封并完成终态结算与清理入队。"""
     from backend.event_handlers import monitor_tick_handler
     from backend.services import state_cache
     from backend.services.monitor import add_active_exec, list_active_execs
 
     class _MonitorPlugin(_StubPlugin):
+        """按请求编号返回 inspect 与 logs 结果的监控桩插件。"""
+
         def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+            """按资源与操作返回固定请求标识，其余组合视为断言失败。"""
             if (resource, operation) == ("container", "inspect"):
                 return {"request_id": "req-inspect"}
             if (resource, operation) == ("container", "logs"):
@@ -518,6 +578,7 @@ def test_monitor_tick_unwraps_node_docker_result_shapes(in_memory_cache):
             raise AssertionError((resource, operation))
 
         def host_get_node_operation_result(self, actor, request_id):
+            """按请求编号返回终态容器信息与日志增量，其余返回处理中。"""
             if request_id == "req-inspect":
                 return {
                     "status": "completed",
@@ -581,7 +642,10 @@ def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cac
     from backend.services.monitor import TERMINAL_LOG_GRACE_SECONDS, add_active_exec, list_active_execs
 
     class _LogOutagePlugin(_StubPlugin):
+        """模拟日志存储不可用的监控桩插件。"""
+
         def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+            """按资源与操作返回固定请求标识，其余组合视为断言失败。"""
             if (resource, operation) == ("container", "inspect"):
                 return {"request_id": "req-inspect"}
             if (resource, operation) == ("container", "logs"):
@@ -589,6 +653,7 @@ def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cac
             raise AssertionError((resource, operation))
 
         def host_get_node_operation_result(self, actor, request_id):
+            """按请求编号返回终态容器信息与完整日志，其余返回处理中。"""
             if request_id == "req-inspect":
                 return {"status": "completed", "result": {"ok": True, "data": {"State": {"Status": "exited", "ExitCode": 0, "OOMKilled": False}}}}
             if request_id == "req-logs":
@@ -598,6 +663,7 @@ def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cac
             return {"status": "pending"}
 
         def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+            """日志分块落盘一律抛连接错误，其余调用沿用父类行为。"""
             if api_name == "training.logs.store_chunk":
                 raise ConnectionError("log storage outage")
             return super().call_plugin_api(target_plugin_id, api_name, *args, **kwargs)
@@ -634,7 +700,10 @@ def test_monitor_tick_recovers_active_container_after_cache_loss(in_memory_cache
     from backend.services.monitor import list_active_execs
 
     class _RecoveryPlugin(_StubPlugin):
+        """从 Core 权威列表恢复活跃执行的桩插件。"""
+
         def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+            """活跃执行列表接口返回单条恢复项，其余沿用父类行为。"""
             if (target_plugin_id, api_name) == (
                 "training-core", "training.runner.execution.list_active",
             ):
@@ -654,6 +723,7 @@ def test_monitor_tick_recovers_active_container_after_cache_loss(in_memory_cache
         def host_dispatch_docker_action(
             self, actor, node_uuid, resource, operation, payload,
         ):
+            """断言只用恢复出的 actor 与节点探查容器状态。"""
             self.host_calls.append(("dispatch", resource, operation, dict(payload)))
             assert actor == {"user_id": 7}
             assert node_uuid == "node-recovered"
@@ -661,6 +731,7 @@ def test_monitor_tick_recovers_active_container_after_cache_loss(in_memory_cache
             return {"request_id": "req-recovered-inspect"}
 
         def host_get_node_operation_result(self, actor, request_id):
+            """断言 actor 与请求编号，并返回运行中状态。"""
             assert actor == {"user_id": 7}
             assert request_id == "req-recovered-inspect"
             return {
@@ -695,15 +766,20 @@ def test_monitor_tick_recovers_active_container_after_cache_loss(in_memory_cache
 def test_active_recovery_paginates_beyond_500_and_rebuilds_partial_index(
     in_memory_cache,
 ):
+    """恢复流程跨页拉取超过单页上限的执行，且不覆盖已有状态。"""
     from backend.event_handlers import _recover_active_execs
     from backend.services import state_cache
 
     class _PagedPlugin(_StubPlugin):
+        """按页返回 501 条活跃执行的桩插件。"""
+
         def __init__(self):
+            """继承记录字段并额外记录请求过的页码。"""
             super().__init__()
             self.pages = []
 
         def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+            """断言只查活跃执行列表，并按页返回 501 条记录。"""
             assert (target_plugin_id, api_name) == (
                 "training-core", "training.runner.execution.list_active",
             )
@@ -740,15 +816,20 @@ def test_active_recovery_paginates_beyond_500_and_rebuilds_partial_index(
 
 
 def test_active_recovery_rejects_non_terminating_pagination(in_memory_cache):
+    """分页始终不终止时拒绝恢复并回退到缓存索引。"""
     from backend.event_handlers import _recover_active_execs
     from backend.services import state_cache
 
     class _NonTerminatingPlugin(_StubPlugin):
+        """始终返回下一页编号的桩插件。"""
+
         def __init__(self):
+            """继承记录字段并额外记录请求过的页码。"""
             super().__init__()
             self.pages = []
 
         def call_plugin_api(self, *_args, **kwargs):
+            """每次请求都返回递增的下一页编号，构造永不终止的分页。"""
             page = kwargs["page"]
             self.pages.append(page)
             return {"items": [], "total": 0, "next_page": page + 1}
@@ -764,15 +845,25 @@ def test_active_recovery_rejects_non_terminating_pagination(in_memory_cache):
 
 
 def _assert_invalid_pagination_falls_back_to_cache(responses, *, expected_pages):
+    """断言非法分页响应下恢复被拒且回退到缓存索引。
+
+    Args:
+        responses: 按调用顺序返回的分页响应列表。
+        expected_pages: 期望实际请求过的页码序列。
+    """
     from backend.event_handlers import _recover_active_execs
     from backend.services import state_cache
 
     class _InvalidPaginationPlugin(_StubPlugin):
+        """按序返回预置非法分页响应的桩插件。"""
+
         def __init__(self):
+            """继承记录字段并额外记录请求过的页码。"""
             super().__init__()
             self.pages = []
 
         def call_plugin_api(self, *_args, **kwargs):
+            """记录页码并按调用顺序返回预置的非法分页响应。"""
             self.pages.append(kwargs["page"])
             return responses[len(self.pages) - 1]
 
@@ -786,6 +877,7 @@ def _assert_invalid_pagination_falls_back_to_cache(responses, *, expected_pages)
 
 
 def test_active_recovery_rejects_total_beyond_fixed_page_budget(in_memory_cache):
+    """total 超出固定分页预算时拒绝恢复。"""
     from backend.event_handlers import ACTIVE_RECOVERY_MAX_PAGES, ACTIVE_RECOVERY_PAGE_SIZE
 
     total = ACTIVE_RECOVERY_MAX_PAGES * ACTIVE_RECOVERY_PAGE_SIZE + 1
@@ -795,6 +887,7 @@ def test_active_recovery_rejects_total_beyond_fixed_page_budget(in_memory_cache)
 
 
 def test_active_recovery_rejects_total_change_across_pages(in_memory_cache):
+    """跨页 total 发生变化视为不一致，拒绝恢复。"""
     _assert_invalid_pagination_falls_back_to_cache([
         {"items": [], "total": 501, "next_page": 2},
         {"items": [], "total": 502, "next_page": None},
@@ -802,25 +895,31 @@ def test_active_recovery_rejects_total_change_across_pages(in_memory_cache):
 
 
 def test_active_recovery_rejects_early_pagination_termination(in_memory_cache):
+    """首页即声明无下一页但 total 未取完时拒绝恢复。"""
     _assert_invalid_pagination_falls_back_to_cache(
         [{"items": [], "total": 501, "next_page": None}], expected_pages=[1],
     )
 
 
 def test_active_recovery_rejects_next_page_after_terminal_page(in_memory_cache):
+    """total 已满却仍给出下一页编号时拒绝恢复。"""
     _assert_invalid_pagination_falls_back_to_cache(
         [{"items": [], "total": 500, "next_page": 2}], expected_pages=[1],
     )
 
 
 def test_monitor_tick_uses_persistent_handles_on_every_tick(in_memory_cache):
+    """每次 tick 都重新向 Core 拉取权威活跃列表，不依赖进程内缓存。"""
     from backend.event_handlers import monitor_tick_handler
     from backend.services import state_cache
 
     class _HealthyPlugin(_StubPlugin):
+        """统计 Core 活跃列表调用次数的桩插件。"""
+
         calls = 0
 
         def call_plugin_api(self, *args, **kwargs):
+            """累加调用次数并返回空的活跃列表。"""
             self.calls += 1
             return {"items": [], "total": 0, "next_page": None}
 
@@ -834,11 +933,15 @@ def test_monitor_tick_uses_persistent_handles_on_every_tick(in_memory_cache):
 def test_active_recovery_write_failure_retries_without_complete_marker(
     in_memory_cache, monkeypatch,
 ):
+    """恢复过程中写缓存失败时不标记完成，下次 tick 可完整重试。"""
     from backend.event_handlers import _recover_active_execs
     from backend.services import state_cache
 
     class _PluginWithTwo(_StubPlugin):
+        """返回两条活跃执行的桩插件。"""
+
         def call_plugin_api(self, *_args, **_kwargs):
+            """返回两条活跃执行，供写失败重试场景使用。"""
             return {
                 "items": [{
                     "job_id": f"job-{index}", "project_id": "project-1",
@@ -854,6 +957,7 @@ def test_active_recovery_write_failure_retries_without_complete_marker(
     calls = 0
 
     def _fail_second(handle_id, value):
+        """第二次写入执行状态时抛错，用于验证恢复可整体重试。"""
         nonlocal calls
         calls += 1
         if calls == 2:
@@ -950,6 +1054,7 @@ def test_monitor_tick_keeps_terminal_handle_when_cleanup_enqueue_fails(in_memory
 
 
 def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch):
+    """必需产物采集失败时先结算再清理，失败未持久化前保留工作区。"""
     from unittest.mock import Mock
     from backend import event_handlers
     from backend.services import lifecycle, state_cache, guarded_artifact_delivery
@@ -959,6 +1064,7 @@ def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch)
     monkeypatch.setattr(event_handlers, "_delete_secret_redactions", lambda *_: None)
     order = []
     def cleaned(*args):
+        """断言清理必须发生在结算之后，并记录清理时的保留开关。"""
         assert order[-1] == ("finalize", True)
         order.append(("cleanup", args[1]))
         return True
@@ -970,6 +1076,7 @@ def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch)
         "actor_context": {}, "last_known_state": "completed",
     })
     def core_api(target, api, **kwargs):
+        """按 Core 产物接口返回准备结果、结算标记与清理回执。"""
         assert target == "training-core" and kwargs["job_id"] == "job-1"
         assert kwargs["exec_handle_id"] == handle and kwargs["node_uuid"] == "node1"
         if api == "training.artifacts.prepare":
@@ -986,10 +1093,10 @@ def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch)
     monkeypatch.setattr(guarded_artifact_delivery, "collect_batch", collector)
     payload = {"exec_handle_id": handle, "retain_artifacts": True}
     assert event_handlers.cleanup_task_handler(plugin, payload)["cleaned"] is False
-    cleanup.assert_not_called()  # retained until Core persists required failure
+    cleanup.assert_not_called()  # 保留到 Core 持久化必需产物失败为止
     assert state_cache.load_exec_state(handle) is not None
     assert event_handlers.cleanup_task_handler(plugin, payload)["cleaned"] is True
-    cleanup.assert_called_once_with(handle, False, deps)  # no formal replay workspace after finalization
+    cleanup.assert_called_once_with(handle, False, deps)  # 结算完成后不再有正式回放工作区
     assert order == [("finalize", True), ("finalize", True), ("cleanup", False), ("receipt", True)]
 
 
@@ -1031,6 +1138,7 @@ def test_monitor_tick_advances_read_offset_for_unflushed_buffer(in_memory_cache)
         """持续返回运行态并记录每次 Docker 日志读取偏移。"""
 
         def __init__(self) -> None:
+            """继承记录字段并额外记录每次日志读取的请求载荷。"""
             super().__init__()
             self.log_reads: list[dict[str, object]] = []
 
@@ -1099,7 +1207,7 @@ def test_monitor_tick_advances_read_offset_for_unflushed_buffer(in_memory_cache)
     assert [read["stderr_offset"] for read in plugin.log_reads] == [0, 0]
 
 def test_formal_monitor_waits_for_exact_sealed_ack_without_legacy_log_reads(in_memory_cache):
-    """A singleton exits only after actual closed-and-ACKed reliable output."""
+    """单例执行只在可靠输出真正关闭并被 ACK 后才退出，不走旧的日志读取路径。"""
     from backend.event_handlers import monitor_tick_handler, _persist_secret_redactions
     from backend.services import state_cache
     from backend.services.monitor import add_active_exec
@@ -1110,12 +1218,16 @@ def test_formal_monitor_waits_for_exact_sealed_ack_without_legacy_log_reads(in_m
              "actor_context": {"user_id": 99}, "started_at_ms": 1000, "last_known_state": "running"}
 
     class FormalPlugin(_StubPlugin):
+        """记录封套 ACK 序号并驱动可靠输出关闭的正式桩插件。"""
+
         def __init__(self):
+            """继承记录字段并初始化已确认序号与封口调用记录。"""
             super().__init__()
             self.ack = 0
             self.seals = []
 
         def call_plugin_api(self, target, api, *args, **kwargs):
+            """返回单条活跃执行，并按当前 ACK 序号校验封口参数。"""
             if api == "training.runner.execution.list_active" and not kwargs.get("gang"):
                 item = {"job_id": state["job_id"], "project_id": state["project_id"],
                         "exec_handle_id": handle, "resource_id": state["container_id"],
@@ -1134,16 +1246,19 @@ def test_formal_monitor_waits_for_exact_sealed_ack_without_legacy_log_reads(in_m
             return super().call_plugin_api(target, api, *args, **kwargs)
 
         def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+            """断言只探查正式容器并返回固定请求编号。"""
             assert (resource, operation) == ("container", "inspect")
             assert node_uuid == "node-1" and payload["container_id"] == FORMAL_CONTAINER_ID
             return {"request_id": "inspect"}
 
         def host_get_node_operation_result(self, actor, request_id):
+            """断言请求编号并返回已退出且非 OOM 的容器状态。"""
             assert request_id == "inspect"
             return {"status": "completed", "result": {"ok": True,
                     "data": {"State": {"Status": "exited", "ExitCode": 0, "OOMKilled": False}}}}
 
         def host_dispatch_node_action(self, actor, node_uuid, action, payload):
+            """断言 follow 动作载荷，并返回带当前 ACK 序号的关闭回执。"""
             assert action == "plugin:training-runner-docker:follow" and node_uuid == "node-1"
             assert payload == {"request_id": handle, "job_id": state["job_id"],
                                "project_id": state["project_id"], "container_id": FORMAL_CONTAINER_ID}

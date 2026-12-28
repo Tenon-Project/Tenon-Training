@@ -1,3 +1,4 @@
+"""Gang 网络预检与真实 Docker 分布式训练的端到端测试（需本地 Docker，默认跳过）。"""
 import json
 import os
 import subprocess
@@ -15,6 +16,18 @@ pytestmark = [
 
 
 def _docker(*args, daemon=""):
+    """在指定 Docker 守护进程上执行 docker 命令并返回标准输出。
+
+    Args:
+        args: docker 子命令及其参数。
+        daemon: docker 上下文名，非空时经 `docker exec <daemon> docker` 转发到远端节点。
+
+    Returns:
+        str: 去除首尾空白后的命令输出。
+
+    Raises:
+        subprocess.CalledProcessError: 命令返回非零退出码。
+    """
     command = ["docker", "exec", daemon, "docker"] if daemon else ["docker"]
     return subprocess.run(
         [*command, *args], check=True, text=True, capture_output=True, timeout=35,
@@ -22,6 +35,18 @@ def _docker(*args, daemon=""):
 
 
 def _run_distributed_training(network, gang, nodes, image, docker_by_node):
+    """在预检建成的网络上拉起真实 DDP 训练并校验 all_reduce 与梯度结果。
+
+    Args:
+        network: 预检创建的 Docker 网络名。
+        gang: gang 标识。
+        nodes: 参与训练的两个节点 UUID。
+        image: 本地已存在的 CPU 训练镜像。
+        docker_by_node: 节点到 docker 执行函数的映射。
+
+    Raises:
+        AssertionError: 容器非零退出或日志中缺少期望的 rank 结果。
+    """
     from _docker_helpers import make_job_spec
     from backend.services.docker_spec import build_docker_run_spec
     from src.plugin_sdk.workload import GpuAllocationForRunner, NodeGpuAssignment, RendezvousSpec
@@ -81,6 +106,7 @@ mp.start_processes(train, nprocs=int(os.environ["LOCAL_WORLD_SIZE"]), start_meth
 
 
 def test_runner_preflight_and_ddp_on_a_real_docker_network(monkeypatch):
+    """预检创建隔离网络、探测双向链路吞吐，并在清理后移除空网络。"""
     from backend import event_handlers
     from backend.services import gang_network
 
@@ -98,6 +124,7 @@ def test_runner_preflight_and_ddp_on_a_real_docker_network(monkeypatch):
     master = docker_by_node[nodes[0]]
 
     def execute(_deps, node, resource, operation, payload):
+        """用真实 docker CLI 替换 gang 网络的底层调用，并顺带断言安全选项。"""
         assert node in nodes
         docker = docker_by_node[node]
         try:

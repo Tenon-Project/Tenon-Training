@@ -27,9 +27,11 @@ def _load_fixture_loader():
 
 
 def test_response_loss_does_not_merge_new_bytes_into_previous_offset():
+    """上传响应丢失后重试保持原偏移与原分块内容，新字节按新偏移追加。"""
     from backend.services.log_buffer import LogBuffer
     writes = []
     def upload(stream, offset, data):
+        """首次上传抛连接异常模拟响应丢失。"""
         writes.append((offset, data))
         if len(writes) == 1:
             raise ConnectionError('response lost after storage commit')
@@ -46,6 +48,7 @@ def test_response_loss_does_not_merge_new_bytes_into_previous_offset():
 
 
 def test_secret_cleanup_failure_does_not_reverse_confirmed_resource_compensation(in_memory_cache, monkeypatch):
+    """密钥清理失败不改写已确认的资源补偿结论，改由后台任务重试清理。"""
     fixtures = _load_fixture_loader().load_test_module('test_dispatch_v3')
     from backend import event_handlers
     from backend.services.dispatch_v3 import _compensate_unregistered_execution
@@ -67,6 +70,7 @@ def test_secret_cleanup_failure_does_not_reverse_confirmed_resource_compensation
 
 
 def test_prelaunch_cleanup_failure_keeps_dispatch_retryable(in_memory_cache, monkeypatch):
+    """启动前补偿清理失败时派发仍可重试，每次都留下清理任务。"""
     fixtures = _load_fixture_loader().load_test_module('test_dispatch_v3')
     from backend import event_handlers
     from backend.hooks import dispatch_runner_v3

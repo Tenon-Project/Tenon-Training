@@ -1,4 +1,4 @@
-"""Actual monitor dispatch/wait envelope must retain only correlated resource data."""
+"""真实的监控派发与等待信封只保留与本次请求关联的资源数据。"""
 import time
 
 import pytest
@@ -8,6 +8,7 @@ from test_event_handlers import _StubPlugin
 
 @pytest.mark.parametrize("stale", [False, True])
 def test_monitor_dispatch_result_preserves_only_current_node_resource(in_memory_cache, stale):
+    """心跳只带当前节点的资源字段；request_id 不匹配的陈旧结果被整体丢弃。"""
     from backend.event_handlers import monitor_tick_handler, _persist_secret_redactions
     from backend.services import state_cache
     from backend.services.monitor import add_active_exec
@@ -25,12 +26,14 @@ def test_monitor_dispatch_result_preserves_only_current_node_resource(in_memory_
     outbound = {}
 
     def dispatch(_actor, node_uuid, action, payload):
+        """断言探测动作的目标节点与载荷并记录本次请求标识。"""
         assert node_uuid == "node-1" and action == "plugin:training-runner-venv:probe"
         assert payload["pid"] == 123 and payload["job_id"] == "job-resource"
         outbound.update(payload)
         return {"request_id": "host-operation-1"}
 
     def completed(_actor, operation_id):
+        """返回带外层伪造 CPU 值的探测结果，用于验证只取内层数据。"""
         assert operation_id == "host-operation-1"
         return {"status": "completed", "result": {
             "ok": True, "plugin_id": plugin.plugin_id, "action": "plugin:training-runner-venv:probe",

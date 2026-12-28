@@ -1,3 +1,4 @@
+"""v3 派发链路的幂等、身份校验、失败补偿与不确定性判定测试。"""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -19,21 +20,27 @@ from src.tests.runner_secret_store import SecretStore
 
 
 class _Plugin(SecretStore):
+    """只支持执行注册的最小插件桩。"""
+
     plugin_id = PLUGIN_ID
 
     def call_plugin_api(self, _plugin_id, callable_name, *_args, **kwargs):
+        """仅支持执行注册，其余 API 视为未预期调用。"""
         if callable_name == "training.runner.execution.register":
             return {"runner_resource_id": kwargs["resource_id"]}
         raise AssertionError(f"unexpected plugin API: {callable_name}")
 
 
 class _DefaultExecutorPlugin(_Plugin):
+    """默认执行器路径的插件桩，可按失败模式注入各类故障。"""
+
     def __init__(
         self,
         *,
         fail_mode: str = "",
         process_identity: object = 123,
     ) -> None:
+        """按失败模式初始化桩插件，并准备调用记录容器。"""
         self.fail_mode = fail_mode
         self.dispatch_handle = f"dispatch-{DISPATCH_ID}"
         self.process_identity = process_identity
@@ -51,6 +58,7 @@ class _DefaultExecutorPlugin(_Plugin):
         self.host_get_per_process_gpu_config = None
 
     def call_plugin_api(self, _plugin_id, callable_name, *_args, **_kwargs):
+        """按 API 名返回预置响应，并按失败模式注入注册异常。"""
         if callable_name == "training.job.get":
             assert _kwargs["actor_context"] == {"user_id": 0, "service_caller_plugin_id": "training-runner-venv"}
             return {"id": _kwargs["job_id"], "cancel_requested": False, "runner_exec_handle": self.dispatch_handle, "assigned_node_uuids": ["node-1"]}
@@ -98,6 +106,7 @@ class _DefaultExecutorPlugin(_Plugin):
         raise AssertionError(f"unexpected plugin API: {callable_name}")
 
     def get_setting(self, _key, default=""):
+        """所有设置项都返回默认值。"""
         return default
 
     def host_dispatch_node_action(
@@ -107,6 +116,7 @@ class _DefaultExecutorPlugin(_Plugin):
         action,
         _payload,
     ):
+        """记录动作派发并分配递增的请求标识，可按模式拒绝启动。"""
         self.dispatch_calls.append(action)
         if action.endswith(":launch"):
             assert _payload.get("reliable_output") is True and self.output_open_calls
@@ -121,6 +131,7 @@ class _DefaultExecutorPlugin(_Plugin):
         return {"request_id": request_id}
 
     def host_get_node_operation_result(self, _actor, request_id):
+        """按动作与失败模式返回节点操作结果。"""
         action = self._request_actions[request_id]
         if (
             self.fail_mode == "launch_result_failure_after_accept"
@@ -161,18 +172,22 @@ class _DefaultExecutorPlugin(_Plugin):
         return {"status": "completed", "result": result}
 
     def host_execute_command_on_node(self, **_kwargs):
+        """v3 派发禁止走旧命令通道，命中即断言失败。"""
         raise AssertionError("V3 dispatch 应使用 host_dispatch_node_action")
 
     def publish_event(self, event_name, payload):
+        """记录领域事件，启动前失败模式下抛异常。"""
         if self.fail_mode == "prestart_event_failure":
             raise RuntimeError("event port unavailable")
         self.published.append((event_name, dict(payload)))
 
     def publish_event_strict(self, event_name, payload):
+        """严格模式发布复用同一记录逻辑。"""
         self.publish_event(event_name, payload)
 
 
 def _payload() -> dict[str, object]:
+    """构造一份字段完整的 v3 派发信封。"""
     return {
         "dispatch_id": DISPATCH_ID,
         "queue_entry_id": "entry-1",
@@ -228,12 +243,14 @@ def _payload() -> dict[str, object]:
 
 
 def _default_executor_payload() -> dict[str, object]:
+    """在基础信封上改用相对工作目录，适配默认执行器路径。"""
     payload = _payload()
     payload["job_spec"]["working_dir"] = "workspace"
     return payload
 
 
 def _receipt(*, dispatch_id: str = DISPATCH_ID) -> RunnerDispatchReceipt:
+    """构造一份与默认派发信封对应的回执。"""
     return RunnerDispatchReceipt(
         dispatch_id=dispatch_id,
         job_id="job-1",
@@ -246,6 +263,7 @@ def _receipt(*, dispatch_id: str = DISPATCH_ID) -> RunnerDispatchReceipt:
 
 
 def test_v3_dispatch_claims_once_and_replays_same_exact_receipt(in_memory_cache) -> None:
+    """同一派发标识只执行一次执行器，重放返回逐字段相同的回执。"""
     from backend.services.dispatch_v3 import (
         configure_dispatch_executor,
         dispatch_runner_envelope_v3,
@@ -254,6 +272,7 @@ def test_v3_dispatch_claims_once_and_replays_same_exact_receipt(in_memory_cache)
     calls: list[object] = []
 
     def executor(**kwargs):
+        """记录执行器调用并返回固定回执。"""
         calls.append(kwargs)
         return _receipt()
 
@@ -288,6 +307,7 @@ def test_v3_hook_rejects_forged_invocation_identity_before_claim(
     caller_plugin_id,
     actor_user_id,
 ) -> None:
+    """伪造的调用方插件或用户身份在认领派发前就被拒绝，缓存不留痕。"""
     from src.apps.plugin.core.invocation import (
         InvocationContextManager,
         create_invocation_context,
@@ -314,6 +334,7 @@ def test_v3_hook_rejects_forged_invocation_identity_before_claim(
 def test_v3_hook_default_executor_happy_path_replays_without_second_process(
     in_memory_cache,
 ) -> None:
+    """默认执行器成功路径下重放只返回回执，不重复派发节点动作。"""
     from backend.hooks import dispatch_runner_v3
     from src.plugin_sdk.runtime import bind_plugin
 
@@ -330,6 +351,7 @@ def test_v3_hook_default_executor_happy_path_replays_without_second_process(
 
 
 def test_old_node_rejects_matching_outputs_before_venv_prepare(in_memory_cache):
+    """旧节点不支持展开规则时，在准备venv之前就拒绝并提示升级。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerLaunchArgumentError
     from src.plugin_sdk.runtime import bind_plugin
@@ -345,12 +367,16 @@ def test_old_node_rejects_matching_outputs_before_venv_prepare(in_memory_cache):
 
 @pytest.mark.parametrize("bad_proof", [False, True])
 def test_cancel_after_prepare_dispatch_never_launches_and_requires_exact_cleanup(in_memory_cache, bad_proof):
+    """准备后收到取消绝不启动，清理证明世代不符时不发布确认回执。"""
     from backend.hooks import dispatch_runner_v3
     from src.plugin_sdk.runner_dispatch import RunnerDispatchUncertainError
     from src.plugin_sdk.runtime import bind_plugin
 
     class CancelAfterPrepare(_DefaultExecutorPlugin):
+        """准备后收到取消请求的插件桩。"""
+
         def call_plugin_api(self, plugin_id, callable_name, *_args, **kwargs):
+            """首次派发后把任务标记为已请求取消。"""
             if callable_name == "training.job.get" and self.dispatch_calls:
                 return {"id": "job-1", "cancel_requested": True,
                         "cancel_attempt_id": f"dispatch-{DISPATCH_ID}",
@@ -358,6 +384,7 @@ def test_cancel_after_prepare_dispatch_never_launches_and_requires_exact_cleanup
             return super().call_plugin_api(plugin_id, callable_name, *_args, **kwargs)
 
         def host_get_node_operation_result(self, actor, request_id):
+            """为取消准备与清理返回带证明的结果，可注入错误世代。"""
             action = self._request_actions[request_id]
             if action.endswith(":cancel_prepare") or action.endswith(":cleanup"):
                 payload = self._request_payloads[request_id]
@@ -435,6 +462,7 @@ def test_dispatch_skips_code_delivery_for_jobs_without_snapshot(in_memory_cache)
 def test_registration_failure_cleans_process_and_releases_dispatch_claim(
     in_memory_cache,
 ) -> None:
+    """执行注册失败触发补偿清理，派发认领与执行状态一并释放。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services import state_cache
     from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
@@ -455,6 +483,7 @@ def test_registration_failure_cleans_process_and_releases_dispatch_claim(
 
 
 def test_registration_response_loss_keeps_committed_process(in_memory_cache) -> None:
+    """注册响应丢失但进程已提交时保留执行状态，不重复启动。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services import state_cache
     from src.plugin_sdk.runtime import bind_plugin
@@ -474,6 +503,7 @@ def test_registration_response_loss_keeps_committed_process(in_memory_cache) -> 
 def test_v3_hook_default_executor_unknown_process_is_sticky_uncertain_and_keeps_redactions(
     in_memory_cache,
 ) -> None:
+    """进程身份未知时判定为粘性不确定，脱敏材料保留以便后续清理。"""
     from backend import event_handlers
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerDispatchUncertainError
@@ -518,6 +548,7 @@ def test_v3_hook_malformed_process_identity_is_sticky_uncertain(
     in_memory_cache,
     process_identity,
 ) -> None:
+    """各类畸形进程身份（布尔、负数、带空格、含内部空格）一律粘性不确定。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerDispatchUncertainError
     from src.plugin_sdk.runtime import bind_plugin
@@ -540,6 +571,7 @@ def test_v3_hook_process_identity_forms_are_canonicalized(
     in_memory_cache,
     process_identity,
 ) -> None:
+    """整数、字符串与 pid: 前缀三种进程身份写法统一归一化。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services import state_cache
     from src.plugin_sdk.runtime import bind_plugin
@@ -555,6 +587,7 @@ def test_v3_hook_process_identity_forms_are_canonicalized(
 def test_v3_hook_launch_result_failure_after_accept_is_sticky_uncertain(
     in_memory_cache,
 ) -> None:
+    """启动请求已被接受但结果读取失败时判定粘性不确定，不再重发。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerDispatchUncertainError
     from src.plugin_sdk.runtime import bind_plugin
@@ -582,6 +615,7 @@ def test_v3_hook_launch_negative_ack_is_compensated_and_retryable(
     in_memory_cache,
     fail_mode,
 ) -> None:
+    """节点明确否定启动时走补偿清理，换派发标识后可重新派发。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
     from src.plugin_sdk.runtime import bind_plugin
@@ -609,6 +643,7 @@ def test_v3_hook_launch_negative_ack_is_compensated_and_retryable(
 
 @pytest.mark.parametrize("mode", ["quota_prepare", "quota_launch"])
 def test_v3_hook_preserves_quota_failure(in_memory_cache, mode) -> None:
+    """节点缺少配额能力时抛出配额不可用，保留原始诊断语义。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerQuotaUnavailableError
     from src.plugin_sdk.runtime import bind_plugin
@@ -618,6 +653,7 @@ def test_v3_hook_preserves_quota_failure(in_memory_cache, mode) -> None:
 
 
 def test_v3_hook_preserves_quota_conflict(in_memory_cache) -> None:
+    """配额卷无法自动缩容时抛出配额冲突，不误判为可重试失败。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerQuotaConflictError
     from src.plugin_sdk.runtime import bind_plugin
@@ -627,6 +663,7 @@ def test_v3_hook_preserves_quota_conflict(in_memory_cache) -> None:
 
 
 def test_v3_hook_preserves_missing_entry(in_memory_cache) -> None:
+    """训练入口文件缺失时抛出入口缺失错误。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerEntrypointMissingError
     from src.plugin_sdk.runtime import bind_plugin
@@ -637,6 +674,7 @@ def test_v3_hook_preserves_missing_entry(in_memory_cache) -> None:
 
 
 def test_v3_hook_preserves_isolation_account_failure(in_memory_cache) -> None:
+    """节点无权创建隔离账户时抛出对应错误，不退化为普通失败。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerIsolationAccountUnavailableError
     from src.plugin_sdk.runtime import bind_plugin
@@ -649,6 +687,7 @@ def test_v3_hook_preserves_isolation_account_failure(in_memory_cache) -> None:
 def test_v3_hook_launch_port_exception_is_sticky_uncertain(
     in_memory_cache,
 ) -> None:
+    """启动 Port 抛异常时判定粘性不确定，避免重复启动同一任务。"""
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerDispatchUncertainError
     from src.plugin_sdk.runtime import bind_plugin
@@ -670,6 +709,7 @@ def test_v3_default_executor_redaction_registration_failure_is_prelaunch_compens
     in_memory_cache,
     monkeypatch,
 ) -> None:
+    """脱敏登记失败属启动前失败，直接补偿且不派发任何节点动作。"""
     from backend import event_handlers
     from backend.hooks import dispatch_runner_v3
     from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
@@ -691,6 +731,7 @@ def test_v3_default_executor_redaction_registration_failure_is_prelaunch_compens
 def test_v3_hook_default_executor_prestart_port_failure_drops_secret_material(
     in_memory_cache,
 ) -> None:
+    """启动前事件端口故障时补偿回滚，并丢弃已登记的密钥材料。"""
     from backend import event_handlers
     from backend.hooks import dispatch_runner_v3
     from backend.services import lifecycle
@@ -709,6 +750,7 @@ def test_v3_hook_default_executor_prestart_port_failure_drops_secret_material(
 
 
 def test_runner_dispatch_receipt_is_exact_immutable_and_builds_fresh_payload() -> None:
+    """回执字段冻结、类型严格、拒绝子类，每次生成全新载荷字典。"""
     assert [field.name for field in fields(RunnerDispatchReceipt)] == [
         "dispatch_id",
         "job_id",
@@ -748,6 +790,8 @@ def test_runner_dispatch_receipt_is_exact_immutable_and_builds_fresh_payload() -
         )
 
     class _ReceiptSubclass(RunnerDispatchReceipt):
+        """用于验证回执禁止被继承的子类。"""
+
         pass
 
     with pytest.raises(TypeError, match="子类"):
@@ -778,6 +822,7 @@ def test_v3_dispatch_rejects_non_exact_envelope_before_claim(
     in_memory_cache,
     mutate,
 ) -> None:
+    """信封字段缺失、类型不符或与任务不匹配时在认领前被拒。"""
     from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
 
     payload = _payload()
@@ -791,9 +836,12 @@ def test_v3_dispatch_rejects_non_exact_envelope_before_claim(
 def test_v3_dispatch_rejects_dict_subclass_envelope_before_claim(
     in_memory_cache,
 ) -> None:
+    """信封必须是精确 dict，子类实例在认领前被拒。"""
     from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
 
     class _Envelope(dict):
+        """用于验证信封必须是精确 dict 的子类。"""
+
         pass
 
     with pytest.raises(TypeError, match="精确 dict"):
@@ -805,6 +853,7 @@ def test_v3_dispatch_rejects_malformed_public_dtos_before_claim(
     in_memory_cache,
     monkeypatch,
 ) -> None:
+    """公共 DTO 被替换成非预期类型时在认领前被拒。"""
     from backend import event_handlers
     from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
 
@@ -822,6 +871,7 @@ def test_v3_dispatch_rejects_malformed_public_dtos_before_claim(
 def test_v3_dispatch_atomic_claim_reports_in_progress_without_second_execution(
     in_memory_cache,
 ) -> None:
+    """并发派发同一标识时只有一个执行器运行，其余报进行中。"""
     from backend.services.dispatch_v3 import (
         RunnerDispatchInProgressError,
         configure_dispatch_executor,
@@ -837,6 +887,7 @@ def test_v3_dispatch_atomic_claim_reports_in_progress_without_second_execution(
     executor_calls = 0
 
     def executor(**_):
+        """阻塞等待放行信号，用于观察并发认领窗口。"""
         nonlocal executor_calls
         executor_calls += 1
         executor_entered.set()
@@ -844,6 +895,7 @@ def test_v3_dispatch_atomic_claim_reports_in_progress_without_second_execution(
         return _receipt()
 
     def worker() -> None:
+        """等待起跑信号后发起一次派发并记录结果。"""
         start.wait(timeout=2)
         try:
             results.append(
@@ -877,6 +929,7 @@ def test_v3_dispatch_atomic_claim_reports_in_progress_without_second_execution(
 
 
 def test_v3_dispatch_rejects_same_id_with_changed_payload(in_memory_cache) -> None:
+    """同一派发标识配上被改动的载荷时按请求摘要不符拒绝。"""
     from backend.services.dispatch_v3 import (
         configure_dispatch_executor,
         dispatch_runner_envelope_v3,
@@ -904,6 +957,7 @@ def test_v3_dispatch_rejects_untrusted_actor_before_claim(
     in_memory_cache,
     actor: dict[str, object],
 ) -> None:
+    """操作者身份不可信（超管、布尔 user_id、非调度器调用方）时认领前拒绝。"""
     from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
 
     payload = _payload()
@@ -914,6 +968,7 @@ def test_v3_dispatch_rejects_untrusted_actor_before_claim(
 
 
 def test_v3_dispatch_compensated_failure_releases_claim_for_retry(in_memory_cache) -> None:
+    """可补偿失败释放派发认领，同一载荷可重新执行。"""
     from backend.services.dispatch_v3 import (
         RunnerDispatchCompensatedError,
         configure_dispatch_executor,
@@ -923,6 +978,7 @@ def test_v3_dispatch_compensated_failure_releases_claim_for_retry(in_memory_cach
     attempts = 0
 
     def executor(**_):
+        """首次抛可补偿失败，第二次返回正常回执。"""
         nonlocal attempts
         attempts += 1
         if attempts == 1:
@@ -937,6 +993,7 @@ def test_v3_dispatch_compensated_failure_releases_claim_for_retry(in_memory_cach
 
 
 def test_v3_dispatch_uncertain_failure_never_launches_again(in_memory_cache) -> None:
+    """不确定性失败后该派发永久禁止重放，执行器只被调用一次。"""
     from backend.services.dispatch_v3 import (
         RunnerDispatchUncertainError,
         configure_dispatch_executor,
@@ -946,6 +1003,7 @@ def test_v3_dispatch_uncertain_failure_never_launches_again(in_memory_cache) -> 
     calls = 0
 
     def executor(**_):
+        """抛出启动后状态未知的异常。"""
         nonlocal calls
         calls += 1
         raise RuntimeError("post_start_state_unknown")
@@ -959,6 +1017,7 @@ def test_v3_dispatch_uncertain_failure_never_launches_again(in_memory_cache) -> 
 
 
 def test_v3_dispatch_rejects_malformed_executor_receipt_as_uncertain(in_memory_cache) -> None:
+    """执行器回执与派发标识不符时判定为不确定，不写完成状态。"""
     from backend.services.dispatch_v3 import (
         RunnerDispatchUncertainError,
         configure_dispatch_executor,
@@ -974,6 +1033,7 @@ def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_mark
     in_memory_cache,
     monkeypatch,
 ) -> None:
+    """完成标记写入中断后，凭精确匹配的执行状态恢复回执且不重复执行。"""
     from backend.services import state_cache
     from backend.services.dispatch_v3 import (
         configure_dispatch_executor,
@@ -983,6 +1043,7 @@ def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_mark
     calls = 0
 
     def executor(**_):
+        """先落盘完整执行状态再返回回执，模拟标记写入前的中断点。"""
         nonlocal calls
         calls += 1
         state_cache.save_exec_state(
@@ -1019,6 +1080,7 @@ def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_mark
     interrupted = True
 
     def save_with_interrupt(dispatch_id, state):
+        """首次写完成标记时抛异常模拟中断。"""
         nonlocal interrupted
         if interrupted and state.get("status") == "completed":
             interrupted = False
@@ -1040,6 +1102,7 @@ def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_mark
 def test_v3_deterministic_lifecycle_replay_rejects_malformed_exec_state(
     in_memory_cache,
 ) -> None:
+    """执行状态字段畸形时启动重放直接判定不确定，不重新派发。"""
     from backend.services import state_cache
     from backend.services.lifecycle import (
         LifecycleDeps,
@@ -1090,6 +1153,7 @@ def test_v3_secret_resolution_failure_is_compensated_and_secret_free(
     in_memory_cache,
     monkeypatch,
 ) -> None:
+    """密钥注入失败走补偿，异常串与缓存都不含明文密钥。"""
     from backend import event_handlers
     from backend.services.dispatch_v3 import (
         RunnerDispatchCompensatedError,
@@ -1097,6 +1161,7 @@ def test_v3_secret_resolution_failure_is_compensated_and_secret_free(
     )
 
     def fail_before_prepare(*_args, **_kwargs):
+        """在准备前抛出带明文密钥的异常，用于验证脱敏。"""
         raise RuntimeError("plaintext-secret")
 
     monkeypatch.setattr(event_handlers, "_inject_secret_env_vars", fail_before_prepare)
@@ -1115,6 +1180,7 @@ def test_v3_secret_resolution_failure_is_compensated_and_secret_free(
 def test_v3_prepare_transport_failure_drops_raw_secrets_and_preserves_identity(
     in_memory_cache,
 ) -> None:
+    """准备阶段传输失败时丢弃运行时启动规格，但保留派发身份与摘要。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services import lifecycle, state_cache
     from backend.services.lifecycle import LifecycleDeps, VenvDispatchUncertainError, do_prepare
@@ -1151,6 +1217,7 @@ def test_v3_prepare_transport_failure_drops_raw_secrets_and_preserves_identity(
 
 
 def test_v3_prepare_pending_timeout_retains_identity_without_replaying(in_memory_cache, monkeypatch):
+    """准备中超时保留派发身份，不因重试而重复准备。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services import lifecycle, state_cache
 
@@ -1159,6 +1226,7 @@ def test_v3_prepare_pending_timeout_retains_identity_without_replaying(in_memory
     monkeypatch.setitem(lifecycle._DISPATCH_TIMEOUT_BY_ACTION, lifecycle.NODE_VENV_PREPARE, 1)
 
     def dispatch(_actor, _node, _action, payload):
+        """记录派发的请求标识并原样返回。"""
         request_ids.append(payload["request_id"])
         return {"request_id": payload["request_id"]}
 
@@ -1186,6 +1254,7 @@ def test_v3_prepare_cache_write_failure_drops_raw_runtime_secret_spec(
     in_memory_cache,
     monkeypatch,
 ) -> None:
+    """准备状态写缓存失败时丢弃运行时启动规格，不留明文密钥。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services import lifecycle, state_cache
     from backend.services.lifecycle import LifecycleDeps, do_prepare
@@ -1226,6 +1295,7 @@ def test_v3_durable_exec_state_survives_active_registry_failure(
     in_memory_cache,
     monkeypatch,
 ) -> None:
+    """活动执行索引注册失败不影响持久执行状态，启动只派发一次。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services import monitor, state_cache
     from backend.services.lifecycle import LifecycleDeps, do_launch, do_prepare
@@ -1233,6 +1303,7 @@ def test_v3_durable_exec_state_survives_active_registry_failure(
     actions = []
 
     def dispatch_node_action(_actor, _node_uuid, action, _payload):
+        """记录动作并对启动动作返回进程标识。"""
         actions.append(action)
         if action.endswith(":launch"):
             return {"process_id": "pid:123"}
@@ -1271,11 +1342,13 @@ def test_v3_durable_exec_state_survives_active_registry_failure(
 
 
 def _started_venv_lifecycle(*, cleanup_succeeds: bool):
+    """构造一套已启动的生命周期依赖，可控制清理是否成功。"""
     from backend.services.lifecycle import LifecycleDeps
 
     actions = []
 
     def dispatch(_actor, _node_uuid, action, payload):
+        """记录动作，启动返回进程标识，清理按开关成败。"""
         actions.append(action)
         if action.endswith(":launch"):
             return {"process_id": "pid:123"}
@@ -1305,6 +1378,7 @@ def test_v3_venv_state_save_failure_cleans_started_process_and_is_retryable(
     in_memory_cache,
     monkeypatch,
 ) -> None:
+    """执行状态写失败时清理已启动进程，结论可重试。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services import state_cache
     from backend.services.lifecycle import VenvDispatchError, do_launch, do_prepare
@@ -1339,6 +1413,7 @@ def test_v3_venv_state_save_and_cleanup_failure_is_uncertain(
     in_memory_cache,
     monkeypatch,
 ) -> None:
+    """执行状态与清理同时失败时判定不确定，避免重复启动。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services import state_cache
     from backend.services.lifecycle import (
@@ -1375,6 +1450,7 @@ def test_v3_venv_state_save_and_cleanup_failure_is_uncertain(
 def test_v3_venv_launch_port_exception_removes_prep_state_and_is_uncertain(
     in_memory_cache,
 ) -> None:
+    """启动 Port 抛异常时移除准备状态并判定不确定。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services import state_cache
     from backend.services.lifecycle import (
@@ -1387,6 +1463,7 @@ def test_v3_venv_launch_port_exception_removes_prep_state_and_is_uncertain(
     calls = 0
 
     def dispatch(_actor, _node_uuid, action, _payload):
+        """启动动作抛异常，其余动作返回空结果。"""
         nonlocal calls
         calls += 1
         if action.endswith(":launch"):
@@ -1423,6 +1500,7 @@ def test_v3_venv_launch_port_exception_removes_prep_state_and_is_uncertain(
 def test_v3_venv_launch_without_resource_identity_is_uncertain(
     in_memory_cache,
 ) -> None:
+    """节点未返回资源身份时启动判定不确定，不写执行状态。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services.lifecycle import (
         LifecycleDeps,
@@ -1458,6 +1536,7 @@ def test_v3_venv_launch_without_resource_identity_is_uncertain(
 def test_v3_venv_launch_timeout_after_request_id_is_uncertain(
     in_memory_cache,
 ) -> None:
+    """已拿到请求标识后超时判定不确定，因为进程可能已启动。"""
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services.lifecycle import (
         LifecycleDeps,
@@ -1469,6 +1548,7 @@ def test_v3_venv_launch_timeout_after_request_id_is_uncertain(
     now = [0.0]
 
     def dispatch(_actor, _node_uuid, action, _payload):
+        """准备动作返回空结果，启动动作返回请求标识。"""
         if action.endswith(":prepare"):
             return {}
         return {"request_id": "req-launch"}
@@ -1504,6 +1584,7 @@ def test_v3_venv_launch_timeout_after_request_id_is_uncertain(
 def test_v3_dispatch_cache_bounds_claim_and_keeps_receipt_seven_days(
     in_memory_cache,
 ) -> None:
+    """派发认领是原子的，认领态短 TTL 而完成回执保留七天。"""
     from backend.services import state_cache
 
     claimed = {
@@ -1538,6 +1619,7 @@ def test_v3_dispatch_cache_bounds_claim_and_keeps_receipt_seven_days(
 def test_v3_dispatch_cache_rejects_unbounded_or_non_json_state(
     in_memory_cache,
 ) -> None:
+    """不可序列化的值与超界限长字段都被拒，缓存不留残余键。"""
     from backend.services import state_cache
 
     with pytest.raises((TypeError, ValueError)):
@@ -1576,7 +1658,10 @@ def test_e146_venv_launch_nested_rpc_validation_rejection_is_permanent_not_uncer
     from src.plugin_sdk.runtime import bind_plugin
 
     class _NestedRejectPlugin(_DefaultExecutorPlugin):
+        """嵌套 RPC 内层返回校验拒绝的插件桩。"""
+
         def host_get_node_operation_result(self, _actor, request_id):
+            """外层 ok 为真但内层 ok 为假，模拟嵌套 RPC 校验拒绝。"""
             action = self._request_actions[request_id]
             if action.endswith(":launch"):
                 return {
@@ -1601,8 +1686,8 @@ def test_e146_venv_launch_nested_rpc_validation_rejection_is_permanent_not_uncer
             dispatch_runner_v3(_default_executor_payload())
     assert isinstance(exc_info.value, RunnerDispatchValidationError)
     assert "entrypoint must be a safe relative path" in str(exc_info.value)
-    # The progress-stream close tombstones are intentionally kept to fence late
-    # node callbacks. No dispatch claim, raw prep/exec state or secret may remain.
+    # 进度流的关闭墓碑是有意保留的，用于拦住迟到的节点回调。
+    # 除此之外不得残留派发认领、原始准备/执行状态或任何密钥。
     for namespace, keys in in_memory_cache.store:
         assert namespace == "prep_state"
         assert dict(keys)["handle_id"].startswith("log-dispatch-")
@@ -1618,7 +1703,10 @@ def test_e146_venv_launch_transport_failure_remains_sticky_uncertain(
     from src.plugin_sdk.runtime import bind_plugin
 
     class _TransportFailPlugin(_DefaultExecutorPlugin):
+        """节点传输级断连的插件桩。"""
+
         def host_get_node_operation_result(self, _actor, request_id):
+            """启动动作返回节点断连的传输级失败。"""
             action = self._request_actions[request_id]
             if action.endswith(":launch"):
                 return {
@@ -1669,7 +1757,10 @@ def test_v3_venv_dispatch_registers_started_at_and_keeps_monitor_preparing(
     register_calls: list[dict[str, object]] = []
 
     class _RecordingPlugin(_DefaultExecutorPlugin):
+        """记录执行注册参数的插件桩。"""
+
         def call_plugin_api(self, _plugin_id, callable_name, *_args, **_kwargs):
+            """记录执行注册调用，其余透传给基类。"""
             if callable_name == "training.runner.execution.register":
                 register_calls.append(dict(_kwargs))
             return super().call_plugin_api(_plugin_id, callable_name, *_args, **_kwargs)

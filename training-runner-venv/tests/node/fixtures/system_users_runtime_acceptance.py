@@ -1,3 +1,9 @@
+"""系统用户运行时隔离的真实验收脚本（需 root 与专用验收环境）。
+
+在临时根目录下走通：临时账号与工作区创建、受限进程启动、真实 CPU 训练、
+cgroup 内存/进程数耗尽、取消/超时/关闭后的后代进程清理，以及账号与配额的
+幂等释放。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +17,14 @@ from pathlib import Path
 
 
 async def exercise(root: Path) -> None:
+    """在给定根目录下执行完整的运行时隔离验收流程。
+
+    Args:
+        root: 验收使用的临时根目录。
+
+    Raises:
+        AssertionError: 任一隔离、配额或清理契约未满足。
+    """
     import psutil
     import pwd
     import grp
@@ -24,7 +38,10 @@ async def exercise(root: Path) -> None:
     events = []
 
     class Websocket:
+        """收集节点上行事件的假 WebSocket。"""
+
         async def websocket_send_json(self, payload):
+            """记录收到的事件载荷。"""
             events.append(payload)
 
     register_plugin_actions(owner, tuple({
@@ -39,6 +56,16 @@ async def exercise(root: Path) -> None:
     jobs = []
 
     async def launch(job, mode, *, timeout=30):
+        """准备工作区与临时账号，并以受限隔离启动指定模式的工作负载。
+
+        Args:
+            job: 工作负载标识。
+            mode: 工作负载模式（train/memory/pids/sleep）。
+            timeout: 进程超时秒数。
+
+        Returns:
+            tuple: (进程 PID, 工作区目录, 临时账号信息)。
+        """
         jobs.append(job)
         key = "panel-user-a"
         keys.add(key)
@@ -85,6 +112,18 @@ else:
         return result["pid"], directory, account
 
     async def terminal(pid, *, timeout=35):
+        """轮询进程直到进入终态，超时则判定失败。
+
+        Args:
+            pid: 待探测的进程标识。
+            timeout: 等待终态的最长秒数。
+
+        Returns:
+            dict: 进程终态探测结果。
+
+        Raises:
+            AssertionError: 在超时内未进入终态。
+        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = await port.probe_process(jobs[-1], pid)
@@ -94,6 +133,11 @@ else:
         raise AssertionError("process did not reach a terminal state")
 
     async def cleanup(job):
+        """清理工作区并重复释放临时账号以验证幂等。
+
+        Args:
+            job: 工作负载标识。
+        """
         await port.cleanup_workload(job, ("workspace/outputs",))
         await port.release_temporary_user("panel-user-a", ref=job)
         await port.release_temporary_user("panel-user-a", ref=job)
@@ -167,6 +211,11 @@ else:
 
 
 def main():
+    """校验验收前置条件并在临时根目录中执行验收流程。
+
+    Raises:
+        AssertionError: 缺少 root 权限、验收标记或平台不满足要求。
+    """
     assert os.geteuid() == 0, "root required for actual account isolation"
     assert os.environ.get("TENON_ACCEPTANCE_ROOT") == "1"
     assert sys.platform == "darwin" or os.environ.get("TENON_ACCEPTANCE_CONTAINER") == "1"

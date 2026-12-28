@@ -66,6 +66,7 @@ def test_rejects_shapes_outside_node_contract(result):
 
 
 def test_utf8_overlap_keeps_original_byte_offsets(monkeypatch):
+    """跨仓验证 UTF-8 多字节切分点后仍保持原始字节偏移且脱敏不泄漏。"""
     panel_root = REPOSITORY_ROOT
     repository = panel_root / 'node'
     monkeypatch.syspath_prepend(str(repository))
@@ -75,7 +76,10 @@ def test_utf8_overlap_keeps_original_byte_offsets(monkeypatch):
     raw = prefix + secret[:10]
 
     class Container:
+        """只在标准输出流返回原始字节的假容器。"""
+
         def logs(self, **kwargs):
+            """按流类型返回预置字节，标准错误流返回空。"""
             return raw if kwargs['stdout'] else b''
 
     service = module.DockerService(None)

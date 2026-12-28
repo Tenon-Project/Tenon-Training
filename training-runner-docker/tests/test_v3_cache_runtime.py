@@ -6,6 +6,11 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _runner_cache_host() -> FakeHost:
+    """构造声明了 Runner 四个缓存命名空间的假宿主。
+
+    Returns:
+        FakeHost: 已声明 prep_state、exec_state、log_offset、active_execs 的测试宿主。
+    """
     return (
         FakeHost(plugin_id="training-runner-docker")
         .declare_cache_namespace(
@@ -36,6 +41,7 @@ def _runner_cache_host() -> FakeHost:
 
 
 def test_runner_state_uses_bound_declared_namespaces_without_physical_key_access():
+    """Runner 状态读写全部经绑定的声明式命名空间网关完成，不触达物理键。"""
     from backend.services import state_cache
 
     host = _runner_cache_host()

@@ -1,3 +1,4 @@
+"""受控产物采集适配器的断点续传、展开规则与异常脱敏测试。"""
 import base64
 import hashlib
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ TRANSFER="b"*32
 
 
 def test_chunk_resume_requires_exact_core_durable_receipt(monkeypatch):
+    """分块续传严格按 Core 回执偏移推进，未确认的分块不得进入结算。"""
     raw=b"first-second-third"
     chunks=[];requests=[];finishes=[]
     execution={"actor_context":{"user_id":42},"node_uuid":NODE,"attempt_generation":7}
@@ -23,6 +25,7 @@ def test_chunk_resume_requires_exact_core_durable_receipt(monkeypatch):
               {"index":0,"path":"outputs/checkpoint.bin","max_size_bytes":1024,"next_offset":6},
               {"index":1,"path":"optional.txt","max_size_bytes":1024,"next_offset":0}]}
     def dispatch(actor,node,action,payload):
+        """模拟节点侧 collect_manifest 与分块读取动作。"""
         assert node==NODE;requests.append((action,dict(payload)))
         exact={key:payload[key] for key in ("job_id","attempt_id","attempt_generation","artifact_attempt_id","transfer_id")}
         if action.endswith(":collect_manifest"):
@@ -39,6 +42,7 @@ def test_chunk_resume_requires_exact_core_durable_receipt(monkeypatch):
         return {"request_id":payload["request_id"],"status":"completed","result":{"ok":True,
             "plugin_id":"training-runner-venv","action":action,"request_id":payload["request_id"],"result":result}}
     def call(_target,api,**kwargs):
+        """模拟 Core 侧的推块与结算调用。"""
         assert kwargs["job_id"]==JOB and kwargs["transfer_id"]==TRANSFER
         if api=="training.artifacts.push_chunk":
             chunks.append(kwargs)
@@ -53,6 +57,7 @@ def test_chunk_resume_requires_exact_core_durable_receipt(monkeypatch):
     assert finishes[0]==[{"index":0,"status":"ready","size_bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()},
                          {"index":1,"status":"missing"}]
     def reject(_target,api,**kwargs):
+        """Core 拒收该分块时抛出未确认错误。"""
         assert api=="training.artifacts.push_chunk"
         return {"accepted":False,"next_offset":0,"chunk_sha256":kwargs["chunk_sha256"]}
     with pytest.raises(RuntimeError,match="未确认"):
@@ -61,6 +66,7 @@ def test_chunk_resume_requires_exact_core_durable_receipt(monkeypatch):
 
 
 def test_legacy_url_and_missing_generation_fail_before_node_dispatch():
+    """遗留预签名 URL 计划与缺失派发世代都在派发节点前被拒绝。"""
     deps=SimpleNamespace(dispatch_node_action=lambda *_:pytest.fail("unbound artifact dispatched"))
     binding={"job_id":JOB,"exec_handle_id":HANDLE,"node_uuid":NODE}
     with pytest.raises(RuntimeError,match="直接上传"):
@@ -71,6 +77,7 @@ def test_legacy_url_and_missing_generation_fail_before_node_dispatch():
 
 
 def test_expanded_artifact_batch_and_probe():
+    """通配展开的产物批次先探测平台能力，再按 Core 回执逐文件续传。"""
     execution={"actor_context":{"user_id":42},"node_uuid":NODE,"attempt_generation":7}
     binding={"job_id":JOB,"exec_handle_id":HANDLE,"node_uuid":NODE}
     plan={"protocol":"guarded_chunk_v1","expansion":adapter.EXPANSION,"transfer_id":TRANSFER,"attempt_id":TRACK,
@@ -80,6 +87,7 @@ def test_expanded_artifact_batch_and_probe():
     rows=[{"index":i,"rule_index":0,"path":f"run_{i}.pt","status":"ready","size_bytes":len(raw),
            "sha256":hashlib.sha256(raw).hexdigest()} for i,raw in enumerate(blobs)]
     def dispatch(actor,node,action,payload):
+        """模拟节点侧的展开探测、清单与分块读取动作。"""
         if "expansion_probe" in payload:
             result={"expansion":adapter.EXPANSION,"supported":True}
         else:
@@ -95,6 +103,7 @@ def test_expanded_artifact_batch_and_probe():
                 "plugin_id":"training-runner-venv","action":action,"request_id":payload["request_id"],"result":result}}
     chunks=[]
     def call(target,api,**kwargs):
+        """模拟 Core 侧的清单确认、推块与结算调用。"""
         if api.endswith("accept_manifest"):
             assert kwargs["files"]==rows
             return {"accepted":True,"expansion":adapter.EXPANSION,"offsets":[{"index":0,"next_offset":3},{"index":1,"next_offset":0}]}
@@ -106,6 +115,7 @@ def test_expanded_artifact_batch_and_probe():
     plugin=SimpleNamespace(call_plugin_api=call);deps=SimpleNamespace(dispatch_node_action=dispatch)
     adapter.probe_expansion(plugin,deps,execution["actor_context"],NODE,"probe")
     def unavailable_platform(*args):
+        """节点回报平台不支持展开探测。"""
         response=dispatch(*args)
         response["result"]["result"]={"expansion":adapter.EXPANSION,"supported":False,"reason":"platform_unsupported"}
         return response
@@ -118,6 +128,7 @@ def test_expanded_artifact_batch_and_probe():
 
 
 def test_same_directory_two_failed_rules_are_validated_as_a_multiset():
+    """同目录两条规则失败时按多重集校验回执，伪造失败项必须被拒。"""
     files=[{"index":0,"path":"runs"},{"index":1,"path":"runs"},{"index":2,"path":"other"}]
     result={"finished":True,"failed_required":["weights","metrics"],"failed_paths":["runs","runs"]}
     plugin=SimpleNamespace(call_plugin_api=lambda *_args,**_kwargs:result)
@@ -128,13 +139,14 @@ def test_same_directory_two_failed_rules_are_validated_as_a_multiset():
         adapter.finish_guarded_metadata(plugin,{},TRANSFER,[],files)
 
 
-# Deliberate opaque raw and encoded canaries. These values must not appear in
-# the actual host crash dump even if the signed source or Core call fails.
+# 刻意构造的不透明原文与编码金丝雀值。即使签名源或 Core 调用失败，
+# 这些值也不得出现在真实的宿主崩溃转储中。
 _CANARY_RAW=b"PRIVATE-OPAQUE-ARTIFACT-CANARY-72A39"
 _CANARY_B64=base64.b64encode(_CANARY_RAW).decode()
 
 @pytest.mark.parametrize('failure',['malformed','oversize','denied','timeout','finish','finish_echo','authentication','integrity','core_receipt'])
 def test_raw_collection_exception_cannot_enter_real_host_crash_dump(failure,tmp_path,monkeypatch):
+    """九类采集异常都映射到固定错误类型，且金丝雀值不进崩溃转储。"""
     import json
     from pathlib import Path
     from src.apps.plugin.core import crash_dump
@@ -146,6 +158,7 @@ def test_raw_collection_exception_cannot_enter_real_host_crash_dump(failure,tmp_
     plan={'protocol':'guarded_chunk_v1','transfer_id':TRANSFER,'attempt_id':TRACK,'attempt_generation':7,
           'max_chunk_bytes':524288,'working_dir':'workspace','files':[{'index':0,'path':'outputs/checkpoint.bin','max_size_bytes':1024,'next_offset':0}]}
     def dispatch(actor,node,action,payload):
+        """按 failure 模式返回畸形、超大、超时或认证失败的节点响应。"""
         identity={k:payload[k] for k in ('job_id','attempt_id','attempt_generation','artifact_attempt_id','transfer_id')}
         if action.endswith(':collect_manifest'):
             result={**identity,'protocol':'guarded_chunk_v1','files':[{'index':0,'status':'ready','size_bytes':len(_CANARY_RAW),'sha256':hashlib.sha256(_CANARY_RAW).hexdigest()}]}
@@ -158,6 +171,7 @@ def test_raw_collection_exception_cannot_enter_real_host_crash_dump(failure,tmp_
             if failure=='authentication':return {'request_id':payload['request_id'],'status':'failed','result':{'ok':False,'error':'guarded artifact response authentication failed'}}
         return {'request_id':payload['request_id'],'status':'completed','result':{'ok':True,'plugin_id':'training-runner-venv','action':action,'request_id':payload['request_id'],'result':result}}
     def call(target,api,**kwargs):
+        """按 failure 模式模拟 Core 侧的拒收、异常或回声泄漏。"""
         if api=='training.artifacts.push_chunk':
             assert kwargs['body_b64']==_CANARY_B64
             if failure=='denied':raise PermissionError(_CANARY_RAW.decode()+_CANARY_B64)
@@ -201,12 +215,14 @@ def test_raw_collection_exception_cannot_enter_real_host_crash_dump(failure,tmp_
     ("unknown/PRIVATE-OPAQUE-ARTIFACT-CANARY-72A39",None),
 ])
 def test_fixed_node_codes_never_echo_unknown_source_text(stage,code,expected):
+    """节点固定错误码映射为固定异常，未知码的源文本不回显。"""
     raw=b"isolated"
     execution={"actor_context":{"user_id":42},"node_uuid":NODE,"attempt_generation":7}
     binding={"job_id":JOB,"exec_handle_id":HANDLE,"node_uuid":NODE}
     plan={"protocol":"guarded_chunk_v1","transfer_id":TRANSFER,"attempt_id":TRACK,"attempt_generation":7,
           "max_chunk_bytes":524288,"working_dir":"workspace","files":[{"index":0,"path":"best.pt","max_size_bytes":1024,"next_offset":0}]}
     def dispatch(actor,node,action,payload):
+        """返回带指定错误码的失败响应，清单阶段之外先放行清单。"""
         identity={k:payload[k] for k in ("job_id","attempt_id","attempt_generation","artifact_attempt_id","transfer_id")}
         if action.endswith(":collect_manifest") and stage=="chunk":
             result={**identity,"protocol":"guarded_chunk_v1","files":[{"index":0,"status":"ready","size_bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}]}
