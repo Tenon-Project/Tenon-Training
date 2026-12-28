@@ -1554,6 +1554,7 @@ def _extract_v3_container_id(create_resp) -> str:
     """提取 V3 Docker identity；拒绝会污染状态/日志的非安全 token。"""
 
     def normalize(value: object) -> str:
+        """校验容器 ID 为长度受限的安全 token，非法返回空串。"""
         if (
             type(value) is not str
             or not value

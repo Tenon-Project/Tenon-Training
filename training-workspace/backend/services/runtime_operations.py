@@ -1,3 +1,5 @@
+"""工作区 Runtime 操作服务：启动/停止/删除编排、租约续期与扩展清单装配。"""
+
 from __future__ import annotations
 
 import re
@@ -57,13 +59,12 @@ _EXTENSION_MANIFEST_MAX_BYTES = 60_000
 
 
 def _extension_policy_descriptors(policy: Mapping[str, object]) -> tuple[tuple[dict[str, object], str], ...]:
-    """Normalize the persisted policy while keeping legacy list policies valid.
+    """归一化持久化的扩展策略，同时保持旧版列表策略有效。
 
-    New policy writers may persist either a list of descriptors carrying a
-    ``mode``/``policy`` field or a mapping with ``default``, ``allow`` and
-    ``deny`` lists.  The repository deliberately returns the JSON value
-    untouched, so this boundary is also where unknown modes and malformed
-    descriptors are rejected before they can reach a Runtime.
+    新的策略写入方可能持久化带 ``mode``/``policy`` 字段的描述符列表，
+    也可能持久化带 ``default``、``allow``、``deny`` 列表的映射。仓储
+    刻意原样返回 JSON 值，因此这个边界也是未知 mode 与畸形描述符
+    在到达 Runtime 之前被拒绝的地方。
     """
     raw = policy.get("extensions_json")
     grouped: list[tuple[object, object]] = []
@@ -124,6 +125,7 @@ def _inference_models(
     *,
     workspace_id: str,
 ) -> dict[str, str] | None:
+    """把推理 provider 目录编译为 Broker sidecar 注入环境变量。"""
     if not isinstance(values, tuple):
         raise WorkspaceProtocolError("workspace inference provider catalog is invalid")
     if not _UUID.fullmatch(workspace_id):
@@ -188,12 +190,11 @@ def _inference_models(
 
 
 def _runtime_panel_origin(value: object) -> str:
-    """Return only a normalized Panel origin for Runtime environment injection.
+    """只返回归一化后的 Panel origin，供 Runtime 环境注入。
 
-    ``validate_runtime_defaults`` performs the policy/allowlist validation at
-    template admission time.  Keep this helper defensive as well because its
-    result crosses the Panel-to-Runtime trust boundary and is injected into a
-    container environment.
+    ``validate_runtime_defaults`` 在模板准入时执行策略/白名单校验。
+    这个辅助函数也保持防御性，因为它的结果跨越 Panel 到 Runtime 的
+    信任边界并被注入容器环境。
     """
     raw = str(value or "").strip().rstrip("/")
     parsed = urlsplit(raw)
@@ -221,6 +222,8 @@ def _runtime_panel_origin(value: object) -> str:
 
 
 class WorkspaceRuntimeOperationService:
+    """工作区 Runtime 操作服务：启动、停止、删除的完整编排与状态机推进。"""
+
     def __init__(
         self,
         repository: WorkspaceRuntimeOperationRepository,
@@ -250,6 +253,7 @@ class WorkspaceRuntimeOperationService:
         resolve_runtime_placement: Callable[[str], object] | None = None,
         choose_runtime_target: Callable[[dict[str, object]], object] | None = None,
     ) -> None:
+        """绑定仓储、生命周期/镜像/能力服务与 Runtime Control 回调。"""
         if type(repository) is not WorkspaceRuntimeOperationRepository:
             raise TypeError("repository must be WorkspaceRuntimeOperationRepository")
         if type(lifecycle) is not WorkspaceLifecycleService:
@@ -299,12 +303,14 @@ class WorkspaceRuntimeOperationService:
         self._require_code_policy = require_code_policy
 
     def _clock(self) -> datetime:
+        """读取时钟并归一为 UTC 时间。"""
         value = self._now()
         if not isinstance(value, datetime):
             raise WorkspaceProtocolError("workspace runtime clock invalid")
         return ensure_aware_datetime(value).astimezone(timezone.utc)
 
     def process(self, payload: object) -> dict[str, object]:
+        """按任务 kind 分派启动/停止/删除处理；启动不可用走失败结算路径。"""
         data = _task(payload)
         try:
             return {"start": self._start, "stop": self._stop, "delete": self._delete}[data["kind"]](data)
@@ -316,6 +322,7 @@ class WorkspaceRuntimeOperationService:
                 error_code=error.failure['code'], error_message=error.message, error_details=error.failure['details'])
 
     def _facts(self, data: Mapping[str, object]):
+        """读取工作区与操作事实并把底层异常翻译为协议/冲突错误。"""
         try:
             return self._repository.facts(
                 workspace_id=data["workspace_id"], operation_id=data["operation_id"], kind=data["kind"]
@@ -345,6 +352,7 @@ class WorkspaceRuntimeOperationService:
             ) from error
 
     def _start(self, data: dict[str, object]) -> dict[str, object]:
+        """启动编排：校验代码访问与存储可写、解析放置、准备镜像、签发能力并启动 Runtime。"""
         workspace, operation = self._facts(data)
         if operation["state"] == "succeeded":
             return {"workspace": workspace, "operation": operation}
@@ -521,6 +529,7 @@ class WorkspaceRuntimeOperationService:
             raise WorkspaceProtocolError("workspace inference capability binding differs")
 
     def _assert_current_start(self, data: dict[str, object], runtime: dict[str, object]) -> None:
+        """复查启动是否仍有效；被取代时吊销能力并取消启动清理。"""
         try:
             workspace, operation = self._facts(data)
             version = self._require_code_access(workspace['project_id'], workspace['owner_user_id'])
@@ -542,6 +551,7 @@ class WorkspaceRuntimeOperationService:
             raise
 
     def _stop(self, data: dict[str, object]) -> dict[str, object]:
+        """停止编排：校验租约与检查点、取消残留启动、停止 Runtime 并吊销能力。"""
         workspace, operation = self._facts(data)
         if operation["state"] == "succeeded" or (
             operation["state"] == "failed" and operation.get("error_code") == "runtime_stop_save_blocked"
@@ -686,6 +696,7 @@ class WorkspaceRuntimeOperationService:
         )
 
     def _delete(self, data: dict[str, object]) -> dict[str, object]:
+        """删除编排：吊销 Git 凭据、回收私有快照点后删除卷并结算。"""
         workspace, operation = self._facts(data)
         if operation["state"] == "succeeded":
             return {"workspace": workspace, "operation": operation}
@@ -809,6 +820,7 @@ class WorkspaceRuntimeOperationService:
             )
 
     def _finalize_deploy_key_migration(self, workspace, operation) -> None:
+        """完成 deploy key 迁移：吊销旧 OAuth 凭据并标记密钥已验证。"""
         try:
             migration = self._repository.deploy_key_migration_facts(
                 workspace_id=workspace["id"],
@@ -873,6 +885,7 @@ class WorkspaceRuntimeOperationService:
             )
 
     def _checkpoint_stop_binding(self, workspace, operation, binding) -> dict[str, object]:
+        """获取或创建停止检查点：优先用已存检查点，否则按当前租约落账。"""
         result = operation.get("result_json")
         checkpoint = dict(result).get("runtime_stop_binding") if isinstance(result, Mapping) else None
         if checkpoint is not None:
@@ -894,6 +907,7 @@ class WorkspaceRuntimeOperationService:
         return _stop_binding(stored, workspace["id"], binding["lease_id"])
 
     def _pool(self, workspace, *, require_available: bool = True) -> dict[str, object]:
+        """按工作区绑定解析 Runtime Pool 并校验可用性。"""
         raw = self._list_pools({
             "user_id": workspace["owner_user_id"],
             "username": f"user-{workspace['owner_user_id']}",
@@ -921,6 +935,7 @@ class WorkspaceRuntimeOperationService:
         return pool
 
     def _runtime_spec(self, workspace, pool: Mapping[str, object], *, operation_id: str) -> dict[str, object]:
+        """构建完整 Runtime spec：资源、卷、网络白名单、Secret 挂载与环境变量。"""
         try:
             facts = self._repository.runtime_spec_facts(workspace, operation_id=operation_id)
         except (LookupError, PluginError, TypeError, ValueError) as error:
@@ -1122,6 +1137,7 @@ class WorkspaceRuntimeOperationService:
         allowed_hosts: tuple[object, ...],
         allowed_ports: tuple[object, ...],
     ) -> tuple[dict[str, str], list[dict[str, object]]]:
+        """按策略与安装记录构建受管扩展清单环境变量与公钥挂载。"""
         facts = self._repository.extension_runtime_facts(workspace)
         project_id = workspace["project_id"]
         policy = next((item for item in facts["policies"] if item.get("project_id") == project_id), None)
@@ -1218,6 +1234,7 @@ class WorkspaceRuntimeOperationService:
 
     @staticmethod
     def _extension_source(sources: tuple[dict[str, object], ...], descriptor: Mapping[str, object]) -> dict[str, object]:
+        """按制品/签名引用前缀唯一匹配扩展发布源。"""
         artifact_ref = descriptor.get("artifact_ref")
         signature_ref = descriptor.get("signature_ref")
         if type(artifact_ref) is not str or type(signature_ref) is not str:
@@ -1236,6 +1253,7 @@ class WorkspaceRuntimeOperationService:
 
     @staticmethod
     def _extension_object_key(reference: object) -> str:
+        """从受管对象引用提取对象 key 并拒绝路径穿越。"""
         if type(reference) is not str or not reference.startswith(_EXTENSION_OBJECT_PREFIX):
             raise WorkspaceProtocolError("workspace extension object reference is invalid")
         key = reference[len(_EXTENSION_OBJECT_PREFIX):]
@@ -1244,6 +1262,7 @@ class WorkspaceRuntimeOperationService:
         return key
 
     def _presigned_extension_url(self, key: str, allowed_hosts: tuple[object, ...], allowed_ports: tuple[object, ...]) -> str:
+        """签发扩展制品预签名 URL 并校验落在出口策略内。"""
         value = self._presign_extension_artifact(key)
         if type(value) is not str:
             raise WorkspaceProtocolError("workspace extension download URL is invalid")
@@ -1263,6 +1282,8 @@ class WorkspaceRuntimeOperationService:
 
 
 class WorkspaceRuntimeRenewalService:
+    """工作区 Runtime 租约续期服务：校验绑定与租约一致后续期。"""
+
     def __init__(
         self,
         repository: WorkspaceRuntimeOperationRepository,
@@ -1271,6 +1292,7 @@ class WorkspaceRuntimeRenewalService:
         renew_runtime: Callable[[dict[str, object]], object],
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
+        """绑定仓储、租约解析与续期回调。"""
         if type(repository) is not WorkspaceRuntimeOperationRepository:
             raise TypeError("repository must be WorkspaceRuntimeOperationRepository")
         self._repository = repository
@@ -1279,6 +1301,7 @@ class WorkspaceRuntimeRenewalService:
         self._now = now
 
     def process(self, payload: object) -> dict[str, object]:
+        """处理一条续期任务：校验绑定/租约/版本一致后调用续期并落账。"""
         data = _renewal_task(payload)
         try:
             workspace, binding = self._repository.renewal_facts(workspace_id=data["workspace_id"])
@@ -1325,13 +1348,17 @@ class WorkspaceRuntimeRenewalService:
 
     @staticmethod
     def _result(data, expires_at, *, state):
+        """构造续期结果响应并校验过期时间。"""
         if type(expires_at) is not str or not expires_at:
             raise WorkspaceProtocolError("Runtime renewal expiry is invalid")
         return {"workspace_id": data["workspace_id"], "lease_id": data["lease_id"], "state": state, "expires_at": expires_at}
 
 
 class WorkspaceRuntimeRenewalDispatchService:
+    """续期任务派发服务：批量取出待续期任务并派发。"""
+
     def __init__(self, repository: WorkspaceRuntimeOperationRepository, *, dispatch_renewal):
+        """绑定仓储与派发回调。"""
         if type(repository) is not WorkspaceRuntimeOperationRepository:
             raise TypeError("repository must be WorkspaceRuntimeOperationRepository")
         if not callable(dispatch_renewal):
@@ -1340,6 +1367,7 @@ class WorkspaceRuntimeRenewalDispatchService:
         self._dispatch = dispatch_renewal
 
     def run(self, *, limit: int = 1000) -> int:
+        """批量派发续期任务，返回派发条数。"""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("renewal dispatch limit must be between 1 and 1000")
         rows = self._repository.renewal_tasks(limit=limit)
@@ -1349,6 +1377,7 @@ class WorkspaceRuntimeRenewalDispatchService:
 
 
 def _task(value: object) -> dict[str, object]:
+    """校验并归一化 Runtime 操作任务字段。"""
     if not isinstance(value, Mapping) or set(value) != _TASK_FIELDS:
         raise WorkspaceProtocolError("runtime task fields are invalid")
     result = dict(value)
@@ -1362,6 +1391,7 @@ def _task(value: object) -> dict[str, object]:
 
 
 def _renewal_task(value: object) -> dict[str, object]:
+    """校验并归一化续期任务字段。"""
     if not isinstance(value, Mapping) or set(value) != _RENEWAL_TASK_FIELDS:
         raise WorkspaceProtocolError("runtime renewal task fields are invalid")
     result = dict(value)
@@ -1374,6 +1404,7 @@ def _renewal_task(value: object) -> dict[str, object]:
 
 
 def _template(template: Mapping[str, object], pool: Mapping[str, object], *, built_digest: str | None = None) -> None:
+    """校验模板可启动：滚动状态、漏洞状态、摘要与出处完整性。"""
     if template.get("rollout_state") not in {"canary", "active", "deprecated"}:
         raise WorkspaceConflictError("Workspace Runtime template is not startable")
     if template.get("vulnerability_state") != "clean":
@@ -1391,6 +1422,7 @@ def _template(template: Mapping[str, object], pool: Mapping[str, object], *, bui
 
 
 def _binding_summary(value: object, *, workspace_id: str, states: set[str]) -> dict[str, object]:
+    """校验并归一化 Runtime 绑定响应。"""
     if not isinstance(value, Mapping) or set(value) != _BINDING_FIELDS:
         raise WorkspaceProtocolError("Runtime binding response fields are invalid")
     result = dict(value)
@@ -1407,6 +1439,7 @@ def _binding_summary(value: object, *, workspace_id: str, states: set[str]) -> d
 
 
 def _stopped_binding_summary(value: object, *, workspace_id: str, states: set[str]) -> dict[str, object]:
+    """校验停止响应并附加未保存风险标志。"""
     if not isinstance(value, Mapping) or set(value) != _STOPPED_BINDING_FIELDS:
         raise WorkspaceProtocolError("Runtime stop response fields are invalid")
     result = dict(value)
@@ -1419,6 +1452,7 @@ def _stopped_binding_summary(value: object, *, workspace_id: str, states: set[st
 
 
 def _lease_summary(value: object, workspace_id: str) -> dict[str, object]:
+    """解析租约并要求处于激活状态。"""
     result = _lease_resolution(value, workspace_id)
     if result['active'] is not True:
         raise WorkspaceConflictError("Workspace Runtime lease is inactive")
@@ -1426,6 +1460,7 @@ def _lease_summary(value: object, workspace_id: str) -> dict[str, object]:
 
 
 def _lease_resolution(value: object, workspace_id: str) -> dict[str, object]:
+    """校验并归一化租约响应；非激活租约要求零值字段。"""
     if not isinstance(value, Mapping) or set(value) != _LEASE_FIELDS:
         raise WorkspaceProtocolError("Runtime lease response fields are invalid")
     result = dict(value)
@@ -1443,6 +1478,7 @@ def _lease_resolution(value: object, workspace_id: str) -> dict[str, object]:
 
 
 def _stop_binding(value: object, workspace_id: str, lease_id: str) -> dict[str, object]:
+    """校验停止检查点与租约身份一致。"""
     if not isinstance(value, Mapping) or set(value) != {"lease_id", "fencing_epoch", "placement_version"}:
         raise WorkspaceProtocolError("Runtime stop checkpoint is invalid")
     result = dict(value)
@@ -1455,6 +1491,7 @@ def _stop_binding(value: object, workspace_id: str, lease_id: str) -> dict[str, 
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验 UUID 字段必须为规范形式并返回归一化值。"""
     try:
         normalized = str(uuid.UUID(str(value)))
     except (AttributeError, TypeError, ValueError) as exc:

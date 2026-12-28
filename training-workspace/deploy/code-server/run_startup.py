@@ -1,3 +1,4 @@
+"""容器启动脚本守护入口：以受限环境在超时约束内执行 startup.sh。"""
 import os
 import signal
 import subprocess
@@ -6,6 +7,15 @@ from pathlib import Path
 
 
 def run(script: Path, seconds: int) -> int:
+    """以非 root 身份、净化环境变量运行启动脚本并强制超时终止。
+
+    Args:
+        script: 要执行的启动脚本路径。
+        seconds: 超时秒数，须位于 1 至 3600 之间。
+
+    Returns:
+        脚本退出码；root 身份或参数非法时返回 126，超时被强杀时返回 124。
+    """
     if os.geteuid() == 0 or not 1 <= seconds <= 3600:
         return 126
     allowed = (

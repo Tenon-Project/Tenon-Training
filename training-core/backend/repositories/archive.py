@@ -276,6 +276,7 @@ class ArchiveRepository:
             raise ValueError("归档扫描上限必须在 1 到 200 之间")
         with self.__data.transaction() as transaction:
             def read_page(page: int) -> PageDTO:
+                """读取并校验指定页的归档候选任务分页响应。"""
                 jobs = transaction.repository("TrainingJob").list(DataQuery(
                     filters=(DataFilter("state", "in", _TERMINAL_STATES),),
                     ordering=(DataSort("id"),),

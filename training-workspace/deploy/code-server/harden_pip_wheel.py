@@ -1,9 +1,9 @@
-"""Remove the unused vulnerable pkg_resources backend from the pinned pip wheel.
+"""从钉定版本的 pip wheel 中移除存在漏洞且未使用的 pkg_resources 后端。
 
-The workspace image uses Python 3.13 only. pip already defaults to importlib.metadata
-on Python >=3.11, and removes the old backend for 3.14. Remove the actual code,
-not just the scanner inventory, and rebuild RECORD for normal wheel installation
-and ensurepip/venv use. The original APK wheel is authenticated by its exact SHA.
+工作区镜像仅使用 Python 3.13。pip 在 >=3.11 已默认使用
+importlib.metadata，并在 3.14 移除旧后端。这里移除的是实际代码
+而非仅扫描器清单，并重建 RECORD 以支持常规 wheel 安装与
+ensurepip/venv 使用。原始 APK wheel 以其精确 SHA 认证。
 """
 from __future__ import annotations
 
@@ -28,9 +28,11 @@ VENDOR = "pip/_vendor/vendor.txt"
 VENDORED = "pip/_vendor/pkg_resources"
 
 def hashed(data: bytes) -> str:
+    """计算字节的 wheel RECORD 风格摘要（sha256 + URL 安全 Base64）。"""
     return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
 
 def patch(source: Path, destination: Path) -> None:
+    """校验上游 wheel 摘要后移除 pkg_resources 后端并重建清单与 SBOM。"""
     upstream_sha = hashlib.sha256(source.read_bytes()).hexdigest()
     if upstream_sha not in (ORIGINAL_SHA, PYPI_SHA):
         raise ValueError("Unexpected upstream pip wheel digest")

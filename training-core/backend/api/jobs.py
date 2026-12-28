@@ -1,4 +1,4 @@
-"""TrainingJob HTTP views — submit + cancel + get + list."""
+"""训练任务 HTTP 视图：提交、取消、查询与列表。"""
 from __future__ import annotations
 
 from src.plugin_sdk.optional_member import read_optional_member
@@ -45,6 +45,7 @@ def _dto_to_response(
     include_dataset_metadata: bool | None = None,
     diagnosis_summary: dict[str, object] | None = None,
 ):
+    """把任务 DTO 序列化为 API 响应字典（含节点摘要、引用标签与诊断摘要）。"""
     node_summaries = node_summary_map(dto.assigned_node_uuids) if include_node_summaries else {}
     reference_labels = job_query_service._job_reference_labels(
         dto, include_dataset_metadata=(
@@ -121,6 +122,15 @@ def _dto_to_response(
 
 
 def submit_job(request: HttpRequest, experiment_id) -> JsonResponse:
+    """提交训练任务：校验请求体与代码来源后委托 SubmissionService。
+
+    Args:
+        request: HTTP 请求。
+        experiment_id: 目标实验 ID。
+
+    Returns:
+        201（新任务）或 200（幂等重放）的提交结果。
+    """
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -216,6 +226,7 @@ def submit_job(request: HttpRequest, experiment_id) -> JsonResponse:
 
 
 def cancel_job(request: HttpRequest, job_id) -> JsonResponse:
+    """取消训练任务并返回最新状态。"""
     try:
         actor = H.require_actor(request)
         H.parse_request_body(request, allowed=set())
@@ -230,6 +241,7 @@ def cancel_job(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def retry_job(request: HttpRequest, job_id) -> JsonResponse:
+    """重试训练任务：可选覆盖优先级、时限与恢复检查点。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -256,6 +268,7 @@ def retry_job(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def clone_job(request: HttpRequest, job_id) -> JsonResponse:
+    """克隆训练任务：允许覆盖执行规格后派生新任务。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -284,7 +297,7 @@ def clone_job(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def _detail_allocations(dto, *, data=None) -> dict[str, object]:
-    """Project-authorized, job-scoped resource summary; never expose allocation IDs."""
+    """项目授权、任务粒度的资源摘要；绝不暴露分配 ID。"""
     from src.plugin_sdk.data import DataFilter
     from ..scheduler.compute_resources import compute_reservations
 
@@ -310,7 +323,7 @@ _SENSITIVE_DISPLAY_NAME_RE = re.compile(
 
 
 def _secret_environment_names(dto, reference_labels=()) -> list[str]:
-    """Project credential references are not display names, especially legacy UUIDs."""
+    """项目凭据引用不是展示名，尤其是遗留 UUID 形态；只回显合法环境变量名。"""
     names = set()
     for index, reference in enumerate(dto.secret_refs):
         label = reference_labels[index] if index < len(reference_labels) else None
@@ -327,7 +340,7 @@ def _secret_environment_names(dto, reference_labels=()) -> list[str]:
 
 
 def _detail_environment_projection(dto, reference_labels=()) -> dict[str, object]:
-    """Safe public detail view; keep raw DTO and runner/resubmit APIs unchanged."""
+    """安全的公开详情视图；保持原始 DTO 与 runner/重提交 API 不变。"""
     hidden = set(_secret_environment_names(dto, reference_labels))
     ordinary = {}
     for name, value in dto.env_vars.items():
@@ -348,6 +361,7 @@ def _detail_environment_projection(dto, reference_labels=()) -> dict[str, object
 
 
 def get_job(request: HttpRequest, job_id) -> JsonResponse:
+    """返回任务详情：资源分配、产出物、诊断、环境投影与生命周期时间戳。"""
     try:
         actor = H.require_actor(request)
         enforce_field_shape(dict(request.GET), allowed=set())
@@ -396,6 +410,7 @@ def get_job(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def get_job_timeline(request: HttpRequest, job_id) -> JsonResponse:
+    """返回任务时间线或事件流（view=timeline/events，支持分页）。"""
     try:
         actor = H.require_actor(request)
         enforce_field_shape(request.GET, allowed={'view', 'limit', 'page'})
@@ -431,10 +446,10 @@ def get_job_resource_series(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def get_job_metrics(request: HttpRequest, job_id) -> JsonResponse:
-    """Read the actual Job metrics, independent of SDK tracking-run existence.
+    """读取实际的任务指标，独立于 SDK tracking-run 是否存在。
 
-    The route enforces job.read. Tracking data also requires tracking.read;
-    membership and job identity are validated in the shared query service.
+    路由强制 job.read；Tracking 数据另需 tracking.read；成员与任务身份
+    在共享查询服务中校验。
     """
     try:
         actor = H.require_actor(request)
@@ -533,6 +548,7 @@ def export_job_logs(request: HttpRequest, job_id) -> HttpResponse | JsonResponse
 
 
 def resolve_job_diagnosis(request: HttpRequest, job_id, diagnosis_code) -> JsonResponse:
+    """解决（关闭）任务失败诊断条目，支持幂等键与处理备注。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -570,7 +586,7 @@ def replay_runner_cleanup_diagnosis(request: HttpRequest, job_id, diagnosis_code
 
 
 def _list_job_gpu_summaries(items, *, data=None) -> dict[str, list[dict[str, object]]]:
-    """Read only already RBAC-authorized page IDs; retain last assignment, never all retry history."""
+    """只读取已通过 RBAC 授权的页内 ID；保留最近一次分配，绝不展开全部重试历史。"""
     from src.plugin_sdk.data import DataFilter, DataQuery, DataSort, RelationPath
     from ..scheduler.repositories import GpuAllocationRecord, GpuDeviceRecord
 
@@ -612,6 +628,7 @@ def _list_job_gpu_summaries(items, *, data=None) -> dict[str, list[dict[str, obj
 
 
 def list_jobs(request: HttpRequest) -> JsonResponse:
+    """分页列出训练任务：筛选、排序、诊断与 GPU 摘要批量装配。"""
     try:
         actor = H.require_actor(request)
         query = parse_job_list_query({key: request.GET.getlist(key) for key in request.GET.keys()})
@@ -659,6 +676,7 @@ def list_jobs(request: HttpRequest) -> JsonResponse:
 
 
 def delete_job(request: HttpRequest, job_id) -> JsonResponse:
+    """请求永久删除任务：必须显式 confirm，可携带审批令牌。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(request, allowed={'approval_token', 'confirm'}, required={'confirm'})
@@ -687,12 +705,14 @@ def archive_job(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def _validate_resubmit_placement(request, actor, job_id: str, node_constraint: dict | None = None) -> None:
+    """校验重提交/克隆约束中的节点对当前用户可见。"""
     source = job_query_service.get_job(actor, job_id)
     constraint = source.node_constraint_json if node_constraint is None else node_constraint
     validate_visible_placement_nodes(request, str(source.project_id), constraint.get('node_uuids', []))
 
 
 def _parse_resubmit_overrides(body: dict, *, allow_spec_changes: bool = False) -> dict:
+    """解析重提交/克隆的覆盖参数；克隆时额外允许执行规格变更。"""
     overrides = {
         'idempotency_key': parse_optional_str(body, 'idempotency_key', max_length=100),
         'priority': parse_int(body['priority'], 'priority', minimum=-1000, maximum=1000) if 'priority' in body else None,

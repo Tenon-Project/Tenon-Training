@@ -238,6 +238,7 @@ class GitSshBroker:
                     tasks.append(watcher)
 
                 async def wait_for_operation() -> int:
+                    """等待全部 IO 与监控任务收敛后返回子进程退出码。"""
                     pending = set(tasks)
                     while wait in pending:
                         completed, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)

@@ -1,4 +1,4 @@
-"""Validation and immutable evidence for the isolated image build service."""
+"""隔离镜像构建服务的校验与不可变证据协议。"""
 from __future__ import annotations
 
 import hashlib
@@ -28,14 +28,17 @@ STAGES = {
 
 
 def canonical(value):
+    """序列化为规范 JSON 字节（键排序、紧凑分隔符、UTF-8）。"""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
 def sha(value):
+    """计算字节的 SHA-256 十六进制摘要。"""
     return hashlib.sha256(value).hexdigest()
 
 
 def job_parts(job):
+    """解析构建任务标识为 (任务 UUID, 架构, 尝试号) 三元组。"""
     match = JOB.fullmatch(job)
     if not match or str(UUID(match[1])) != match[1] or int(match[3]) > 30:
         raise ValueError("Invalid job")
@@ -43,6 +46,7 @@ def job_parts(job):
 
 
 def validate(job, body):
+    """校验构建任务与配方载荷：架构一致、摘要匹配、脚本与软件清单合法。"""
     _, arch, _ = job_parts(job)
     if type(body) is not dict or set(body) != {"recipe", "recipe_hash", "arch"}:
         raise ValueError("Invalid job")
@@ -89,6 +93,7 @@ def validate(job, body):
 
 
 def pinned_base(reference):
+    """校验基础镜像引用带摘要钉定且仓库名合法。"""
     if type(reference) is not str or "@" not in reference:
         raise ValueError("Base digest required")
     repo, digest = reference.rsplit("@", 1)
@@ -98,6 +103,7 @@ def pinned_base(reference):
 
 
 def validate_settings(settings):
+    """校验构建器设置：目标仓库、架构目录、证据桶、网络与代理策略。"""
     repository = settings["repository"]
     if type(repository) is not str or not REPOSITORY.fullmatch(repository) or ".." in repository or "//" in repository:
         raise ValueError("Invalid destination repository")
@@ -148,6 +154,7 @@ def validate_settings(settings):
 
 
 def verify_manifest(raw, expected):
+    """核验镜像清单摘要与结构：必须是单平台 OCI/Docker v2 清单。"""
     if not DIGEST.fullmatch(expected):
         raise ValueError("Invalid digest")
     if sha(raw) != expected[7:] and raw.endswith(b"\n"):
@@ -166,6 +173,7 @@ def verify_manifest(raw, expected):
 
 
 def extract_lock(run, image, directory, recipe):
+    """按不可变摘要导出最终镜像并提取锁文件与启动脚本证据。"""
     # Read final-image evidence by immutable digest, without executing it.
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         archive = Path(tmp) / "image.tar"
@@ -191,6 +199,7 @@ def extract_lock(run, image, directory, recipe):
 
 
 def put_evidence(client, settings, digest, name, content):
+    """把构建证据写入证据桶并返回对象引用 URI。"""
     if not content or len(content) > MAX_EVIDENCE_BYTES:
         raise ValueError("Invalid image evidence size")
     key = "workspace/builds/" + digest[7:] + "/" + name
@@ -199,6 +208,7 @@ def put_evidence(client, settings, digest, name, content):
 
 
 def clean_scan(report):
+    """解析漏洞扫描报告：要求覆盖 OS 包且无 HIGH/CRITICAL 才判干净。"""
     result = json.loads(report)
     if type(result) is not dict or not isinstance(result.get("Results"), list) or not result["Results"]:
         raise ValueError("Scanner did not report image results")
@@ -222,7 +232,7 @@ def clean_scan(report):
 
 
 def validate_scan_database(cache: Path, now: datetime | None = None):
-    """Fail closed on stale, missing or impossible vulnerability DB metadata."""
+    """对过期、缺失或不可能的漏洞库元数据采取 fail-closed。"""
     now = datetime.now(timezone.utc) if now is None else now
     try:
         metadata = json.loads((cache / "db" / "metadata.json").read_bytes())
@@ -237,10 +247,10 @@ def validate_scan_database(cache: Path, now: datetime | None = None):
 
 
 def package_proxy_args(settings):
-    """Predefined BuildKit proxy args are not persisted in image history.
+    """构造预定义 BuildKit 代理参数（不持久化进镜像历史）。
 
-    The proxy is operator configured, credential-free and reachable only on
-    the isolated execution bridge. The recipe cannot choose an egress endpoint.
+    代理由运维方配置、无凭据且仅可达隔离执行桥；配方不能自选
+    出口端点。
     """
     proxy = settings.get("package_proxy")
     if proxy is None:
@@ -253,7 +263,7 @@ def package_proxy_args(settings):
 
 
 def validate_scan_database_provenance(cache: Path):
-    """A preheated DB must match operator-recorded official layer and raw hashes."""
+    """预热漏洞库必须与运维记录的官方层与原始摘要一致。"""
     database = cache / "db"
     validate_scan_database(cache)
     try:

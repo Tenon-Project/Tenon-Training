@@ -250,6 +250,7 @@ def _cancel_check(deps: LifecycleDeps, *, actor: dict, job_id: str, node_uuid: s
     last = [float("-inf")]
 
     def check(*, force: bool = False):
+        """带 2 秒节流的取消状态检查；确认取消后禁止派发重放。"""
         now = deps.clock()
         if not force and now - last[0] < 2.0:
             return
@@ -272,6 +273,7 @@ class _VenvDispatchRejectedError(VenvDispatchError):
     """节点明确拒绝请求，且确认未创建目标资源。"""
 
     def __init__(self, message: str, *, preparation_logs_incomplete: bool = False):
+        """记录拒绝消息并标记准备日志是否不完整。"""
         super().__init__(message)
         self.preparation_logs_incomplete = preparation_logs_incomplete
 
@@ -1614,6 +1616,7 @@ def _extract_v3_process_id(result) -> str:
     """把 V3 process identity 规范化为 ``pid:<positive decimal>``。"""
 
     def normalize(value: object) -> str:
+        """把 int 或 pid 前缀文本规范化为 ``pid:<正十进制>``，非法返回空。"""
         if type(value) is int:
             return f"pid:{value}" if value > 0 else ""
         if type(value) is not str or not value or value != value.strip():

@@ -1,3 +1,4 @@
+"""工作区只读代理：为 training-workspace 提供经权限校验的资源读取视图。"""
 from src.plugin_sdk.optional_member import read_optional_member
 from src.plugin_sdk.errors import PluginPermissionError, PluginValidationError
 from src.plugin_sdk.runtime import get_caller_plugin_id
@@ -27,6 +28,22 @@ _PRIORITY_KEYS = {0: "normal", 5: "high", 10: "urgent"}
 
 @actor_required()
 def workspace_read(actor, *, project_id, workspace_id, query, runtime_binding=None):
+    """按查询类型为工作区读者返回受限的资源列表、详情或日志流票据。
+
+    Args:
+        actor: 当前操作者身份。
+        project_id: 项目 ID。
+        workspace_id: 工作区 ID。
+        query: 查询字典（``kind``/``page`` 及可选 ``id`` 等）。
+        runtime_binding: 工作区运行时绑定（流票据必需）。
+
+    Returns:
+        查询结果字典（列表、详情、日志块或流票据）。
+
+    Raises:
+        PluginPermissionError: 调用方插件、权限或归属校验失败。
+        PluginValidationError: 查询字段非法。
+    """
     if get_caller_plugin_id() != "training-workspace":
         raise PluginPermissionError("training.workspace_reader_denied")
     project = canonical_id(project_id)
@@ -54,6 +71,7 @@ def workspace_read(actor, *, project_id, workspace_id, query, runtime_binding=No
     from . import dataset, envpreset, experiment, job_query, log_ingest
 
     def stream_ticket(local, metadata):
+        """签发绑定工作区运行时的实时流订阅票据。"""
         from .view_realtime_stream import _ensure_stream
         if type(runtime_binding) is not dict or runtime_binding.get("workspace_id") != workspace:
             raise PluginPermissionError("training.workspace_reader_denied")

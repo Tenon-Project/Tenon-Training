@@ -1,3 +1,4 @@
+"""工作区运行时租约看门狗：跟踪租约绑定并在失联/过期时撤销路由并隔离。"""
 from __future__ import annotations
 
 import asyncio
@@ -8,11 +9,14 @@ from typing import Awaitable, Callable
 
 @dataclass(frozen=True)
 class LeaseLostPolicy:
+    """租约丢失策略：续期间隔、租约 TTL 与丢失宽限期。"""
+
     renew_interval_seconds: int
     lease_ttl_seconds: int
     lost_grace_seconds: int
 
     def __post_init__(self) -> None:
+        """校验时序参数：正整数、TTL 覆盖至少五个续期间隔、宽限不超一个 TTL。"""
         values = (
             self.renew_interval_seconds,
             self.lease_ttl_seconds,
@@ -28,6 +32,8 @@ class LeaseLostPolicy:
 
 @dataclass(frozen=True)
 class WatchedRuntimeLease:
+    """被监视的运行时租约快照：绑定、围栏纪元、存储模式与失效时刻。"""
+
     workspace_id: str
     lease_id: str
     fencing_epoch: int
@@ -43,6 +49,8 @@ LeaseCallback = Callable[[WatchedRuntimeLease], Awaitable[None]]
 
 
 class RuntimeLeaseWatchdog:
+    """运行时租约看门狗：注册/续期/注销租约，控制面失联或过期时撤销路由并隔离运行时。"""
+
     def __init__(
         self,
         *,
@@ -51,6 +59,7 @@ class RuntimeLeaseWatchdog:
         revoke_route: LeaseCallback,
         fence_runtime: LeaseCallback,
     ) -> None:
+        """注入策略、时钟与路由撤销/运行时隔离回调。"""
         self._policy = policy
         self._clock = clock
         self._revoke_route = revoke_route
@@ -60,6 +69,7 @@ class RuntimeLeaseWatchdog:
         self._connected = True
 
     def get(self, workspace_id: str) -> WatchedRuntimeLease:
+        """读取工作区当前的被监视租约；未知工作区抛错。"""
         workspace = str(uuid.UUID(workspace_id))
         current = self._leases.get(workspace)
         if current is None:
@@ -76,6 +86,7 @@ class RuntimeLeaseWatchdog:
         storage_mode: str,
         expires_at: float,
     ) -> WatchedRuntimeLease:
+        """登记工作区的租约绑定；冲突或非法绑定时拒绝。"""
         workspace = str(uuid.UUID(workspace_id))
         lease = str(uuid.UUID(lease_id))
         if storage_mode not in {"node_local", "shared"}:
@@ -111,6 +122,7 @@ class RuntimeLeaseWatchdog:
         placement_version: int,
         expires_at: float,
     ) -> WatchedRuntimeLease:
+        """续期租约：校验绑定一致与到期时间前进后更新快照。"""
         workspace = str(uuid.UUID(workspace_id))
         current = self._leases.get(workspace)
         if current is None:
@@ -139,12 +151,12 @@ class RuntimeLeaseWatchdog:
         return renewed
 
     def can_report_stop_refusal(self, binding: WatchedRuntimeLease) -> bool:
-        """A live, authenticated node-local lease may report a save refusal
-        after reconnect, even before its next renewal clears route_revoked.
+        """判断存活的已认证节点本地租约能否上报可恢复的保存拒绝。
 
-        This is read-only: it neither restores a route nor extends a lease.
-        Disconnected, expired or fenced runtimes must never report a recoverable
-        refusal. A revoked shared-storage route remains ineligible.
+        重连后、下一次续期清除 route_revoked 之前，节点本地租约也
+        允许上报保存拒绝。本方法只读：既不恢复路由也不延长时间。
+        失联、过期或已隔离的运行时绝不能上报可恢复拒绝；被撤销路
+        由的共享存储租约保持不可上报。
         """
         now = self._clock()
         return (
@@ -157,6 +169,7 @@ class RuntimeLeaseWatchdog:
         )
 
     def unregister(self, *, workspace_id: str, fencing_epoch: int) -> None:
+        """按围栏纪元注销租约；纪元不符时抛错。"""
         workspace = str(uuid.UUID(workspace_id))
         current = self._leases.get(workspace)
         if current is None:
@@ -166,6 +179,7 @@ class RuntimeLeaseWatchdog:
         self._leases.pop(workspace, None)
 
     async def control_disconnected(self) -> None:
+        """控制面失联：撤销全部路由；共享存储租约立即隔离，本地租约进入宽限。"""
         async with self._lock:
             self._connected = False
             now = self._clock()
@@ -188,6 +202,7 @@ class RuntimeLeaseWatchdog:
                 self._leases[workspace_id] = current
 
     async def control_restored(self) -> None:
+        """控制面恢复：清除未过期且未隔离租约的丢失宽限。"""
         async with self._lock:
             now = self._clock()
             self._connected = True
@@ -203,6 +218,7 @@ class RuntimeLeaseWatchdog:
                 )
 
     async def tick(self) -> None:
+        """周期巡检：到期或超宽限的租约撤销路由并隔离运行时。"""
         async with self._lock:
             now = self._clock()
             for workspace_id in tuple(self._leases):

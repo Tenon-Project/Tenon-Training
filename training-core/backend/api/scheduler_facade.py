@@ -1,10 +1,8 @@
-"""Training-core HTTP facade for scheduler-owned queue and GPU pool APIs.
+"""training-core 面向调度器所属队列与 GPU 池 API 的 HTTP 门面。
 
-The frontend pages are registered by training-core, and queue/resource-pool
-business logic lives in the scheduler subpackage (merged into core in
-2026-12). These views keep the HTTP entry under /api/plugins/training-core/*
-and dispatch in-process to the scheduler service functions, preserving the
-scheduler's own local permission checks.
+前端页面由 training-core 注册，队列/资源池业务逻辑位于 scheduler 子包
+（2026-12 并入 core）。这些视图保持 /api/plugins/training-core/* 下的
+HTTP 入口，进程内直调调度器服务函数，并保留调度器自身的本地权限校验。
 """
 from __future__ import annotations
 
@@ -42,7 +40,10 @@ _SCHEDULER_LOCAL_PERMISSIONS = frozenset({
 
 
 class SchedulerFacadeError(Exception):
+    """调度器门面错误：携带稳定错误码与 HTTP 状态。"""
+
     def __init__(self, message: str, *, code: str = "training.scheduler.error", status: int = 400):
+        """记录错误消息、稳定错误码与 HTTP 状态。"""
         super().__init__(message)
         self.message = message
         self.code = code
@@ -50,6 +51,7 @@ class SchedulerFacadeError(Exception):
 
 
 def _mapping_get(value: Any, key: str, default: Any = None) -> Any:
+    """从 Mapping 或 dataclass 安全读取字段。"""
     if isinstance(value, Mapping):
         return value.get(key, default)
     if is_dataclass(value):
@@ -58,11 +60,13 @@ def _mapping_get(value: Any, key: str, default: Any = None) -> Any:
 
 
 def _query_value(request: HttpRequest, name: str, default: Any = None) -> Any:
+    """读取查询参数，缺省返回默认值。"""
     query = request.GET or {}
     return query.get(name, default)
 
 
 def _actor_context(request: HttpRequest) -> dict[str, Any]:
+    """从请求上下文构造操作者身份；未认证时抛 401。"""
     context = request.context
     principal = context.principal if context is not None else None
     if principal is not None and not principal.is_anonymous:
@@ -77,6 +81,7 @@ def _actor_context(request: HttpRequest) -> dict[str, Any]:
 
 
 def _bool_query(value: Any, *, default: bool = False) -> bool:
+    """解析布尔查询参数；未知取值一律 400。"""
     # 与调度器原 HTTP 层一致：未知布尔值一律 400，而不是静默按默认值处理。
     if value in (None, ""):
         return default
@@ -150,6 +155,7 @@ def _parse_body(
 
 
 def _parse_int(value: Any, field: str, *, default: int | None = None, minimum: int | None = None, maximum: int | None = None) -> int:
+    """解析整数字段并校验必填与取值范围。"""
     if value in (None, ""):
         if default is None:
             raise SchedulerFacadeError(f"{field} 必填", code="training.scheduler.invalid_param")
@@ -166,6 +172,7 @@ def _parse_int(value: Any, field: str, *, default: int | None = None, minimum: i
 
 
 def _list_payload(items: Iterable[Any], *, total: int | None = None, page: int = 1, page_size: int | None = None, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """构造分页响应负载并合并附加字段。"""
     payload = paginated_payload(items, total=total, page=page, page_size=page_size)
     if extra:
         payload.update(dict(extra))
@@ -173,6 +180,7 @@ def _list_payload(items: Iterable[Any], *, total: int | None = None, page: int =
 
 
 def _call_scheduler(api_name: str, actor: Mapping[str, Any], **kwargs):
+    """把 core 权限投影为调度器本地权限后进程内直调调度器服务。"""
     # HTTP routes are authorized with the training-core-scoped permission
     # (for example ``plugin.training-core.training.scheduler.capacity.read``),
     # while the scheduler service functions deliberately consume their own
@@ -224,6 +232,7 @@ def _call_scheduler(api_name: str, actor: Mapping[str, Any], **kwargs):
 
 
 def _handle(callable_) -> JsonResponse:
+    """统一执行入口并把各类异常翻译为调度器稳定错误响应。"""
     try:
         return callable_()
     except TrainingCoreError as exc:
@@ -257,7 +266,9 @@ def _handle(callable_) -> JsonResponse:
 
 
 def list_queue(request: HttpRequest) -> JsonResponse:
+    """列出调度队列详细快照；按任务读权限决定观察项脱敏。"""
     def run():
+        """执行队列快照查询与观察项脱敏。"""
         _check_query(request, frozenset())
         actor = _actor_context(request)
         # Resolve the exact detail-route permission with the authenticated host
@@ -284,7 +295,9 @@ def list_queue(request: HttpRequest) -> JsonResponse:
 
 
 def get_queue_telemetry_stream_ticket(request: HttpRequest) -> JsonResponse:
+    """签发队列遥测实时流票据。"""
     def run():
+        """签发并返回流票据。"""
         from ._helpers import require_actor
         from ..services.queue_realtime_stream import issue_queue_telemetry_stream_ticket
         _check_query(request, frozenset())
@@ -295,7 +308,9 @@ def get_queue_telemetry_stream_ticket(request: HttpRequest) -> JsonResponse:
 
 
 def adjust_queue_priority(request: HttpRequest, job_id) -> JsonResponse:
+    """调整队列条目优先级（-1000..1000）。"""
     def run():
+        """校验优先级并转发调整请求。"""
         body = _parse_body(request, allowed={"priority"}, required={"priority"})
         return json_response(_call_scheduler(
             "scheduler.queue.adjust_priority",
@@ -308,6 +323,7 @@ def adjust_queue_priority(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def requeue_job(request: HttpRequest, job_id) -> JsonResponse:
+    """把任务重新入队。"""
     return _handle(lambda: json_response(_call_scheduler(
         "scheduler.queue.requeue",
         _actor_context(request),
@@ -316,6 +332,7 @@ def requeue_job(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def cancel_queue_entry(request: HttpRequest, job_id) -> JsonResponse:
+    """取消队列条目。"""
     return _handle(lambda: json_response(_call_scheduler(
         "scheduler.queue.cancel",
         _actor_context(request),
@@ -330,6 +347,7 @@ def reset_job_dispatch(request: HttpRequest, job_id) -> JsonResponse:
     这是管理员显式承担风险的出口，重置后调度器会重新派发。
     """
     def run():
+        """解析重置参数并转发派发重置。"""
         body = _parse_body(
             request,
             allowed={"dispatch_id", "requeue"},
@@ -347,7 +365,9 @@ def reset_job_dispatch(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def list_resource_pools(request: HttpRequest) -> JsonResponse:
+    """列出资源池（可选包含已禁用）。"""
     def run():
+        """执行资源池列表查询。"""
         _check_query(request, frozenset({"include_disabled"}))
         return json_response(_list_payload(_call_scheduler(
             "scheduler.resource_pool.list",
@@ -361,6 +381,7 @@ def list_resource_pools(request: HttpRequest) -> JsonResponse:
 def resource_pool_catalog(request: HttpRequest) -> JsonResponse:
     """返回资源池目录的展示元数据；不接受任何查询参数。"""
     def run():
+        """执行目录读取并落审计。"""
         _check_query(request, frozenset())
         actor = _actor_context(request)
         result = _call_scheduler("scheduler.gpu.catalog", actor)
@@ -378,6 +399,7 @@ def resource_pool_catalog(request: HttpRequest) -> JsonResponse:
 def gpu_inventory(request: HttpRequest) -> JsonResponse:
     """返回节点级 GPU 库存；不接受筛选参数，避免绕过宿主可见性边界。"""
     def run():
+        """执行库存读取并落审计。"""
         if has_request_body(request):
             raise SchedulerFacadeError("库存读取不接受请求体", code="training.scheduler.unknown_field")
         _check_query(request, frozenset())
@@ -395,7 +417,9 @@ def gpu_inventory(request: HttpRequest) -> JsonResponse:
 
 
 def upsert_resource_pool(request: HttpRequest) -> JsonResponse:
+    """创建或更新资源池并落审计。"""
     def run():
+        """解析请求体、调用服务并记录审计。"""
         body = _parse_body(
             request,
             allowed={"slug", "name", "description", "enabled", "node_uuids", "devices"},
@@ -435,7 +459,9 @@ def upsert_resource_pool(request: HttpRequest) -> JsonResponse:
 
 
 def delete_resource_pool(request: HttpRequest, slug) -> JsonResponse:
+    """删除资源池；实际删除时落审计。"""
     def run():
+        """执行删除并按结果落审计。"""
         actor = _actor_context(request)
         slug_text = str(slug)
         deleted = _call_scheduler(
@@ -456,7 +482,9 @@ def delete_resource_pool(request: HttpRequest, slug) -> JsonResponse:
 
 
 def resource_pool_capacity(request: HttpRequest, slug=None) -> JsonResponse:
+    """查询资源池容量：单个池返回详情，未指定时返回列表。"""
     def run():
+        """执行容量查询并按参数形态组装响应。"""
         _check_query(request, frozenset())
         result = _call_scheduler(
             "scheduler.resource_pool.capacity",
@@ -473,6 +501,7 @@ def resource_pool_capacity(request: HttpRequest, slug=None) -> JsonResponse:
 def cluster_capacity(request: HttpRequest) -> JsonResponse:
     """返回集群 GPU 容量和节点展示名称，供资源感知提交表单使用。"""
     def run():
+        """查询集群容量并组装节点/厂商汇总视图。"""
         from ..serializers import parse_optional_uuid
         query = dict(request.GET or {})
         if set(query) - {"project_id"}:
@@ -528,6 +557,7 @@ def cluster_capacity(request: HttpRequest) -> JsonResponse:
 
 
 def _project_capacity(request: HttpRequest, project_id: str | None):
+    """按项目维度查询集群容量；项目可见节点过滤由调度器侧执行。"""
     options = {}
     if project_id:
         from ..services.project import get_project_for_user
@@ -545,6 +575,7 @@ def _project_capacity(request: HttpRequest, project_id: str | None):
 
 
 def validate_visible_placement_nodes(request: HttpRequest, project_id: str, nodes: list[str]) -> None:
+    """校验指定节点全部落在当前项目可见范围内，否则抛 IDOR。"""
     from ..exceptions import IDORError, UpstreamUnavailable
 
     if not nodes:
@@ -564,7 +595,9 @@ def validate_visible_placement_nodes(request: HttpRequest, project_id: str, node
 
 
 def resource_pool_allocations(request: HttpRequest, slug) -> JsonResponse:
+    """分页列出资源池分配明细。"""
     def run():
+        """解析分页参数并转发分配查询。"""
         _check_query(request, frozenset({"limit", "offset"}))
         limit = _parse_int(_query_value(request, "limit"), "limit", default=200, minimum=1, maximum=500)
         offset = _parse_int(_query_value(request, "offset"), "offset", default=0, minimum=0)
@@ -586,7 +619,9 @@ def resource_pool_allocations(request: HttpRequest, slug) -> JsonResponse:
 
 
 def set_gpu_device_state(request: HttpRequest) -> JsonResponse:
+    """设置 GPU 设备状态（维护/恢复）并落审计。"""
     def run():
+        """校验字段、调用服务并记录审计。"""
         body = _parse_body(
             request,
             allowed={"node_uuid", "accelerator_id", "state"},

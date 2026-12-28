@@ -1,7 +1,7 @@
-"""Native ZFS datasets managed by a narrowly scoped trusted host service.
+"""由范围严格受限的可信宿主服务管理的原生 ZFS 数据集。
 
-Only the host service invokes ZFS. The Agent receives a local root-only Unix
-socket; user containers never receive the socket, ZFS CLI or /dev/zfs.
+只有宿主服务调用 ZFS。Agent 只拿到本地 root-only Unix socket；
+用户容器永远不会拿到该 socket、ZFS CLI 或 /dev/zfs。
 """
 from __future__ import annotations
 
@@ -55,18 +55,24 @@ _logger = logging.getLogger(__name__)
 
 
 def _uuid(value: object) -> str:
+    """校验规范小写 UUID 字符串。"""
+
     if not isinstance(value, str) or not _UUID.fullmatch(value) or str(UUID(value)) != value:
         raise ManagedVolumeBackendError("ZFS dataset identity is invalid")
     return value
 
 
 def _number(value: str) -> int:
+    """解析 ZFS 数值属性。"""
+
     if not value.isascii() or not value.isdecimal() or len(value) > 20:
         raise ManagedVolumeBackendError("ZFS numeric property is invalid")
     return int(value)
 
 
 def _run(executable: str, args: tuple[str, ...]):
+    """以净化环境运行外部命令。"""
+
     return subprocess.run(
         (executable, *args), check=False, text=True, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90,
@@ -76,6 +82,8 @@ def _run(executable: str, args: tuple[str, ...]):
 
 @dataclass(frozen=True, slots=True)
 class _MountScope:
+    """挂载命名空间/根目录句柄：固定 key 并持有 pinned fd。"""
+
     # Mount namespaces alone are insufficient: mountinfo is relative to the
     # task's root. Bind-mounted aliases can have the same inode but different
     # mount IDs. Keep both handles pinned throughout this single scan so Linux
@@ -85,16 +93,18 @@ class _MountScope:
     root_fd: int
 
     def close(self) -> None:
+        """关闭 pinned 句柄。"""
+
         os.close(self.root_fd)
         os.close(self.namespace_fd)
 
 
 def _open_mount_scope(process: Path) -> _MountScope | None:
-    """Return a stable namespace/root key, or use the original per-PID path.
+    """返回稳定的命名空间/根 key，否则回退到原 per-PID 路径。
 
-    Linux O_PATH is necessary to inspect a root without opening or traversing
-    user files. The scope may disappear or be unobservable (e.g. a kernel
-    thread or zombie); none of those failures authorize skipping mountinfo.
+    Linux O_PATH 是必要的：检查 root 时不打开、不遍历用户文件。
+    scope 可能消失或不可观测（如内核线程或僵尸进程）；
+    任何一种失败都不允许跳过 mountinfo。
     """
     if not hasattr(os, "O_PATH"):
         return None
@@ -121,6 +131,8 @@ def _open_mount_scope(process: Path) -> _MountScope | None:
 
 
 def _scope_matches(process: Path, expected: tuple[int, int, int, int, int]) -> bool:
+    """判断进程挂载 scope 是否与期望 key 一致。"""
+
     scope = _open_mount_scope(process)
     if scope is None:
         return False
@@ -131,9 +143,11 @@ def _scope_matches(process: Path, expected: tuple[int, int, int, int, int]) -> b
 
 
 class ZfsDatasetManager:
-    """Fixed child names and locally set ownership properties under a dedicated parent."""
+    """在专用父数据集下以固定子名与本地所有权属性管理 ZFS 数据集。"""
 
     def __init__(self, parent: str, data_root: Path, runner=None, *, runtime_tmp=None):
+        """校验父数据集与数据根并装配布局。"""
+
         if not isinstance(parent, str) or not _DATASET.fullmatch(parent) or len(parent) > 180:
             raise ManagedVolumeBackendError("dedicated ZFS dataset parent is invalid")
         self.parent = parent
@@ -144,6 +158,8 @@ class ZfsDatasetManager:
         self.runtime_tmp = runtime_tmp or RestrictedWorkspaceTmp(self.layout)
 
     def _zfs(self, *args: str, allow_error: bool = False):
+        """运行 zfs 命令并限制响应大小。"""
+
         result = self.runner("/usr/sbin/zfs", tuple(args))
         if len(result.stdout) > 2**20 or len(result.stderr) > 2**20:
             raise ManagedVolumeBackendError("ZFS command response is too large")
@@ -152,6 +168,8 @@ class ZfsDatasetManager:
         return result
 
     def _get(self, dataset: str, props: tuple[str, ...]):
+        """读取数据集属性并校验完整性。"""
+
         result = self._zfs("get", "-Hp", "-o", "property,value,source", ",".join(props), dataset)
         values = {}
         for line in result.stdout.splitlines():
@@ -164,12 +182,16 @@ class ZfsDatasetManager:
         return values
 
     def _parent(self):
+        """校验专用父数据集所有权。"""
+
         p = self._get(self.parent, ("type", "canmount", "mountpoint", "mounted", _ROOT))
         if (p["type"][0] != "filesystem" or p["canmount"][0] != "off" or
             p["mountpoint"][0] != "none" or p["mounted"][0] != "no" or p[_ROOT] != ("1", "local")):
             raise ManagedVolumeBackendError("ZFS dedicated parent ownership differs")
 
     def _identity(self, record: ManagedVolumeRecord) -> tuple[str, Path]:
+        """推导数据集身份与挂载路径并校验路径安全。"""
+
         if record.storage_backend != "zfs_dataset" or record.loop_device:
             raise ManagedVolumeBackendError("ZFS volume record backend differs")
         wid, vid = _uuid(record.workspace_id), _uuid(record.volume_id)
@@ -181,6 +203,8 @@ class ZfsDatasetManager:
         return f"{self.parent}/ws-{vid}", path
 
     def _mountpoint_property(self, path: Path) -> str:
+        """按池 altroot 计算挂载点属性值。"""
+
         result = self.runner("/usr/sbin/zpool", ("get", "-Hp", "-o", "value", "altroot", self.parent.split("/", 1)[0]))
         if result.returncode or len(result.stdout.splitlines()) != 1:
             raise ManagedVolumeBackendError("ZFS pool altroot cannot be verified")
@@ -199,6 +223,8 @@ class ZfsDatasetManager:
         return "/" + relative.as_posix()
 
     def exists(self, record: ManagedVolumeRecord) -> bool:
+        """检查数据集是否存在（顺带清理残留挂载）。"""
+
         self._parent()
         dataset, path = self._identity(record)
         listed = self._zfs("list", "-H", "-r", "-d", "1", "-t", "filesystem,volume", "-o", "name", self.parent)
@@ -212,6 +238,8 @@ class ZfsDatasetManager:
         return True
 
     def _properties(self, record: ManagedVolumeRecord, *, geometry=True):
+        """读取并校验数据集全部属性与配额。"""
+
         self._parent()
         dataset, path = self._identity(record)
         p = self._get(dataset, _PROPS)
@@ -245,6 +273,8 @@ class ZfsDatasetManager:
         }
 
     def _no_dependents(self, dataset: str):
+        """断言数据集无快照或从属数据集。"""
+
         # List exact child/subordinate filesystem, volume and snapshot identities.
         result = self._zfs("list", "-H", "-r", "-t", "filesystem,volume,snapshot", "-o", "name", dataset)
         if result.stdout.splitlines() != [dataset]:
@@ -252,11 +282,15 @@ class ZfsDatasetManager:
 
     @staticmethod
     def _dead_mount_namespace(process: Path) -> bool:
-        """An EINVAL mountinfo read can mean a zombie has released its namespace.
-        Require two matching identities (PID starttime) and a missing mount
-        namespace. Permission failures or a live/reused PID never pass.
+        """mountinfo 读取返回 EINVAL 可能意味着僵尸进程已释放其命名空间。
+
+        要求两次匹配的身份（PID starttime）且挂载命名空间缺失。
+        权限失败或存活/被复用的 PID 一律不放行。
         """
+
         def identity():
+            """读取进程状态与启动时间。"""
+
             # comm may contain spaces/parentheses; fields after its last ')'
             # begin with state (field 3); starttime is field 22.
             raw = (process / "stat").read_text(encoding="utf-8")
@@ -282,6 +316,8 @@ class ZfsDatasetManager:
 
     def _no_foreign_mounts(self, dataset: str, path: Path, *, allow_expected: bool,
                            proc_root: Path = Path("/proc"), expected_tmp: MountEntry | None = None):
+        """扫描全部 PID 挂载命名空间，断言无外来挂载。"""
+
         if expected_tmp is not None and (
             not allow_expected
             or path != self.layout.mount_path(_uuid(path.name))
@@ -292,6 +328,8 @@ class ZfsDatasetManager:
         # same kernel table for every task sharing a mount namespace and root;
         # avoid reading it hundreds of times without weakening foreign checks.
         def scan(process: Path) -> bool:
+            """扫描单个进程的 mountinfo 并拒绝外来 zfs 挂载。"""
+
             try:
                 lines = (process / "mountinfo").read_text(encoding="utf-8").splitlines()
             except (FileNotFoundError, ProcessLookupError):
@@ -357,6 +395,8 @@ class ZfsDatasetManager:
                 scope.close()
 
     def _mount(self, dataset: str, path: Path, *, expected: bool, read_only: bool | None = None):
+        """用 findmnt 校验挂载状态与身份。"""
+
         result = self.runner("/usr/bin/findmnt", ("-rn", "-o", "SOURCE,TARGET,FSTYPE,OPTIONS", "--mountpoint", str(path)))
         if not expected:
             if result.returncode not in {1, 32} or result.stdout.strip():
@@ -372,6 +412,8 @@ class ZfsDatasetManager:
             raise ManagedVolumeBackendError("ZFS mount mode differs")
 
     def create(self, record: ManagedVolumeRecord) -> None:
+        """幂等创建数据集（已有时仅校验）。"""
+
         self._parent()
         dataset, path = self._identity(record)
         # A failed list cannot prove non-existence; create never overwrites anything.
@@ -393,11 +435,15 @@ class ZfsDatasetManager:
         self._properties(record)
 
     def inspect(self, record: ManagedVolumeRecord, *, geometry=True) -> dict:
+        """读取属性并校验挂载一致性。"""
+
         dataset, path, values = self._properties(record, geometry=geometry)
         self._mount(dataset, path, expected=values["mounted"])
         return values
 
     def attach(self, record: ManagedVolumeRecord, *, read_only: bool = False) -> Path:
+        """挂载数据集：校验围栏、初始化标记与属主。"""
+
         dataset, path, values = self._properties(record)
         if values["mounted"]:
             raise ManagedVolumeBackendError("ZFS dataset already mounted")
@@ -430,6 +476,8 @@ class ZfsDatasetManager:
         return path
 
     def verify(self, record: ManagedVolumeRecord, *, read_only: bool = False) -> dict:
+        """校验数据集处于挂载状态。"""
+
         dataset, path, values = self._properties(record)
         if not values["mounted"]:
             raise ManagedVolumeBackendError("ZFS dataset is not mounted")
@@ -437,6 +485,8 @@ class ZfsDatasetManager:
         return values
 
     def prepare_runtime_tmp(self, record: ManagedVolumeRecord) -> Path | None:
+        """为活动写入者准备受限 runtime tmp 别名。"""
+
         dataset, path, values = self._properties(record)
         if not values["mounted"] or record.state != "ready" or record.writer_epoch < 1:
             raise ManagedVolumeBackendError("workspace tmp requires the active fenced ZFS writer")
@@ -452,6 +502,8 @@ class ZfsDatasetManager:
             return None
 
     def detach(self, record: ManagedVolumeRecord) -> None:
+        """卸载数据集：先解除 tmp 别名再断言无残留。"""
+
         dataset, path, values = self._properties(record)
         if values["mounted"]:
             self._mount(dataset, path, expected=True)
@@ -467,6 +519,8 @@ class ZfsDatasetManager:
             raise ManagedVolumeBackendError("ZFS dataset still mounted")
 
     def resize(self, record: ManagedVolumeRecord, new_bytes: int, *, restore: bool=False) -> None:
+        """在未挂载时调整 refquota/refreservation。"""
+
         # Agent journals both old and target before calling. Intermediate values are
         # only accepted if equal to one of these two authenticated limits.
         ManagedVolumeGeometry(new_bytes, record.inodes_logical_limit)
@@ -491,9 +545,11 @@ class ZfsDatasetManager:
             raise ManagedVolumeBackendError("ZFS dataset reservation was not released")
 
     def verify_empty_quarantine(self, record: ManagedVolumeRecord) -> None:
-        """Prove a never-initialized quarantined dataset is vacant and detached.
-        This does not change its ownership, initialization or data.
+        """证明从未初始化的隔离数据集是空置且未挂载的。
+
+        不改变其所有权、初始化标记或数据。
         """
+
         if record.state != "quarantined" or record.writer_epoch or record.read_only:
             raise ManagedVolumeBackendError("ZFS quarantine recovery identity differs")
         dataset, path, values = self._properties(record)
@@ -518,6 +574,8 @@ class ZfsDatasetManager:
         self._no_foreign_mounts(dataset, path, allow_expected=False)
 
     def delete(self, record: ManagedVolumeRecord) -> None:
+        """销毁数据集：仅允许无活动写入者的状态。"""
+
         if not self.exists(record):
             return
         dataset, path, values = self._properties(record)
@@ -534,12 +592,18 @@ class ZfsDatasetManager:
 
 
 class ZfsDatasetClient:
+    """ZFS 宿主助手 Unix socket 客户端。"""
+
     def __init__(self, socket_path: Path):
+        """校验 socket 路径。"""
+
         if not socket_path.is_absolute() or socket_path.is_symlink():
             raise ManagedVolumeBackendError("ZFS helper socket path is invalid")
         self.socket_path = socket_path
 
     def _call(self, action: str, record=None, **kwargs):
+        """经 Unix socket 发起一次助手 RPC。"""
+
         request = {"action": action, **kwargs}
         if record is not None:
             request["record"] = record.to_json()
@@ -559,23 +623,66 @@ class ZfsDatasetClient:
             raise ManagedVolumeBackendError(str(response.get("value", "ZFS host operation failed")) if isinstance(response, dict) else "ZFS host operation failed")
         return response["value"]
 
-    def health(self): return self._call("health")
-    def exists(self, record): return self._call("exists", record)
-    def create(self, record): self._call("create", record)
-    def inspect(self, record, *, geometry=True): return self._call("inspect", record, geometry=geometry)
-    def attach(self, record, *, read_only=False): return Path(self._call("attach", record, read_only=read_only))
-    def verify(self, record, *, read_only=False): return self._call("verify", record, read_only=read_only)
+    def health(self):
+        """健康检查。"""
+
+        return self._call("health")
+
+    def exists(self, record):
+        """检查数据集是否存在。"""
+
+        return self._call("exists", record)
+
+    def create(self, record):
+        """创建数据集。"""
+
+        self._call("create", record)
+
+    def inspect(self, record, *, geometry=True):
+        """读取数据集属性。"""
+
+        return self._call("inspect", record, geometry=geometry)
+
+    def attach(self, record, *, read_only=False):
+        """挂载数据集。"""
+
+        return Path(self._call("attach", record, read_only=read_only))
+
+    def verify(self, record, *, read_only=False):
+        """校验数据集挂载状态。"""
+
+        return self._call("verify", record, read_only=read_only)
+
     def prepare_runtime_tmp(self, record):
+        """准备受限 runtime tmp 别名。"""
+
         value = self._call("prepare_runtime_tmp", record)
         return None if value is None else Path(value)
 
-    def detach(self, record): self._call("detach", record)
-    def delete(self, record): self._call("delete", record)
-    def verify_empty_quarantine(self, record): self._call("verify_empty_quarantine", record)
-    def resize(self, record, new_bytes, *, restore=False): self._call("resize", record, new_bytes=new_bytes, restore=restore)
+    def detach(self, record):
+        """卸载数据集。"""
+
+        self._call("detach", record)
+
+    def delete(self, record):
+        """销毁数据集。"""
+
+        self._call("delete", record)
+
+    def verify_empty_quarantine(self, record):
+        """验证空置隔离数据集。"""
+
+        self._call("verify_empty_quarantine", record)
+
+    def resize(self, record, new_bytes, *, restore=False):
+        """调整数据集配额。"""
+
+        self._call("resize", record, new_bytes=new_bytes, restore=restore)
 
 
 def _dispatch(manager: ZfsDatasetManager, value: object):
+    """校验并分发助手 RPC 请求到管理器动作。"""
+
     if not isinstance(value, dict) or type(value.get("action")) is not str:
         raise ManagedVolumeBackendError("invalid ZFS helper request")
     action = value["action"]
@@ -594,6 +701,8 @@ def _dispatch(manager: ZfsDatasetManager, value: object):
 
 
 def serve(parent: str, data_root: Path, socket_path: Path) -> None:
+    """启动可信 ZFS 宿主服务：root-only socket 与单线程分发。"""
+
     if os.geteuid() != 0 or not socket_path.is_absolute() or socket_path.is_symlink():
         raise ManagedVolumeBackendError("ZFS helper requires a root-owned Unix socket")
     if socket_path.parent.resolve(strict=False) != socket_path.parent:
@@ -619,7 +728,11 @@ def serve(parent: str, data_root: Path, socket_path: Path) -> None:
     manager._parent()
 
     class Handler(socketserver.StreamRequestHandler):
+        """socket 请求处理器：校验 root 对端并回送结果。"""
+
         def handle(self):
+            """处理一条 RPC：鉴权、分发、回写结果。"""
+
             self.connection.settimeout(120)
             try:
                 _, uid, _ = struct.unpack("3i", self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
@@ -636,6 +749,8 @@ def serve(parent: str, data_root: Path, socket_path: Path) -> None:
     # Single-threaded host service: dataset changes are serialized. Socket only
     # becomes visible inside a root-owned 0700 directory.
     def stop_handler(_signum, _frame):
+        """SIGTERM 处理：以 SystemExit 结束服务。"""
+
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop_handler)
     try:
@@ -648,20 +763,30 @@ def serve(parent: str, data_root: Path, socket_path: Path) -> None:
 
 
 class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
+    """基于 ZFS 数据集的托管卷后端。"""
+
     def __init__(self, *, layout, manager, **kwargs):
+        """保存数据集管理器。"""
+
         super().__init__(layout=layout, **kwargs)
         self.manager = manager
 
     def _write_record(self, record):
+        """写入记录时强制 zfs_dataset 后端。"""
+
         return super()._write_record(replace(record, storage_backend="zfs_dataset", loop_device=""))
 
     def _read_record_unlocked(self, workspace_id):
+        """读取记录并校验后端身份。"""
+
         record = super()._read_record_unlocked(workspace_id)
         if record is not None and (record.storage_backend != "zfs_dataset" or record.workspace_id != workspace_id):
             raise ManagedVolumeBackendError("ZFS volume state differs; explicit migration required")
         return record
 
     def _run_helper(self, action, record, *, maintenance_id=None, read_only=False):
+        """执行数据集生命周期动作并返回状态。"""
+
         from types import SimpleNamespace
         record = replace(record, storage_backend="zfs_dataset", loop_device="")
         if action == "create":
@@ -685,6 +810,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
         return SimpleNamespace(state=state, loop_device="")
 
     def prepare_runtime_tmp(self, workspace_id: str, *, writer_epoch: int) -> Path | None:
+        """校验写入者围栏后准备 runtime tmp。"""
+
         with self._lock(workspace_id, create=False):
             record = self._read_record_unlocked(workspace_id)
             if (
@@ -698,9 +825,14 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
                 raise ManagedVolumeBackendError("workspace tmp alias path differs")
             return target
 
-    def _resize_journal(self, wid): return self._layout.state_path(wid) / "zfs-resize.json"
+    def _resize_journal(self, wid):
+        """返回 resize 日志文件路径。"""
+
+        return self._layout.state_path(wid) / "zfs-resize.json"
 
     def _restore_resize(self, record):
+        """按 resize 日志回滚或确认配额变更。"""
+
         path = self._resize_journal(record.workspace_id)
         if not path.exists():
             return
@@ -719,6 +851,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
         _fsync_directory(path.parent)
 
     def _resize_unlocked(self, original, geometry):
+        """带日志的配额变更：先校验再写日志并执行。"""
+
         self._restore_resize(original)
         if geometry.bytes_logical_limit == original.bytes_logical_limit:
             return self._write_record(replace(original, inodes_logical_limit=geometry.inodes_logical_limit))
@@ -740,6 +874,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
         return updated
 
     def _reconcile_replacement_unlocked(self, record):
+        """对账替换日志：完成或回滚迁移中的替换。"""
+
         self._restore_resize(record)
         path = self._replacement_path(record.workspace_id)
         if not path.exists():
@@ -773,6 +909,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
         return record
 
     def attach(self, *, geometry, workspace_id, uid, gid, writer_epoch):
+        """挂载前对账日志并处理隔离恢复。"""
+
         if self._resize_journal(workspace_id).exists() or self._replacement_path(workspace_id).exists():
             with self._lock(workspace_id):
                 record = self._read_record_unlocked(workspace_id)
@@ -795,6 +933,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
         return super().attach(geometry=geometry, workspace_id=workspace_id, uid=uid, gid=gid, writer_epoch=writer_epoch)
 
     def _recover_transient_unlocked(self, record):
+        """恢复 allocating 瞬态：成功转 formatted，失败转隔离。"""
+
         if record.state == "allocating":
             try:
                 self.manager.create(record)
@@ -804,6 +944,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
         return super()._recover_transient_unlocked(record)
 
     def usage(self, workspace_id):
+        """测量挂载用量并写入 usage 记录。"""
+
         with self._lock(workspace_id, create=False):
             record = self._read_record_unlocked(workspace_id)
             if record is None or record.state != "ready":
@@ -819,6 +961,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
 
     @contextmanager
     def replacement_mount(self, workspace_id, operation_id, *, geometry=None):
+        """替换卷迁移上下文：journal 驱动的阶段化切换。"""
+
         _uuid(workspace_id); _uuid(operation_id)
         with self._lock(workspace_id, create=False):
             original = self._read_record_unlocked(workspace_id)
@@ -835,6 +979,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
                              inodes_logical_limit=target_geometry.inodes_logical_limit)
             path = self._replacement_path(workspace_id)
             def journal(stage):
+                """原子写替换日志。"""
+
                 _atomic_json(path, {"schema_version": 1, "stage": stage, "operation_id": operation_id,
                                    "original": original.to_json(), "target": target.to_json()}, mode=0o600)
             journal("allocating")
@@ -858,6 +1004,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
             self._reconcile_replacement_unlocked(record)
 
     def delete_volume(self, workspace_id, *, expected_volume_id):
+        """销毁卷并清理状态目录。"""
+
         _uuid(workspace_id); _uuid(expected_volume_id)
         if not self._layout.state_path(workspace_id).exists():
             return
@@ -884,7 +1032,8 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
 
 
 def verify_zfs_backend(*, data_root: Path, manager, docker_executable: str, agent_image: str):
-    """Real native quota + non-root sibling bind probe; no inode quota assertion."""
+    """真实原生配额 + 非 root 同级 bind 探测；不校验 inode 配额。"""
+
     from .managed_volume_backend import SubprocessDockerCommandRunner
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", agent_image):
         raise ManagedVolumeBackendError("ZFS probe requires immutable Agent image")
@@ -923,6 +1072,8 @@ def verify_zfs_backend(*, data_root: Path, manager, docker_executable: str, agen
 
 
 def main():
+    """CLI 入口：解析参数并启动宿主服务。"""
+
     parser = argparse.ArgumentParser(description="Trusted native ZFS workspace helper")
     parser.add_argument("--parent", required=True)
     parser.add_argument("--data-root", required=True, type=Path)

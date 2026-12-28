@@ -23,15 +23,19 @@ _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 
 
 class GitBootstrapError(RuntimeError):
+    """工作区 Git 基线同步失败的统一异常。"""
+
     pass
 
 
 class GitBootstrapTimeout(GitBootstrapError):
-    """A Git child did not finish within its existing command budget."""
+    """Git 子进程未在既有命令预算内完成。"""
 
 
 @dataclass(frozen=True)
 class GitBootstrapConfig:
+    """Git 基线同步的不可变配置：根目录、远端、分支与可选镜像。"""
+
     root: Path
     remote: str
     branch: str
@@ -41,6 +45,7 @@ class GitBootstrapConfig:
 
 
 def _is_loopback_host(host: str) -> bool:
+    """判断主机名是否为回环地址（localhost / 127.* / ::1）。"""
     normalized = host.strip("[]").lower()
     return (
         normalized in {"localhost", "localhost.localdomain", "::1"}
@@ -50,6 +55,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _validate_config(environ: dict[str, str]) -> GitBootstrapConfig | None:
+    """从环境变量校验并构造 Git 基线配置；未配置远端/分支时返回 None。"""
     root_text = environ.get("SM_WORKSPACE_DIR", "")
     remote = environ.get("SM_WORKSPACE_GIT_REMOTE_URL", "")
     branch = environ.get("SM_WORKSPACE_GIT_DEFAULT_BRANCH", "")
@@ -122,6 +128,7 @@ def _validate_config(environ: dict[str, str]) -> GitBootstrapConfig | None:
 
 def _run(config: GitBootstrapConfig, *args: str, check: bool = True,
          timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
+    """在工作区根目录执行一条受约束的 git 命令并统一包装异常。"""
     try:
         prefix = (_GIT, "-C", str(config.root))
         options = {}
@@ -152,6 +159,7 @@ def _run(config: GitBootstrapConfig, *args: str, check: bool = True,
 
 
 def _retry(config: GitBootstrapConfig, args: tuple[str, ...], message: str) -> subprocess.CompletedProcess[str]:
+    """在总预算内重试 git 命令；超时仅重试远端探测/拉取，不改启动期限。"""
     deadline = time.monotonic() + _TIMEOUT_SECONDS
     while True:
         remaining = deadline - time.monotonic()
@@ -214,12 +222,11 @@ def _configure_mirror_alternate(config: GitBootstrapConfig) -> None:
 
 
 def _refresh_tracking_ref(config: GitBootstrapConfig) -> None:
-    """Refresh only the bound remote's tracking ref without changing local work.
+    """仅刷新绑定远端的跟踪引用，不改动本地工作区。
 
-    A persistent workspace can be behind after another client pushes. Unlike an
-    initial checkout, resuming never merges or resets the user's branch, index,
-    dirty files or FETCH_HEAD. Startup is allowed to continue when the remote
-    is temporarily unavailable; the authenticated IDE can fetch again later.
+    持久工作区可能因其他客户端推送而落后。与首次检出不同，恢复
+    时绝不合并或重置用户分支、索引、脏文件或 FETCH_HEAD。远端暂
+    时不可用时允许启动继续，认证后的 IDE 可稍后再次 fetch。
     """
     refspec = f"+refs/heads/{config.branch}:refs/remotes/origin/{config.branch}"
     try:
@@ -238,6 +245,7 @@ def _refresh_tracking_ref(config: GitBootstrapConfig) -> None:
 
 
 def bootstrap(config: GitBootstrapConfig) -> None:
+    """执行完整 Git 基线同步：初始化/校验远端、fetch 并按需检出。"""
     git_directory = config.root / ".git"
     if git_directory.exists() and not git_directory.is_dir():
         raise GitBootstrapError("Workspace Git metadata is invalid")
@@ -309,6 +317,7 @@ def bootstrap(config: GitBootstrapConfig) -> None:
 
 
 def main() -> int:
+    """入口：校验环境配置并执行基线同步，失败返回 78。"""
     try:
         config = _validate_config(dict(os.environ))
         if config is not None:

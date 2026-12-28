@@ -87,6 +87,7 @@ class TensorBoardScanService:
 def _scan_node_for_job(plugin, job: TensorBoardScanJob, node_uuid: str, repository: TensorBoardScanRepository) -> dict[str, int]:
     """在单个节点上收集并上传该任务的 event 文件，返回上传计数。"""
     def collect(files):
+        """调用 runner 插件的 tensorboard.collect action 收集清单或执行上传。"""
         # 调用 runner 插件的 tensorboard.collect action 收集文件清单或执行单文件上传。
         result = plugin.call_plugin_api(
             f"training-runner-{job.runner_kind}", "training.runner.tensorboard.collect",

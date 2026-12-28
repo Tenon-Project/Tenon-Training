@@ -1,3 +1,4 @@
+"""托管代码仓库开通服务：能力探测、操作流转、worker 执行与周期对账。"""
 from __future__ import annotations
 
 import time
@@ -31,6 +32,7 @@ _BACKFILL_CURSOR_TTL_SECONDS = 86400
 
 
 def _call(plugin, actor_user_id: int, project_id: str, api: str, payload: dict[str, object], purpose: str):
+    """经调用委托访问代码平台原生操作；capabilities 走直达路径。"""
     from .managed_native_repository import call
     if api == 'capabilities':
         return call(plugin, actor_user_id, project_id, api, payload)
@@ -41,6 +43,7 @@ def _call(plugin, actor_user_id: int, project_id: str, api: str, payload: dict[s
 
 
 def _enqueue(plugin, record: ManagedRepositoryOperation, *, delay: int = 0) -> None:
+    """把托管仓库操作入队到默认 worker 队列；失败仅记日志延迟重试。"""
     try:
         plugin.host_enqueue_task('default', TASK_TYPE, {'operation_id': record.id, 'generation': record.generation},
             idempotency_key=f'managed-repository:{record.id}:{record.generation}:{record.version}', delay_seconds=delay)
@@ -58,6 +61,7 @@ def _notify_code_updated(record: ManagedRepositoryOperation) -> None:
 
 
 def capabilities(actor: ActorContext, *, project_id: str) -> dict[str, object]:
+    """返回项目托管仓库能力可用性；上游异常时降级为不可用。"""
     plugin = _require_plugin()
     project_id = canonical_id(project_id)
     authorize(plugin, actor, project_id, manage=False)
@@ -71,6 +75,7 @@ def capabilities(actor: ActorContext, *, project_id: str) -> dict[str, object]:
 
 
 def read(actor: ActorContext, *, project_id: str, operation_id: str) -> dict[str, object]:
+    """读取单个托管仓库操作的公开视图。"""
     plugin = _require_plugin()
     project_id = canonical_id(project_id)
     authorize(plugin, actor, project_id, manage=False)
@@ -81,6 +86,7 @@ def read(actor: ActorContext, *, project_id: str, operation_id: str) -> dict[str
 
 
 def list_operations(actor: ActorContext, *, project_id: str, page: int) -> dict[str, object]:
+    """分页列出项目托管仓库操作。"""
     plugin = _require_plugin()
     project_id = canonical_id(project_id)
     authorize(plugin, actor, project_id, manage=False)
@@ -89,6 +95,7 @@ def list_operations(actor: ActorContext, *, project_id: str, page: int) -> dict[
 
 
 def retry(actor: ActorContext, *, project_id: str, operation_id: str, expected_version: int) -> dict[str, object]:
+    """以 CAS 版本号重试失败的托管仓库操作并重新入队。"""
     plugin = _require_plugin()
     project_id = canonical_id(project_id)
     authorize(plugin, actor, project_id, manage=True)
@@ -105,6 +112,7 @@ def retry(actor: ActorContext, *, project_id: str, operation_id: str, expected_v
 
 
 def _requeue(plugin, repository, record):
+    """重新排队待处理操作（带退避延迟）；被取代时返回 superseded。"""
     try:
         pending = repository.requeue(record)
     except Conflict:
@@ -114,6 +122,7 @@ def _requeue(plugin, repository, record):
 
 
 def worker(plugin, payload: object) -> dict[str, object]:
+    """执行一次托管仓库操作：认领→开通/同步→完成或按原因归类失败。"""
     task = ManagedRepositoryTask.parse(payload)
     repository = ManagedRepositoryRepository(plugin.ctx.data)
     try:

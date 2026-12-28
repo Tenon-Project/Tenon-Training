@@ -1,4 +1,4 @@
-"""Training Workspace domain plugin backend."""
+"""Training Workspace 域插件后端。"""
 
 import json
 import time
@@ -17,6 +17,7 @@ if str(__package__ or "").startswith("plugins."):
 
 
 def _enqueue_operation(plugin_service, payload: dict[str, object]) -> None:
+    """把工作区操作任务入队（默认队列，幂等键按操作 ID）。"""
     plugin_service.host_enqueue_task(
         "default",
         "training_workspace.operation",
@@ -26,6 +27,7 @@ def _enqueue_operation(plugin_service, payload: dict[str, object]) -> None:
 
 
 def _enqueue_runtime_renewal(plugin_service, payload: dict[str, object]) -> None:
+    """把工作区 Runtime 续期任务入队（workspace-renewals 队列）。"""
     plugin_service.host_enqueue_task(
         "workspace-renewals",
         "training_workspace.runtime_renewal",
@@ -38,6 +40,7 @@ def _enqueue_runtime_renewal(plugin_service, payload: dict[str, object]) -> None
 
 
 def _enqueue_training_submission(plugin_service, payload: dict[str, object]) -> None:
+    """把训练快照提交任务入队；仅转发冻结的三字段任务契约。"""
     # `create_training_submission` returns a richer operation summary for the
     # runtime event response (including its current state).  The worker
     # consumer deliberately has a smaller, frozen task contract; forwarding
@@ -59,6 +62,7 @@ def _enqueue_training_submission(plugin_service, payload: dict[str, object]) -> 
 
 
 def _enqueue_image_migration(plugin_service, payload: dict[str, object]) -> None:
+    """把工作区镜像迁移任务入队（默认队列）。"""
     plugin_service.host_enqueue_task(
         "default",
         "training_workspace.image_migration",
@@ -73,6 +77,7 @@ def _enqueue_image_migration(plugin_service, payload: dict[str, object]) -> None
 def _enqueue_deploy_key_migration(
     plugin_service, payload: dict[str, object]
 ) -> None:
+    """把工作区部署密钥迁移任务入队（按工作区合并去重）。"""
     binding_version = payload["binding_version"]
     worker_payload = {
         key: payload[key]
@@ -106,6 +111,7 @@ def _enqueue_stop_notice(plugin_service, payload: dict[str, object]) -> None:
 
 
 def _enqueue_traffic_usage(plugin_service, payload: dict[str, object]) -> None:
+    """把工作区流量用量事件入队（默认队列）。"""
     plugin_service.host_enqueue_task(
         "default",
         "training_workspace.traffic_usage",
@@ -115,6 +121,7 @@ def _enqueue_traffic_usage(plugin_service, payload: dict[str, object]) -> None:
 
 
 def maintenance_worker_handler(payload):
+    """维护 worker：执行恢复点保留策略等周期维护。"""
     if not isinstance(payload, dict) or payload:
         raise ValueError("maintenance payload must be an empty object")
     plugin_service = get_plugin("training-workspace")
@@ -127,6 +134,7 @@ def maintenance_worker_handler(payload):
     audit_user_id = int(plugin_service.host_get_system_audit_user_id())
 
     def delete_recovery_point(value):
+        """删除恢复点并落审计。"""
         result = runtime_host.delete_recovery_point(value)
         plugin_service.write_audit(
             audit_user_id,
@@ -184,6 +192,7 @@ def maintenance_worker_handler(payload):
 
 
 def runtime_renewal_dispatch_worker_handler(payload):
+    """续期派发 worker：为到期 Runtime 生成续期任务。"""
     if not isinstance(payload, dict) or payload:
         raise ValueError("runtime renewal dispatch payload must be an empty object")
     plugin_service = get_plugin("training-workspace")
@@ -198,6 +207,7 @@ def runtime_renewal_dispatch_worker_handler(payload):
 
 
 def runtime_renewal_worker_handler(payload):
+    """续期 worker：解析租约并向 Runtime 发起续期。"""
     if not isinstance(payload, dict):
         raise ValueError("runtime renewal payload must be an object")
     plugin_service = get_plugin("training-workspace")
@@ -213,6 +223,7 @@ def runtime_renewal_worker_handler(payload):
 
 
 def image_migration_worker_handler(payload):
+    """镜像迁移 worker：创建恢复点、迁移卷并审计结果。"""
     if not isinstance(payload, dict) or set(payload) != {
         "workspace_id",
         "binding_version",
@@ -449,6 +460,7 @@ def stop_notice_worker_handler(payload):
 
 
 def runtime_event_handler(payload):
+    """Runtime 事件 worker：预览、流量用量、Git SSH 与运行时事件分发。"""
     if not isinstance(payload, dict):
         raise ValueError("runtime event payload must be an object")
     plugin_service = get_plugin("training-workspace")
@@ -469,10 +481,9 @@ def runtime_event_handler(payload):
     from .api._helpers import capability_service, inference_service
 
     def admit_inference_broker(event, value):
-        """Only the Agent-authenticated Broker socket receives this result.
+        """只有 Agent 认证的 Broker socket 收到这个结果。
 
-        The public Workspace container cannot open that socket.  Keep the
-        resolved key transient and omit the SecretRef from the response.
+        公共工作区容器无法打开该 socket。保持解析出的 key 短暂存在，且不在响应中携带 SecretRef。
         """
         if not isinstance(value, dict) or set(value) != {
             "capability", "protocol", "model_id", "request_sha256", "stream",
@@ -569,6 +580,7 @@ def runtime_event_handler(payload):
         return {**result, "credential": credential}
 
     def settle_inference_broker(event, value):
+        """结算 inference Broker 运行并落审计。"""
         if not isinstance(value, dict) or set(value) != {
             "run_id", "usage", "outcome",
         }:
@@ -593,6 +605,7 @@ def runtime_event_handler(payload):
         return {"run_id": result["run_id"], "state": "settled"}
 
     def inference_broker_action(event, value):
+        """分发 Broker action：admit 或 settle。"""
         action = event.get("payload")
         if not isinstance(action, Mapping):
             raise ValueError("inference Broker action is invalid")
@@ -603,6 +616,7 @@ def runtime_event_handler(payload):
         raise ValueError("inference Broker action is invalid")
 
     def extension_receipt(event, value):
+        """应用扩展回执：对账并返回清单状态。"""
         if not isinstance(value, Mapping) or set(value) != {"receipt"}:
             raise ValueError("workspace extension receipt payload is invalid")
         from .repositories.inference import WorkspaceInferenceRepository
@@ -617,6 +631,7 @@ def runtime_event_handler(payload):
         return {"state": result["state"], "manifest_revision": result["manifest_revision"], "installations": result["installations"]}
 
     def invoke_training(api, actor, value):
+        """经宿主委托调用 training-core plugin_api。"""
         purpose = f"workspace-runtime:{payload['workspace_id']}:{api}"
         lease = plugin_service.host_issue_invocation_delegation(
             caller_plugin_id="training-workspace", target_plugin_id="training-core",
@@ -628,6 +643,7 @@ def runtime_event_handler(payload):
         )
 
     def native_stop_action(event, name, value):
+        """处理原生停止 action：先持久化停止意图再派发。"""
         from .repositories import WorkspaceLifecycleRepository
         from .services.lifecycle import WorkspaceLifecycleService
         from .services.stop_intent import WorkspaceStopIntentService
@@ -667,6 +683,7 @@ def runtime_event_handler(payload):
 
 
 def traffic_usage_worker_handler(payload):
+    """流量用量 worker：入账用量并在触发阈值时告警。"""
     if not isinstance(payload, dict):
         raise ValueError("traffic usage payload must be an object")
     plugin_service = get_plugin("training-workspace")
@@ -722,6 +739,7 @@ def traffic_usage_worker_handler(payload):
 
 
 def _storage_governance_service(plugin_service):
+    """装配存储治理服务（生命周期联动与通知）。"""
     from .repositories import (
         WorkspaceLifecycleRepository,
         WorkspaceStorageGovernanceRepository,
@@ -748,12 +766,14 @@ def _storage_governance_service(plugin_service):
 
 
 def storage_governance_worker_handler(payload):
+    """存储治理 worker：执行周期治理任务。"""
     if not isinstance(payload, dict) or payload:
         raise ValueError("storage governance payload must be an empty object")
     return _storage_governance_service(get_plugin("training-workspace")).run()
 
 
 def _enqueue_recovery_probe(plugin_service, workspace_id, *, event=None, operation_id=None):
+    """把存储恢复探测任务入队（幂等键含租约与代）。"""
     from .repositories import WorkspaceStorageGovernanceRepository
     probe = WorkspaceStorageGovernanceRepository(plugin_service.ctx.data).recovery_probe_identity(workspace_id=workspace_id)
     if probe is None:
@@ -769,6 +789,7 @@ def _enqueue_recovery_probe(plugin_service, workspace_id, *, event=None, operati
 
 
 def _current_recovery_usage(plugin_service, workspace_id):
+    """返回当前待投递的恢复用量身份与版本。"""
     from src.plugin_sdk.data import RecordKey
     from .repositories import WorkspaceAccessRepository
     data = plugin_service.ctx.data
@@ -784,6 +805,7 @@ def _current_recovery_usage(plugin_service, workspace_id):
 
 
 def _enqueue_recovery_usage(plugin_service, workspace_id, *, stop_id=None, event=None):
+    """把恢复用量投递任务入队（校验停止操作与租约）。"""
     current = _current_recovery_usage(plugin_service, workspace_id)
     if current is None:
         return
@@ -806,6 +828,7 @@ def _enqueue_recovery_usage(plugin_service, workspace_id, *, stop_id=None, event
 
 
 def _dispatch_recovery_measurement(plugin_service, event, result):
+    """按结果类型派发恢复探测或用量任务。"""
     if result.get("recovery_probe"):
         _enqueue_recovery_probe(plugin_service, event["workspace_id"], event=event)
     elif result.get("recovery_tail"):
@@ -813,6 +836,7 @@ def _dispatch_recovery_measurement(plugin_service, event, result):
 
 
 def _validate_recovery_task(payload, *, uuid_fields, integer_fields):
+    """校验恢复任务的 UUID 与整型字段。"""
     if not isinstance(payload, dict) or set(payload) != {*uuid_fields, *integer_fields}:
         raise ValueError("storage recovery task fields are invalid")
     if (any(type(payload[k]) is not str or str(uuid.UUID(payload[k])) != payload[k] for k in uuid_fields)
@@ -821,6 +845,7 @@ def _validate_recovery_task(payload, *, uuid_fields, integer_fields):
 
 
 def storage_recovery_probe_worker_handler(payload):
+    """存储恢复探测 worker：执行恢复探测。"""
     _validate_recovery_task(payload, uuid_fields=("workspace_id", "lease_id", "start_operation_id"),
                             integer_fields=("placement_version", "generation"))
     plugin_service = get_plugin("training-workspace")
@@ -829,6 +854,7 @@ def storage_recovery_probe_worker_handler(payload):
 
 
 def storage_recovery_usage_worker_handler(payload):
+    """存储恢复用量 worker：投递恢复用量并结算。"""
     _validate_recovery_task(payload, uuid_fields=("workspace_id", "stop_operation_id", "outbox_id"),
                             integer_fields=("placement_version", "generation"))
     plugin_service = get_plugin("training-workspace")
@@ -844,13 +870,17 @@ def storage_recovery_usage_worker_handler(payload):
 
 
 def _storage_accounting_service(plugin_service):
+    """装配存储记账服务：把 storage.* 调用委托给 training-core。"""
     from .repositories import WorkspaceStorageAccountingRepository
     from .services.storage_accounting import WorkspaceStorageAccountingService
 
     repository = WorkspaceStorageAccountingRepository(plugin_service.ctx.data)
 
     def operation(name):
+        """构造单个 storage 操作的可调用委托。"""
+
         def invoke(actor, value):
+            """执行委托调用：校验委托事实后经宿主票据调用 training-core。"""
             if name not in {"training.storage.reserve", "training.storage.summary"}:
                 return plugin_service.call_plugin_api(
                     "training-core",
@@ -919,6 +949,7 @@ def _storage_accounting_service(plugin_service):
 
 
 def storage_accounting_worker_handler(payload):
+    """存储记账 worker：运行 Outbox 投递。"""
     if not isinstance(payload, dict) or payload:
         raise ValueError("storage accounting payload must be an empty object")
     plugin_service = get_plugin("training-workspace")
@@ -947,6 +978,7 @@ def extension_reconcile_worker_handler(payload):
 
 
 def training_submission_worker_handler(payload):
+    """训练提交 worker：创建快照并提交作业。"""
     if not isinstance(payload, dict):
         raise ValueError("training submission payload must be an object")
     plugin_service = get_plugin("training-workspace")
@@ -972,6 +1004,7 @@ def training_submission_worker_handler(payload):
     )
 
     def create_snapshot(actor, context):
+        """以属主 ActorContext 创建代码快照。"""
         return snapshot_credentials.create(
             ActorContext(
                 user_id=actor['user_id'],
@@ -990,6 +1023,7 @@ def training_submission_worker_handler(payload):
 
 
 def operation_worker_handler(payload, *, deploy_key_migration=False):
+    """工作区操作 worker：处理 create/start/stop/delete 全生命周期。"""
     if not isinstance(payload, dict):
         raise ValueError("operation payload must be an object")
     plugin_service = get_plugin("training-workspace")
@@ -1096,6 +1130,7 @@ def operation_worker_handler(payload, *, deploy_key_migration=False):
     from .services.repository_registration import register_managed_repository
 
     def register_code_repository(value):
+        """登记托管代码仓库：经宿主短期委托以属主身份注册。"""
         # 后台 worker 无 HTTP 最终用户上下文：经宿主短期委托以工作区属主
         # 身份登记（与 editor_binding 同路径），身份由宿主 invocation 固定。
         return register_managed_repository(plugin_service, value)
@@ -1161,12 +1196,14 @@ def _restart_storage_recovery(plugin_service, result) -> None:
     accounting = _storage_accounting_service(plugin_service)
 
     def role(actor, project):
+        """校验存储恢复重启的操作者身份并返回角色。"""
         if actor.user_id != user_id or project != project_id:
             raise PermissionError("workspace storage recovery actor differs")
         require_code_access(plugin_service, project_id, user_id)
         return "member"
 
     def dispatch(value):
+        """把工作区操作任务入队（默认队列）。"""
         plugin_service.host_enqueue_task("default", "training_workspace.operation", value,
                                          idempotency_key=f"workspace-operation:{value['operation_id']}")
 
@@ -1193,6 +1230,7 @@ def _restart_storage_recovery(plugin_service, result) -> None:
 
 
 def deploy_key_migration_worker_handler(payload):
+    """部署密钥迁移 worker：执行迁移版 create 操作。"""
     if (
         not isinstance(payload, dict)
         or set(payload)
@@ -1204,6 +1242,7 @@ def deploy_key_migration_worker_handler(payload):
 
 
 def deploy_key_migration_terminal_failure_handler(payload, failure):
+    """部署密钥迁移终态失败处理：必要时安排重试。"""
     from src.plugin_sdk.workers import WorkerTerminalFailure
     from .repositories import WorkspaceMaintenanceRepository
 
@@ -1239,6 +1278,7 @@ def deploy_key_migration_terminal_failure_handler(payload, failure):
 
 
 def operation_worker_terminal_failure_handler(payload, failure):
+    """工作区操作终态失败处理：标记操作失败。"""
     from src.plugin_sdk.workers import WorkerTerminalFailure
 
     if (
@@ -1268,6 +1308,7 @@ def operation_worker_terminal_failure_handler(payload, failure):
 
 
 def training_submission_terminal_failure_handler(payload, failure):
+    """训练提交终态失败处理：可恢复错误安排重试，否则落失败。"""
     from src.plugin_sdk.workers import WorkerTerminalFailure
 
     if (
@@ -1306,6 +1347,7 @@ def training_submission_terminal_failure_handler(payload, failure):
 
 
 def _audit_forced_stop_risk(plugin_service, result: object) -> None:
+    """对带未保存风险的强制停止落审计。"""
     if not isinstance(result, Mapping):
         return
     workspace = result.get("workspace")
@@ -1346,6 +1388,8 @@ def _audit_forced_stop_risk(plugin_service, result: object) -> None:
 
 
 class TrainingWorkspace(PluginService):
+    """Training Workspace 插件服务入口：注册全部 worker 与事件处理器。"""
+
     plugin_id = "training-workspace"
     plugin_name = "Training Workspace"
     version = "0.1.0"
@@ -1353,6 +1397,7 @@ class TrainingWorkspace(PluginService):
     description = "持久训练代码工作区与在线 IDE Runtime 控制面"
 
     def on_load(self):
+        """插件加载：注册全部 worker、终态失败处理器与 Runtime 事件处理器。"""
         from .services.environment_legacy import reconcile_legacy
         self.host_register_worker_handler("training_workspace.environment_legacy", lambda payload: reconcile_legacy(self, payload))
         from .services.environment_worker import reconcile

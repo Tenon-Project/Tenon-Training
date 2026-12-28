@@ -1,4 +1,4 @@
-"""Stable, retained private-editor create lineage; never recycle storage identities."""
+"""稳定保留的私有编辑器创建血缘；绝不回收存储身份标识。"""
 from __future__ import annotations
 
 from base64 import urlsafe_b64encode
@@ -12,6 +12,7 @@ _MAX_RECORDS = 10_000
 
 
 def _pages(source, filters, select):
+    """按页遍历查询结果，校验分页一致性与记录唯一性后逐条产出。"""
     seen: set[str] = set()
     total = None
     page_number = 1
@@ -37,29 +38,44 @@ def _pages(source, filters, select):
 
 
 def _uuid(value):
+    """校验字符串为规范 UUID 文本，非法时抛错。"""
     if type(value) is not str or str(UUID(value)) != value:
         raise ValueError("private editor lineage identity is invalid")
     return value
 
 
 def _compact_uuid(value: str) -> str:
+    """将 UUID 压缩为 URL 安全、无填充的 Base64 文本（保留全部 128 位）。"""
     # URL-safe, unpadded encoding retains all 128 UUID bits; both repository
     # and generation remain unique under the public workspace name limit.
     return urlsafe_b64encode(UUID(value).bytes).decode("ascii").rstrip("=")
 
 
 def private_editor_v2_record(row: RecordDTO) -> bool:
+    """判断工作区记录是否携带 v2 血缘幂等键标记。"""
     key = row.fields.get("idempotency_key")
     return isinstance(key, str) and key.startswith("workspace:" + KEY_PREFIX)
 
 
 def private_editor_create_identity(data, *, project_id: str, owner_user_id: int,
                                    repository_id: str) -> tuple[str, str, tuple[RecordDTO, ...]]:
-    """Read the retained, exact repository lineage in deterministic order.
+    """按确定性顺序读取已保留的精确仓库血缘。
 
-    The same generation always yields the same key; each committed workspace
-    permanently extends the input. The versioned namespace cannot collide with
-    the legacy count-based keys, even where old cleanup removed old records.
+    同一生成输入总是得到同一幂等键；每个已提交的工作区都会永久
+    延长输入链。带版本命名空间不会与旧计数键冲突，即使旧清理
+    已删除旧记录。
+
+    Args:
+        data: 宿主数据网关。
+        project_id: 项目 ID。
+        owner_user_id: 所有者用户 ID。
+        repository_id: 代码仓库 ID。
+
+    Returns:
+        ``(幂等键, 仓库名前缀, 血缘记录元组)`` 三元组。
+
+    Raises:
+        ValueError: 身份、作用域或血缘数据无效时抛出。
     """
     project_id, repository_id = _uuid(project_id), _uuid(repository_id)
     if type(owner_user_id) is not int or owner_user_id < 1:

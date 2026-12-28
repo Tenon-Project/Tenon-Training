@@ -718,6 +718,7 @@ def _pipeline_input_summary(project_id: str, steps) -> dict[str, object]:
     gpu_requests: list[dict[str, object]] = []
 
     def append_unique(items: list[dict[str, object]], item: dict[str, object], key_name: str = 'label') -> None:
+        """按 key_name 去重后追加条目到列表。"""
         if not any(existing.get(key_name) == item.get(key_name) for existing in items):
             items.append(item)
 

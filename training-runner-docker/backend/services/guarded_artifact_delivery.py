@@ -34,6 +34,7 @@ def _uuid(value):
     return value
 
 def _invoke(dispatch,execution,action,payload):
+    """经宿主签名派发执行一次产物 action 并核验双层回执。"""
     # HostOps 识别这些精确的 owner action，并同步解密 collect_chunk，
     # 不经过通用 Redis 响应缓存/debug/raw worker IPC。
     full_action=f"plugin:training-runner-docker:{action}"
@@ -159,6 +160,7 @@ def _commit_one_chunk(plugin,execution,binding,transfer,attempt,index,offset,len
 
 
 def _finish_metadata(plugin,binding,transfer,receipts):
+    """向 Core 提交产物完成回执；任何失败都收敛为 None。"""
     # 只有经过核验的元数据才能越过此边界；绝不把任意的宿主失败
     # 异常带入公共崩溃收集器。
     try:

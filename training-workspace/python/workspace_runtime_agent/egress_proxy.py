@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""工作区出站/入站代理：HTTP CONNECT 与明文转发白名单、限速与 TLS SNI 绑定。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +24,7 @@ _INGRESS_TARGET = re.compile(r"^sm-ws-[0-9a-f-]{36}-[1-9][0-9]*$")
 # Public-web grants are separate from the administrator’s explicit host×port
 # allowlist, and never make a literal IP, local hostname or raw tunnel public.
 def _public_web_hostname(host: str) -> bool:
+    """判断主机名是否属于可放行的公网 Web 目标（排除 IP 字面量与保留域）。"""
     return (
         _HOSTNAME.fullmatch(host) is not None
         and _ip_text(host) is None
@@ -31,10 +34,13 @@ def _public_web_hostname(host: str) -> bool:
 
 
 class EgressRejected(ValueError):
+    """出站代理拒绝连接的统一异常。"""
+
     pass
 
 
 def _valid_hostname(value: str) -> bool:
+    """判断字符串是否为合法主机名（含 localhost 及 .localhost 子域）。"""
     # RFC 6761 reserves localhost and every name below .localhost for
     # loopback.  They never expand the proxy's reach beyond its own container,
     # but must remain valid in loopback-only development Runtime templates.
@@ -46,10 +52,10 @@ def _valid_hostname(value: str) -> bool:
 
 
 def _ip_text(value: str) -> str | None:
-    """Return the canonical form of an IP literal, or ``None``.
+    """返回 IP 字面量的规范形式，无法解析时返回 ``None``。
 
-    Bracketed spelling (``[fe80::1]``) is accepted because that is how an IPv6
-    address appears inside a ``host:port`` authority.
+    接受带方括号的拼写（``[fe80::1]``），因为 IPv6 地址在
+    ``host:port`` authority 中就是这种形式。
     """
     try:
         return str(ipaddress.ip_address(value.strip("[]")))
@@ -58,20 +64,21 @@ def _ip_text(value: str) -> str | None:
 
 
 def _valid_host(value: str) -> bool:
+    """判断字符串是否为合法主机名或 IP 字面量。"""
     return _valid_hostname(value) or _ip_text(value) is not None
 
 
 def _normalize_host(value: str) -> str:
+    """把主机归一为规范形式（IP 转规范文本，主机名原样）。"""
     canonical = _ip_text(value)
     return canonical if canonical is not None else value
 
 
 def _split_authority(value: str) -> tuple[str, str] | None:
-    """Split a ``host:port`` authority, keeping IPv6 literals intact.
+    """拆分 ``host:port`` authority，保持 IPv6 字面量完整。
 
-    An IPv6 address contains its own colons, so the plain ``rsplit`` rule only
-    works for hostnames and dotted-quad addresses; a bracketed IPv6 literal is
-    split on the closing bracket instead.
+    IPv6 地址自带冒号，所以普通 ``rsplit`` 规则只适用于主机名和
+    点分四段地址；带方括号的 IPv6 字面量按右方括号拆分。
     """
     if value.startswith("["):
         host, separator, port_text = value.partition("]:")
@@ -86,6 +93,8 @@ def _split_authority(value: str) -> tuple[str, str] | None:
 
 @dataclass(frozen=True)
 class EgressPolicy:
+    """出站代理策略：主机/端口白名单、原始 CONNECT 目标、网关映射、限速与并发上限。"""
+
     allowed_hosts: frozenset[str]
     allowed_ports: frozenset[int]
     raw_connect_targets: frozenset["ConnectTarget"]
@@ -96,6 +105,7 @@ class EgressPolicy:
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "EgressPolicy":
+        """从环境变量解析并校验出站代理策略。"""
         fields = {
             "SM_EGRESS_ALLOWED_HOSTS",
             "SM_EGRESS_ALLOWED_PORTS",
@@ -168,6 +178,7 @@ class EgressPolicy:
 
     @staticmethod
     def _integer(value: str, *, field: str, minimum: int, maximum: int) -> int:
+        """解析无符号十进制整数字段并校验取值范围。"""
         if not value.isascii() or not value.isdigit():
             raise ValueError(f"{field} is invalid")
         parsed = int(value)
@@ -186,6 +197,7 @@ class EgressPolicy:
         maximum_items: int,
         allow_empty: bool,
     ) -> tuple[int, ...]:
+        """解析逗号分隔的整数列表并校验条目数、范围与去重。"""
         if not value:
             if allow_empty:
                 return ()
@@ -209,6 +221,7 @@ class EgressPolicy:
         allowed_hosts: frozenset[str],
         allowed_ports: frozenset[int],
     ) -> tuple["ConnectTarget", ...]:
+        """解析原始 CONNECT 目标列表，要求全部落在主机/端口白名单内。"""
         if not value:
             return ()
         entries = value.split(",")
@@ -241,15 +254,13 @@ class EgressPolicy:
         *,
         allowed_hosts: frozenset[str],
     ) -> tuple[tuple[str, str], ...]:
-        """Parse exact local gateway overrides without widening the allowlist.
+        """解析精确的本地网关覆盖映射，不放宽白名单。
 
-        Docker's resolver treats every ``*.localhost`` name as loopback even
-        when an explicit ``--add-host`` entry exists.  The compiler therefore
-        may ask the proxy to connect a specific, already-allowlisted hostname
-        through Docker's host gateway while preserving the original hostname
-        for TLS SNI and SSH policy checks.  The destination is deliberately
-        restricted to Docker's documented host gateway name; this is a local
-        adapter, not a general DNS override.
+        Docker 的解析器会把所有 ``*.localhost`` 名字视为回环，即使存在
+        显式 ``--add-host`` 条目。编译器因此可以要求代理把某个已在
+        白名单内的主机名经 Docker 主机网关连接，同时保留原始主机名
+        用于 TLS SNI 与 SSH 策略检查。目标被刻意限定为 Docker 文档中
+        的主机网关名；这是本地适配器，不是一般性的 DNS 覆盖。
         """
         if not value:
             return ()
@@ -274,6 +285,8 @@ class EgressPolicy:
 
 @dataclass(frozen=True)
 class ConnectTarget:
+    """CONNECT 隧道目标：主机、端口与原始隧道/公网 Web 标志。"""
+
     host: str
     port: int
     raw_tunnel: bool = False
@@ -282,6 +295,8 @@ class ConnectTarget:
 
 @dataclass(frozen=True)
 class ForwardTarget:
+    """明文 HTTP 转发目标：主机、端口与重组后的请求报文。"""
+
     host: str
     port: int
     request: bytes
@@ -289,11 +304,11 @@ class ForwardTarget:
 
 
 def parse_forward_request(request: bytes, policy: EgressPolicy) -> ForwardTarget:
-    """Parse one explicitly mapped local HTTP proxy request.
+    """解析一条显式映射的本地 HTTP 代理请求。
 
-    Existing explicitly mapped local development storage requests are
-    preserved. Opted-in public web allows only GET/HEAD on plaintext port 80,
-    with a validated public DNS destination; other methods can use HTTPS.
+    保留既有的显式映射本地开发存储请求。选择启用的公网 Web 只允许
+    明文 80 端口的 GET/HEAD，且目标必须是校验过的公网 DNS 主机名；
+    其他方法可以走 HTTPS。
     """
     if not isinstance(request, bytes) or not request.endswith(b"\r\n\r\n"):
         raise EgressRejected("proxy request framing is invalid")
@@ -386,6 +401,7 @@ def parse_forward_request(request: bytes, policy: EgressPolicy) -> ForwardTarget
 
 
 def parse_connect_request(request: bytes, policy: EgressPolicy) -> ConnectTarget:
+    """解析 CONNECT 隧道请求并绑定白名单；公网 Web 443 走单独放行路径。"""
     if not isinstance(request, bytes) or not request.endswith(b"\r\n\r\n"):
         raise EgressRejected("proxy request framing is invalid")
     if len(request) > _MAXIMUM_HEADER_BYTES or b"\x00" in request:
@@ -447,10 +463,10 @@ def parse_connect_request(request: bytes, policy: EgressPolicy) -> ConnectTarget
 
 
 def tls_server_name(record: bytes) -> str | None:
-    """Return the TLS ClientHello SNI, or ``None`` when the client sent none.
+    """返回 TLS ClientHello 的 SNI；客户端未携带时返回 ``None``。
 
-    Clients connecting to an IP literal legitimately omit SNI, so the caller
-    decides whether an absent name is acceptable for the CONNECT target.
+    连接 IP 字面量的客户端合法地省略 SNI，因此由调用方决定缺失
+    名字对 CONNECT 目标是否可接受。
     """
     try:
         if len(record) < 9 or record[0] != 22:
@@ -499,12 +515,11 @@ def tls_server_name(record: bytes) -> str | None:
 
 
 def require_tls_server_name(record: bytes, target: "ConnectTarget") -> None:
-    """Bind the ClientHello to the CONNECT target that was already allowlisted.
+    """把 ClientHello 绑定到已通过白名单的 CONNECT 目标。
 
-    A hostname target must present SNI equal to that hostname.  An IP-literal
-    target may arrive without SNI because that is what standard clients do for
-    IP addresses, but a name is then checked against the address so a tunnel
-    cannot be re-purposed for a different host.
+    主机名目标必须携带与该主机名相等的 SNI。IP 字面量目标可以不带
+    SNI（标准客户端对 IP 地址就是这样），但此时若携带名字也必须与
+    地址一致，防止隧道被挪用到其他主机。
     """
     server_name = tls_server_name(record)
     if server_name is None:
@@ -516,10 +531,10 @@ def require_tls_server_name(record: bytes, target: "ConnectTarget") -> None:
 
 
 async def _open_public_web_connection(host: str, port: int):
-    """Resolve once, reject non-public answers and connect to the numeric IP.
+    """解析一次 DNS、拒绝非公网应答并连接数字 IP。
 
-    This check is scoped to the new grant; explicitly allowed local Panel and
-    Git destinations are unaffected.
+    该校验只作用于新增的公网 Web 放行；显式允许的本地 Panel 与
+    Git 目标不受影响。
     """
     if not _public_web_hostname(host) or port not in {80, 443}:
         raise EgressRejected("invalid public web destination")
@@ -560,7 +575,10 @@ async def _open_public_web_connection(host: str, port: int):
 
 
 class EgressProxy:
+    """出站代理服务器：并发上限、CONNECT/明文转发、限速与 SNI 绑定。"""
+
     def __init__(self, policy: EgressPolicy) -> None:
+        """绑定策略并初始化并发计数与锁。"""
         self._policy = policy
         self._active = 0
         self._lock = asyncio.Lock()
@@ -570,6 +588,7 @@ class EgressProxy:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        """处理一条入站代理连接：解析请求、建立上游连接并按策略转发。"""
         upstream_writer: asyncio.StreamWriter | None = None
         admitted = False
         try:
@@ -665,6 +684,7 @@ class EgressProxy:
         *,
         limited: bool,
     ) -> None:
+        """在两端之间泵送数据；limited 方向按策略限速。"""
         while True:
             data = await asyncio.wait_for(reader.read(_CHUNK_BYTES), 300)
             if not data:
@@ -676,6 +696,7 @@ class EgressProxy:
                 await writer.drain()
 
     async def _write_limited(self, writer: asyncio.StreamWriter, data: bytes) -> None:
+        """写出数据并按字节数睡眠实现限速。"""
         writer.write(data)
         await writer.drain()
         await asyncio.sleep(len(data) / self._policy.bytes_per_second)
@@ -683,6 +704,8 @@ class EgressProxy:
 
 @dataclass(frozen=True)
 class IngressRelayPolicy:
+    """入站中继策略：目标主机/端口、监听端口与并发上限。"""
+
     target_host: str
     target_port: int
     listen_port: int
@@ -692,6 +715,7 @@ class IngressRelayPolicy:
     def from_environment(
         cls, environment: Mapping[str, str], *, maximum_connections: int
     ) -> "IngressRelayPolicy":
+        """从环境变量解析并校验入站中继策略。"""
         target_host = environment.get("SM_INGRESS_TARGET_HOST", "")
         if _INGRESS_TARGET.fullmatch(target_host) is None:
             raise ValueError("SM_INGRESS_TARGET_HOST is invalid")
@@ -718,9 +742,10 @@ class IngressRelayPolicy:
 
 
 class IngressRelay:
-    """Bounded raw TCP ingress to the one compiler-bound Runtime container."""
+    """到唯一编译器绑定 Runtime 容器的有界原始 TCP 入站中继。"""
 
     def __init__(self, policy: IngressRelayPolicy) -> None:
+        """绑定策略并初始化并发计数与锁。"""
         self._policy = policy
         self._active = 0
         self._lock = asyncio.Lock()
@@ -730,6 +755,7 @@ class IngressRelay:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        """处理一条入站连接：连接目标容器并双向泵送；超限直接静默断开。"""
         upstream_writer: asyncio.StreamWriter | None = None
         admitted = False
         try:
@@ -774,6 +800,7 @@ class IngressRelay:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        """双向泵送数据，读尽后传播 EOF（不支持则关闭写端）。"""
         while data := await asyncio.wait_for(reader.read(_CHUNK_BYTES), 300):
             writer.write(data)
             await writer.drain()
@@ -785,6 +812,7 @@ class IngressRelay:
 
 
 async def run() -> None:
+    """入口：按模式启动出站代理（及可选的入站中继）服务器。"""
     policy = EgressPolicy.from_environment(os.environ)
     mode = os.environ.get("SM_EGRESS_MODE", "ingress_and_egress")
     if mode not in {"ingress_and_egress", "egress_only"}:

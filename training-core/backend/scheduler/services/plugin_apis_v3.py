@@ -90,6 +90,8 @@ def _deny_visible_jobs(
     _actor_context: Mapping[str, Any],
     _job_ids: tuple[str, ...],
 ) -> tuple[str, ...]:
+    """默认可见任务解析器：一律拒绝（未注入时保持最小可见性）。"""
+
     return ()
 
 
@@ -101,9 +103,8 @@ _QUEUE_USER_PHASES = frozenset({
 
 
 def redact_queue_observer_item(item: Mapping[str, object]) -> dict[str, object]:
-    """Allowlist the minimum scheduler-read summary, with no user-entered names,
-    commands, project/experiment identifiers, job configs or raw failure messages.
-    """
+    """白名单化最小调度读取摘要：不含用户输入名称、命令、项目/实验标识、任务配置或原始失败消息。"""
+
     fields = ("entry_id", "job_id", "priority", "state", "attempts", "submitted_at_ts",
               "queue_position", "wait_seconds", "estimated_wait_seconds", "execution_phase", "compute_released")
     result = {key: item[key] for key in fields if key in item}
@@ -127,6 +128,8 @@ def redact_queue_observer_item(item: Mapping[str, object]) -> dict[str, object]:
 
 
 def _unscheduled_reason(entry: QueueEntryRecord) -> str:
+    """按队列条目状态与错误推导等待原因文案。"""
+
     if entry.state == "dispatched":
         return "已派发到 runner，等待启动确认"
     if entry.state == "allocating":
@@ -173,6 +176,8 @@ def _strict_dispatch_id(value: object) -> str:
 
 
 def _strict_text(value: object, *, field_name: str, maximum: int = 128) -> str:
+    """校验非空去空白 UTF-8 文本字段。"""
+
     if type(value) is not str or value != value.strip() or not value or len(value) > maximum:
         raise ValueError(f"{field_name} 无效")
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
@@ -193,6 +198,8 @@ def _strict_optional_text(
     maximum: int,
     maximum_bytes: int,
 ) -> str:
+    """校验可选文本字段（长度与字节上限）。"""
+
     if type(value) is not str or len(value) > maximum:
         raise ValueError(f"{field_name} 无效")
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
@@ -207,12 +214,16 @@ def _strict_optional_text(
 
 
 def _strict_int(value: object, *, field_name: str, minimum: int, maximum: int) -> int:
+    """校验整数范围。"""
+
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{field_name} 无效")
     return value
 
 
 def _node_lookup_key(value: object) -> str:
+    """归一化节点 UUID 查找键（去连字符小写）。"""
+
     return str(value or "").replace("-", "").strip().lower()
 
 
@@ -260,6 +271,8 @@ def _training_core_visible_job_ids(
 
 
 def _queue_dto(entry: QueueEntryRecord) -> QueueEntryDTO:
+    """投影队列条目为固定 DTO。"""
+
     return QueueEntryDTO(
         entry_id=entry.id,
         job_id=entry.job_id,
@@ -272,6 +285,8 @@ def _queue_dto(entry: QueueEntryRecord) -> QueueEntryDTO:
 
 
 def _normalize_node_uuid(value: object) -> str:
+    """归一化节点 UUID 为公共标准格式。"""
+
     text = _strict_text(value, field_name="node_uuid", maximum=128)
     try:
         # NodePort 公布的是 ``str(UUID)``。使用同一标准格式作为 API
@@ -348,24 +363,32 @@ def _identity_payload(actor_context: object) -> dict[str, object]:
 
 
 def _read_actor(actor_context: object) -> dict[str, object]:
+    """校验可信 actor 并施加读取权限。"""
+
     actor = _trusted_actor(actor_context)
     _require_read(actor)
     return actor
 
 
 def _admin_actor(actor_context: object) -> dict[str, object]:
+    """校验可信 actor 并施加管理员权限。"""
+
     actor = _trusted_actor(actor_context)
     _require_admin(actor)
     return actor
 
 
 def _capacity_actor(actor_context: object) -> dict[str, object]:
+    """校验可信 actor 并施加容量读取权限。"""
+
     actor = _trusted_actor(actor_context)
     _require_capacity_read(actor)
     return actor
 
 
 def _scheduler_service_actor(actor: Mapping[str, object]) -> SchedulerServiceActor:
+    """投影调度服务身份 DTO。"""
+
     return SchedulerServiceActor(
         user_id=int(actor["user_id"]),
         username=str(actor.get("username", "")),
@@ -400,6 +423,8 @@ class SchedulerPluginApiV3:
         publish_event: Callable[[str, Mapping[str, object]], None] = _discard_event,
         write_audit: Callable[[int | None, str, str, str], None] = _discard_audit,
     ) -> None:
+        """校验并保存显式依赖。"""
+
         if not isinstance(repository, SchedulerDataRepository):
             raise TypeError("repository 必须是 SchedulerDataRepository")
         if not callable(call_training_core):
@@ -459,6 +484,8 @@ class SchedulerPluginApiV3:
         self,
         actor_context: Mapping[str, Any] | None,
     ) -> dict[str, object]:
+        """列出队列明细（按可见任务过滤）。"""
+
         actor = _read_actor(actor_context)
         entries = self._repository.list_management_queue_entries()
         job_ids = tuple(entry.job_id for entry in entries)
@@ -582,6 +609,8 @@ class SchedulerPluginApiV3:
         apply: Callable[[DataTransaction | None], dict[str, object]],
         execution: QueueGuardExecution | None,
     ) -> dict[str, object]:
+        """执行队列写操作：审批执行或直写并落审计。"""
+
         user_id = int(actor["user_id"])
         if execution is not None:
             if execution.actor_user_id != user_id:
@@ -607,6 +636,8 @@ class SchedulerPluginApiV3:
         priority: int,
         execution: QueueGuardExecution | None = None,
     ) -> dict[str, object]:
+        """调整队列条目优先级（管理员）。"""
+
         actor = _admin_actor(actor_context)
         try:
             job_text = _strict_text(job_id, field_name="job_id")
@@ -620,6 +651,8 @@ class SchedulerPluginApiV3:
             # 入参校验失败属于调用方错误，跨插件边界后必须保持 4xx 语义。
             raise PluginValidationError(str(exc)) from exc
         def apply(transaction: DataTransaction | None) -> dict[str, object]:
+            """应用优先级变更并校验结果。"""
+
             try:
                 raw_adjustment = self._repository.adjust_queue_entry_priority(
                     job_id=job_text, priority=priority_value, transaction=transaction,
@@ -654,6 +687,8 @@ class SchedulerPluginApiV3:
         job_id: str,
         execution: QueueGuardExecution | None = None,
     ) -> dict[str, object]:
+        """重入队队列条目并同步任务状态。"""
+
         actor = _admin_actor(actor_context)
         try:
             job_text = _strict_text(job_id, field_name="job_id")
@@ -661,6 +696,8 @@ class SchedulerPluginApiV3:
             raise PluginValidationError(str(exc)) from exc
 
         def sync_job(transaction: DataTransaction) -> None:
+            """同一事务内把任务状态同步为 queued。"""
+
             self._call_training_core(
                 "training.job.update_state",
                 actor_context=_scheduler_service_actor(actor),
@@ -674,6 +711,8 @@ class SchedulerPluginApiV3:
             )
 
         def apply(transaction: DataTransaction | None) -> dict[str, object]:
+            """应用重入队并返回释放结果。"""
+
             try:
                 raw_result = self._repository.requeue_queue_entry(
                     job_id=job_text, sync_job=sync_job, transaction=transaction,
@@ -840,12 +879,16 @@ class SchedulerPluginApiV3:
         job_id: str,
         execution: QueueGuardExecution | None = None,
     ) -> dict[str, object]:
+        """取消队列条目并派发取消意图。"""
+
         actor = _admin_actor(actor_context)
         try:
             job_text = _strict_text(job_id, field_name="job_id")
         except ValueError as exc:
             raise PluginValidationError(str(exc)) from exc
         def apply(transaction: DataTransaction | None) -> dict[str, object]:
+            """应用取消并派发跨插件意图。"""
+
             try:
                 raw_cancellation = self._repository.cancel_queue_entry(
                     job_id=job_text, transaction=transaction,
@@ -894,6 +937,8 @@ class SchedulerPluginApiV3:
         *,
         transaction: DataTransaction | None = None,
     ) -> str:
+        """提交后派发取消或结算意图到 training-core。"""
+
         service_actor = _scheduler_service_actor(actor_context)
         shared = {"transaction": transaction} if transaction is not None else {}
         if cancellation.request_runner_cancellation_after_commit:
@@ -1006,6 +1051,8 @@ class SchedulerPluginApiV3:
         return max(0, int(self._count_nodes(node_ids)))
 
     def _project_capacity(self, pool_slug: str, pool_slugs=None) -> ClusterCapacityDTO:
+        """按项目资源池作用域聚合集群容量。"""
+
         allowed = None
         slugs = scoped_pool_slugs(pool_slugs, pool_slug)
         scope = project_pool_scope(self._repository, slugs)
@@ -1384,6 +1431,8 @@ class SchedulerPluginApiV3:
     def _visible_gpu_catalog(
         self,
     ) -> tuple[tuple[SchedulerNodeOptionDTO, ...], tuple[GpuDeviceRecord, ...]]:
+        """返回当前授权范围内的节点与 GPU 设备目录。"""
+
         raw_nodes = () if self._list_visible_nodes is None else self._list_visible_nodes()
         if type(raw_nodes) not in {tuple, list}:
             raise TypeError("节点目录必须返回 list 或 tuple")
@@ -1423,6 +1472,8 @@ class SchedulerPluginApiV3:
 
     @staticmethod
     def _is_eligible_pool_device(device: GpuDeviceRecord) -> bool:
+        """判断设备是否参与资源池（排除 MIG 父卡）。"""
+
         return not (device.mig_enabled and device.mig_parent_id is None)
 
     @staticmethod
@@ -1433,6 +1484,8 @@ class SchedulerPluginApiV3:
         visible_node_ids: set[str],
         visible_devices: tuple[GpuDeviceRecord, ...],
     ) -> None:
+        """校验资源池成员节点与设备均在授权范围内。"""
+
         requested_node_ids = {
             *(_normalize_node_uuid(node_uuid) for node_uuid, _note in node_members),
             *(
@@ -1464,6 +1517,8 @@ class SchedulerPluginApiV3:
             raise ValueError("资源池设备成员不存在或不属于指定节点")
 
     def _resource_pool_snapshot(self, slug: str) -> ResourcePoolManagementSnapshot | None:
+        """按 slug 查找资源池管理快照。"""
+
         return next(
             (
                 snapshot
@@ -1483,6 +1538,8 @@ class SchedulerPluginApiV3:
         visible_node_ids: set[str],
         visible_devices: tuple[GpuDeviceRecord, ...],
     ) -> bool:
+        """判断资源池成员是否全部可见（不抛错版）。"""
+
         try:
             cls._assert_resource_pool_members_authorized(
                 snapshot.node_members,
@@ -1501,6 +1558,8 @@ class SchedulerPluginApiV3:
         visible_node_ids: set[str],
         visible_devices: tuple[GpuDeviceRecord, ...],
     ) -> ResourcePoolManagementSnapshot | None:
+        """断言资源池存在且成员可见，返回快照。"""
+
         snapshot = self._resource_pool_snapshot(slug)
         if snapshot is None:
             return None
@@ -1708,6 +1767,8 @@ class SchedulerPluginApiV3:
 
     @staticmethod
     def _allocation_dto(item: GpuAllocationProjection) -> GpuAllocationDTO:
+        """投影活跃分配为固定 DTO。"""
+
         return GpuAllocationDTO(
             allocation_id=item.allocation.id,
             job_id=item.allocation.job_id,
@@ -1727,6 +1788,8 @@ class SchedulerPluginApiV3:
 
     @staticmethod
     def _parse_node_members(raw: object) -> tuple[tuple[str, str], ...]:
+        """解析并校验节点成员列表。"""
+
         if type(raw) not in {tuple, list} or len(raw) > 500:
             raise ValueError("node_uuids 无效")
         members = tuple((_normalize_node_uuid(value), "") for value in raw)
@@ -1736,6 +1799,8 @@ class SchedulerPluginApiV3:
 
     @staticmethod
     def _parse_device_members(raw: object) -> tuple[tuple[str, str, str], ...]:
+        """解析并校验设备成员列表。"""
+
         if type(raw) not in {tuple, list} or len(raw) > 500:
             raise ValueError("devices 无效")
         members: list[tuple[str, str, str]] = []
@@ -1763,6 +1828,8 @@ class SchedulerPluginApiV3:
 
     @staticmethod
     def _pool_dto(snapshot: ResourcePoolManagementSnapshot) -> ResourcePoolDTO:
+        """投影资源池快照为固定 DTO。"""
+
         pool = snapshot.pool
         return ResourcePoolDTO(
             pool_id=pool.id,
@@ -1802,6 +1869,8 @@ class SchedulerPluginApiV3:
         estimated_wait: int | None,
         job_metadata: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
+        """组装队列明细并做观察者脱敏。"""
+
         submitted_at = entry.submitted_at
         submitted_at_ts = int(submitted_at.timestamp())
         detail: dict[str, object] = {
@@ -1879,6 +1948,8 @@ def configure_plugin_apis(
     list_visible_nodes=None,
     count_nodes=None,
 ) -> None:
+    """注入测试回调覆盖宿主端口。"""
+
     global _live_call_training_core, _live_filter_visible_job_ids, _live_publish_event, _live_list_visible_nodes, _live_count_nodes
     if filter_visible_job_ids is not None:
         _live_filter_visible_job_ids = filter_visible_job_ids
@@ -1893,6 +1964,8 @@ def configure_plugin_apis(
 
 
 def reset_plugin_apis() -> None:
+    """清空测试回调注入。"""
+
     global _live_call_training_core, _live_filter_visible_job_ids, _live_publish_event, _live_list_visible_nodes, _live_count_nodes
     _live_call_training_core = None
     _live_filter_visible_job_ids = None
@@ -1902,12 +1975,15 @@ def reset_plugin_apis() -> None:
 
 
 def _live_service() -> SchedulerPluginApiV3:
-    """Bind the facade to the active plugin's declared data and host ports."""
+    """把 facade 绑定到当前插件声明的数据与宿主端口。"""
+
     from src.plugin_sdk.runtime import get_context
 
     context = get_context()
 
     def call_training_core(api_name: str, /, *, transaction: DataTransaction | None = None, **kwargs):
+        """同进程直调 core 服务；事务内走专用 UnitOfWork。"""
+
         if transaction is not None:
             from ...repositories.cancellation import CancellationUnitOfWork
             from ...repositories.settlement import SettlementUnitOfWork
@@ -1941,6 +2017,8 @@ def _live_service() -> SchedulerPluginApiV3:
         actor_context: Mapping[str, Any],
         job_ids: tuple[str, ...],
     ) -> tuple[str, ...]:
+        """经 training-core 过滤可见任务。"""
+
         # 即使是系统管理员，也必须经 training-core 解析为仍存在的训练任务。
         # 否则已删除任务留下的 QueueEntry 会泄漏到 P10，并以“未命名训练
         # 任务”的假上下文污染统计和列表；管理员权限只扩大可见项目范围，
@@ -1952,6 +2030,8 @@ def _live_service() -> SchedulerPluginApiV3:
         )
 
     def list_visible_nodes() -> tuple[NodeSummary, ...]:
+        """分页拉取宿主可见节点目录。"""
+
         if _live_list_visible_nodes is not None:
             value = _live_list_visible_nodes()
             if type(value) not in {tuple, list}:
@@ -1982,12 +2062,16 @@ def _live_service() -> SchedulerPluginApiV3:
     visibility = filter_visible_job_ids
     if _live_filter_visible_job_ids is not None:
         def visibility(actor_context, job_ids):
+            """包装测试可见性回调并校验返回类型。"""
+
             value = _live_filter_visible_job_ids(actor_context, list(job_ids))
             if type(value) not in {list, tuple}:
                 raise TypeError("测试可见性回调必须返回 list 或 tuple")
             return tuple(value)
 
     def write_audit(user_id: int | None, action: str, module: str, content: str) -> None:
+        """经插件实例写审计。"""
+
         from .. import _require_plugin
 
         _require_plugin().write_audit(user_id, action, module, content)
@@ -2019,14 +2103,20 @@ def _live_service() -> SchedulerPluginApiV3:
 
 
 def api_queue_snapshot(actor_context=None):
+    """队列基础分桶快照 API 入口。"""
+
     return _live_service().queue_snapshot(actor_context)
 
 
 def api_queue_detailed_snapshot(actor_context=None):
+    """队列明细快照 API 入口。"""
+
     return _live_service().list_queue(actor_context)
 
 
 def api_queue_adjust_priority(actor_context=None, *, job_id, priority, execution=None):
+    """调整优先级 API 入口。"""
+
     return _live_service().adjust_queue_priority(
         actor_context,
         job_id=job_id,
@@ -2036,10 +2126,14 @@ def api_queue_adjust_priority(actor_context=None, *, job_id, priority, execution
 
 
 def api_queue_requeue(actor_context=None, *, job_id, execution=None):
+    """重入队 API 入口。"""
+
     return _live_service().requeue_queue_entry(actor_context, job_id=job_id, execution=execution)
 
 
 def api_queue_cancel(actor_context=None, *, job_id, execution=None):
+    """取消队列条目 API 入口。"""
+
     return _live_service().cancel_queue_entry(actor_context, job_id=job_id, execution=execution)
 
 
@@ -2061,6 +2155,8 @@ def api_job_dispatch_reset(
 
 
 def api_alloc_list(actor_context=None, *, node_uuid=None, limit=200, offset=0):
+    """活跃分配列表 API 入口。"""
+
     return _live_service().list_allocations(
         actor_context,
         node_uuid=node_uuid,
@@ -2070,6 +2166,8 @@ def api_alloc_list(actor_context=None, *, node_uuid=None, limit=200, offset=0):
 
 
 def api_cluster_capacity(actor_context=None, *, project_pool_slug=None, project_pool_slugs=None, project_scoped=False):
+    """集群容量 API 入口。"""
+
     return _live_service().cluster_capacity(
         actor_context,
         project_pool_slug=project_pool_slug,
@@ -2089,10 +2187,14 @@ def api_gpu_inventory(actor_context: Mapping[str, object] | None = None) -> GpuI
 
 
 def api_resource_pool_upsert(actor_context=None, **kwargs):
+    """资源池 upsert API 入口。"""
+
     return _live_service().upsert_resource_pool(actor_context, **kwargs)
 
 
 def api_resource_pool_list(actor_context=None, *, include_disabled=False):
+    """资源池列表 API 入口。"""
+
     return _live_service().list_resource_pools(
         actor_context,
         include_disabled=include_disabled,
@@ -2100,6 +2202,8 @@ def api_resource_pool_list(actor_context=None, *, include_disabled=False):
 
 
 def api_resource_pool_assignment_options(actor_context=None, *, include_disabled=False):
+    """资源池分配选项 API 入口。"""
+
     return _live_service().list_resource_pool_assignment_options(
         actor_context,
         include_disabled=include_disabled,
@@ -2107,14 +2211,20 @@ def api_resource_pool_assignment_options(actor_context=None, *, include_disabled
 
 
 def api_resource_pool_catalog(actor_context=None):
+    """资源池目录 API 入口。"""
+
     return _live_service().resource_pool_catalog(actor_context)
 
 
 def api_resource_pool_delete(actor_context=None, *, slug):
+    """删除资源池 API 入口。"""
+
     return _live_service().delete_resource_pool(actor_context, slug=slug)
 
 
 def api_resource_pool_capacity(actor_context=None, *, slug=None):
+    """资源池容量 API 入口。"""
+
     return _live_service().resource_pool_capacity(actor_context, slug=slug)
 
 
@@ -2125,6 +2235,8 @@ def api_resource_pool_allocations(
     limit=200,
     offset=0,
 ):
+    """资源池分配列表 API 入口。"""
+
     return _live_service().list_resource_pool_allocations(
         actor_context,
         slug=slug,
@@ -2140,6 +2252,8 @@ def api_gpu_device_set_state(
     accelerator_id=None,
     state,
 ):
+    """GPU 设备状态变更 API 入口。"""
+
     return _live_service().set_gpu_device_state(
         actor_context,
         node_uuid=node_uuid,

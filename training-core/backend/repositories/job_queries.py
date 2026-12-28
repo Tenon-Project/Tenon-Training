@@ -1,4 +1,4 @@
-"""Declared persistence for public TrainingJob query and state APIs."""
+"""TrainingJob 公开查询与状态 API 的声明式持久化层。"""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ _PROJECT_FIELDS = (
 
 
 def _datetime(value: object) -> datetime | None:
+    """把原始值解析为 datetime；空值返回 None，ISO 字符串按 UTC 归一解析。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -54,28 +55,30 @@ def _datetime(value: object) -> datetime | None:
 
 
 def _mapping(value: object, field: str) -> dict:
+    """校验字段为 Mapping 并复制为普通 dict，非法类型抛 ValueError。"""
     if not isinstance(value, Mapping):
         raise ValueError(f"TrainingJob {field} 无效")
     return dict(value)
 
 
 def _tuple(value: object, field: str) -> tuple:
+    """校验字段为列表/元组并复制为元组，非法类型抛 ValueError。"""
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"TrainingJob {field} 无效")
     return tuple(value)
 
 
 def _optional(value: object) -> str | None:
+    """把空值归一为 None，其余转为字符串。"""
     return None if value in (None, "") else str(value)
 
 
 def _record_key_candidates(value: object) -> tuple[str, ...]:
-    """Return the accepted UUID spellings for declared-data primary-key lookup.
+    """返回声明式数据主键查找可接受的 UUID 拼写形式。
 
-    Django stores UUID columns as hex on SQLite, whereas route converters pass
-    the canonical hyphenated form.  The plugin data gateway intentionally does
-    not guess between the two, so repository callers must make the conversion
-    at this boundary instead of treating a visible resource as missing.
+    Django 在 SQLite 上把 UUID 列存成十六进制，而路由转换器传入的是
+    带连字符的标准形式。插件数据网关刻意不在两者之间猜测，因此仓储
+    调用方必须在这个边界完成换算，避免把可见资源当作不存在。
     """
     raw = str(value).strip()
     if not raw:
@@ -88,6 +91,7 @@ def _record_key_candidates(value: object) -> tuple[str, ...]:
 
 
 def _canonical_record_id(value: object) -> str:
+    """把 UUID 规范化为标准连字符形式；无法解析时原样返回。"""
     raw = str(value).strip()
     try:
         return str(uuid.UUID(raw))
@@ -96,6 +100,7 @@ def _canonical_record_id(value: object) -> str:
 
 
 def job_dto(value) -> TrainingJobDTO:
+    """把 Host 记录转换为 TrainingJobDTO，并校验并发版本与绑定 JSON。"""
     fields = value.fields
     if type(value.version) is not int or int(fields["version"]) != value.version:
         raise ValueError("TrainingJob Host 并发版本无效")
@@ -173,6 +178,7 @@ def job_dto(value) -> TrainingJobDTO:
 
 
 def project_dto(value) -> ProjectDTO:
+    """把 Host 记录转换为 ProjectDTO，并校验时间字段。"""
     fields = value.fields
     created_at = _datetime(fields.get("created_at"))
     updated_at = _datetime(fields.get("updated_at"))
@@ -205,6 +211,8 @@ def project_dto(value) -> ProjectDTO:
 
 @dataclass(frozen=True, slots=True)
 class JobPage:
+    """训练任务分页结果：记录列表与总数。"""
+
     records: tuple[TrainingJobDTO, ...]
     total: int
 
@@ -218,12 +226,16 @@ _JOB_TERMINAL_TO_RUN_STATUS: dict[str, str] = {
 
 
 class JobQueryRepository:
+    """TrainingJob / Project 的查询与状态变更仓储。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """绑定插件数据网关上下文。"""
         self.__data = data
 
     def get(self, job_id: str, *, repository=None) -> TrainingJobDTO | None:
+        """按 ID 读取任务 DTO；尝试多种 UUID 拼写，未命中返回 None。"""
         target = repository or self.__data.repository("TrainingJob")
         for candidate in _record_key_candidates(job_id):
             value = target.get(key=RecordKey(candidate), select=_JOB_FIELDS)
@@ -232,6 +244,7 @@ class JobQueryRepository:
         return None
 
     def get_many(self, job_ids: tuple[str, ...]) -> dict[str, TrainingJobDTO]:
+        """批量读取任务 DTO（最多 500 条），返回规范 ID 到 DTO 的映射。"""
         normalized = tuple(dict.fromkeys(str(item) for item in job_ids if str(item)))
         if not normalized:
             return {}
@@ -253,6 +266,7 @@ class JobQueryRepository:
         }
 
     def member_project_ids(self, user_id: int) -> tuple[str, ...]:
+        """分页扫描项目成员表，返回用户作为成员的全部项目 ID。"""
         repository = self.__data.repository("ProjectMember")
         output: list[str] = []
         page = 1
@@ -267,11 +281,12 @@ class JobQueryRepository:
             page += 1
 
     def projects_for_user(self, *, user_id: int, is_superuser: bool) -> tuple[ProjectDTO, ...]:
+        """返回用户可见项目：超管全量，普通用户按成员关系过滤。"""
         project_ids = () if is_superuser else self.member_project_ids(user_id)
         return self._projects_for_ids(project_ids, is_superuser=is_superuser)
 
     def projects_with_roles_for_user(self, *, user_id: int, is_superuser: bool) -> tuple[tuple[ProjectDTO, str], ...]:
-        """Resolve the actor's normalized role from one membership scan."""
+        """单次成员扫描解析操作者的归一化角色（admin/owner/member）。"""
         roles: dict[str, str] = {}
         if not is_superuser:
             repository = self.__data.repository("ProjectMember")
@@ -295,6 +310,7 @@ class JobQueryRepository:
         )
 
     def _projects_for_ids(self, project_ids: tuple[str, ...], *, is_superuser: bool) -> tuple[ProjectDTO, ...]:
+        """按项目 ID 集合分页读取项目 DTO；超管传空元组表示全量。"""
         if not is_superuser and not project_ids:
             return ()
         output: list[ProjectDTO] = []
@@ -328,6 +344,26 @@ class JobQueryRepository:
         page: int = 1, page_size: int = 50, scan_cap: int | None = None,
         sort_by: str = 'submitted_at', descending: bool = True,
     ) -> JobPage:
+        """按多维过滤条件分页查询训练任务。
+
+        Args:
+            project_ids: 项目 ID 集合（IN 过滤）。
+            project_id: 单个项目 ID。
+            source_workspace_id: 来源工作区 ID。
+            experiment_id: 实验 ID。
+            submitted_by_user_id: 提交人用户 ID。
+            state: 任务状态。
+            active_terminal_states: 需排除的终态集合（NOT IN）。
+            include_archived: 是否包含已归档任务。
+            page: 页码。
+            page_size: 每页条数。
+            scan_cap: 单次扫描上限；None 时直接服务端分页。
+            sort_by: 排序字段。
+            descending: 是否降序。
+
+        Returns:
+            JobPage（记录与总数）。
+        """
         filters = []
         if project_ids:
             filters.append(DataFilter("project_id", "in", project_ids))
@@ -373,6 +409,7 @@ class JobQueryRepository:
         return JobPage(tuple(output[:scan_cap]), total)
 
     def archive(self, current: TrainingJobDTO, *, actor_user_id: int, now: datetime) -> TrainingJobDTO:
+        """事务内归档任务：乐观锁校验后写归档字段并落 Outbox 事件。"""
         with self.__data.transaction() as transaction:
             jobs = transaction.repository("TrainingJob")
             locked = self.get(current.id, repository=jobs)
@@ -404,6 +441,7 @@ class JobQueryRepository:
         attempt_changes: Mapping[str, object], event_payload: Mapping[str, object],
         transaction: DataTransaction | None = None,
     ) -> TrainingJobDTO:
+        """事务内状态迁移：更新任务、同步尝试记录与运行中记录并写 Outbox 事件。"""
         scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
         with scope as transaction:
             jobs = transaction.repository("TrainingJob")
@@ -470,6 +508,7 @@ class JobQueryRepository:
             return updated
 
     def visible_existing(self, job_ids: tuple[str, ...]) -> tuple[TrainingJobDTO, ...]:
+        """按 ID 集合批量读取已存在的任务（每批最多 500 条）。"""
         if not job_ids:
             return ()
         output: list[TrainingJobDTO] = []
@@ -490,6 +529,7 @@ class JobQueryRepository:
         return tuple(output)
 
     def metrics(self, job_id: str, *, name: str | None = None, last_n: int | None = None) -> tuple[dict[str, object], ...]:
+        """读取任务指标序列；提供 last_n 时倒序取最近 N 条。"""
         filters = [DataFilter("job_id", "eq", job_id)]
         if name:
             filters.append(DataFilter("name", "eq", name))
@@ -518,6 +558,7 @@ class JobQueryRepository:
             page += 1
 
     def budget_snapshot(self, project_id: str) -> BudgetSnapshotDTO | None:
+        """读取项目预算快照，聚合项目池用量与预算来源用户的资源池信息。"""
         project_page = self.__data.repository("Project").list(DataQuery(
             filters=(DataFilter("id", "eq", project_id),), page_size=1,
             select=(

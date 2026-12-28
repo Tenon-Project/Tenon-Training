@@ -1,14 +1,13 @@
-"""Training Core plugin.
+"""Training Core 插件。
 
-Owns projects/experiments/jobs/datasets/envpresets/archives plus two-tier
-resource pool accounting. Cross-plugin contracts (training.* plugin_apis,
-scheduler.*/runner.*/approval.decision plugin_hooks) and HTTP routes are
-declared via Python Hook decorators in hooks.py and auto-collected by
-HookRegistry.collect() (with YAML as fallback).
+拥有项目/实验/任务/数据集/环境预设/归档与两级资源池核算。跨插件契约
+（training.* plugin_apis、scheduler.*/runner.*/approval.decision plugin_hooks）
+与 HTTP 路由通过 hooks.py 中的 Python Hook 装饰器声明，由
+HookRegistry.collect() 自动收集（YAML 作为回退）。
 
-This class only handles:
-  * Worker handlers (outbox publisher, reconciler, archive scanner)
-  * Submit-time publisher wiring (realtime + scheduler notification)
+本类只负责：
+  * Worker handler（outbox 发布、对账、归档扫描）
+  * 提交时 publisher 接线（实时 + 调度器通知）
 """
 
 from collections.abc import Iterable
@@ -57,6 +56,7 @@ def _cancellable_import_handler(plugin, run_import_job):
     from .exceptions import ImportCancelled
 
     def _handler(payload: object) -> dict[str, object]:
+        """Worker handler：把用户取消转为 cancelled 结果而非异常。"""
         try:
             return run_import_job(plugin, payload)
         except ImportCancelled:
@@ -66,6 +66,7 @@ def _cancellable_import_handler(plugin, run_import_job):
 
 
 def _require_plugin():
+    """返回全局插件实例；未加载时抛 RuntimeError。"""
     plugin = _get_plugin()
     if plugin is None:
         raise RuntimeError('training-core plugin instance is not available')
@@ -78,7 +79,7 @@ def publish_domain_event(event_name: str, data=None):
 
 
 def get_user_summary(user_id: int) -> dict:
-    """Resolve a host user snapshot via the public plugin user port."""
+    """通过公开插件用户端口解析单个宿主用户快照。"""
     try:
         normalized_user_id = int(user_id)
     except (TypeError, ValueError):
@@ -123,7 +124,7 @@ def get_user_summaries(user_ids: Iterable[int]) -> dict[int, dict]:
 
 
 def get_manifest_storage_retention_days(default=None):
-    """Return storage.retention_days from this plugin's effective manifest."""
+    """从本插件生效清单读取 storage.retention_days。"""
     plugin = _get_plugin()
     if plugin is None:
         return default
@@ -153,7 +154,7 @@ def get_manifest_storage_retention_days(default=None):
 
 
 def iter_loaded_plugins():
-    """Return loaded plugin instances from the current plugin registry context."""
+    """从当前插件注册表上下文返回已加载的插件实例。"""
     plugin = _get_plugin()
     context = plugin.context
     registry = context.registry
@@ -164,7 +165,7 @@ def iter_loaded_plugins():
 
 
 def has_runner_for_kind(kind: str) -> bool:
-    """Check loaded runner plugins through manifest/capability metadata."""
+    """通过 manifest/能力元数据检查是否加载了对应类型的 runner 插件。"""
     kind = str(kind or '').strip()
     if not kind:
         return False
@@ -191,11 +192,14 @@ def has_runner_for_kind(kind: str) -> bool:
 
 
 def on_runner_artifact_ready(event):
+    """模块级转发：Runner 产出物就绪事件。"""
     from .services.artifacts import on_runner_artifact_ready as _handle
     return _handle(event)
 
 
 class TrainingCore(PluginService):
+    """Training Core 插件服务：worker handler 注册与提交 publisher 接线。"""
+
     plugin_id = 'training-core'
     plugin_name = 'Training Core'
     version = '0.3.2'
@@ -203,9 +207,11 @@ class TrainingCore(PluginService):
     description = '训练项目、实验、任务、数据集、环境、调度与 Agent 工具'
 
     def __init__(self, plugin_id: str = ''):
+        """初始化插件服务并透传插件 ID。"""
         super().__init__(plugin_id)
 
     def resolve_handler(self, handler_name: str):
+        """解析 worker handler：Agent 工具模块特判，其余走父类。"""
         if handler_name == "build_agent_tool_module":
             from .agent_optimizer.operations import build_module_spec
 
@@ -213,6 +219,7 @@ class TrainingCore(PluginService):
         return super().resolve_handler(handler_name)
 
     def on_load(self):
+        """加载：记录全局实例、注册 worker handler 并接线提交 publisher。"""
         global _plugin_instance
         _plugin_instance = self
         Log.info(f"[{self.plugin_id}] 加载：注册 worker handler + outbox publisher")
@@ -220,13 +227,16 @@ class TrainingCore(PluginService):
         self._wire_submit_publisher()
 
     def on_enable(self):
+        """启用：仅记录日志。"""
         Log.info(f"[{self.plugin_id}] 已启用")
 
     def on_disable(self):
+        """禁用：清理提交 publisher。"""
         Log.info(f"[{self.plugin_id}] 已禁用")
         self._clear_publishers()
 
     def on_unload(self):
+        """卸载：清理 publisher 并释放全局实例引用。"""
         global _plugin_instance
         Log.info(f"[{self.plugin_id}] 已卸载")
         self._clear_publishers()
@@ -242,6 +252,7 @@ class TrainingCore(PluginService):
         failed: list = []
 
         def _reg(task_type: str, handler, timeout_seconds: int | None = None, *, lane: str = "") -> None:
+            """注册单个 worker handler；失败只记入清单不中断。"""
             try:
                 if timeout_seconds is None:
                     self.host_register_worker_handler(task_type, handler)
@@ -551,6 +562,7 @@ class TrainingCore(PluginService):
             )
 
     def _wire_submit_publisher(self):
+        """接线提交 publisher：内部事件发布与紧急 outbox 派发。"""
         try:
             from .services.submission import (
                 register_submit_publisher,
@@ -558,6 +570,7 @@ class TrainingCore(PluginService):
             )
 
             def _publish(payload):
+                """发布 training.job.submitted 内部事件；失败仅告警。"""
                 try:
                     self._publish_internal_event('training.job.submitted', payload)
                 except Exception as exc:
@@ -566,6 +579,7 @@ class TrainingCore(PluginService):
             register_submit_publisher(_publish)
 
             def _enqueue_outbox(event_id):
+                """把 outbox 事件入队到 plugin-scheduler 通道。"""
                 self.host_enqueue_task(
                     'plugin-scheduler',
                     'training_core.publish_outbox_events',
@@ -578,6 +592,7 @@ class TrainingCore(PluginService):
             Log.warning(f"[{self.plugin_id}] submit publisher 安装失败: {exc}")
 
     def _clear_publishers(self):
+        """清理提交 publisher 与紧急 outbox 派发器。"""
         try:
             from .services.submission import (
                 clear_submit_publishers,
@@ -589,6 +604,7 @@ class TrainingCore(PluginService):
             Log.warning(f"[{self.plugin_id}] submit publisher 清理失败: {exc}")
 
     def on_runner_artifact_ready(self, event):
+        """插件实例方法：转发 Runner 产出物就绪事件。"""
         return on_runner_artifact_ready(event)
 
 

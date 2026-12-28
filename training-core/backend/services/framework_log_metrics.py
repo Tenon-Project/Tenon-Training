@@ -79,6 +79,7 @@ def parse_framework_metrics(data: bytes, *, start_offset: int = 0) -> tuple[Obse
     yolo_epoch: int | None = None
     yolo_validation = False
     def add(anchor: int, step: int, name: str, raw: str) -> None:
+        """解析数值文本，合法时以当前锚点追加指标草稿。"""
         value = _number(raw)
         if value is not None:
             result.append(ObservedMetric(anchor, LogMetricDraft(step, name, value)))

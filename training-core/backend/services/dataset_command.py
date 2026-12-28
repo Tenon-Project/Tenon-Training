@@ -86,6 +86,7 @@ def bind_dataset_command(entrypoint: str, args, selected_versions):
         bindings[key] = value
 
     def bind(token: str) -> str:
+        """将单个命令 token 中的数据集占位符绑定为已选版本 ID。"""
         if _INTERNAL in token:
             raise _invalid()
         if _PUBLIC_START not in token:

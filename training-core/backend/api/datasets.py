@@ -1,4 +1,4 @@
-"""Dataset HTTP views."""
+"""数据集 HTTP 视图：数据集 CRUD、版本、上传、分支、标签与详情。"""
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -18,6 +18,7 @@ _DIRECTORY_FILE_ALLOWED = {'path', 'size_bytes', 'content_type', 'sha256'}
 
 
 def _serialize_time(value):
+    """把时间对象序列化为 ISO 8601 字符串；字符串原样返回，其他类型抛错。"""
     if value is None or isinstance(value, str):
         return value
     if isinstance(value, (datetime, date)):
@@ -26,6 +27,7 @@ def _serialize_time(value):
 
 
 def _version_to_response(dto):
+    """把数据集版本 DTO 序列化为响应 dict。"""
     return {
         'id': dto.id,
         'dataset_id': dto.dataset_id,
@@ -44,6 +46,7 @@ def _version_to_response(dto):
 
 
 def _file_to_response(item: dict) -> dict:
+    """把文件树条目规范化为响应 dict。"""
     return {
         'path': item.get('path', ''),
         'type': item.get('type', 'file'),
@@ -57,6 +60,7 @@ def _file_to_response(item: dict) -> dict:
 
 
 def list_datasets(request: HttpRequest, project_id) -> JsonResponse:
+    """列出项目下的数据集摘要（分页）。"""
     try:
         actor = H.require_actor(request)
         unknown = set(request.GET.keys()) - {'page', 'pageSize'}
@@ -102,6 +106,7 @@ def list_datasets(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def check_upload_availability(request: HttpRequest, project_id) -> JsonResponse:
+    """检查数据集名称与版本号是否可用于上传。"""
     try:
         actor = H.require_actor(request)
         allowed = {'name', 'version', 'dataset_id'}
@@ -121,6 +126,7 @@ def check_upload_availability(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def create_dataset(request: HttpRequest, project_id) -> JsonResponse:
+    """创建数据集及其首个版本（201）。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -152,6 +158,7 @@ def create_dataset(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def reserve_dataset(request: HttpRequest, project_id) -> JsonResponse:
+    """预留零版本数据集名称，供后续上传流程使用（201）。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -185,6 +192,7 @@ def abandon_dataset(request: HttpRequest, project_id, dataset_id) -> JsonRespons
 
 
 def create_dataset_version(request: HttpRequest, dataset_id) -> JsonResponse:
+    """为已有数据集创建新版本（201）。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -216,7 +224,7 @@ def create_dataset_version(request: HttpRequest, dataset_id) -> JsonResponse:
 
 
 def edit_dataset_file(request: HttpRequest, dataset_id, version_id) -> JsonResponse:
-    """Append a dataset version by saving one regular UTF-8 text file."""
+    """通过保存单个常规 UTF-8 文本文件追加数据集版本。"""
     from ..services.dataset_file_edit import edit_dataset_file as edit_service
 
     try:
@@ -240,6 +248,7 @@ def edit_dataset_file(request: HttpRequest, dataset_id, version_id) -> JsonRespo
 
 
 def get_dataset_version(request: HttpRequest, dataset_id, version_id) -> JsonResponse:
+    """获取指定数据集的某个版本详情。"""
     try:
         actor = H.require_actor(request)
         dto = dataset_service.resolve_version(actor, str(version_id))
@@ -281,6 +290,7 @@ def resolve_revision(request: HttpRequest, dataset_id) -> JsonResponse:
 
 
 def list_consumption_profiles(request: HttpRequest, dataset_id, version_id) -> JsonResponse:
+    """列出数据集版本的数据消费档案（消费方插件、模板与校验摘要）。"""
     try:
         actor = H.require_actor(request)
         version = dataset_service.resolve_version(actor, str(version_id))
@@ -469,6 +479,7 @@ def sftp_commit(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
 
 
 def _parse_directory_files(value) -> list[DatasetUploadFileSpec]:
+    """解析并校验目录上传的文件列表为类型化 spec。"""
     if not isinstance(value, list):
         raise ValidationError('files 必须是数组')
     files: list[DatasetUploadFileSpec] = []
@@ -493,6 +504,7 @@ def _parse_directory_files(value) -> list[DatasetUploadFileSpec]:
 
 
 def prepare_directory_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
+    """准备目录上传：小文件同步返回凭证，大文件转入异步操作（202）。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -521,6 +533,7 @@ def prepare_directory_upload(request: HttpRequest, project_id, dataset_id) -> Js
 
 
 def prepare_directory_file_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
+    """为目录上传会话中的单个文件生成上传凭证。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -549,6 +562,7 @@ def prepare_directory_file_upload(request: HttpRequest, project_id, dataset_id) 
 
 
 def complete_directory_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
+    """完成目录上传并登记版本元数据（大文件/多文件转异步 202）。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -580,6 +594,7 @@ def complete_directory_upload(request: HttpRequest, project_id, dataset_id) -> J
 
 
 def prepare_directory_files(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
+    """准备目录文件上传：支持文件列表与整包 pack_id 两条路径。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(request, allowed={'version', 'session_id', 'files', 'pack_id'}, required={'version', 'session_id'})
@@ -602,6 +617,7 @@ def prepare_directory_files(request: HttpRequest, project_id, dataset_id) -> Jso
 
 
 def upload_operation(request: HttpRequest, project_id, dataset_id, operation_id) -> JsonResponse:
+    """查询异步上传操作的执行状态。"""
     try:
         if request.GET:
             raise UnknownFieldError(set(request.GET.keys()))
@@ -653,6 +669,7 @@ def commit_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
 
 
 def delete_dataset(request: HttpRequest, dataset_id) -> JsonResponse:
+    """删除数据集（受审批门控；立即删除返回 200，进入待处理返回 202）。"""
     try:
         actor = H.require_actor(request)
         body = {}
@@ -666,6 +683,7 @@ def delete_dataset(request: HttpRequest, dataset_id) -> JsonResponse:
 
 
 def delete_dataset_version(request: HttpRequest, dataset_id, version_id) -> JsonResponse:
+    """删除数据集版本（受审批门控；立即删除返回 200，进入待处理返回 202）。"""
     try:
         actor = H.require_actor(request)
         body = {}
@@ -679,7 +697,7 @@ def delete_dataset_version(request: HttpRequest, dataset_id, version_id) -> Json
 
 
 def version_tree(request: HttpRequest, project_id, dataset_id, version_id) -> JsonResponse:
-    """GET /projects/<id>/datasets/<id>/versions/<id>/tree?prefix=&recursive=true|false"""
+    """获取版本文件树，支持前缀过滤、递归、搜索与分页。"""
     try:
         actor = H.require_actor(request)
         allowed = {'prefix', 'recursive', 'page', 'page_size', 'summary', 'search', 'overview', 'path'}
@@ -760,7 +778,7 @@ def version_file(request: HttpRequest, project_id, dataset_id, version_id, file_
 
 
 def version_diff(request: HttpRequest, dataset_id) -> JsonResponse:
-    """GET /datasets/<id>/diff?from=<version_id>&to=<version_id>"""
+    """对比两个数据集版本的差异。"""
     try:
         actor = H.require_actor(request)
         from_id = request.GET.get('from', '') or ''
@@ -801,6 +819,7 @@ def version_diff_blob(request: HttpRequest, dataset_id) -> JsonResponse:
 
 
 def _branch_to_response(branch) -> dict:
+    """把分支对象（dict 或模型实例）序列化为响应 dict。"""
     if isinstance(branch, dict):
         created_at = branch.get('created_at')
         return {
@@ -823,6 +842,7 @@ def _branch_to_response(branch) -> dict:
 
 
 def _tag_to_response(tag) -> dict:
+    """把标签对象（dict 或模型实例）序列化为响应 dict。"""
     if isinstance(tag, dict):
         created_at = tag.get('created_at')
         return {

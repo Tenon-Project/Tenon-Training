@@ -1,3 +1,5 @@
+"""托管卷后端：Docker 命名卷与本地 loop 卷的记录、挂载、用量与迁移编排。"""
+
 from __future__ import annotations
 
 import fcntl
@@ -53,6 +55,8 @@ _VOLUME_USAGE_SCANNER = (
 
 
 def _workspace_directory_initializer(uid: int, gid: int) -> str:
+    """生成工作区目录初始化脚本（幂等、拒符号链接）。"""
+
     if (
         isinstance(uid, bool)
         or isinstance(gid, bool)
@@ -86,11 +90,15 @@ def _workspace_directory_initializer(uid: int, gid: int) -> str:
 
 
 class ManagedVolumeBackendError(RuntimeError):
+    """托管卷后端错误。"""
+
     pass
 
 
 @dataclass(frozen=True, slots=True)
 class DockerCommandResult:
+    """Docker 命令执行结果。"""
+
     returncode: int
     stdout: str
     stderr: str
@@ -98,11 +106,15 @@ class DockerCommandResult:
 
 @dataclass(frozen=True, slots=True)
 class ManagedVolumeMeasurement:
+    """托管卷用量测量：逻辑/物理字节与 inode 数。"""
+
     logical_bytes_used: int
     physical_bytes_used: int
     inodes_used: int
 
     def __post_init__(self) -> None:
+        """校验测量值非负整数。"""
+
         for value in (
             self.logical_bytes_used,
             self.physical_bytes_used,
@@ -114,6 +126,8 @@ class ManagedVolumeMeasurement:
 
 @dataclass(frozen=True, slots=True)
 class ManagedVolumeUsage:
+    """托管卷用量记录：代际与投递进度。"""
+
     schema_version: int
     workspace_id: str
     volume_id: str
@@ -125,6 +139,8 @@ class ManagedVolumeUsage:
     delivered_generation: int
 
     def __post_init__(self) -> None:
+        """校验用量记录 schema、身份与代际。"""
+
         if self.schema_version != 1:
             raise ValueError("managed volume usage schema is invalid")
         try:
@@ -154,9 +170,13 @@ class ManagedVolumeUsage:
 
     @property
     def pending(self) -> bool:
+        """是否存在未投递的代。"""
+
         return self.delivered_generation < self.generation
 
     def to_json(self) -> dict[str, object]:
+        """序列化为 JSON。"""
+
         return {
             "schema_version": self.schema_version,
             "workspace_id": self.workspace_id,
@@ -171,6 +191,8 @@ class ManagedVolumeUsage:
 
     @classmethod
     def from_json(cls, value: object) -> ManagedVolumeUsage:
+        """从 JSON 解析并校验字段集合。"""
+
         fields = {
             "schema_version",
             "workspace_id",
@@ -188,25 +210,37 @@ class ManagedVolumeUsage:
 
 
 class DockerCommandRunner(Protocol):
+    """Docker 命令执行器协议。"""
+
     def run(
         self,
         argv: Sequence[str],
         *,
         timeout: float,
-    ) -> DockerCommandResult: ...
+    ) -> DockerCommandResult:
+        """执行 Docker 命令。"""
+
+        ...
 
 
 class ManagedVolumeHelper(Protocol):
+    """托管卷助手协议。"""
+
     def run(
         self,
         request: ManagedVolumeHelperRequest,
-    ) -> ManagedVolumeHelperResult: ...
+    ) -> ManagedVolumeHelperResult:
+        """执行助手请求。"""
+
+        ...
 
 
 class DockerNamedVolumeManager:
-    """Owns ordinary Docker volumes used as persistent Workspace storage."""
+    """管理作为持久工作区存储的普通 Docker 命名卷。"""
 
     def __init__(self, *, docker_executable: str, scanner_image: str) -> None:
+        """校验 docker 可执行文件与扫描镜像。"""
+
         path = Path(docker_executable)
         if (
             not path.is_absolute()
@@ -220,9 +254,13 @@ class DockerNamedVolumeManager:
 
     @staticmethod
     def name(record: ManagedVolumeRecord) -> str:
+        """返回命名卷名称。"""
+
         return f"sm-ws-volume-{record.volume_id}"
 
     def ensure(self, record: ManagedVolumeRecord) -> str:
+        """创建命名卷并校验标签身份。"""
+
         name = self.name(record)
         result = self._runner.run((
             self._docker, "volume", "create",
@@ -237,6 +275,8 @@ class DockerNamedVolumeManager:
         return name
 
     def verify(self, record: ManagedVolumeRecord) -> None:
+        """校验命名卷身份标签。"""
+
         name = self.name(record)
         inspected = self._runner.run(
             (self._docker, "volume", "inspect", name, "--format", "{{json .}}"),
@@ -261,6 +301,8 @@ class DockerNamedVolumeManager:
             raise ManagedVolumeBackendError("managed Docker volume identity differs")
 
     def remove(self, record: ManagedVolumeRecord) -> None:
+        """删除命名卷。"""
+
         self.verify(record)
         result = self._runner.run(
             (self._docker, "volume", "rm", self.name(record)),
@@ -270,6 +312,8 @@ class DockerNamedVolumeManager:
             raise ManagedVolumeBackendError("managed Docker volume remove failed")
 
     def remove_if_present(self, record: ManagedVolumeRecord) -> bool:
+        """存在时删除命名卷。"""
+
         name = self.name(record)
         result = self._runner.run(
             (
@@ -290,6 +334,8 @@ class DockerNamedVolumeManager:
         return True
 
     def measure(self, record: ManagedVolumeRecord) -> ManagedVolumeMeasurement:
+        """在只读容器内扫描卷用量。"""
+
         self.verify(record)
         name = self.name(record)
         result = self._runner.run(
@@ -330,6 +376,8 @@ class DockerNamedVolumeManager:
             raise ManagedVolumeBackendError("managed Docker volume usage is invalid") from error
 
     def initialize_workspace(self, record: ManagedVolumeRecord) -> None:
+        """初始化工作区目录属主与权限。"""
+
         self.verify(record)
         result = self._runner.run(
             (
@@ -373,6 +421,8 @@ class DockerNamedVolumeManager:
         operation_id: str,
         target: Path,
     ) -> None:
+        """导出卷内容到目录。"""
+
         self.verify(record)
         self._assert_empty_directory(target)
         container_id = self._create_maintenance_container(
@@ -396,6 +446,8 @@ class DockerNamedVolumeManager:
         operation_id: str,
         source: Path,
     ) -> None:
+        """从目录导入卷内容并归一化属主。"""
+
         self.verify(record)
         if (
             not source.is_absolute()
@@ -422,6 +474,8 @@ class DockerNamedVolumeManager:
 
     @staticmethod
     def _assert_empty_directory(path: Path) -> None:
+        """校验导出目标目录为空且安全。"""
+
         if (
             not path.is_absolute()
             or path.is_symlink()
@@ -438,6 +492,8 @@ class DockerNamedVolumeManager:
         operation_id: str,
         read_only: bool,
     ) -> str:
+        """创建维护容器。"""
+
         try:
             normalized_operation_id = str(UUID(operation_id))
         except (TypeError, ValueError, AttributeError) as error:
@@ -478,6 +534,8 @@ class DockerNamedVolumeManager:
         return container_id
 
     def _remove_maintenance_container(self, container_id: str) -> None:
+        """清理维护容器。"""
+
         if not re.fullmatch(r"[0-9a-f]{64}", container_id):
             raise ManagedVolumeBackendError("managed volume maintenance identity is invalid")
         result = self._runner.run(
@@ -490,6 +548,8 @@ class DockerNamedVolumeManager:
             )
 
     def _run_copy(self, source: str, target: str, *, action: str) -> None:
+        """执行 docker cp。"""
+
         result = self._runner.run(
             (self._docker, "cp", "--archive", source, target),
             timeout=_HELPER_TIMEOUT_SECONDS,
@@ -498,6 +558,8 @@ class DockerNamedVolumeManager:
             raise ManagedVolumeBackendError(f"managed volume {action} failed")
 
     def _normalize_workspace_ownership(self, record: ManagedVolumeRecord) -> None:
+        """归一化卷内全部条目属主。"""
+
         script = (
             "import os,stat\n"
             "root='/workspace'\n"
@@ -541,12 +603,16 @@ class DockerNamedVolumeManager:
 
 
 class SubprocessDockerCommandRunner:
+    """子进程 Docker 命令执行器。"""
+
     def run(
         self,
         argv: Sequence[str],
         *,
         timeout: float,
     ) -> DockerCommandResult:
+        """校验命令参数并以子进程执行。"""
+
         normalized = tuple(argv)
         if (
             not normalized
@@ -596,6 +662,8 @@ class SubprocessDockerCommandRunner:
 
 
 def _secure_directory(path: Path) -> None:
+    """创建并加固目录（拒符号链接、0700）。"""
+
     if path.is_symlink():
         raise ManagedVolumeBackendError("managed volume directory cannot be a symlink")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -605,6 +673,8 @@ def _secure_directory(path: Path) -> None:
 
 
 def _fsync_directory(path: Path) -> None:
+    """fsync 目录项。"""
+
     descriptor = os.open(path, os.O_RDONLY | _OPEN_DIRECTORY)
     try:
         os.fsync(descriptor)
@@ -613,6 +683,8 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _atomic_json(path: Path, payload: Mapping[str, object], *, mode: int) -> None:
+    """原子写 JSON 状态文件。"""
+
     if path.is_symlink():
         raise ManagedVolumeBackendError("managed volume state cannot be a symlink")
     encoded = json.dumps(
@@ -643,6 +715,8 @@ def _atomic_json(path: Path, payload: Mapping[str, object], *, mode: int) -> Non
 
 
 def _remove_owned_maintenance_directory(path: Path) -> None:
+    """删除自有维护目录（仅普通文件）。"""
+
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -661,6 +735,8 @@ def _remove_owned_maintenance_directory(path: Path) -> None:
 
 
 def _remove_owned_image(path: Path) -> None:
+    """删除自有镜像文件。"""
+
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -672,6 +748,8 @@ def _remove_owned_image(path: Path) -> None:
 
 
 def _remove_owned_mount_directory(path: Path) -> None:
+    """删除自有空挂载目录。"""
+
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -745,6 +823,8 @@ def _measure_live_loop_tree(root: Path) -> ManagedVolumeMeasurement:
     logical = physical = 0
 
     def visit(meta: os.stat_result) -> bool:
+        """访问单个 inode 并累计用量。"""
+
         nonlocal logical, physical
         if meta.st_dev != device:
             raise ManagedVolumeBackendError("live volume scan crosses a mount boundary")
@@ -762,6 +842,8 @@ def _measure_live_loop_tree(root: Path) -> ManagedVolumeMeasurement:
         return True
 
     def directory(fd: int, depth: int) -> None:
+        """递归扫描目录（限深、拒链接替换）。"""
+
         if depth > 64:
             raise ManagedVolumeBackendError("live volume scan exceeds path depth bound")
         with os.scandir(fd) as entries:
@@ -793,6 +875,8 @@ def _copy_managed_tree(
     *,
     geometry: ManagedVolumeGeometry,
 ) -> str:
+    """复制托管卷目录树并校验清单一致。"""
+
     existing = tuple(target.iterdir())
     if existing:
         if (
@@ -812,6 +896,8 @@ def _copy_managed_tree(
     links: dict[tuple[int, int], Path] = {}
 
     def copy_entry(old: Path, new: Path) -> None:
+        """递归复制单个条目并保留硬链接。"""
+
         metadata = old.lstat()
         if stat.S_ISDIR(metadata.st_mode):
             new.mkdir(exist_ok=True)
@@ -863,6 +949,8 @@ def _copy_managed_tree(
 
 
 class DockerManagedVolumeHelper:
+    """经 Docker 容器运行托管卷助手。"""
+
     def __init__(
         self,
         *,
@@ -871,6 +959,8 @@ class DockerManagedVolumeHelper:
         layout: ManagedVolumeLayout,
         runner: DockerCommandRunner | None = None,
     ) -> None:
+        """校验可执行文件、镜像与布局。"""
+
         docker_path = Path(docker_executable)
         if not docker_path.is_absolute() or docker_path.name != "docker":
             raise ValueError("managed volume docker executable is invalid")
@@ -887,6 +977,8 @@ class DockerManagedVolumeHelper:
         self,
         request: ManagedVolumeHelperRequest,
     ) -> ManagedVolumeHelperResult:
+        """写入请求、运行助手容器并回收目录。"""
+
         if not isinstance(request, ManagedVolumeHelperRequest):
             raise TypeError("request must be ManagedVolumeHelperRequest")
         if request.data_root != str(self._layout.data_root):
@@ -954,9 +1046,13 @@ class LocalLoopVolumeHelper:
     """在显式受信 Linux Agent 的挂载命名空间执行固定 ext4 操作。"""
 
     def __init__(self, layout: ManagedVolumeLayout) -> None:
+        """保存布局。"""
+
         self._layout = layout
 
     def run(self, request: ManagedVolumeHelperRequest) -> ManagedVolumeHelperResult:
+        """在本机挂载命名空间执行固定 ext4 操作。"""
+
         from .volume_helper import (
             ManagedVolumeHelperError, SparseImageAllocator, SubprocessHelperCommandRunner,
             _default_syncfs, execute_helper,
@@ -1019,6 +1115,8 @@ def verify_loop_backend(*, data_root: Path, daemon_data_root: Path, docker_execu
 
 @dataclass(frozen=True, slots=True)
 class ManagedVolumeAttachment:
+    """卷挂载结果。"""
+
     workspace_id: str
     volume_id: str
     mount_path: Path
@@ -1029,11 +1127,15 @@ class ManagedVolumeAttachment:
 
 @dataclass(frozen=True, slots=True)
 class ManagedVolumeReconcileResult:
+    """对账结果：已释放与已校验的写入者。"""
+
     released_writer_workspace_ids: tuple[str, ...]
     verified_writer_workspace_ids: tuple[str, ...]
 
 
 class PortableManagedVolumeBackend:
+    """可移植托管卷后端：命名卷或 loop 卷的记录与编排。"""
+
     def __init__(
         self,
         *,
@@ -1043,6 +1145,8 @@ class PortableManagedVolumeBackend:
         clock: Callable[[], int] = lambda: int(time.time()),
         uuid_factory: Callable[[], UUID] = uuid4,
     ) -> None:
+        """校验依赖并加固布局目录。"""
+
         if not isinstance(layout, ManagedVolumeLayout):
             raise TypeError("layout must be ManagedVolumeLayout")
         if not callable(clock) or not callable(uuid_factory):
@@ -1064,6 +1168,8 @@ class PortableManagedVolumeBackend:
 
     @contextmanager
     def _lock(self, workspace_id: str, *, create: bool = True) -> Iterator[None]:
+        """工作区级文件锁上下文。"""
+
         state_directory = self._layout.state_path(workspace_id)
         if create:
             _secure_directory(state_directory)
@@ -1087,15 +1193,23 @@ class PortableManagedVolumeBackend:
             os.close(descriptor)
 
     def _record_path(self, workspace_id: str) -> Path:
+        """返回卷记录文件路径。"""
+
         return self._layout.state_path(workspace_id) / "volume.json"
 
     def _replacement_path(self, workspace_id: str) -> Path:
+        """返回替换日志文件路径。"""
+
         return self._layout.state_path(workspace_id) / "replacement.json"
 
     def _usage_path(self, workspace_id: str) -> Path:
+        """返回用量文件路径。"""
+
         return self._layout.state_path(workspace_id) / "usage.json"
 
     def _read_usage_unlocked(self, workspace_id: str) -> ManagedVolumeUsage | None:
+        """读取用量记录并校验属主。"""
+
         path = self._usage_path(workspace_id)
         try:
             metadata = path.lstat()
@@ -1116,6 +1230,8 @@ class PortableManagedVolumeBackend:
         return usage
 
     def _write_usage_unlocked(self, usage: ManagedVolumeUsage) -> ManagedVolumeUsage:
+        """校验并原子写用量记录。"""
+
         validated = ManagedVolumeUsage.from_json(usage.to_json())
         _atomic_json(
             self._usage_path(validated.workspace_id),
@@ -1125,6 +1241,8 @@ class PortableManagedVolumeBackend:
         return validated
 
     def _read_record_unlocked(self, workspace_id: str) -> ManagedVolumeRecord | None:
+        """读取卷记录。"""
+
         path = self._record_path(workspace_id)
         try:
             metadata = path.lstat()
@@ -1142,6 +1260,8 @@ class PortableManagedVolumeBackend:
         self,
         workspace_id: str,
     ) -> tuple[str, str, ManagedVolumeRecord, ManagedVolumeRecord] | None:
+        """读取并校验替换日志。"""
+
         path = self._replacement_path(workspace_id)
         try:
             metadata = path.lstat()
@@ -1212,6 +1332,8 @@ class PortableManagedVolumeBackend:
         self,
         record: ManagedVolumeRecord,
     ) -> ManagedVolumeRecord:
+        """对账替换日志：完成或回滚迁移。"""
+
         journal = self._read_replacement_journal(record.workspace_id)
         if journal is None:
             return record
@@ -1270,6 +1392,8 @@ class PortableManagedVolumeBackend:
         original: ManagedVolumeRecord,
         target: ManagedVolumeRecord,
     ) -> ManagedVolumeRecord:
+        """对账命名卷替换日志。"""
+
         if self._docker_volume_manager is None:
             raise AssertionError("Docker named volume manager is unavailable")
         journal_path = self._replacement_path(record.workspace_id)
@@ -1319,6 +1443,8 @@ class PortableManagedVolumeBackend:
         *,
         read_only: bool,
     ) -> None:
+        """检查未记录卷并卸载。"""
+
         result = self._run_helper(
             "inspect",
             record,
@@ -1340,6 +1466,8 @@ class PortableManagedVolumeBackend:
         )
 
     def read_record(self, workspace_id: str) -> ManagedVolumeRecord | None:
+        """加锁读取卷记录。"""
+
         state_directory = self._layout.state_path(workspace_id)
         if not state_directory.exists():
             return None
@@ -1347,6 +1475,8 @@ class PortableManagedVolumeBackend:
             return self._read_record_unlocked(workspace_id)
 
     def _write_record(self, record: ManagedVolumeRecord) -> ManagedVolumeRecord:
+        """原子写卷记录。"""
+
         normalized = replace(record, updated_at=int(self._clock()))
         validated = ManagedVolumeRecord.from_json(normalized.to_json())
         _atomic_json(
@@ -1364,6 +1494,8 @@ class PortableManagedVolumeBackend:
         maintenance_id: str | None = None,
         read_only: bool = False,
     ) -> ManagedVolumeHelperRequest:
+        """构造助手请求。"""
+
         return ManagedVolumeHelperRequest.from_json(
             {
                 "schema_version": MANAGED_VOLUME_SCHEMA_VERSION,
@@ -1391,6 +1523,8 @@ class PortableManagedVolumeBackend:
         maintenance_id: str | None = None,
         read_only: bool = False,
     ) -> ManagedVolumeHelperResult:
+        """运行助手并校验结果匹配。"""
+
         if self._helper is None:
             raise ManagedVolumeBackendError("managed volume helper is unavailable")
         try:
@@ -1409,6 +1543,8 @@ class PortableManagedVolumeBackend:
             ) from error
 
     def _to_attachment(self, record: ManagedVolumeRecord) -> ManagedVolumeAttachment:
+        """投影卷记录为挂载结果。"""
+
         return ManagedVolumeAttachment(
             workspace_id=record.workspace_id,
             volume_id=record.volume_id,
@@ -1426,6 +1562,8 @@ class PortableManagedVolumeBackend:
         original: ManagedVolumeRecord,
         geometry: ManagedVolumeGeometry,
     ) -> ManagedVolumeRecord:
+        """通过替换卷迁移实现容量变更。"""
+
         if self._docker_volume_manager is not None:
             return self._write_record(
                 replace(
@@ -1459,6 +1597,8 @@ class PortableManagedVolumeBackend:
         migrating = self._write_record(replace(original, state="migrating"))
 
         def write_journal(stage: str) -> None:
+            """原子写替换日志。"""
+
             _atomic_json(
                 replacement_path,
                 {
@@ -1472,6 +1612,8 @@ class PortableManagedVolumeBackend:
             )
 
         def remove_journal() -> None:
+            """删除替换日志。"""
+
             replacement_path.unlink(missing_ok=True)
             _fsync_directory(replacement_path.parent)
 
@@ -1603,6 +1745,8 @@ class PortableManagedVolumeBackend:
         gid: int,
         writer_epoch: int,
     ) -> ManagedVolumeAttachment:
+        """挂载卷：创建、迁移、恢复与写入者接管。"""
+
         if not isinstance(geometry, ManagedVolumeGeometry):
             raise TypeError("geometry must be ManagedVolumeGeometry")
         if isinstance(writer_epoch, bool) or not isinstance(writer_epoch, int) or writer_epoch < 1:
@@ -1706,6 +1850,8 @@ class PortableManagedVolumeBackend:
         maintenance_id: str | None = None,
         read_only: bool = False,
     ) -> ManagedVolumeRecord:
+        """卸载卷并回到 formatted。"""
+
         if record.state not in {"ready", "mounted"}:
             return record
         detaching = self._write_record(replace(record, state="detaching"))
@@ -1736,6 +1882,8 @@ class PortableManagedVolumeBackend:
         self,
         record: ManagedVolumeRecord,
     ) -> ManagedVolumeRecord:
+        """恢复瞬态：检查、卸载或转隔离。"""
+
         if self._docker_volume_manager is not None:
             try:
                 if record.state == "allocating":
@@ -1789,6 +1937,8 @@ class PortableManagedVolumeBackend:
         )
 
     def _recover_formatted_unlocked(self, record: ManagedVolumeRecord) -> bool:
+        """恢复 formatted 态残留挂载。"""
+
         if self._docker_volume_manager is not None:
             try:
                 self._docker_volume_manager.verify(record)
@@ -1826,6 +1976,8 @@ class PortableManagedVolumeBackend:
         *,
         read_only: bool = False,
     ) -> Iterator[ManagedVolumeAttachment]:
+        """维护挂载上下文：附加/卸载维护卷。"""
+
         if self._docker_volume_manager is not None:
             raise ManagedVolumeBackendError(
                 "managed Docker volume maintenance executor is unavailable"
@@ -1894,6 +2046,8 @@ class PortableManagedVolumeBackend:
         *,
         geometry: ManagedVolumeGeometry | None = None,
     ) -> Iterator[ManagedVolumeAttachment]:
+        """替换挂载上下文：journal 驱动的阶段化迁移。"""
+
         if self._docker_volume_manager is not None:
             raise ManagedVolumeBackendError(
                 "managed Docker volume maintenance executor is unavailable"
@@ -1950,6 +2104,8 @@ class PortableManagedVolumeBackend:
             migrating = self._write_record(replace(original, state="migrating"))
 
             def write_journal(stage: str) -> None:
+                """原子写替换日志。"""
+
                 _atomic_json(
                     replacement_path,
                     {
@@ -1963,6 +2119,8 @@ class PortableManagedVolumeBackend:
                 )
 
             def remove_journal() -> None:
+                """删除替换日志。"""
+
                 replacement_path.unlink(missing_ok=True)
                 _fsync_directory(replacement_path.parent)
 
@@ -2044,6 +2202,8 @@ class PortableManagedVolumeBackend:
             remove_journal()
 
     def detach(self, workspace_id: str, *, writer_epoch: int) -> None:
+        """按写入者 epoch 卸载卷。"""
+
         with self._lock(workspace_id):
             record = self._read_record_unlocked(workspace_id)
             if record is None:
@@ -2059,6 +2219,8 @@ class PortableManagedVolumeBackend:
             self._detach_unlocked(record)
 
     def current_writer(self, workspace_id: str) -> ManagedVolumeAttachment | None:
+        """返回当前活动写入者。"""
+
         record = self.read_record(workspace_id)
         if record is None or record.state != "ready":
             return None
@@ -2066,6 +2228,8 @@ class PortableManagedVolumeBackend:
 
     @property
     def uses_docker_named_volumes(self) -> bool:
+        """是否使用 Docker 命名卷。"""
+
         return self._docker_volume_manager is not None
 
     def export_to_directory(
@@ -2075,6 +2239,8 @@ class PortableManagedVolumeBackend:
         operation_id: str,
         target: Path,
     ) -> None:
+        """导出命名卷到目录。"""
+
         if self._docker_volume_manager is None:
             raise ManagedVolumeBackendError("managed Docker volume export is unavailable")
         with self._lock(workspace_id, create=False):
@@ -2096,6 +2262,8 @@ class PortableManagedVolumeBackend:
         operation_id: str,
         source: Path,
     ) -> ManagedVolumeRecord:
+        """从目录替换命名卷。"""
+
         if self._docker_volume_manager is None:
             raise ManagedVolumeBackendError("managed Docker volume replacement is unavailable")
         try:
@@ -2137,6 +2305,8 @@ class PortableManagedVolumeBackend:
             )
 
             def write_journal(stage: str) -> None:
+                """原子写替换日志。"""
+
                 _atomic_json(
                     replacement_path,
                     {
@@ -2150,6 +2320,8 @@ class PortableManagedVolumeBackend:
                 )
 
             def remove_journal() -> None:
+                """删除替换日志。"""
+
                 replacement_path.unlink(missing_ok=True)
                 _fsync_directory(replacement_path.parent)
 
@@ -2191,6 +2363,8 @@ class PortableManagedVolumeBackend:
             return authoritative_target
 
     def usage(self, workspace_id: str) -> ManagedVolumeUsage:
+        """测量并写入卷用量。"""
+
         with self._lock(workspace_id, create=False):
             record = self._read_record_unlocked(workspace_id)
             if record is None or record.state == "quarantined":
@@ -2222,6 +2396,8 @@ class PortableManagedVolumeBackend:
             )
 
     def pending_usage(self, workspace_id: str) -> ManagedVolumeUsage | None:
+        """返回未投递的用量记录。"""
+
         state_directory = self._layout.state_path(workspace_id)
         if state_directory.is_symlink():
             raise ManagedVolumeBackendError("managed volume state is unavailable")
@@ -2241,6 +2417,8 @@ class PortableManagedVolumeBackend:
             return usage
 
     def mark_usage_delivered(self, workspace_id: str, *, generation: int) -> bool:
+        """标记用量代已投递。"""
+
         if (
             isinstance(generation, bool)
             or not isinstance(generation, int)
@@ -2265,12 +2443,16 @@ class PortableManagedVolumeBackend:
             return True
 
     def prepare_runtime_tmp(self, workspace_id: str, *, writer_epoch: int) -> Path | None:
+        """当前后端不支持受限 runtime tmp。"""
+
         # Legacy named-volume and loop backends cannot guarantee restricted host
         # bind flags here. Retain their existing secure /tmp tmpfs and the IDE's
         # quota-backed HOME TMPDIR defaults until they support an equivalent helper.
         return None
 
     def initialize_workspace(self, workspace_id: str, *, writer_epoch: int) -> None:
+        """初始化工作区目录（仅命名卷后端）。"""
+
         if self._docker_volume_manager is None:
             return
         if isinstance(writer_epoch, bool) or not isinstance(writer_epoch, int) or writer_epoch < 1:
@@ -2288,6 +2470,8 @@ class PortableManagedVolumeBackend:
             self._docker_volume_manager.initialize_workspace(record)
 
     def delete_volume(self, workspace_id: str, *, expected_volume_id: str) -> None:
+        """销毁卷并清理状态目录。"""
+
         try:
             normalized_workspace_id = str(UUID(workspace_id))
             normalized_volume_id = str(UUID(expected_volume_id))
@@ -2333,6 +2517,8 @@ class PortableManagedVolumeBackend:
         self,
         expected_writers: Mapping[str, int],
     ) -> ManagedVolumeReconcileResult:
+        """对账全部工作区：释放陈旧写入者、恢复瞬态。"""
+
         if not isinstance(expected_writers, Mapping):
             raise TypeError("expected_writers must be a mapping")
         released: list[str] = []

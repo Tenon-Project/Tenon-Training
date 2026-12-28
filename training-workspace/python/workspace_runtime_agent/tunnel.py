@@ -1,3 +1,5 @@
+"""Agent 隧道端点：反向隧道多路复用、控制消息路由与 Runtime 事件回传。"""
+
 from __future__ import annotations
 
 from .image_preparation import RuntimeImagePreparationError
@@ -50,15 +52,21 @@ logger = logging.getLogger(__name__)
 
 
 class AgentTunnelBindingError(ValueError):
+    """Agent 隧道绑定错误。"""
+
     pass
 
 
 class AgentControlMessageError(ValueError):
+    """Agent 控制消息错误。"""
+
     pass
 
 
 @dataclass(frozen=True)
 class AgentRuntimeBinding:
+    """Agent 侧 Runtime 绑定：工作区、租约、端口与状态。"""
+
     workspace_id: str
     host_id: str
     host_instance_id: str
@@ -72,6 +80,8 @@ class AgentRuntimeBinding:
 
 @dataclass(frozen=True)
 class AgentRuntimeEventBinding:
+    """Agent 侧 Runtime 事件绑定：租约与版本围栏。"""
+
     workspace_id: str
     host_id: str
     host_instance_id: str
@@ -81,7 +91,7 @@ class AgentRuntimeEventBinding:
 
 
 def _validate_extension_receipt_action(payload: object) -> None:
-    """Accept only the installer's bounded, exact extension receipt envelope."""
+    """只接受安装器发出的有界且字段精确的扩展回执信封。"""
     if (not isinstance(payload, Mapping) or set(payload) != {"name", "input"}
             or payload["name"] != "extension_receipt"
             or not isinstance(payload["input"], Mapping)
@@ -129,16 +139,24 @@ def _validate_extension_receipt_action(payload: object) -> None:
 
 @dataclass(frozen=True)
 class _PendingRuntimeEvent:
+    """待响应的 Runtime 事件：绑定、事件类型与结果 future。"""
+
     binding: AgentRuntimeEventBinding
     event_type: str
     future: asyncio.Future
 
 
 class AgentRuntimeBindingRegistry:
+    """Agent Runtime 绑定注册表：登记、刷新与解析隧道绑定。"""
+
     def __init__(self) -> None:
+        """初始化绑定注册表。"""
+
         self._bindings: dict[str, AgentRuntimeBinding] = {}
 
     def register(self, binding: AgentRuntimeBinding) -> None:
+        """校验并登记 Runtime 绑定（fencing epoch 单调）。"""
+
         for field, value in (
             ("workspace_id", binding.workspace_id),
             ("host_id", binding.host_id),
@@ -162,6 +180,8 @@ class AgentRuntimeBindingRegistry:
         self._bindings[binding.workspace_id] = binding
 
     def unregister(self, workspace_id: str, *, fencing_epoch: int) -> None:
+        """按 fencing epoch 注销 Runtime 绑定。"""
+
         workspace = str(uuid.UUID(workspace_id))
         current = self._bindings.get(workspace)
         if current is None:
@@ -175,6 +195,8 @@ class AgentRuntimeBindingRegistry:
         expected: AgentRuntimeBinding,
         local_port: int,
     ) -> AgentRuntimeBinding:
+        """刷新绑定的本地端口并返回新绑定。"""
+
         if (
             isinstance(local_port, bool)
             or not isinstance(local_port, int)
@@ -199,6 +221,8 @@ class AgentRuntimeBindingRegistry:
         return updated
 
     def resolve_command(self, command: TunnelStreamOpen) -> AgentRuntimeBinding:
+        """解析隧道命令对应的绑定并校验围栏。"""
+
         binding = self._bindings.get(command.workspace_id)
         if binding is None or binding.state != "running":
             raise AgentTunnelBindingError("Runtime binding is unavailable")
@@ -219,6 +243,8 @@ class AgentRuntimeBindingRegistry:
         return binding
 
     def route(self, workspace_id: str) -> RuntimeRouteBinding | None:
+        """返回工作区的 Runtime 路由绑定（仅 running）。"""
+
         binding = self._bindings.get(workspace_id)
         if binding is None or binding.state != "running":
             return None
@@ -234,6 +260,8 @@ class AgentRuntimeBindingRegistry:
         )
 
     def snapshot(self) -> tuple[AgentRuntimeBinding, ...]:
+        """按工作区 ID 排序返回绑定快照。"""
+
         return tuple(
             sorted(self._bindings.values(), key=lambda item: item.workspace_id)
         )
@@ -249,6 +277,8 @@ def encode_lease_renewal(
     placement_version: int,
     expires_at: int,
 ) -> bytes:
+    """编码租约续期控制消息。"""
+
     return json.dumps(
         {
             "schema_version": 1,
@@ -269,6 +299,8 @@ def encode_lease_renewal(
 def encode_heartbeat(
     *, host_id: str, host_instance_id: str, sent_at: int
 ) -> bytes:
+    """编码心跳控制消息。"""
+
     return json.dumps(
         {
             "schema_version": 1,
@@ -285,6 +317,8 @@ def encode_heartbeat(
 def encode_runtime_stop(
     value: object, *, host_id: str, host_instance_id: str
 ) -> bytes:
+    """编码 Runtime 停止控制消息。"""
+
     command = parse_runtime_stop_command(value)
     return json.dumps(
         {
@@ -328,6 +362,8 @@ def _encode_runtime_result(
     cache_observations=(),
     failure_observation: RuntimeStartupFailureObservation | None = None,
 ) -> bytes:
+    """编码 Runtime 生命周期结果控制消息。"""
+
     if failure_observation is None:
         observability = {
             "startup_phases": [
@@ -374,6 +410,8 @@ def _encode_volume_result(
     result: Mapping[str, object] | None,
     error_code: str | None,
 ) -> bytes:
+    """编码卷操作结果控制消息。"""
+
     return json.dumps(
         {
             "schema_version": 1,
@@ -400,6 +438,8 @@ def _encode_runtime_absence_result(
     absent: bool,
     error_code: str | None,
 ) -> bytes:
+    """编码 Runtime 缺席检查结果控制消息。"""
+
     return json.dumps(
         {
             "schema_version": 1,
@@ -457,6 +497,8 @@ def _encode_runtime_stop_notice_result(
 
 
 class AgentControlMessageRouter:
+    """Agent 控制消息路由器：解析宿主下行控制消息并回调生命周期。"""
+
     _RENEW_FIELDS = frozenset(
         {
             "schema_version",
@@ -523,6 +565,8 @@ class AgentControlMessageRouter:
         notify_stop_imminent: Callable[..., Awaitable[bool]] | None = None,
         prepare_image: Callable[[str, str], Awaitable[object]] | None = None,
     ) -> None:
+        """初始化控制消息路由器及其生命周期回调。"""
+
         self._watchdog = watchdog
         self._host_id = host_id
         self._host_instance_id = host_instance_id
@@ -543,12 +587,18 @@ class AgentControlMessageRouter:
         self._prepare_image = prepare_image
 
     async def control_connected(self) -> None:
+        """控制通道恢复连接时通知看门狗。"""
+
         await self._watchdog.control_restored()
 
     async def control_disconnected(self) -> None:
+        """控制通道断开时通知看门狗。"""
+
         await self._watchdog.control_disconnected()
 
     async def handle_host(self, data: bytes) -> bytes | None:
+        """解析宿主下行控制消息并分派处理。"""
+
         try:
             payload = json.loads(data)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -1071,6 +1121,8 @@ class AgentControlMessageRouter:
 
     @staticmethod
     def _decode_secret_bundle(start, value: object) -> dict[str, bytes]:
+        """解码并校验 Runtime 启动的密钥包。"""
+
         if not isinstance(value, list) or len(value) > 32:
             raise RuntimePolicyError("runtime secret bundle must be a bounded array")
         expected_refs = tuple(item.secret_ref for item in start.spec.secret_files)
@@ -1108,6 +1160,8 @@ class AgentControlMessageRouter:
     def _require_fields(
         payload: Mapping[str, object], expected: frozenset[str], label: str
     ) -> None:
+        """校验控制消息字段集合与 schema 版本。"""
+
         if (
             set(payload) != expected
             or payload.get("schema_version") != 1
@@ -1115,6 +1169,8 @@ class AgentControlMessageRouter:
             raise AgentControlMessageError(f"{label} fields are invalid")
 
     def _require_host_identity(self, payload: Mapping[str, object]) -> None:
+        """校验控制消息的宿主身份。"""
+
         if (
             payload.get("host_id") != self._host_id
             or payload.get("host_instance_id") != self._host_instance_id
@@ -1124,12 +1180,16 @@ class AgentControlMessageRouter:
 
 @dataclass
 class _UpstreamConnection:
+    """到本地 Runtime 上游的原始 TCP 连接与泵任务。"""
+
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
     pump_task: asyncio.Task | None = None
 
 
 class AgentTunnelEndpoint:
+    """Agent 隧道端点：多路复用反向隧道、控制消息与 Runtime 事件。"""
+
     _RUNTIME_EVENT_RESULT_FIELDS = frozenset(
         {
             "schema_version",
@@ -1166,6 +1226,8 @@ class AgentTunnelEndpoint:
         clock_milliseconds=None,
         refresh_runtime_port=None,
     ) -> None:
+        """初始化隧道端点：限额、上游解析与连接状态。"""
+
         if maximum_pending_bytes_per_stream < maximum_frame_bytes:
             raise ValueError("pending-byte limit must hold at least one frame")
         self._bindings = bindings
@@ -1223,6 +1285,8 @@ class AgentTunnelEndpoint:
         nonce: str,
         deadline: int,
     ) -> object:
+        """经反向隧道发送 Runtime 事件并等待结果。"""
+
         if event_type not in {"activity", "action", "volume_usage"}:
             raise RuntimeIpcError("Runtime event type is unsupported")
         event_binding = self._event_binding(binding, event_type=event_type, payload=payload)
@@ -1303,6 +1367,8 @@ class AgentTunnelEndpoint:
         event_type: str,
         payload: object = None,
     ) -> AgentRuntimeEventBinding:
+        """归一化 Runtime 事件绑定并校验围栏。"""
+
         if isinstance(binding, RuntimeIpcBinding):
             route = self._bindings.route(binding.workspace_id)
             if route is None or (
@@ -1363,6 +1429,8 @@ class AgentTunnelEndpoint:
         return normalized
 
     def _now_milliseconds(self) -> int:
+        """读取当前毫秒时间戳。"""
+
         value = self._clock_milliseconds()
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise RuntimeIpcError("Runtime event clock is invalid")
@@ -1371,6 +1439,8 @@ class AgentTunnelEndpoint:
     async def serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        """为一条控制连接启动多路复用会话。"""
+
         async with self._connection_lock:
             self._active_connections += 1
             if self._active_connections == 1:
@@ -1379,6 +1449,8 @@ class AgentTunnelEndpoint:
         multiplexer = None
 
         async def opened(command: TunnelStreamOpen) -> None:
+            """新数据流打开时建立到本地 Runtime 的上游连接。"""
+
             binding = self._bindings.resolve_command(command)
             if command.plane == "control":
                 raise AgentTunnelBindingError(
@@ -1454,6 +1526,8 @@ class AgentTunnelEndpoint:
             upstreams[command.stream_id] = connection
 
             async def pump() -> None:
+                """把上游数据泵回多路复用器。"""
+
                 try:
                     while data := await upstream_reader.read(self._frame_limit):
                         await multiplexer.send_data(command.stream_id, data)
@@ -1463,6 +1537,8 @@ class AgentTunnelEndpoint:
             connection.pump_task = asyncio.create_task(pump())
 
         async def received(command: TunnelStreamOpen, data: bytes) -> None:
+            """下行数据写入上游连接（背压校验）。"""
+
             connection = upstreams.get(command.stream_id)
             if connection is None:
                 raise AgentTunnelBindingError("data stream has no local Runtime")
@@ -1472,6 +1548,8 @@ class AgentTunnelEndpoint:
             await connection.writer.drain()
 
         async def closed(command: TunnelStreamOpen) -> None:
+            """数据流关闭时关闭上游连接与泵任务。"""
+
             connection = upstreams.pop(command.stream_id, None)
             if connection is None:
                 return
@@ -1491,6 +1569,8 @@ class AgentTunnelEndpoint:
             maximum_frame_bytes=self._frame_limit,
         )
         async def received_control(data: bytes) -> None:
+            """处理控制通道下行消息并回送响应。"""
+
             response = await self._control_router.handle_host(data)
             if response is not None:
                 try:
@@ -1504,6 +1584,8 @@ class AgentTunnelEndpoint:
                     logger.warning("Workspace Runtime stop control phase=response_sent")
 
         async def received_runtime_event_result(data: bytes) -> bool:
+            """控制通道快路径：Runtime 事件结果。"""
+
             return await self._handle_runtime_event_result(data)
 
         multiplexer = TunnelMultiplexer(
@@ -1542,6 +1624,8 @@ class AgentTunnelEndpoint:
                         await self._control_router.control_disconnected()
 
     async def _handle_runtime_event_result(self, data: bytes) -> bool:
+        """校验 Runtime 事件结果并唤醒等待的 future。"""
+
         try:
             payload = json.loads(data)
         except (UnicodeDecodeError, json.JSONDecodeError):

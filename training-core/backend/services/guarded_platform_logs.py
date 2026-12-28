@@ -13,11 +13,16 @@ from ..reliable_log_keys import (PLATFORM_LOG_INTENT_EVENT, PLATFORM_LOG_PUSH_EV
     DOCKER_PREPARATION_STAGES, platform_log_key, validate_platform_intent)
 
 _FIELDS=('aggregate_id','project_id','event_type','payload_json','published')
-def _sha(data):return hashlib.sha256(data).hexdigest()
-def _key(prefix,*parts):return prefix+':'+_sha('\0'.join(map(str,parts)).encode())
+def _sha(data):
+    """计算字节的 SHA-256 十六进制摘要。"""
+    return hashlib.sha256(data).hexdigest()
+def _key(prefix,*parts):
+    """以 NUL 连接部件哈希生成确定性幂等键。"""
+    return prefix+':'+_sha('\0'.join(map(str,parts)).encode())
 
 
 def _one(repo,identity):
+    """按幂等键读取唯一意图记录；不唯一抛冲突，无命中返回 None。"""
     page=repo.list(DataQuery(filters=(DataFilter('idempotency_key','eq',identity),),page_size=1,select=_FIELDS))
     if page.total>1:raise Conflict('平台日志写入意图不唯一')
     return page.records[0] if page.records else None

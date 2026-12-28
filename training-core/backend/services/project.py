@@ -21,6 +21,7 @@ from . import project_operations as _operations
 
 
 def _require_actor(actor: ActorContext) -> None:
+    """校验操作者为已认证的具名用户，匿名或缺失时抛 IDOR。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权操作')
 
@@ -203,10 +204,12 @@ def _emit_pool_audit(action: str, actor: ActorContext, content: str) -> None:
 
 
 def _username_for_user_id(user_id: int) -> str:
+    """返回用户展示名；无效或不可见用户返回空串。"""
     return _C.user_display_name(user_id)
 
 
 def _username_map(user_ids: Iterable[int]) -> dict[int, str]:
+    """批量解析用户 ID 到展示名的映射（去重、升序）。"""
     result: dict[int, str] = {}
     for user_id in sorted({int(uid) for uid in user_ids if uid is not None}):
         result[user_id] = _username_for_user_id(user_id)

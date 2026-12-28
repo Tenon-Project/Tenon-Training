@@ -1,3 +1,4 @@
+"""数据集上传异步操作服务：目录上传 prepare/complete、SFTP 提交与恢复对账。"""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -79,10 +80,12 @@ def _is_validation_error(exc: BaseException) -> bool:
 
 
 def _repo(data=None):
+    """返回 DatasetUploadOperation 仓储；可注入事务数据源。"""
     return (data or ds._data()).repository('DatasetUploadOperation')
 
 
 def _get(operation_id: str, data=None):
+    """按 ID 读取上传操作行；不存在时抛 NotFound。"""
     row = _repo(data).get(key=RecordKey(operation_id), select=_FIELDS)
     if row is None:
         raise NotFound('上传操作不存在')
@@ -90,6 +93,7 @@ def _get(operation_id: str, data=None):
 
 
 def _public(row) -> dict:
+    """序列化上传操作的公开状态（进度、结果与错误信息）。"""
     fields = row.fields
     request_data = fields['request_json']
     files = request_data.get('files')
@@ -104,6 +108,7 @@ def _public(row) -> dict:
 
 
 def _enqueue(plugin, row) -> None:
+    """把上传操作入队到宿主任务队列；入队失败仅告警，由恢复任务兜底。"""
     try:
         plugin.host_enqueue_task('default', TASK_TYPE, {'operation_id': str(row.key.id)},
             idempotency_key=f'dataset-upload:{row.key.id}:{row.version}')
@@ -187,6 +192,25 @@ def request_sftp_commit(
 
 def request(actor: ActorContext, *, phase: str, project_id: str, dataset_id: str, version: str,
     files: list[DatasetUploadFileSpec], session_id: str = '', branch_id: str | None = None, transport: str = '') -> dict:
+    """创建（或复用）目录上传的异步 prepare/complete 操作。
+
+    以稳定键派生操作 ID 实现幂等；失败操作可重新入队。打包传输
+    （transport）须先有已完成的 prepare 会话。
+
+    Args:
+        actor: 调用身份。
+        phase: 操作阶段（prepare/complete）。
+        project_id: 项目 ID。
+        dataset_id: 数据集 ID。
+        version: 目标版本号。
+        files: 上传文件清单。
+        session_id: 上传会话 ID（complete 阶段校验）。
+        branch_id: 可选分支 ID。
+        transport: 可选打包传输协议。
+
+    Returns:
+        上传操作公开状态。
+    """
     if phase not in {'prepare', 'complete'}:
         raise ValidationError('上传操作类型无效')
     ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
@@ -230,6 +254,7 @@ def request(actor: ActorContext, *, phase: str, project_id: str, dataset_id: str
 
 
 def _prepared_pack_session(actor, project_id, dataset_id, version, session_id):
+    """校验并返回当前用户已完成的打包 prepare 会话行。"""
     ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
     if not re.fullmatch(r'[a-f0-9]{32}', session_id or ''):
         raise ValidationError('上传会话无效')
@@ -245,6 +270,22 @@ def _prepared_pack_session(actor, project_id, dataset_id, version, session_id):
 
 
 def prepare_pack(actor, *, project_id, dataset_id, version, session_id, pack_id):
+    """为已完成的 prepare 会话签发单个文件包的预签名上传地址。
+
+    已存在且校验通过的包直接返回 skip_upload；存储不可用时返回
+    UpstreamUnavailable，配额不足时返回 Conflict。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        dataset_id: 数据集 ID。
+        version: 目标版本号。
+        session_id: 上传会话 ID。
+        pack_id: 文件包 ID。
+
+    Returns:
+        含预签名 PUT 地址或 skip_upload 标记的字典。
+    """
     row = _prepared_pack_session(actor, project_id, dataset_id, version, session_id)
     packs = row.fields['result_json'].get('packs', [])
     pack = next((item for item in packs if item['id'] == pack_id), None)
@@ -289,6 +330,7 @@ def prepare_pack(actor, *, project_id, dataset_id, version, session_id, pack_id)
 
 
 def read(actor: ActorContext, *, project_id: str, dataset_id: str, operation_id: str) -> dict:
+    """读取上传操作状态；跨项目或非本人操作抛 IDOR。"""
     ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
     row = _get(operation_id)
     if (str(row.fields['project_id']) != project_id or str(row.fields['dataset_id']) != dataset_id
@@ -298,6 +340,7 @@ def read(actor: ActorContext, *, project_id: str, dataset_id: str, operation_id:
 
 
 def _files(value: object) -> list[DatasetUploadFileSpec]:
+    """校验并构造上传文件清单；结构或类型非法时抛 ValidationError。"""
     if not isinstance(value, list) or not value:
         raise ValidationError('上传文件清单无效')
     items = []
@@ -311,6 +354,7 @@ def _files(value: object) -> list[DatasetUploadFileSpec]:
 
 
 def _operation_id(payload: object) -> str:
+    """校验 worker 载荷中的操作 ID 并规范化为 UUID 字符串。"""
     if type(payload) is not dict or set(payload) != {'operation_id'}:
         raise ValidationError('上传工作参数无效')
     try:
@@ -320,6 +364,7 @@ def _operation_id(payload: object) -> str:
 
 
 def worker(payload: object) -> dict:
+    """任务入口：签发委托租约并把处理转交 process 插件间 API。"""
     operation_id = _operation_id(payload)
     row = _get(operation_id)
     if row.fields['state'] in {'completed', 'failed'}:
@@ -616,6 +661,17 @@ def _process_web_batch(plugin, actor: ActorContext, *, project_id: str, dataset_
 
 
 def process(payload: object) -> dict:
+    """执行上传操作：领取租约后按阶段推进批次直至完成或失败。
+
+    校验调用方为 training-core 且身份与操作行一致；CAS 更新冲突时
+    返回 superseded。异常文本经脱敏后仅写日志，对外给固定文案。
+
+    Args:
+        payload: 含 operation_id 的工作参数。
+
+    Returns:
+        上传操作公开状态（或 superseded）。
+    """
     operation_id = _operation_id(payload)
     current = _get(operation_id)
     if (get_caller_plugin_id() != 'training-core' or get_actor_user_id(default=None) != current.fields['actor_user_id']
@@ -709,6 +765,7 @@ def process(payload: object) -> dict:
 
 
 def recover(payload: object = None) -> dict:
+    """恢复对账：把租约过期的 queued/running 操作重新入队或判失败。"""
     if payload not in (None, {}):
         raise ValidationError('上传恢复参数无效')
     now = int(time.time())

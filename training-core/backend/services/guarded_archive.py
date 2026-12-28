@@ -10,8 +10,12 @@ from ..reliable_log_keys import (
 from ..repositories.reliable_output_retention import validate_archive_intent
 
 
-def _hash(data): return hashlib.sha256(data).hexdigest()
-def _wire(value): return json.dumps(value,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii')
+def _hash(data):
+    """计算字节的 SHA-256 十六进制摘要。"""
+    return hashlib.sha256(data).hexdigest()
+def _wire(value):
+    """序列化为规范 JSON 字节（ASCII、键排序、紧凑分隔符）。"""
+    return json.dumps(value,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii')
 
 
 def build_archive_plan(*,job,project,experiment,claim_id,claim_version,data):

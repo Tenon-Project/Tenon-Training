@@ -1,3 +1,4 @@
+"""工作区环境配方：校验镜像清单、解析资源与软件配置并解析应用目标。"""
 from __future__ import annotations
 
 import hashlib
@@ -9,6 +10,19 @@ from ..exceptions import WorkspaceConflictError, WorkspaceValidationError
 
 
 def verify_image_manifest(expected: str, manifest: bytes) -> str:
+    """校验镜像清单摘要与期望值一致，返回规范化摘要文本。
+
+    Args:
+        expected: 期望的 sha256 摘要文本。
+        manifest: 镜像清单字节。
+
+    Returns:
+        ``sha256:<hex>`` 形式的摘要文本。
+
+    Raises:
+        WorkspaceValidationError: 清单大小无效。
+        WorkspaceConflictError: 摘要不一致。
+    """
     if type(manifest) is not bytes or not manifest or len(manifest) > 4 * 1024 * 1024:
         raise WorkspaceValidationError("镜像清单大小无效")
     digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
@@ -18,12 +32,14 @@ def verify_image_manifest(expected: str, manifest: bytes) -> str:
 
 
 def _fields(value, names):
+    """校验字典字段集合与期望字段完全一致（无缺失、无未知）。"""
     if type(value) is not dict or set(value) != set(names):
         raise WorkspaceValidationError("环境配置字段不完整或包含未知字段")
     return value
 
 
 def _integer(value, maximum, minimum=1):
+    """校验整数值位于闭区间 [minimum, maximum] 内。"""
     if type(value) is not int or not minimum <= value <= maximum:
         raise WorkspaceValidationError("环境配置数值超出范围")
     return value
@@ -31,6 +47,8 @@ def _integer(value, maximum, minimum=1):
 
 @dataclass(frozen=True)
 class EnvironmentResources:
+    """工作区环境资源配额：CPU、内存、磁盘与空闲超时。"""
+
     cpu_millicores: int
     memory_bytes: int
     disk_bytes: int
@@ -38,6 +56,7 @@ class EnvironmentResources:
 
     @classmethod
     def parse(cls, raw):
+        """从原始配置解析并校验资源配额，磁盘须按 4096 字节对齐。"""
         data = _fields(raw, ("cpu_millicores", "memory_bytes", "disk_bytes", "idle_timeout_seconds"))
         result = cls(
             _integer(data["cpu_millicores"], 256_000, 100),
@@ -52,6 +71,8 @@ class EnvironmentResources:
 
 @dataclass(frozen=True)
 class EnvironmentRecipe:
+    """已校验的环境配方：code-server 版本、软件清单、脚本与目标架构。"""
+
     content: str
     digest: str
     resources: EnvironmentResources
@@ -59,6 +80,7 @@ class EnvironmentRecipe:
 
     @classmethod
     def parse(cls, raw):
+        """解析并严格校验环境配方，产出规范内容与摘要。"""
         data = _fields(raw, ("code_server", "packages", "scripts", "resources", "architectures"))
         version = data["code_server"]
         if type(version) is not str or not re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}", version):
@@ -109,6 +131,8 @@ class EnvironmentRecipe:
 
 @dataclass(frozen=True)
 class EnvironmentTarget:
+    """单一架构的工作区镜像应用目标。"""
+
     arch: str
     artifact_id: str
     source_revision_id: str
@@ -116,11 +140,14 @@ class EnvironmentTarget:
 
 @dataclass(frozen=True)
 class AppliedEnvironment:
+    """已应用的环境快照：修订号、资源配额与各架构镜像目标。"""
+
     revision_id: str
     resources: EnvironmentResources
     targets: tuple[EnvironmentTarget, ...]
 
     def resolve(self, arch):
+        """解析指定架构的镜像目标；无可用镜像时抛冲突。"""
         for target in self.targets:
             if target.arch == arch:
                 return target, self.resources
@@ -128,6 +155,7 @@ class AppliedEnvironment:
 
     def publish(self, *, base_revision_id, revision_id, recipe, verified_artifacts,
                 accepted_architectures, confirm_partial):
+        """在修订一致的前提下发布新环境快照，合并已验证的构建结果。"""
         if self.revision_id != base_revision_id:
             raise WorkspaceConflictError("全局环境已更新，请重新确认")
         ready = set(verified_artifacts)

@@ -1,4 +1,4 @@
-"""Pool snapshot HTTP views."""
+"""资源池快照 HTTP 视图：用户池与项目池预算状态查询。"""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -31,6 +31,7 @@ def get_user_pool(request: HttpRequest) -> JsonResponse:
 
 
 def get_project_pool(request: HttpRequest, project_id) -> JsonResponse:
+    """返回指定项目的 GPU 预算快照与用户池配额状态。"""
     try:
         actor = H.require_actor(request)
         snap = job_query_service.budget_snapshot(actor, str(project_id))

@@ -209,6 +209,7 @@ class NotificationRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """保存宿主数据网关引用，供后续仓储查询使用。"""
         self.__data = data
 
     def preference(self, project_id: str, user_id: int) -> PreferenceRecord | None:
@@ -376,6 +377,7 @@ class NotificationRepository:
         当前打开的分页；且仅暴露告警模型已持久化的状态与级别。
         """
         def count(*, status: str | None = None, level: str | None = None) -> int:
+            """按状态/级别统计告警总数（借用分页 total，不取记录本体）。"""
             _rows, total = self.alerts_page(
                 project_id,
                 status=status,

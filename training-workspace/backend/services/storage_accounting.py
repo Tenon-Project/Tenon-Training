@@ -1,3 +1,5 @@
+"""工作区存储记账服务：预留/提交/释放配额、用量校验与 Outbox 投递。"""
+
 from __future__ import annotations
 
 import hashlib
@@ -59,6 +61,7 @@ _SCOPE_FIELDS = frozenset({
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验 UUID 字段必须为规范（带连字符）形式。"""
     if type(value) is not str:
         raise WorkspaceProtocolError(f"{field} must be a UUID")
     try:
@@ -71,6 +74,7 @@ def _uuid(value: object, field: str) -> str:
 
 
 def _rfc3339(value: object, field: str) -> datetime:
+    """解析 RFC3339 时间字符串并要求带时区，归一为 UTC。"""
     if type(value) is not str or not value:
         raise WorkspaceProtocolError(f"{field} must be RFC3339")
     try:
@@ -83,11 +87,12 @@ def _rfc3339(value: object, field: str) -> datetime:
 
 
 def _utc_text(value: datetime) -> str:
+    """把 datetime 归一为 UTC 的 ISO 8601 文本。"""
     return ensure_aware_datetime(value).astimezone(timezone.utc).isoformat()
 
 
 def _ledger_idempotency_key(operation: str, source_key: str) -> str:
-    """Derive a bounded, operation-scoped key accepted by the central ledger."""
+    """派生有界、按操作隔离的中央台账幂等键。"""
     if operation not in {"reserve", "commit"}:
         raise WorkspaceProtocolError("storage accounting operation is invalid")
     return (
@@ -97,6 +102,7 @@ def _ledger_idempotency_key(operation: str, source_key: str) -> str:
 
 
 def _actor(user_id: int, *, username: str = "") -> dict[str, object]:
+    """构造存储记账操作者上下文（固定非超管）。"""
     if type(user_id) is not int or user_id < 1:
         raise WorkspaceProtocolError("storage accounting user is invalid")
     return {
@@ -113,6 +119,7 @@ def _common(
     workspace_id: str,
     actor_user_id: int | None = None,
 ) -> dict[str, object]:
+    """构造存储记账请求的公共身份字段；委托操作时附加委托人。"""
     result: dict[str, object] = {
         "owner_plugin_id": _OWNER_PLUGIN_ID,
         "project_id": _uuid(project_id, "project_id"),
@@ -130,6 +137,8 @@ def _common(
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceStorageAllocation:
+    """存储分配结果：预留 ID、分配 ID 与过期时间。"""
+
     reservation_id: str
     allocation_id: str
     expires_at: datetime
@@ -137,11 +146,15 @@ class WorkspaceStorageAllocation:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceStorageReservation:
+    """存储预留结果：预留 ID 与过期时间。"""
+
     reservation_id: str
     expires_at: datetime
 
 
 class WorkspaceStorageAccountingService:
+    """工作区存储配额记账服务：预留、提交、释放、用量校验与 Outbox 投递。"""
+
     def __init__(
         self,
         repository: WorkspaceStorageAccountingRepository,
@@ -153,6 +166,7 @@ class WorkspaceStorageAccountingService:
         summary: Callable[[Mapping[str, object], Mapping[str, object]], object],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
+        """绑定仓储与中央台账回调（预留/提交/释放/发布/汇总）及时钟。"""
         if type(repository) is not WorkspaceStorageAccountingRepository:
             raise TypeError("repository must be WorkspaceStorageAccountingRepository")
         callbacks = (reserve, commit, release, publish, summary, clock)
@@ -167,6 +181,7 @@ class WorkspaceStorageAccountingService:
         self._clock = clock
 
     def _now(self) -> datetime:
+        """读取时钟并归一为 UTC 时间。"""
         value = self._clock()
         if not isinstance(value, datetime):
             raise WorkspaceProtocolError("storage accounting clock is invalid")
@@ -178,6 +193,7 @@ class WorkspaceStorageAccountingService:
         workspace_id: str,
         project_id: str | None = None,
     ) -> WorkspaceStorageVolumeFacts | None:
+        """读取工作区卷用量事实快照。"""
         return self._repository.volume_facts(
             workspace_id=workspace_id,
             project_id=project_id,
@@ -185,6 +201,7 @@ class WorkspaceStorageAccountingService:
 
     @staticmethod
     def _quota_remaining(scope, *, scope_key: str) -> int | None:
+        """从配额作用域计算剩余字节；数据不一致或不完整时返回 None。"""
         if (not isinstance(scope, Mapping) or set(scope) != _SCOPE_FIELDS
                 or scope.get("scope_key") != scope_key
                 or scope.get("accounting_complete") is not True):
@@ -198,6 +215,7 @@ class WorkspaceStorageAccountingService:
         return remaining if billable == scope["billable_logical_bytes"] and remaining == scope["remaining_logical_bytes"] else None
 
     def reservation_quota_error(self, *, actor, identity, requested_bytes: int | None):
+        """预留失败时生成精确配额错误：能定位耗尽作用域则带上剩余量与范围。"""
         fallback = WorkspaceStorageQuotaExceeded(requested_bytes=requested_bytes)
         if requested_bytes is None:
             return fallback
@@ -217,6 +235,7 @@ class WorkspaceStorageAccountingService:
         return fallback
 
     def _invoke(self, callback, actor, payload, *, operation: str, requested_bytes: int | None = None):
+        """调用中央台账回调并把插件 SDK 异常翻译为工作区异常。"""
         try:
             return callback(actor, payload)
         except PluginUnavailableError as error:
@@ -250,6 +269,7 @@ class WorkspaceStorageAccountingService:
         inodes: int,
         idempotency_key: str,
     ) -> WorkspaceStorageAllocation:
+        """预留并提交存储分配；提交失败时尽力释放预留，释放失败转 Outbox。"""
         reservation = self.reserve(
             actor=actor,
             project_id=project_id,
@@ -304,6 +324,7 @@ class WorkspaceStorageAccountingService:
         idempotency_key: str,
         new_allocation: bool = False,
     ) -> WorkspaceStorageReservation:
+        """向中央台账预留存储配额并校验响应形态。"""
         if (
             not isinstance(actor, Mapping)
             or type(actor.get("user_id")) is not int
@@ -366,6 +387,7 @@ class WorkspaceStorageAccountingService:
         inodes: int,
         idempotency_key: str,
     ) -> str:
+        """提交存储预留为正式分配并返回分配 ID。"""
         common = _common(
             project_id=project_id,
             user_id=user_id,
@@ -402,6 +424,7 @@ class WorkspaceStorageAccountingService:
         actor: Mapping[str, object],
         payload: Mapping[str, object],
     ) -> None:
+        """释放预留；直接释放失败时改走 Outbox 延迟释放。"""
         try:
             self.release(actor=actor, payload=payload)
         except Exception:
@@ -420,6 +443,7 @@ class WorkspaceStorageAccountingService:
         actor: Mapping[str, object],
         payload: Mapping[str, object],
     ) -> None:
+        """释放存储预留并校验响应形态；委托操作补记委托人。"""
         values = dict(payload)
         actor_user_id = actor.get("user_id") if isinstance(actor, Mapping) else None
         identity_user_id = values.get("user_id")
@@ -450,6 +474,7 @@ class WorkspaceStorageAccountingService:
         allow_stale_volume_recheck: bool = False,
         facts_loader: Callable[[], WorkspaceStorageVolumeFacts | None] | None = None,
     ) -> None:
+        """断言卷可写：跨存储身份不一致时最多重试 3 次并重读事实。"""
         if facts_loader is not None and not callable(facts_loader):
             raise TypeError("facts_loader must be callable")
         current_facts = facts
@@ -487,6 +512,7 @@ class WorkspaceStorageAccountingService:
         allow_pristine: bool,
         allow_stale_volume_recheck: bool,
     ) -> None:
+        """单次可写断言：检查用量新鲜度/超限并校验台账汇总一致性。"""
         if type(facts) is not WorkspaceStorageVolumeFacts:
             raise TypeError("facts must be WorkspaceStorageVolumeFacts")
         if (
@@ -532,6 +558,7 @@ class WorkspaceStorageAccountingService:
         allow_pristine: bool,
         allow_stale_volume_recheck: bool,
     ) -> None:
+        """校验台账汇总响应：一致性、新鲜度、配额作用域与工作区用量逐项比对。"""
         if not isinstance(response, Mapping) or set(response) != _SUMMARY_FIELDS:
             raise WorkspaceProtocolError("storage summary response fields are invalid")
         if response["consistency"] != "transactional":
@@ -627,6 +654,7 @@ class WorkspaceStorageAccountingService:
                 )
 
     def deliver_claim(self, claim: WorkspaceStorageOutboxClaim) -> None:
+        """投递一条 Outbox 声明：用量发布或预留释放。"""
         if type(claim) is not WorkspaceStorageOutboxClaim:
             raise TypeError("claim must be WorkspaceStorageOutboxClaim")
         payload = dict(claim.payload)
@@ -658,6 +686,8 @@ class WorkspaceStorageAccountingService:
 
 
 class WorkspaceStorageAccountingOutboxService:
+    """存储记账 Outbox 投递服务：认领待投递条目并结算结果。"""
+
     def __init__(
         self,
         repository: WorkspaceStorageAccountingRepository,
@@ -665,6 +695,7 @@ class WorkspaceStorageAccountingOutboxService:
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
+        """绑定仓储、记账服务与时钟。"""
         if type(repository) is not WorkspaceStorageAccountingRepository:
             raise TypeError("repository must be WorkspaceStorageAccountingRepository")
         if type(accounting) is not WorkspaceStorageAccountingService:
@@ -676,6 +707,7 @@ class WorkspaceStorageAccountingOutboxService:
         self._clock = clock
 
     def run(self, *, maximum: int = 25) -> dict[str, int]:
+        """批量认领并投递 Outbox 条目，返回成功与失败计数。"""
         if type(maximum) is not int or not 1 <= maximum <= 100:
             raise ValueError("storage outbox maximum is invalid")
         delivered = 0
@@ -692,12 +724,14 @@ class WorkspaceStorageAccountingOutboxService:
 
     def run_usage(self, *, workspace_id: str, generation: int, outbox_id: str,
                   expected_version: int, workspace_version: int) -> dict[str, int]:
+        """按工作区与代次精确认领一条用量发布条目并投递。"""
         now = ensure_aware_datetime(self._clock()).astimezone(timezone.utc)
         claim = self._repository.claim_generation(workspace_id=workspace_id, generation=generation,
             outbox_id=outbox_id, expected_version=expected_version, workspace_version=workspace_version, now=now)
         return {"delivered": 0, "failed": 0} if claim is None else self._deliver(claim, now=now)
 
     def _deliver(self, claim, *, now: datetime) -> dict[str, int]:
+        """投递单条声明：成功即结算完成，失败记录错误；冲突按未变更处理。"""
         from src.plugin_sdk.errors import PluginConflictError
         try:
             self._accounting.deliver_claim(claim)

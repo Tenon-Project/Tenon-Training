@@ -42,6 +42,7 @@ class ModelVersionMigrationRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """保存宿主数据网关引用，供后续仓储查询使用。"""
         self.__data = data
 
     @staticmethod

@@ -1,8 +1,8 @@
-"""Read-only query services + ``training.job.update_state`` plugin_api.
+"""只读查询服务 + ``training.job.update_state`` plugin_api。
 
-All ``api_*`` callables are registered as ``plugin_apis`` in manifest.
-``api_job_update_state`` enforces ``caller_plugin_id`` via the trusted
-invocation context (scheduler or runner-*).
+所有 ``api_*`` 可调用对象都在 manifest 中注册为 ``plugin_apis``。
+``api_job_update_state`` 通过可信调用上下文（调度器或 runner-*）
+强制校验 ``caller_plugin_id``。
 
 统一认证入口：``api_*`` 函数使用 ``@actor_required()`` 装饰器，
 自动完成 actor_context → ActorContext 转换和认证检查。
@@ -65,6 +65,7 @@ from ._auth import (
 
 
 def _utcnow() -> datetime:
+    """返回当前 UTC 时间。"""
     return datetime.now(datetime_timezone.utc)
 
 
@@ -74,7 +75,7 @@ def _canonical_uuid_text(value: object) -> str:
 
 
 def job_gpu_allocation_summaries(dto, *, data=None) -> list[dict[str, object]]:
-    """Job-scoped GPU display metadata; caller must authorize the job first."""
+    """任务粒度的 GPU 展示元数据；调用方必须先完成任务授权。"""
     from ..scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_data(data))
@@ -96,6 +97,7 @@ def job_gpu_allocation_summaries(dto, *, data=None) -> list[dict[str, object]]:
 
 
 def _data(value=None):
+    """返回显式传入的数据网关，缺省取当前插件上下文。"""
     if value is not None:
         return value
     from .. import _get_plugin
@@ -103,17 +105,20 @@ def _data(value=None):
 
 
 def get_project(actor: ActorContext, project_id: str) -> ProjectDTO:
+    """按 ID 读取项目（带成员授权校验）。"""
     from .project import get_project_for_user
     return get_project_for_user(actor, project_id)
 
 
 def get_experiment(actor: ActorContext, experiment_id: str) -> ExperimentDTO:
+    """按 ID 读取实验（带授权校验）。"""
     from .experiment import get_experiment as _get
     return _get(actor, experiment_id)
 
 
 
 def get_job(actor: ActorContext, job_id: str, *, data=None) -> TrainingJobDTO:
+    """按 ID 读取任务；服务调用方直通，普通用户校验项目成员身份。"""
     is_service = _assert_actor_authorized(actor)
     client = _data(data)
     job = JobQueryRepository(client).get(job_id)
@@ -144,6 +149,7 @@ def list_jobs(
     descending: bool = True,
     data=None,
 ) -> Tuple[List[TrainingJobDTO], int]:
+    """按项目/实验/状态/节点等过滤条件分页查询任务；普通用户限定在成员项目内。"""
     is_service = _assert_actor_authorized(actor)
     if not isinstance(actor, ActorContext) or (actor.is_anonymous and not is_service):
         raise IDORError('未授权')
@@ -224,6 +230,7 @@ def job_experiment_names(jobs: Iterable[TrainingJobDTO], *, data=None) -> dict[s
 
 
 def job_archive_permissions(actor: ActorContext, jobs: Iterable[TrainingJobDTO], *, data=None) -> dict[str, bool]:
+    """批量计算任务归档权限（终态、未归档、成员/管理员/提交人）。"""
     _assert_actor_authorized(actor)
     client = _data(data)
     access = ProjectAccessRepository(client)
@@ -280,6 +287,7 @@ _ALLOWED_TRANSITIONS = {
 
 
 def _is_valid_transition(current: str, new: str) -> bool:
+    """判断状态迁移是否在允许的状态机边内。"""
     if current == new:
         return True
     if current in JobState.TERMINAL:
@@ -289,6 +297,7 @@ def _is_valid_transition(current: str, new: str) -> bool:
 
 
 def _runner_timestamp(value: object, field_name: str) -> Optional[datetime]:
+    """把 Runner 上报的秒级 Unix 时间戳校验并转为 UTC datetime。"""
     if value in (None, '', 0):
         return None
     if isinstance(value, bool):
@@ -319,7 +328,7 @@ def _attempt_lifecycle_changes(
     assigned_node_uuids: Optional[Iterable[str]] = None,
     assigned_gpu_alloc_ids: Optional[Iterable[str]] = None,
 ) -> dict[str, object]:
-    """Build the latest Attempt patch committed with the Job transition."""
+    """构建随 Job 迁移一并提交的最晚 Attempt 补丁。"""
     changes: dict[str, object] = {}
     if assigned_node_uuids is not None:
         changes['assigned_node_uuids_json'] = list(assigned_node_uuids)
@@ -370,6 +379,7 @@ def update_state(
     finished_at_ts: object = None,
     transaction: DataTransaction | None = None,
 ) -> TrainingJobDTO:
+    """执行任务状态迁移：校验调用方、执行句柄、取消栅栏与状态机后落库。"""
     if not is_scheduler_caller(caller_plugin_id) and not is_runner_caller(caller_plugin_id):
         raise CrossPluginAuthzError(
             caller_plugin_id=caller_plugin_id,
@@ -470,11 +480,13 @@ def update_state(
 
 
 def resolve_dataset_version(actor: ActorContext, version_id: str) -> DatasetVersionDTO:
+    """解析数据集版本（带授权校验）。"""
     from .dataset import resolve_version
     return resolve_version(actor, version_id)
 
 
 def resolve_env_version(actor: ActorContext, version_id: str) -> EnvPresetVersionDTO:
+    """解析环境预置版本（面向 Runner 的授权校验）。"""
     from .envpreset import resolve_version_for_runner
     return resolve_version_for_runner(actor, version_id)
 
@@ -496,12 +508,13 @@ def budget_snapshot(actor: ActorContext, project_id: str, *, data=None) -> Budge
 
 @actor_required()
 def api_project_get(actor, project_id):
+    """plugin_api：按 ID 获取项目详情。"""
     return _to_plain(get_project(actor, project_id))
 
 
 @actor_required()
 def api_project_access(actor, project_id):
-    """Return the caller's normalized role without exposing membership rows."""
+    """返回调用者的归一化角色，不暴露成员行。"""
     project = get_project(actor, project_id)
     if actor.is_superuser:
         role = 'admin'
@@ -523,7 +536,7 @@ def api_project_access(actor, project_id):
 
 @actor_required()
 def api_project_list(actor, *, include_role=False):
-    """List projects the actor is a member of."""
+    """列出调用者是成员的项目；include_role 时附带角色。"""
     if type(include_role) is not bool:
         raise ValidationError('include_role 必须是布尔值')
     repository = JobQueryRepository(_data())
@@ -548,12 +561,13 @@ def api_project_list(actor, *, include_role=False):
 
 @actor_required()
 def api_experiment_get(actor, experiment_id):
+    """plugin_api：按 ID 获取实验详情。"""
     return _to_plain(get_experiment(actor, experiment_id))
 
 
 @actor_required()
 def api_experiment_list(actor, project_id):
-    """List experiments in a project the actor can see."""
+    """列出调用者可见项目中的实验。"""
     from .experiment import list_experiments
     experiments = list_experiments(actor, project_id)
     return [_to_plain(e) for e in experiments.records]
@@ -561,6 +575,7 @@ def api_experiment_list(actor, project_id):
 
 @actor_required()
 def api_job_get(actor, job_id, *, include_dataset_refs=True):
+    """plugin_api：获取任务详情；按调用方形态投影名称、引用与调度器字段。"""
     if type(include_dataset_refs) is not bool:
         raise ValidationError('include_dataset_refs 必须是布尔值')
     try:
@@ -650,6 +665,7 @@ _DIAGNOSIS_SEVERITY_RANK = {'error': 3, 'warning': 2, 'info': 1}
 
 
 def job_waiting_reasons(items: Iterable[TrainingJobDTO], *, data=None) -> dict[str, str]:
+    """批量解析排队任务的等待原因（容量类）。"""
     reasons = {}
     waiting = tuple(str(job.id) for job in items if job.state == JobState.QUEUED)
     for start in range(0, len(waiting), 20):
@@ -668,6 +684,7 @@ def job_waiting_reasons(items: Iterable[TrainingJobDTO], *, data=None) -> dict[s
 
 
 def job_diagnosis_summaries(jobs: Iterable[TrainingJobDTO], *, data=None) -> dict[str, dict[str, object]]:
+    """批量汇总任务的诊断计数、最高严重级与等待原因。"""
     items = tuple(jobs)
     summaries = {str(job.id): {
         'diagnosis_available': False, 'diagnosis_count': 0, 'diagnosis_severity': None,
@@ -830,6 +847,7 @@ def _job_reference_labels(
 
 
 def _is_uuid_reference(value: object) -> bool:
+    """判断字符串是否为 UUID 形态。"""
     try:
         uuid_mod.UUID(str(value).strip())
     except (TypeError, ValueError, AttributeError):
@@ -839,6 +857,7 @@ def _is_uuid_reference(value: object) -> bool:
 
 @actor_required()
 def api_job_list(actor, filters=None):
+    """plugin_api：按过滤条件列出任务。"""
     filters = filters or {}
     items, _total = list_jobs(
         actor,
@@ -871,6 +890,7 @@ def api_job_update_state(
     finished_at_ts=None,
     transaction=None,
 ):
+    """plugin_api：调度器/Runner 提交任务状态迁移。"""
     caller = effective_service_caller(actor_context)
     result = update_state(
         caller_plugin_id=caller,
@@ -894,21 +914,25 @@ def api_job_update_state(
 
 @actor_required()
 def api_dataset_resolve(actor, dataset_version_id):
+    """plugin_api：解析数据集版本。"""
     return _to_plain(resolve_dataset_version(actor, dataset_version_id))
 
 
 @actor_required()
 def api_env_resolve(actor, env_preset_version_id):
+    """plugin_api：解析环境预置版本。"""
     return _to_plain(resolve_env_version(actor, env_preset_version_id))
 
 
 @actor_required()
 def api_budget_snapshot(actor, project_id):
+    """plugin_api：获取项目预算快照。"""
     return _to_plain(budget_snapshot(actor, project_id))
 
 
 @caller_required('training-runner-docker', 'training-runner-venv')
 def api_resolve_job_secrets_for_runner(job_id):
+    """plugin_api：Runner 解析任务 Secret 引用（仅 runner-* 调用方）。"""
     from .secrets import resolve_job_secrets_for_runner
 
     return resolve_job_secrets_for_runner(
@@ -1108,6 +1132,7 @@ def _query_gpu_series_from_tdengine(
 
 
 def _interval_to_ms(interval: str) -> int:
+    """把聚合间隔（如 '5m'）换算为毫秒。"""
     unit = interval[-1]
     value = int(interval[:-1])
     multipliers = {'s': 1000, 'm': 60_000, 'h': 3_600_000, 'd': 86_400_000}
@@ -1115,6 +1140,7 @@ def _interval_to_ms(interval: str) -> int:
 
 
 def _telemetry_row_to_dict(row) -> dict:
+    """把遥测行（dict 或对象）展平为 ts+tags+values 字典。"""
     if isinstance(row, dict):
         return dict(row)
     data = {'ts': row.ts}
@@ -1124,6 +1150,7 @@ def _telemetry_row_to_dict(row) -> dict:
 
 
 def _coerce_row_ts_to_ms(value) -> int:
+    """把遥测行的时间值归一为毫秒时间戳。"""
     if isinstance(value, (int, float)):
         raw = int(value)
     elif isinstance(value, str) and value.strip():
@@ -1137,6 +1164,7 @@ def _coerce_row_ts_to_ms(value) -> int:
 
 
 def _average_field(rows: list[dict], field: str):
+    """对一组行的某字段取平均；无有效值返回 None。"""
     values = []
     for row in rows:
         try:
@@ -1152,6 +1180,7 @@ def _average_field(rows: list[dict], field: str):
 
 
 def _ms_to_datetime(ms: int) -> str:
+    """把毫秒时间戳转为 ISO 8601 文本；无效返回空串。"""
     if not ms:
         return ''
     try:
@@ -1164,6 +1193,7 @@ def _ms_to_datetime(ms: int) -> str:
 
 @actor_required()
 def api_gpu_series(actor, job_id, start_ts=None, end_ts=None, interval='1m'):
+    """plugin_api：查询任务 GPU 使用时序数据。"""
     return gpu_series(actor, job_id, start_ts=start_ts, end_ts=end_ts, interval=interval)
 
 
@@ -1244,9 +1274,9 @@ def api_job_submit(
     submitted_via='agent',
     submitted_by_user_id=None,
 ):
-    """Submit a training job via plugin_api (used by training-agent-optimizer).
+    """通过 plugin_api 提交训练任务（training-agent-optimizer 使用）。
 
-    Maps the agent-optimizer's simplified fields to SubmissionService.JobSpec.
+    把 agent-optimizer 的简化字段映射到 SubmissionService.JobSpec。
     """
     from ..models import SubmittedVia
     from ..serializers import parse_optional_uuid, parse_retry_policy
@@ -1320,10 +1350,10 @@ def api_job_submit(
 
 @actor_required(allow_observer=False)
 def api_job_cancel(actor, job_id, *, transaction=None):
-    """Cancel a training job via plugin_api (used by training-agent-optimizer).
+    """通过 plugin_api 取消训练任务（training-agent-optimizer 使用）。
 
-    Delegates to cancel_job which checks the actor is the submitter or a
-    project admin — the same rules as the HTTP cancel endpoint.
+    委托 cancel_job 校验调用者是提交人或项目管理员——与 HTTP 取消
+    端点相同的规则。
     """
     from .submission import cancel_job
     dto = cancel_job(actor, str(job_id), transaction=transaction)
@@ -1331,6 +1361,7 @@ def api_job_cancel(actor, job_id, *, transaction=None):
 
 
 def _to_plain(value):
+    """递归把 DTO/dataclass 转为 JSON 可序列化的纯值。"""
     if value is None:
         return None
     if isinstance(value, (list, tuple)):

@@ -1,4 +1,4 @@
-"""Queue invalidation SSE: only authorized user streams; never transmit job/project metadata."""
+"""队列失效 SSE 流：仅授权用户可订阅；绝不透传任务/项目元数据。"""
 from __future__ import annotations
 
 from src.plugin_sdk import Log
@@ -22,10 +22,22 @@ QUEUE_DOMAIN_EVENTS = frozenset({
 
 
 def _user_stream(user_id: int) -> str:
+    """构造普通用户专属的队列遥测流标识。"""
     return f'users/{int(user_id)}/queue-telemetry'
 
 
 def issue_queue_telemetry_stream_ticket(actor: ActorContext) -> dict[str, object]:
+    """为已授权调用方签发队列遥测 SSE 订阅票据。
+
+    Args:
+        actor: 调用方身份上下文。
+
+    Returns:
+        含 ``stream_id``、``url``、``expires_at`` 的票据字典。
+
+    Raises:
+        IDORError: 缺少有效用户身份或无队列读取权限。
+    """
     _assert_actor_authorized(actor)
     if actor.user_id <= 0 or actor.is_service_actor:
         raise IDORError('缺少有效用户身份')
@@ -41,6 +53,7 @@ def issue_queue_telemetry_stream_ticket(actor: ActorContext) -> dict[str, object
 
 
 def _authorize(*, user_id: int | None, admin: bool) -> dict[str, bool]:
+    """校验当前调用方是否有权订阅用户队列流或管理员队列流。"""
     if _current_caller_plugin_id() != 'system':
         return {'allowed': False}
     current = get_actor_user_id(default=None)
@@ -55,19 +68,25 @@ def _authorize(*, user_id: int | None, admin: bool) -> dict[str, bool]:
 
 
 def authorize_queue_user_subscription(user_id: int) -> dict[str, bool]:
+    """授权指定用户订阅其个人队列遥测流。"""
     return _authorize(user_id=user_id, admin=False)
 
 
 def authorize_queue_admin_subscription() -> dict[str, bool]:
+    """授权当前超管订阅管理员队列遥测流。"""
     return _authorize(user_id=None, admin=True)
 
 
 def publish_queue_projects_update(project_ids, *, extra_user_ids=()) -> None:
-    """Fan out only to current project members (or member-change target). The host
-    checks the live scheduler permission on every emitted batch; admins receive a
-    separate stream requiring current superuser authorization. No subscriber-map
-    write races: push to existing streams for the actual membership set, ignoring
-    unregistered streams. Events are opaque invalidations, not queue deltas.
+    """仅向当前项目成员（及成员变更目标）推送失效事件。
+
+    宿主对每批推送实时校验调度权限；管理员走独立流并要求当前
+    超管授权。事件为不透明的失效通知而非队列增量，不维护订阅表
+    写入竞争：只向既有流推送实际成员集合，忽略未注册流。
+
+    Args:
+        project_ids: 需要失效的项目 ID 集合。
+        extra_user_ids: 额外推送的用户 ID（成员变更目标等）。
     """
     projects = {_canonical_uuid(project_id) for project_id in project_ids}
     projects.discard('')
@@ -96,6 +115,7 @@ def publish_queue_projects_update(project_ids, *, extra_user_ids=()) -> None:
 
 
 def publish_queue_job_updates(job_ids) -> None:
+    """按任务 ID 集合反查可见任务所属项目并推送队列失效事件。"""
     ids = tuple(sorted({_canonical_uuid(job_id) for job_id in job_ids} - {''}))
     if not ids:
         return
@@ -107,6 +127,7 @@ def publish_queue_job_updates(job_ids) -> None:
 
 
 def publish_queue_outbox_update(event_type: str, payload, *, project_id='', aggregate_id='') -> None:
+    """按 outbox 事件类型路由到项目级、任务级或成员变更级失效推送。"""
     if event_type in QUEUE_DOMAIN_EVENTS:
         project = _canonical_uuid(payload.get('project_id') or project_id)
         if project:

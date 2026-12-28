@@ -261,6 +261,7 @@ class UnifiedTimelineRepository:
                                          *((scope,) if scope is not None else ()))
 
         def query(name: str):
+            """按命名查询执行统一时间线聚合请求。"""
             return repository.query_named(NamedQueryRequest(name=name, filters=predicate))
 
         total = query("timeline_count")

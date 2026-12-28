@@ -373,6 +373,7 @@ class WorkspaceRuntimeOperationRepository:
             ValueError: 任一分组分页响应不合法或超过条数上限时抛出。
         """
         def rows(model: str, *filters: DataFilter) -> tuple[dict[str, object], ...]:
+            """读取单页（上限 500 条）分组记录，响应不合法时抛错。"""
             page = self.__data.repository(model).list(DataQuery(
                 filters=filters, ordering=(DataSort("id"),), page=1, page_size=500,
             ))

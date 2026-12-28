@@ -1,4 +1,4 @@
-"""Host-facing callbacks for the SDK V3 scheduler cycle."""
+"""SDK V3 调度周期的宿主侧回调适配器。"""
 from __future__ import annotations
 
 from .pool_scope import PoolScope, node_key, pool_scope, project_pool_scope
@@ -35,6 +35,7 @@ def _text(
     maximum: int,
     allow_empty: bool = False,
 ) -> str:
+    """校验字符串字段：非空、有界、无控制字符且为有效 UTF-8。"""
     if (
         type(value) is not str
         or value != value.strip()
@@ -51,13 +52,14 @@ def _text(
 
 
 def _exact_int(value: object, *, field_name: str, minimum: int, maximum: int) -> int:
+    """校验整数类型与取值范围，非法时抛 ValueError。"""
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{field_name} 无效")
     return value
 
 
 def gpu_min_memory_bytes(gpu_request: Mapping[str, object]) -> int:
-    """Convert the training-core public GiB constraint to scheduler bytes."""
+    """把 training-core 公开的 GiB 约束换算为调度器使用的字节数。"""
     minimum_gib = _exact_int(
         gpu_request.get("min_memory_gb", 0),
         field_name="minimum gpu memory",
@@ -68,6 +70,7 @@ def gpu_min_memory_bytes(gpu_request: Mapping[str, object]) -> int:
 
 
 def _string_tuple(value: object, *, field_name: str, maximum: int = 256) -> tuple[str, ...]:
+    """校验有界字符串数组并逐项做文本校验。"""
     if type(value) not in {list, tuple} or len(value) > maximum:
         raise TypeError(f"{field_name} 必须是有界字符串数组")
     return tuple(
@@ -77,7 +80,7 @@ def _string_tuple(value: object, *, field_name: str, maximum: int = 256) -> tupl
 
 
 class SchedulerHostAdapterV3:
-    """Translate stable Host ports into strict scheduler-cycle callbacks."""
+    """把稳定的宿主端口翻译为严格的调度周期回调。"""
 
     __slots__ = (
         "_plugin", "_repository", "_call_training_core", "_jobs", "_identity_jobs", "_gpu_indices_by_node",
@@ -90,6 +93,7 @@ class SchedulerHostAdapterV3:
         *,
         call_training_core: Callable[..., object],
     ) -> None:
+        """绑定插件实例、调度数据仓储与 training-core 调用入口。"""
         if type(repository) is not SchedulerDataRepository:
             raise TypeError("repository 必须是精确 SchedulerDataRepository")
         if not callable(call_training_core):
@@ -102,6 +106,7 @@ class SchedulerHostAdapterV3:
         self._gpu_indices_by_node: dict[str, dict[str, int]] = {}
 
     def _job_payload(self, job_id: str, *, include_dataset_refs: bool = True) -> dict[str, object] | None:
+        """拉取任务 payload 并按周期缓存；代码镜像未就绪时返回 None。"""
         job_text = _text(job_id, field_name="job_id", maximum=64)
         if job_text in self._jobs:
             return dict(self._jobs[job_text])
@@ -127,9 +132,11 @@ class SchedulerHostAdapterV3:
         return dict(payload)
 
     def _online_nodes(self) -> tuple[str, ...]:
+        """返回排序后的在线节点 UUID 列表。"""
         return tuple(sorted(self._online_catalog()))
 
     def _online_catalog(self) -> dict:
+        """构建在线节点目录（UUID 到节点对象的映射）。"""
         raw_nodes = self._plugin.get_inventory_nodes()
         if type(raw_nodes) not in {tuple, list}:
             raise TypeError("Host node catalog 必须返回 list 或 tuple")
@@ -140,6 +147,7 @@ class SchedulerHostAdapterV3:
         }
 
     def _env_spec(self, payload: Mapping[str, object]) -> dict[str, object]:
+        """解析任务的环境规格：优先用预置快照，否则调 training.env.resolve。"""
         raw = payload.get("env_preset_version_spec")
         if type(raw) is dict and raw:
             result = dict(raw)
@@ -164,6 +172,7 @@ class SchedulerHostAdapterV3:
 
     @staticmethod
     def _gpu_request(payload: Mapping[str, object]) -> dict[str, object]:
+        """提取任务的 GPU 资源请求并校验为精确 dict。"""
         value = payload.get("gpu_request_json", payload.get("gpu_request"))
         if type(value) is not dict:
             raise TypeError("gpu_request 必须是精确 dict")
@@ -171,6 +180,7 @@ class SchedulerHostAdapterV3:
 
     @staticmethod
     def _working_dir(payload: Mapping[str, object]) -> str:
+        """把工作目录归一为绝对路径（空值回退根目录，相对路径挂到 /workspace）。"""
         value = payload.get("working_dir", "")
         if value == "":
             return "/"
@@ -183,6 +193,7 @@ class SchedulerHostAdapterV3:
 
     @staticmethod
     def _node_constraint(payload: Mapping[str, object]) -> tuple[str, ...]:
+        """提取节点约束列表：排序、去重校验并返回。"""
         value = payload.get("node_constraint_json", payload.get("node_constraint", {}))
         if type(value) is not dict:
             raise TypeError("node_constraint 必须是精确 dict")
@@ -203,6 +214,7 @@ class SchedulerHostAdapterV3:
         constrained_nodes: tuple[str, ...],
         catalog: dict | None = None,
     ) -> tuple[tuple[str, ...], PoolScope | None]:
+        """按项目资源池范围过滤在线节点；无可用节点或约束越界时抛不可派发错误。"""
         scope = None
         online_nodes = self._online_nodes() if catalog is None else tuple(sorted(catalog))
         slugs = scoped_pool_slugs(payload.get("default_resource_pool_slugs"), payload.get("default_resource_pool_slug", ""))
@@ -242,6 +254,7 @@ class SchedulerHostAdapterV3:
 
     @staticmethod
     def _compute_request(payload: Mapping[str, object]) -> tuple[ComputeResources | None, str, str] | None:
+        """从节点约束中提取计算资源请求（核数/内存/CPU 型号/架构）。"""
         constraint = payload.get("node_constraint_json", payload.get("node_constraint", {}))
         if type(constraint) is not dict:
             raise TypeError("node_constraint 必须是精确 dict")
@@ -265,10 +278,12 @@ class SchedulerHostAdapterV3:
 
     @staticmethod
     def _normalize_arch(value: object) -> str:
+        """归一化 CPU 架构标识。"""
         return normalize_cpu_architecture(value)
 
     @staticmethod
     def _normalize_platform(value: object) -> str:
+        """归一化操作系统平台标识（linux/darwin/windows）。"""
         raw = str(value or "").strip().lower()
         if raw.startswith("linux"):
             return "linux"
@@ -284,6 +299,7 @@ class SchedulerHostAdapterV3:
         catalog: Mapping[str, object],
         env_spec: Mapping[str, object] | None,
     ) -> tuple[str, ...]:
+        """按环境架构与平台过滤在线节点；无匹配时抛不可派发错误。"""
         if not env_spec or env_spec.get("kind") != "venv":
             return online
         target_arch = self._normalize_arch(env_spec.get("architecture") or env_spec.get("arch"))
@@ -320,6 +336,7 @@ class SchedulerHostAdapterV3:
         *,
         env_spec: Mapping[str, object] | None = None,
     ) -> tuple[tuple[str, ...], ComputePlacement | None, PoolScope | None]:
+        """计算派发放置方案：在线节点、计算资源约束与资源池范围。"""
         compute = self._compute_request(payload)
         catalog = self._online_catalog()
         online, scope = self._project_online_nodes(payload, constrained, catalog)
@@ -388,6 +405,7 @@ class SchedulerHostAdapterV3:
         return online, ComputePlacement(request, limits), scope
 
     def resolve_job(self, job_id: str) -> AuthoritativeSingleNodeJob | None:
+        """把任务 payload 解析为权威单节点派发对象；不可派发状态抛专用异常。"""
         payload = self._job_payload(job_id)
         if payload is None:
             return None
@@ -479,6 +497,7 @@ class SchedulerHostAdapterV3:
         )
 
     def resolve_runner(self, job: AuthoritativeSingleNodeJob) -> RunnerSelection | None:
+        """按 runner_kind 解析 Runner 插件选择；无匹配返回 None。"""
         if type(job) is not AuthoritativeSingleNodeJob:
             raise TypeError("job 必须是精确 AuthoritativeSingleNodeJob")
         plugin_id = self._plugin.host_resolve_runner(job.runner_kind)
@@ -491,6 +510,7 @@ class SchedulerHostAdapterV3:
         )
 
     def resolve_fair_share_identity(self, job_id: str) -> JobFairShareIdentity | None:
+        """解析公平份额身份（仅身份字段，不做数据集引用解析）。"""
         # Planning needs only identity. Dataset storage and manifest errors
         # belong to per-job preparation, never the global fair-share pass.
         payload = self._job_payload(job_id, include_dataset_refs=False)
@@ -508,6 +528,7 @@ class SchedulerHostAdapterV3:
         )
 
     def resolve_candidate_identity(self, job_id: str) -> CandidateFairShareIdentity | None:
+        """把公平份额身份投影为候选公平份额身份。"""
         identity = self.resolve_fair_share_identity(job_id)
         if identity is None:
             return None
@@ -519,6 +540,7 @@ class SchedulerHostAdapterV3:
 
     @staticmethod
     def _gpu_index(accelerator_id: str) -> int:
+        """把整卡 accelerator_id（gpu-N 或十进制）映射为 GPU index。"""
         raw = _text(accelerator_id, field_name="accelerator_id", maximum=128)
         suffix = raw[4:] if raw.lower().startswith("gpu-") else raw
         if not suffix.isdecimal():
@@ -526,6 +548,7 @@ class SchedulerHostAdapterV3:
         return _exact_int(int(suffix), field_name="gpu index", minimum=0, maximum=65_535)
 
     def _physical_gpu_index(self, node_uuid: str, accelerator_id: str) -> int:
+        """解析物理 GPU index：整卡直接映射，MIG 切片查节点遥测缓存。"""
         try:
             return self._gpu_index(accelerator_id)
         except ValueError:
@@ -542,6 +565,7 @@ class SchedulerHostAdapterV3:
             raise ValueError("whole GPU accelerator_id 缺少可信物理 GPU index") from exc
 
     def build_envelope(self, intent: SingleEntryDispatchIntent):
+        """为单条派发意图构建 Runner 信封：校验 payload 并组装 JobSpec 与 GPU 绑定。"""
         if type(intent) is not SingleEntryDispatchIntent:
             raise TypeError("intent 必须是精确 SingleEntryDispatchIntent")
         payload = self._job_payload(intent.job_id)
@@ -635,6 +659,7 @@ class SchedulerHostAdapterV3:
         )
 
     def deliver_core(self, api_name: str, payload: dict[str, object]) -> object:
+        """向 training-core 投递 API 调用（状态/结算类保持 kwargs 形态）。"""
         if api_name in {"training.job.update_state", "training.budget.settle"}:
             return self._call_training_core(api_name, **payload)
         return self._call_training_core(api_name, dict(payload))
@@ -646,6 +671,7 @@ class SchedulerHostAdapterV3:
         delegation_reference: str,
         payload: dict[str, object],
     ) -> object:
+        """经插件委托通道向 Runner 插件投递派发请求；不确定错误先记诊断再上抛。"""
         try:
             return self._plugin.call_plugin_api_delegated(
                 plugin_id,
