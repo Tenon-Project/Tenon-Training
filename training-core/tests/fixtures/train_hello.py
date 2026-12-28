@@ -18,6 +18,7 @@ from pathlib import Path
 
 
 def main() -> int:
+    """按 TRAIN_DURATION 逐步打印损失日志，最后写出检查点文件并返回 0。"""
     duration = int(os.environ.get("TRAIN_DURATION", "10"))
     checkpoint_file = os.environ.get("CHECKPOINT_FILE", "checkpoints/checkpoint.json")
     job_id = os.environ.get("SM_TRAINING_JOB_ID", "")

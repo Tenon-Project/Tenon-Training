@@ -1,3 +1,4 @@
+"""公平份额聚合回归：按作业计数活跃分配、身份解析与严格类型校验。"""
 from __future__ import annotations
 
 import ast
@@ -14,22 +15,32 @@ pytestmark = pytest.mark.unit
 
 
 class _PageSubclass(PageDTO):
+    """PageDTO 子类，用于验证分页类型必须精确匹配。"""
+
     __slots__ = ()
 
 
 class _RecordSubclass(RecordDTO):
+    """RecordDTO 子类，用于验证记录类型必须精确匹配。"""
+
     __slots__ = ()
 
 
 class _RecordKeySubclass(RecordKey):
+    """RecordKey 子类，用于验证记录键类型必须精确匹配。"""
+
     __slots__ = ()
 
 
 class _TextSubclass(str):
+    """str 子类，用于验证字符串必须是精确类型。"""
+
     pass
 
 
 class _IntSubclass(int):
+    """int 子类，用于验证整数必须是精确类型。"""
+
     pass
 
 
@@ -45,6 +56,7 @@ def _raw_page(
     page_size: object = _UNSET,
     page_type: type[PageDTO] = PageDTO,
 ) -> PageDTO:
+    """绕过构造器按指定类型与字段值构造 PageDTO。"""
     return tuple.__new__(page_type, (
         page.records if records is _UNSET else records,
         page.total if total is _UNSET else total,
@@ -63,6 +75,7 @@ def _raw_record(
     created: object = _UNSET,
     record_type: type[RecordDTO] = RecordDTO,
 ) -> RecordDTO:
+    """绕过构造器按指定类型与字段值构造 RecordDTO。"""
     return tuple.__new__(record_type, (
         record.key if key is _UNSET else key,
         record.fields if fields is _UNSET else fields,
@@ -73,10 +86,12 @@ def _raw_record(
 
 
 def _frozen_fields(record: RecordDTO, values: dict[str, object]):
+    """用原记录的字段容器类型包装新字段字典，保持不可变语义。"""
     return record.fields.__class__(values)
 
 
 def _seed_active_jobs(host: FakeHost) -> None:
+    """为 job-a 与 job-b 各写入一条活跃分配。"""
     allocations = host.context().data.repository("GpuAllocation")
     allocations.create(
         CreateRecord({"job_id": "job-a", "state": "active"}),
@@ -89,6 +104,7 @@ def _seed_active_jobs(host: FakeHost) -> None:
 
 
 def _host() -> FakeHost:
+    """构造声明 GpuAllocation 及按作业分组计数命名查询的测试宿主。"""
     return FakeHost(plugin_id="training-scheduler").declare_model(
         "GpuAllocation",
         fields={
@@ -119,6 +135,7 @@ def _host() -> FakeHost:
 
 
 def test_v3_fair_share_aggregation_counts_only_active_allocation_states() -> None:
+    """分组计数只统计 reserved 与 active 状态，released 不计入。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -134,6 +151,7 @@ def test_v3_fair_share_aggregation_counts_only_active_allocation_states() -> Non
 
 
 def test_v3_fair_share_resolves_trusted_job_ownership_outside_repository() -> None:
+    """作业归属由仓储外的解析器提供，罚分按权重与上限正确聚合。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.fair_share_v3 import (
         FairShareConfig,
@@ -164,6 +182,7 @@ def test_v3_fair_share_resolves_trusted_job_ownership_outside_repository() -> No
 
 
 def test_v3_fair_share_tracks_unresolved_jobs_without_granting_them_an_identity() -> None:
+    """解析器无法判定归属的作业只进入未解析清单，不产生任何罚分。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.fair_share_v3 import FairShareConfig, compute_fair_share
 
@@ -229,6 +248,7 @@ def test_v3_fair_share_repository_rejects_non_exact_grouped_envelope(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """分组查询返回的分页信封与记录被篡改时一律拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -236,6 +256,7 @@ def test_v3_fair_share_repository_rejects_non_exact_grouped_envelope(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在真实查询响应上注入指定的结构或字段篡改。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuAllocation" or operation != "query_named":
             return result
@@ -335,6 +356,7 @@ def test_v3_fair_share_repository_rejects_non_exact_grouped_envelope(
 def test_v3_malformed_grouped_response_is_rejected_before_any_job_resolution(
     monkeypatch,
 ) -> None:
+    """分组响应非法时在调用解析器之前失败，不触发任何作业身份解析。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.fair_share_v3 import FairShareConfig, compute_fair_share
 
@@ -343,6 +365,7 @@ def test_v3_malformed_grouped_response_is_rejected_before_any_job_resolution(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """把第二条记录的计数值篡改为布尔值。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuAllocation" or operation != "query_named":
             return result
@@ -394,6 +417,7 @@ def test_v3_fair_share_config_rejects_non_exact_or_unsafe_values(
     field: str,
     value: object,
 ) -> None:
+    """公平份额配置的权重与罚分上限拒绝非精确类型与越界值。"""
     from backend.scheduler.services.fair_share_v3 import FairShareConfig
 
     values: dict[str, object] = {"weight": 0.5, "max_penalty": 20}
@@ -426,6 +450,7 @@ def test_v3_job_fair_share_identity_rejects_non_exact_or_unsafe_values(
     field: str,
     value: object,
 ) -> None:
+    """作业公平身份的任务、用户与项目字段拒绝非精确类型与危险字符。"""
     from backend.scheduler.services.fair_share_v3 import JobFairShareIdentity
 
     values: dict[str, object] = {
@@ -467,6 +492,7 @@ def test_v3_fair_share_result_rejects_non_exact_unsorted_or_unsafe_values(
     field: str,
     value: object,
 ) -> None:
+    """公平份额结果的罚分元组要求精确类型、有序且不含危险字符。"""
     from backend.scheduler.services.fair_share_v3 import FairShareResult
 
     values: dict[str, object] = {
@@ -482,6 +508,7 @@ def test_v3_fair_share_result_rejects_non_exact_unsorted_or_unsafe_values(
 
 
 def test_v3_fair_share_dtos_remain_frozen() -> None:
+    """配置、身份与结果三个 DTO 均保持不可变。"""
     from backend.scheduler.services.fair_share_v3 import (
         FairShareConfig,
         FairShareResult,
@@ -501,12 +528,16 @@ def test_v3_fair_share_dtos_remain_frozen() -> None:
 
 
 def test_v3_fair_share_revalidates_tampered_config_before_repository_access() -> None:
+    """配置字段被绕过冻结机制篡改后，仓储访问前重新校验并拒绝。"""
     from backend.scheduler.services.fair_share_v3 import FairShareConfig, compute_fair_share
 
     class Repository:
+        """记录分组计数调用次数的替身仓储。"""
+
         calls = 0
 
         def active_allocation_counts_by_job(self):
+            """累计调用次数并返回固定分组计数。"""
             self.calls += 1
             return {"job-a": 1}
 
@@ -525,6 +556,7 @@ def test_v3_fair_share_revalidates_tampered_config_before_repository_access() ->
 
 
 def test_v3_fair_share_revalidates_tampered_resolver_identity() -> None:
+    """解析器返回的身份被篡改后仍重新校验，非法项目名被拒绝。"""
     from backend.scheduler.services.fair_share_v3 import (
         FairShareConfig,
         JobFairShareIdentity,
@@ -532,8 +564,11 @@ def test_v3_fair_share_revalidates_tampered_resolver_identity() -> None:
     )
 
     class Repository:
+        """返回固定分组计数的替身仓储。"""
+
         @staticmethod
         def active_allocation_counts_by_job():
+            """返回 job-a 的活跃分配计数。"""
             return {"job-a": 1}
 
     identity = JobFairShareIdentity("job-a", 1, "project-a")
@@ -548,6 +583,7 @@ def test_v3_fair_share_revalidates_tampered_resolver_identity() -> None:
 
 
 def test_v3_fair_share_rejects_non_exact_or_mismatched_resolver_dto() -> None:
+    """身份 DTO 子类与归属不匹配的返回值都被拒绝。"""
     from backend.scheduler.services.fair_share_v3 import (
         FairShareConfig,
         JobFairShareIdentity,
@@ -555,11 +591,16 @@ def test_v3_fair_share_rejects_non_exact_or_mismatched_resolver_dto() -> None:
     )
 
     class IdentitySubclass(JobFairShareIdentity):
+        """身份 DTO 子类，用于验证类型必须精确匹配。"""
+
         pass
 
     class Repository:
+        """返回固定分组计数的替身仓储。"""
+
         @staticmethod
         def active_allocation_counts_by_job():
+            """返回 job-a 的活跃分配计数。"""
             return {"job-a": 1}
 
     config = FairShareConfig(weight=0.5, max_penalty=20)
@@ -578,6 +619,7 @@ def test_v3_fair_share_rejects_non_exact_or_mismatched_resolver_dto() -> None:
 
 
 def test_v3_only_retryable_resolution_error_and_none_become_unresolved() -> None:
+    """仅可重试解析异常与 None 记为未解析，正常身份照常计入罚分。"""
     from backend.scheduler.services.fair_share_v3 import (
         FairShareConfig,
         JobFairShareIdentity,
@@ -586,13 +628,17 @@ def test_v3_only_retryable_resolution_error_and_none_become_unresolved() -> None
     )
 
     class Repository:
+        """返回三个作业分组计数的替身仓储。"""
+
         @staticmethod
         def active_allocation_counts_by_job():
+            """返回三个作业的活跃分配计数。"""
             return {"job-retry": 7, "job-none": 5, "job-ok": 3}
 
     calls: list[str] = []
 
     def resolver(job_id: str):
+        """按作业返回身份、None 或抛出可重试解析异常。"""
         calls.append(job_id)
         if job_id == "job-retry":
             raise RetryableFairShareResolutionError("training-core timeout")
@@ -614,14 +660,19 @@ def test_v3_only_retryable_resolution_error_and_none_become_unresolved() -> None
 
 
 def test_v3_ordinary_resolver_exception_propagates() -> None:
+    """解析器的普通异常不被吞掉，直接向上抛出。"""
     from backend.scheduler.services.fair_share_v3 import FairShareConfig, compute_fair_share
 
     class Repository:
+        """返回固定分组计数的替身仓储。"""
+
         @staticmethod
         def active_allocation_counts_by_job():
+            """返回 job-a 的活跃分配计数。"""
             return {"job-a": 1}
 
     def resolver(_job_id: str):
+        """抛出普通运行时异常模拟解析器缺陷。"""
         raise RuntimeError("resolver bug")
 
     with pytest.raises(RuntimeError, match="resolver bug"):
@@ -633,6 +684,7 @@ def test_v3_ordinary_resolver_exception_propagates() -> None:
 
 
 def test_v3_fair_share_resolves_each_unique_job_once_in_sorted_order_outside_transaction() -> None:
+    """同一作业只解析一次并按排序顺序进行，解析发生在事务之外。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.fair_share_v3 import (
         FairShareConfig,
@@ -650,6 +702,7 @@ def test_v3_fair_share_resolves_each_unique_job_once_in_sorted_order_outside_tra
     calls: list[str] = []
 
     def resolver(job_id: str) -> JobFairShareIdentity:
+        """断言解析时未开启事务，并返回作业所属用户与项目。"""
         assert host.gateway.v3_transaction_snapshots == []
         calls.append(job_id)
         if job_id == "job-a":
@@ -669,6 +722,7 @@ def test_v3_fair_share_resolves_each_unique_job_once_in_sorted_order_outside_tra
 
 
 def test_v3_fair_share_module_imports_only_repository_and_standard_library() -> None:
+    """公平份额模块只允许导入仓储与白名单标准库模块。"""
     from backend.scheduler.services import fair_share_v3
 
     source = Path(fair_share_v3.__file__).read_text(encoding="utf-8")

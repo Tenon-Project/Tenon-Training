@@ -1,3 +1,4 @@
+"""队列等待告警回归：超时判定、分页边界、意图脱敏与配置校验。"""
 from __future__ import annotations
 
 import importlib
@@ -16,6 +17,7 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明 QueueEntry 模型与排序过滤能力的测试宿主。"""
     return FakeHost(plugin_id="training-scheduler").declare_model(
         "QueueEntry",
         fields={
@@ -77,6 +79,7 @@ def _create_entry(
     attempts: int = 0,
     last_error: str = "",
 ) -> None:
+    """按幂等键写入一条队列条目。"""
     host.context().data.repository("QueueEntry").create(
         CreateRecord({
             "job_id": job_id,
@@ -93,6 +96,7 @@ def _create_entry(
 
 
 def test_v3_repository_queries_only_overdue_rows_with_declared_predicate() -> None:
+    """超时查询只命中声明的谓词，按优先级、提交时间与主键稳定排序。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     now = datetime(2026, 7, 15, 8, 0, tzinfo=timezone.utc)
@@ -182,6 +186,7 @@ def test_v3_repository_queries_only_overdue_rows_with_declared_predicate() -> No
 
 
 def test_v3_queue_alert_service_exposes_frozen_use_case_contract() -> None:
+    """告警服务模块导出约定的用例契约名称。"""
     module = importlib.import_module("backend.scheduler.services.queue_alerts_v3")
 
     assert {
@@ -194,6 +199,7 @@ def test_v3_queue_alert_service_exposes_frozen_use_case_contract() -> None:
 
 
 def test_v3_repository_uses_one_bounded_query_and_rejects_multi_page_alert_scan() -> None:
+    """超时查询只发一次受限分页请求，超出单页上限的入参被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     cutoff = datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc)
@@ -263,6 +269,7 @@ def test_v3_shared_static_offset_pagination_keeps_fixed_page_width() -> None:
 
 @pytest.mark.parametrize("limit", ("500", 500.0, True, 501))
 def test_v3_repository_rejects_non_exact_or_multi_page_alert_limit(limit: object) -> None:
+    """告警扫描上限拒绝非精确整数与多页取值。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     with pytest.raises(ValueError, match="1 到 500"):
@@ -273,6 +280,7 @@ def test_v3_repository_rejects_non_exact_or_multi_page_alert_limit(limit: object
 
 
 def test_v3_queue_alert_builds_exact_frozen_intent_without_side_effects() -> None:
+    """扫描产出字段完整且不可变的告警意图，载荷字典不可就地修改。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.queue_alerts_v3 import (
         EVENT_QUEUE_WAIT_OVERDUE,
@@ -333,6 +341,7 @@ def test_v3_queue_alert_builds_exact_frozen_intent_without_side_effects() -> Non
 
 
 def test_v3_queue_alert_filters_recent_rows_and_respects_allocating_switch() -> None:
+    """未超时的条目被过滤，allocating 状态仅在显式开关下纳入告警。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.queue_alerts_v3 import (
         QueueJobIdentity,
@@ -371,6 +380,7 @@ def test_v3_queue_alert_filters_recent_rows_and_respects_allocating_switch() -> 
     repository = SchedulerDataRepository(host.context().data)
 
     def resolve(job_id: str) -> QueueJobIdentity:
+        """把任意作业解析为固定项目下的队列身份。"""
         return QueueJobIdentity(project_id="project-a", job_id=job_id)
 
     waiting = scan_queue_wait_alerts(
@@ -397,6 +407,7 @@ def test_v3_queue_alert_filters_recent_rows_and_respects_allocating_switch() -> 
 
 
 def test_v3_queue_alert_skips_bad_resolvers_and_continues_in_priority_order() -> None:
+    """归属异常、缺失、类型不符与解析报错的条目被跳过，其余照常告警。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.queue_alerts_v3 import (
         QueueJobIdentity,
@@ -419,6 +430,7 @@ def test_v3_queue_alert_skips_bad_resolvers_and_continues_in_priority_order() ->
         )
 
     def resolve(job_id: str) -> QueueJobIdentity | None:
+        """按作业名分别返回正常身份、None、字典或抛异常。"""
         if job_id == "error":
             raise RuntimeError("training-core unavailable")
         if job_id == "missing":
@@ -443,6 +455,7 @@ def test_v3_queue_alert_skips_bad_resolvers_and_continues_in_priority_order() ->
 
 
 def test_v3_queue_alert_sanitizes_redacts_and_bounds_historical_error_payload() -> None:
+    """历史错误文本被清洗控制字符、脱敏凭据并限制在载荷字节上限内。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services import queue_alerts_v3
 
@@ -487,6 +500,7 @@ def test_v3_queue_alert_sanitizes_redacts_and_bounds_historical_error_payload() 
 
 
 def test_v3_queue_alert_intent_rejects_unsafe_direct_last_error_construction() -> None:
+    """直接构造意图时超长、含控制字符或未脱敏的错误文本被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services import queue_alerts_v3
 
@@ -545,6 +559,7 @@ def test_v3_queue_alert_intent_rejects_unsafe_direct_last_error_construction() -
     ),
 )
 def test_v3_queue_alert_rejects_invalid_config(kwargs: dict[str, object]) -> None:
+    """告警配置的阈值、开关与扫描上限拒绝非法取值。"""
     from backend.scheduler.services.queue_alerts_v3 import QueueWaitAlertConfig
 
     with pytest.raises(ValueError):
@@ -567,6 +582,7 @@ def test_v3_queue_alert_rejects_invalid_config(kwargs: dict[str, object]) -> Non
     ),
 )
 def test_v3_queue_alert_rejects_invalid_identity(project_id: object, job_id: object) -> None:
+    """队列作业身份拒绝空值、非字符串与含空白控制字符的标识。"""
     from backend.scheduler.services.queue_alerts_v3 import QueueJobIdentity
 
     with pytest.raises(ValueError):
@@ -574,6 +590,7 @@ def test_v3_queue_alert_rejects_invalid_identity(project_id: object, job_id: obj
 
 
 def test_v3_queue_alert_rejects_naive_now_and_non_contract_identity() -> None:
+    """扫描拒绝无时区的 now 与非契约类型的配置对象。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.queue_alerts_v3 import QueueWaitAlertConfig, scan_queue_wait_alerts
 
@@ -596,6 +613,7 @@ def test_v3_queue_alert_rejects_naive_now_and_non_contract_identity() -> None:
 
 
 def test_v3_queue_alert_source_has_no_host_or_orm_escape_hatch() -> None:
+    """仓储与告警服务源码不含宿主、ORM 逃逸或动态属性调用。"""
     from backend.scheduler import repositories
     from backend.scheduler.services import queue_alerts_v3
 

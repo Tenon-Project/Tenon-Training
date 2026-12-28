@@ -24,6 +24,7 @@ TERMINAL_JOB_STATES = frozenset({'completed', 'failed', 'cancelled', 'preempted'
 
 @pytest.fixture
 def gpu_stack():
+    """提供独占 GPU 验收栈的 API 客户端、作业资源与作业登记簿，并在收尾时取消未结束作业。"""
     raw_path = os.environ.get('TRAINING_GPU_E2E_STATE')
     if not raw_path:
         pytest.skip('需要显式配置独立 GPU 验收栈')
@@ -52,6 +53,7 @@ def gpu_stack():
 
 
 def test_real_cuda_job_completes_and_replay_does_not_duplicate_budget(gpu_stack):
+    """真实 CUDA 任务完成，且幂等重放不会重复扣减 GPU 额度。"""
     client, resources, jobs = gpu_stack
     completed = False
     capacity = record(client.request('GET', '/api/plugins/training-core/gpu-pools/acceptance-gpu/capacity').success())
@@ -100,6 +102,7 @@ def test_real_cuda_job_completes_and_replay_does_not_duplicate_budget(gpu_stack)
 
 
 def test_busy_gpu_job_cancellation_releases_reservation_once(gpu_stack):
+    """GPU 满载时排队任务取消后，预留额度只归还一次且不产生用量。"""
     client, resources, jobs = gpu_stack
     capacity = record(client.request('GET', '/api/plugins/training-core/gpu-pools/acceptance-gpu/capacity').success())
     if capacity.get('idle_capacity') != 0:
@@ -136,6 +139,7 @@ def test_busy_gpu_job_cancellation_releases_reservation_once(gpu_stack):
 
 
 def test_real_runner_failure_streams_stderr_and_releases_budget(gpu_stack):
+    """Runner 参数错误失败时 stderr 实时可见，且预算不被重复占用。"""
     client, resources, jobs = gpu_stack
     project_path = '/api/plugins/training-core/projects/' + resources['project_id']
     before = record(client.request('GET', project_path).success())
@@ -191,6 +195,17 @@ def test_real_runner_failure_streams_stderr_and_releases_budget(gpu_stack):
 
 
 def _uploaded_cuda_spec(client, resources, *, source=None, state_path=None):
+    """上传 CUDA 冒烟脚本并等待快照就绪，返回可直接提交的任务规格。
+
+    Args:
+        client: 已登录的验收栈 API 客户端。
+        resources: 项目、实验与基础 payload 资源。
+        source: 自定义训练脚本源码，缺省使用通用 CUDA 冒烟脚本。
+        state_path: 验收栈状态文件路径，缺省读取环境变量。
+
+    Returns:
+        指向就绪代码快照的任务提交规格。
+    """
     configured = state_path or os.getenv('TRAINING_GPU_E2E_STATE')
     if not configured:
         raise ValueError('代码上传需要独立验收状态路径')
@@ -236,6 +251,7 @@ def _uploaded_cuda_spec(client, resources, *, source=None, state_path=None):
 
 
 def test_real_pipeline_failure_keeps_job_logs_readable(gpu_stack):
+    """流水线步骤失败后，作业日志仍可读取并保留失败前的 CUDA 输出。"""
     client, resources, jobs = gpu_stack
     spec = _uploaded_cuda_spec(client, resources)
     spec['args'].append('--invalid-acceptance-argument')
@@ -270,6 +286,7 @@ def test_real_pipeline_failure_keeps_job_logs_readable(gpu_stack):
 
 
 def test_real_running_pipeline_keeps_its_definition_when_edited(gpu_stack):
+    """运行中的流水线被编辑后，本次运行仍按冻结的原始定义收敛。"""
     client, resources, jobs = gpu_stack
     spec = _uploaded_cuda_spec(client, resources, source=(
         "import argparse,time,torch\nparser=argparse.ArgumentParser()\n"
@@ -341,6 +358,7 @@ def test_real_running_pipeline_keeps_its_definition_when_edited(gpu_stack):
 
 @pytest.mark.parametrize('fault', ['worker_restart', 'scheduler_restart', 'node_restart', 'redis_loss'])
 def test_worker_restart_keeps_secret_logs_redacted_and_settles_once(gpu_stack, fault):
+    """注入 Worker/调度器/节点/Redis 故障后，密钥日志保持脱敏且任务只结算一次。"""
     client, resources, jobs = gpu_stack
     path = Path(os.environ['TRAINING_GPU_E2E_STATE']).absolute()
     state = read_state(path)

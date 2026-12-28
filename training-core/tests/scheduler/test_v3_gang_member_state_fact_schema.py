@@ -1,4 +1,4 @@
-"""Gang member state facts must be enforced by the real plugin table."""
+"""Gang 成员状态事实必须由真实插件表强制约束。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,10 @@ pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
 
 
 class _Gateway:
+    """带故障注入能力的真实数据网关替身。"""
+
     def __init__(self) -> None:
+        """建立 training-core 身份的网关并初始化故障开关计数器。"""
         from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS
 
         raw = {"api_version": 2, "database_models": SCHEDULER_DATABASE_MODELS}
@@ -42,6 +45,7 @@ class _Gateway:
         self.member_plan_creates = 0
 
     def call_data(self, model: str, operation: str, request: object) -> object:
+        """按开关在指定模型操作上注入失败，其余请求透传到真实网关。"""
         if self.fail_next_gang_update and (model, operation) == ("GangSet", "update"):
             self.fail_next_gang_update = False
             raise RuntimeError("injected gang update failure")
@@ -59,11 +63,13 @@ class _Gateway:
 
 
 def _assert_real_plugin_loaded() -> None:
+    """确认 training-core 真实加载成功，避免测试替身掩盖加载失败。"""
     plugin = plugin_manager.registry.get_plugin("training-core")
     assert plugin is not None, "training-core loader failed and test fallback hid it"
 
 
 def test_gang_member_state_fact_enforces_member_phase_identity_in_database() -> None:
+    """同一 gang 成员的同一阶段只能有一条事实记录，不同阶段可共存。"""
     _assert_real_plugin_loaded()
     model = PluginModelRegistry.get("training-core", "GangMemberStateFact")
     assert model is not None
@@ -101,6 +107,7 @@ def test_gang_member_state_fact_enforces_member_phase_identity_in_database() -> 
 
 
 def test_gang_member_fact_uses_real_data_gateway_and_replays_without_incrementing() -> None:
+    """成员就绪标记经真实网关写入，重复调用只回放不再累加计数。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     _assert_real_plugin_loaded()
@@ -129,6 +136,7 @@ def test_gang_member_fact_uses_real_data_gateway_and_replays_without_incrementin
 
 
 def test_gang_member_fact_real_gateway_rolls_back_fact_when_counter_write_fails() -> None:
+    """计数写入失败时成员状态事实一并回滚，不留孤立记录。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     _assert_real_plugin_loaded()
@@ -158,6 +166,7 @@ def test_gang_member_fact_real_gateway_rolls_back_fact_when_counter_write_fails(
 
 
 def _prepare_real_gang_member_plan(*, gateway: _Gateway | None = None):
+    """准备两节点各一块 GPU 的 gang 派发前置数据与成员规划规格。"""
     from backend.scheduler.repositories import (
         GangMemberPlanSpec,
         GpuAllocationSelection,
@@ -222,6 +231,7 @@ def _prepare_real_gang_member_plan(*, gateway: _Gateway | None = None):
 
 
 def test_gang_member_dispatch_plan_real_gateway_replays_without_duplicates() -> None:
+    """成员派发计划重放不产生重复行，dispatch_id 稳定且为 64 位十六进制。"""
     gateway, repository, entry, specs = _prepare_real_gang_member_plan()
 
     first = repository.prepare_gang_dispatch_and_reserve_gpu_allocations(
@@ -278,6 +288,7 @@ def test_gang_member_dispatch_plan_rejects_coerced_preparation_inputs_before_wri
     expected_members,
     rendezvous_master_port,
 ) -> None:
+    """需要类型强转的派发入参在写入前被拒绝，队列与分配保持原状。"""
     _gateway, repository, entry, specs = _prepare_real_gang_member_plan()
 
     with pytest.raises((TypeError, ValueError)):
@@ -313,6 +324,7 @@ def test_gang_member_dispatch_plan_rejects_coerced_preparation_inputs_before_wri
 def test_gang_member_dispatch_plan_record_rejects_unbound_recovery_facts(
     field_changes: dict[str, object],
 ) -> None:
+    """恢复出的派发计划记录若携带被篡改的非派生字段则拒绝构造。"""
     from backend.scheduler.repositories import (
         GangMemberDispatchPlanRecord,
         _gang_member_dispatch_id,
@@ -357,6 +369,7 @@ def test_gang_member_dispatch_plan_record_rejects_unbound_recovery_facts(
 
 
 def test_gang_member_dispatch_plan_database_enforces_rank_and_node_identity() -> None:
+    """数据库层强制 (gang, rank) 与 (gang, node) 的身份唯一性。"""
     _gateway, repository, entry, specs = _prepare_real_gang_member_plan()
     prepared = repository.prepare_gang_dispatch_and_reserve_gpu_allocations(
         entry_id=entry.id,
@@ -397,6 +410,7 @@ def test_gang_member_dispatch_plan_database_enforces_rank_and_node_identity() ->
 
 
 def test_gang_member_dispatch_plan_real_gateway_failure_rolls_back_every_write() -> None:
+    """第二个成员计划写入失败时，守卫、队列、gang、分配与计划全部回滚。"""
     gateway = _Gateway()
     gateway.fail_second_member_plan_create = True
     _gateway, repository, entry, specs = _prepare_real_gang_member_plan(gateway=gateway)
@@ -439,6 +453,7 @@ def test_gang_member_dispatch_plan_real_gateway_failure_rolls_back_every_write()
 
 
 def test_rendezvous_port_lease_database_enforces_slot_owner_and_lease_uniqueness() -> None:
+    """会合端口租约在数据库层强制端口、属主作业与租约 ID 的唯一性。"""
     _assert_real_plugin_loaded()
     model = PluginModelRegistry.get("training-core", "GangRendezvousPortLease")
     assert model is not None
@@ -509,6 +524,7 @@ def test_rendezvous_port_lease_database_enforces_slot_owner_and_lease_uniqueness
 
 
 def test_rendezvous_secret_binding_database_enforces_gang_claim_and_idempotency_uniqueness() -> None:
+    """密钥绑定表对 gang、claim_id 与幂等键分别施加唯一约束。"""
     _assert_real_plugin_loaded()
     model = PluginModelRegistry.get(
         "training-core",
@@ -570,6 +586,7 @@ def test_rendezvous_secret_binding_database_enforces_gang_claim_and_idempotency_
 
 
 def test_rendezvous_secret_binding_real_gateway_recovers_and_rolls_back_release() -> None:
+    """绑定记录可跨网关实例恢复读取，释放失败时保持 active 不误判为已释放。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     _assert_real_plugin_loaded()
@@ -631,6 +648,7 @@ def test_rendezvous_secret_binding_real_gateway_recovers_and_rolls_back_release(
 
 
 def test_rendezvous_secret_binding_real_gateway_invalidates_with_cas_and_replay() -> None:
+    """作废走 CAS 版本号推进，重复作废只回放并保留首次原因。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     _assert_real_plugin_loaded()
@@ -703,6 +721,7 @@ def test_rendezvous_secret_binding_real_gateway_invalidates_with_cas_and_replay(
 
 
 def test_rendezvous_port_lease_real_gateway_survives_replay_and_late_release() -> None:
+    """端口租约重放、回收换代与迟到的旧代释放互不干扰。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     _assert_real_plugin_loaded()

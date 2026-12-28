@@ -1,3 +1,4 @@
+"""V3 数据路径禁用动态属性访问的静态边界测试。"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -35,6 +36,7 @@ _FORBIDDEN_DYNAMIC_ATTRIBUTES = (
 
 @pytest.mark.parametrize("source_path", _V3_SOURCES, ids=lambda path: path.name)
 def test_v3_data_paths_do_not_use_dynamic_attribute_access(source_path: Path) -> None:
+    """V3 仓储与各服务源码中不得出现 getattr/setattr/hasattr 等动态属性访问。"""
     source = source_path.read_text(encoding="utf-8")
 
     assert not [

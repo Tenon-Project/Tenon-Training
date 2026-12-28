@@ -1,3 +1,4 @@
+"""GPU 设备与调度仓储回归：设备清单、队列、分配、Gang、端口租约与资源池。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ pytestmark = pytest.mark.unit
 
 
 def _device_host() -> FakeHost:
+    """构造声明 GpuDevice 模型的测试宿主。"""
     return compute_test_host().declare_model(
         "GpuDevice",
         fields={
@@ -60,6 +62,7 @@ def _device_host() -> FakeHost:
 
 
 def _device(*, state: str = "online", total_memory_bytes: int = 80 * 1024**3) -> dict[str, object]:
+    """构造一块 node-a 上 gpu-0 的设备快照。"""
     return {
         "node_uuid": "node-a",
         "accelerator_id": "gpu-0",
@@ -80,6 +83,7 @@ def _device(*, state: str = "online", total_memory_bytes: int = 80 * 1024**3) ->
 
 
 def _queue_host(host: FakeHost | None = None) -> FakeHost:
+    """在宿主上追加声明作业分配守卫与队列条目模型。"""
     current_host = host or compute_test_host()
     current_host.declare_model(
         "JobAllocationGuard",
@@ -121,6 +125,7 @@ def _queue_host(host: FakeHost | None = None) -> FakeHost:
 
 
 def _allocation_host(host: FakeHost | None = None) -> FakeHost:
+    """在宿主上追加声明 GPU 分配模型。"""
     return (host or compute_test_host()).declare_model(
         "GpuAllocation",
         fields={
@@ -144,6 +149,7 @@ def _allocation_host(host: FakeHost | None = None) -> FakeHost:
 
 
 def _gang_host(host: FakeHost | None = None) -> FakeHost:
+    """在宿主上追加声明 Gang 集合模型。"""
     return (host or compute_test_host()).declare_model(
         "GangSet",
         fields={
@@ -180,6 +186,7 @@ def _gang_host(host: FakeHost | None = None) -> FakeHost:
 
 
 def _gang_member_fact_host(host: FakeHost | None = None) -> FakeHost:
+    """在宿主上追加声明 Gang 成员状态事实模型。"""
     return _gang_host(host).declare_model(
         "GangMemberStateFact",
         fields={
@@ -213,6 +220,7 @@ def _gang_member_fact_host(host: FakeHost | None = None) -> FakeHost:
 
 
 def _rendezvous_port_lease_host(host: FakeHost | None = None) -> FakeHost:
+    """在宿主上追加声明会合端口租约模型。"""
     return (host or compute_test_host()).declare_model(
         "GangRendezvousPortLease",
         fields={
@@ -274,6 +282,7 @@ def _rendezvous_port_lease_host(host: FakeHost | None = None) -> FakeHost:
 
 
 def _gang_cleanup_host() -> FakeHost:
+    """构造带队列反向关系的 Gang 清理测试宿主。"""
     from test_v3_queue_orphan_reconciliation import _host
 
     host = _gang_host(_allocation_host(_queue_host(_host())))
@@ -290,6 +299,7 @@ def _gang_cleanup_host() -> FakeHost:
 
 
 def _resource_pool_host(host: FakeHost | None = None) -> FakeHost:
+    """在宿主上追加声明资源池及其节点、设备成员模型与反向关系。"""
     host = (host or compute_test_host()).declare_model(
         "GpuResourcePool",
         fields={
@@ -342,6 +352,7 @@ def _resource_pool_host(host: FakeHost | None = None) -> FakeHost:
 
 
 def _capacity_host() -> FakeHost:
+    """构造带设备分配反向关系的容量统计测试宿主。"""
     host = _resource_pool_host(_allocation_host(_queue_host(_device_host())))
     return host.declare_relation(
         "GpuDevice",
@@ -356,6 +367,7 @@ def _capacity_host() -> FakeHost:
 
 
 def _rendezvous_cache_host() -> FakeHost:
+    """构造声明会合密钥、端口占用与成员就绪三个缓存命名空间的宿主。"""
     return compute_test_host().declare_cache_namespace(
         "gang_secret",
         operations=("get", "set", "delete"),
@@ -384,6 +396,7 @@ def _rendezvous_cache_host() -> FakeHost:
 
 
 def test_v3_device_repository_upserts_natural_key_with_cas_and_declared_listing():
+    """设备按自然键 upsert，版本随 CAS 递增且列表按声明排序。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_device_host().context().data)
@@ -397,6 +410,7 @@ def test_v3_device_repository_upserts_natural_key_with_cas_and_declared_listing(
 
 
 def test_v3_device_repository_marks_only_the_target_node_offline():
+    """节点下线只影响该节点的卡，其它节点保持在线。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _device_host()
@@ -413,6 +427,7 @@ def test_v3_device_repository_marks_only_the_target_node_offline():
 
 
 def test_v3_gpu_inventory_sync_is_atomic_and_preserves_mig_parentage():
+    """清单同步原子落库，MIG 切片指向同批父卡且缺席卡下线。"""
     from backend.scheduler.repositories import GpuInventoryItem, SchedulerDataRepository
 
     repository = SchedulerDataRepository(_device_host().context().data)
@@ -462,6 +477,7 @@ def test_v3_gpu_inventory_sync_is_atomic_and_preserves_mig_parentage():
 
 
 def test_v3_gpu_inventory_sync_ignores_empty_snapshot_and_rejects_unknown_mig_parent():
+    """空清单不下线任何卡，切片父卡不在同批时被拒绝。"""
     from backend.scheduler.repositories import GpuInventoryItem, SchedulerDataRepository
 
     repository = SchedulerDataRepository(_device_host().context().data)
@@ -512,6 +528,7 @@ def test_v3_gpu_inventory_sync_ignores_empty_snapshot_and_rejects_unknown_mig_pa
 
 
 def test_v3_device_repository_lists_all_declared_pages_and_sets_only_allowed_state():
+    """设备列表遍历全部声明分页，状态只接受白名单取值。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_device_host().context().data)
@@ -532,6 +549,7 @@ def test_v3_device_repository_lists_all_declared_pages_and_sets_only_allowed_sta
 
 
 def test_v3_queue_repository_enqueues_once_and_claims_by_technical_version():
+    """队列按幂等键只入队一次，领取按技术版本推进状态。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_queue_host().context().data)
@@ -547,6 +565,7 @@ def test_v3_queue_repository_enqueues_once_and_claims_by_technical_version():
 
 
 def test_v3_queue_repository_preserves_submission_order_for_equal_priority():
+    """同优先级按提交时间先后出队。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_queue_host().context().data)
@@ -560,6 +579,7 @@ def test_v3_queue_repository_preserves_submission_order_for_equal_priority():
 
 
 def test_v3_queue_entry_parses_iso_submission_time_from_host_dto():
+    """队列记录把宿主 DTO 的 ISO 时间解析为带时区的 datetime。"""
     from backend.scheduler.repositories import QueueEntryRecord
 
     record = RecordDTO(
@@ -580,6 +600,7 @@ def test_v3_queue_entry_parses_iso_submission_time_from_host_dto():
 
 
 def test_v3_submission_queue_upsert_backfills_priority_without_recreating_projection():
+    """重复提交只回填优先级，不重建队列投影行。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_queue_host().context().data)
@@ -595,6 +616,7 @@ def test_v3_submission_queue_upsert_backfills_priority_without_recreating_projec
 
 
 def test_v3_queue_repository_uses_explicit_cas_state_operations():
+    """队列各状态迁移走显式 CAS 操作，结束后禁止再改优先级。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
@@ -622,6 +644,7 @@ def test_v3_queue_repository_uses_explicit_cas_state_operations():
 
 
 def test_v3_queue_failure_requeues_and_releases_gpu_in_one_data_transaction():
+    """失败记录在一笔事务内重新入队并释放已占 GPU。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
@@ -647,6 +670,7 @@ def test_v3_queue_failure_requeues_and_releases_gpu_in_one_data_transaction():
 def test_v3_caller_controlled_last_error_rejects_reserved_cancel_prefix_before_data(
     operation: str,
 ) -> None:
+    """调用方传入的保留取消前缀错误串在访问数据层前被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _allocation_host(_queue_host())
@@ -669,6 +693,7 @@ def test_v3_caller_controlled_last_error_rejects_reserved_cancel_prefix_before_d
 
 
 def test_v3_queue_cancellation_releases_undispatched_allocations_in_one_transaction():
+    """未派发作业取消时同事务释放全部预留分配，重放不再释放。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _allocation_host(_queue_host())
@@ -694,6 +719,7 @@ def test_v3_queue_cancellation_releases_undispatched_allocations_in_one_transact
 
 
 def test_v3_queue_cancellation_of_dispatched_job_defers_runner_request_without_releasing_gpu():
+    """已派发作业取消只登记提交后的 runner 取消意图，不释放 GPU。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _allocation_host(_queue_host())
@@ -715,6 +741,7 @@ def test_v3_queue_cancellation_of_dispatched_job_defers_runner_request_without_r
 
 
 def test_v3_queue_requeue_rejects_dispatched_job_with_active_gpu_allocation():
+    """仍有活跃 GPU 分配时禁止把已派发作业重新入队。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _allocation_host(_queue_host())
@@ -730,6 +757,7 @@ def test_v3_queue_requeue_rejects_dispatched_job_with_active_gpu_allocation():
 
 
 def test_v3_allocation_leak_recovery_releases_only_the_terminal_jobs_allocations_and_queue():
+    """泄漏回收只处理指定终态作业的分配与队列，不波及其它作业。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _allocation_host(_queue_host())
@@ -761,6 +789,7 @@ def test_v3_allocation_leak_recovery_releases_only_the_terminal_jobs_allocations
 
 
 def test_v3_terminal_queue_completion_releases_gpu_and_returns_one_settlement_intent():
+    """终态完成释放 GPU 并只给出一次结算意图，重放不再结算。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
@@ -781,6 +810,7 @@ def test_v3_terminal_queue_completion_releases_gpu_and_returns_one_settlement_in
 
 
 def test_v3_queue_marks_waiting_entry_blocked_when_no_runner_is_available():
+    """无可用 runner 时把等待条目直接标记为终结并记录原因。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_queue_host().context().data)
@@ -796,6 +826,7 @@ def test_v3_queue_marks_waiting_entry_blocked_when_no_runner_is_available():
 
 
 def test_v3_allocation_repository_rejects_overlapping_slice_and_releases_with_cas():
+    """整卡被占用时拒绝重叠预留，释放后可被其它作业占用。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
@@ -813,6 +844,7 @@ def test_v3_allocation_repository_rejects_overlapping_slice_and_releases_with_ca
 
 
 def test_v3_batch_gpu_reservation_is_atomic_and_replays_the_same_claim_set():
+    """批量预留原子生效，重放返回同一组分配且部分冲突时整体不落库。"""
     from backend.scheduler.repositories import GpuAllocationRequest, SchedulerDataRepository
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
@@ -839,6 +871,7 @@ def test_v3_batch_gpu_reservation_is_atomic_and_replays_the_same_claim_set():
 
 
 def test_v3_gpu_reservation_treats_whole_device_and_mig_slice_as_mutually_exclusive():
+    """整卡与 MIG 切片占用互斥，双向都拒绝重叠预留。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
@@ -854,6 +887,7 @@ def test_v3_gpu_reservation_treats_whole_device_and_mig_slice_as_mutually_exclus
 
 
 def test_v3_allocation_repository_releases_all_pages_under_sdk_limit():
+    """释放遍历全部分页，超量分配也能一次全部释放。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
@@ -868,6 +902,7 @@ def test_v3_allocation_repository_releases_all_pages_under_sdk_limit():
 
 
 def test_v3_allocation_repository_activates_and_lists_only_the_named_job():
+    """激活只作用于指定作业，列表也只返回该作业的分配。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
@@ -882,6 +917,7 @@ def test_v3_allocation_repository_activates_and_lists_only_the_named_job():
 
 
 def test_v3_resource_pool_capacity_batches_active_allocations_without_counting_released_rows():
+    """资源池容量按成员批量统计活跃分配，已释放行不计数。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_capacity_host().context().data)
@@ -915,6 +951,7 @@ def test_v3_resource_pool_capacity_batches_active_allocations_without_counting_r
 
 
 def test_capacity_batches_members_and_preserves_disabled_and_empty_pools(monkeypatch):
+    """容量统计一次拉取成员关系，停用池按开关过滤且超额时降级。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _capacity_host()
@@ -938,6 +975,7 @@ def test_capacity_batches_members_and_preserves_disabled_and_empty_pools(monkeyp
     original = host.gateway.call_data
 
     def quota(model, operation, request):
+        """关联展开超额时抛配额错误。"""
         if model == "GpuResourcePool" and operation == "list" and request.include:
             raise PluginQuotaError("关联展开超额")
         return original(model, operation, request)
@@ -947,6 +985,7 @@ def test_capacity_batches_members_and_preserves_disabled_and_empty_pools(monkeyp
 
 
 def test_v3_gpu_allocation_detail_uses_declared_reverse_relation():
+    """设备详情经声明的反向关系列出活跃分配，释放后清空。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_capacity_host().context().data)
@@ -961,6 +1000,7 @@ def test_v3_gpu_allocation_detail_uses_declared_reverse_relation():
 
 
 def test_v3_cluster_capacity_groups_frozen_slots_by_node_and_vendor():
+    """集群容量按节点与厂商分组统计，排空卡不计入可用。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_capacity_host().context().data)
@@ -989,6 +1029,7 @@ def test_v3_cluster_capacity_groups_frozen_slots_by_node_and_vendor():
 
 
 def test_v3_gang_repository_counts_members_with_cas_and_aborts_idempotently():
+    """成员就绪与完成计数走 CAS，重放不重复计数，中止可幂等重放。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _gang_member_fact_host()
@@ -1026,6 +1067,7 @@ def test_v3_gang_repository_counts_members_with_cas_and_aborts_idempotently():
 
 
 def test_v3_gang_member_fact_rolls_back_when_counter_cas_fails():
+    """成员计数写失败时整笔回滚，事实行与计数都不留痕。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _gang_member_fact_host()
@@ -1042,6 +1084,7 @@ def test_v3_gang_member_fact_rolls_back_when_counter_cas_fails():
     original_call_data = host.gateway.call_data
 
     def call_data(model: str, operation: str, request: object):
+        """在 Gang 计数更新时注入写失败。"""
         if (model, operation) == ("GangSet", "update"):
             raise RuntimeError("gang counter write failed")
         return original_call_data(model, operation, request)
@@ -1063,6 +1106,7 @@ def test_v3_gang_member_fact_rolls_back_when_counter_cas_fails():
 
 
 def test_v3_gang_member_fact_retries_the_complete_transaction_after_cas_conflict():
+    """CAS 冲突后整笔事务重跑，只留一条事实行与一次回滚。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _gang_member_fact_host()
@@ -1080,6 +1124,7 @@ def test_v3_gang_member_fact_retries_the_complete_transaction_after_cas_conflict
     update_attempts = 0
 
     def call_data(model: str, operation: str, request: object):
+        """首次 Gang 计数更新注入 CAS 冲突，之后放行。"""
         nonlocal update_attempts
         if (model, operation) == ("GangSet", "update"):
             update_attempts += 1
@@ -1103,6 +1148,7 @@ def test_v3_gang_member_fact_retries_the_complete_transaction_after_cas_conflict
 
 
 def test_v3_gang_member_fact_replay_refreshes_the_committed_gang_snapshot():
+    """成员就绪重放不重复计数，但会刷新已提交的 Gang 快照。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _gang_member_fact_host()
@@ -1132,6 +1178,7 @@ def test_v3_gang_member_fact_replay_refreshes_the_committed_gang_snapshot():
 
 @pytest.mark.parametrize("attack", ("extra_field", "boolean_version"))
 def test_v3_gang_member_fact_rejects_malformed_host_dtos_and_rolls_back(attack: str):
+    """宿主 DTO 多出字段或版本为布尔时拒绝并回滚。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _gang_member_fact_host()
@@ -1148,6 +1195,7 @@ def test_v3_gang_member_fact_rejects_malformed_host_dtos_and_rolls_back(attack: 
     original_call_data = host.gateway.call_data
 
     def call_data(model: str, operation: str, request: object):
+        """按攻击类型在事实创建或 Gang 读取响应上注入篡改。"""
         result = original_call_data(model, operation, request)
         if attack == "extra_field" and (model, operation) == ("GangMemberStateFact", "create"):
             return result._replace(fields={**dict(result.fields), "unexpected": "forged"})
@@ -1170,10 +1218,12 @@ def test_v3_gang_member_fact_rejects_malformed_host_dtos_and_rolls_back(attack: 
 
 
 def _rendezvous_owner_offset(owner_job_id: str) -> int:
+    """按作业号哈希算出稳定的端口偏移，便于构造同端口竞争。"""
     return int(sha256(owner_job_id.encode("utf-8")).hexdigest()[:8], 16) % 100
 
 
 def test_v3_rendezvous_port_lease_claim_bind_release_and_replay_are_persistent():
+    """端口租约的申领、绑定、释放及其重放全部持久化且不新增行。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _rendezvous_port_lease_host(_gang_host())
@@ -1238,6 +1288,7 @@ def test_v3_rendezvous_port_lease_claim_bind_release_and_replay_are_persistent()
 
 
 def test_v3_rendezvous_port_lease_late_release_cannot_delete_reassigned_owner():
+    """迟到的释放不能删除已被新owner接管的同端口租约。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _rendezvous_port_lease_host()
@@ -1284,6 +1335,7 @@ def test_v3_rendezvous_port_lease_late_release_cannot_delete_reassigned_owner():
 
 
 def test_v3_rendezvous_port_release_by_gang_is_fenced_and_replay_safe():
+    """按 gang 释放端口带围栏校验，重放安全不重复释放。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _rendezvous_port_lease_host(_gang_host())
@@ -1324,6 +1376,7 @@ def test_v3_rendezvous_port_release_by_gang_is_fenced_and_replay_safe():
 
 
 def test_v3_rendezvous_port_bind_and_release_retry_cas_conflicts_idempotently():
+    """绑定与释放遇 CAS 冲突后重试成功，各自只回滚一次。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _rendezvous_port_lease_host(_gang_host())
@@ -1344,6 +1397,7 @@ def test_v3_rendezvous_port_bind_and_release_retry_cas_conflicts_idempotently():
     remaining_failures = 1
 
     def call_data(model: str, operation: str, request: object):
+        """对租约更新注入一次 CAS 冲突后放行。"""
         nonlocal remaining_failures
         if (
             remaining_failures
@@ -1378,6 +1432,7 @@ def test_v3_rendezvous_port_bind_and_release_retry_cas_conflicts_idempotently():
 
 
 def test_v3_rendezvous_port_rejects_expired_bind_before_dispatch():
+    """租约过期后拒绝绑定 gang，租约本身保持原状。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _rendezvous_port_lease_host(_gang_host())
@@ -1409,6 +1464,7 @@ def test_v3_rendezvous_port_rejects_expired_bind_before_dispatch():
 
 
 def test_v3_rendezvous_port_rejects_stale_update_version_and_rolls_back():
+    """释放响应版本停留在旧值时判定不一致并回滚。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _rendezvous_port_lease_host()
@@ -1423,6 +1479,7 @@ def test_v3_rendezvous_port_rejects_stale_update_version_and_rolls_back():
     original_call_data = host.gateway.call_data
 
     def call_data(model: str, operation: str, request: object):
+        """把释放响应版本回退为申领时的旧版本。"""
         result = original_call_data(model, operation, request)
         if (model, operation) == ("GangRendezvousPortLease", "update"):
             return result._replace(
@@ -1448,6 +1505,7 @@ def test_v3_rendezvous_port_rejects_stale_update_version_and_rolls_back():
 
 
 def test_v3_rendezvous_port_reconcile_expires_and_reclaims_without_cache():
+    """对账使过期租约失效，同端口可被回收复用且代号递增。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _rendezvous_port_lease_host()
@@ -1478,6 +1536,7 @@ def test_v3_rendezvous_port_reconcile_expires_and_reclaims_without_cache():
 
 
 def test_v3_gang_dispatch_preparation_binds_queue_and_gang_in_one_transaction():
+    """Gang 派发准备在同事务内绑定队列条目与 Gang，重放不重复计数。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _gang_host(_queue_host())
@@ -1504,6 +1563,7 @@ def test_v3_gang_dispatch_preparation_binds_queue_and_gang_in_one_transaction():
 
 
 def test_v3_gang_abort_uses_declared_reverse_members_and_releases_them_atomically():
+    """Gang 中止经声明的反向关系原子释放全部成员队列与分配。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_gang_cleanup_host().context().data)
@@ -1531,6 +1591,7 @@ def test_v3_gang_abort_uses_declared_reverse_members_and_releases_them_atomicall
 
 
 def test_v3_gang_aware_cancellation_returns_only_post_commit_member_intents():
+    """Gang 感知取消只返回提交后的成员意图，重放不重复。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.cancellation_v3 import (
         JobCancellationRequest,
@@ -1570,6 +1631,7 @@ def test_v3_gang_aware_cancellation_returns_only_post_commit_member_intents():
 
 
 def test_v3_resource_pool_repository_replaces_only_its_own_members():
+    """整体替换成员只影响目标资源池，同幂等键重放不产生新成员。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_resource_pool_host().context().data)
@@ -1605,6 +1667,7 @@ def test_v3_resource_pool_repository_replaces_only_its_own_members():
 
 
 def test_v3_resource_pool_repository_lists_and_deletes_only_the_named_pool():
+    """按 slug 查询、列表与删除只作用于指定资源池。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_resource_pool_host().context().data)
@@ -1648,6 +1711,7 @@ def test_v3_resource_pool_repository_lists_and_deletes_only_the_named_pool():
 
 
 def test_v3_rendezvous_cache_uses_declared_secret_port_and_member_namespaces():
+    """会合缓存按声明的密钥、端口与成员命名空间读写并遵守 TTL 上限。"""
     from backend.scheduler.rendezvous_cache import RendezvousNamespaceStore
 
     host = _rendezvous_cache_host()
@@ -1673,6 +1737,7 @@ def test_v3_rendezvous_cache_uses_declared_secret_port_and_member_namespaces():
 
 
 def test_v3_rendezvous_cache_allocates_next_declared_port_without_process_local_state():
+    """端口分配按声明区间递增复用，不依赖进程内状态。"""
     from backend.scheduler.rendezvous_cache import RendezvousNamespaceStore
 
     host = _rendezvous_cache_host()

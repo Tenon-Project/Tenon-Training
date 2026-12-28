@@ -26,14 +26,20 @@ SERVICE_PATH = PLUGIN_ROOT / "backend" / "scheduler" / "services" / "scheduler_r
 
 
 class _StringSubclass(str):
+    """字符串子类，用于验证信封层的精确类型校验。"""
+
     pass
 
 
 class _CoercibleEnvelopeTimestamp:
+    """可被隐式转换为时间戳的替身对象，用于检测强制转换调用。"""
+
     def __init__(self) -> None:
+        """初始化转换调用计数。"""
         self.calls = 0
 
     def replace(self) -> datetime:
+        """记录一次转换调用并返回伪造时间。"""
         self.calls += 1
         return datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
@@ -53,6 +59,8 @@ def _intent(
     gpu_device_ids: tuple[str, ...] = ("gpu-a", "gpu-b"),
     mig_slice_ids: tuple[str, ...] = ("", ""),
 ):
+    """构造单条派发意图，默认携带两张 GPU 的预留分配。"""
+
     from backend.scheduler.services.scheduler_tick_v3 import (
         DispatchAllocation,
         SingleEntryDispatchIntent,
@@ -88,6 +96,8 @@ def _intent(
 
 
 def test_v3_runner_envelope_rejects_coercible_timestamp_before_digest() -> None:
+    """可被强制转换的 transitioned_at 必须在计算摘要前被拒绝。"""
+
     attack = _CoercibleEnvelopeTimestamp()
     intent = _intent()
     object.__setattr__(intent, "transitioned_at", attack)
@@ -109,6 +119,8 @@ def _job_spec(
     code_repo_ref: dict[str, str] | None = None,
     submitted_by_user_id: int = 42,
 ) -> JobSpecForRunner:
+    """按 runner 形态构造作业规格，默认含密钥绑定与服务端点。"""
+
     env_spec = env_preset_version_spec
     if env_spec is None:
         env_spec = (
@@ -161,6 +173,8 @@ def _bindings(
     mig_slice_ids: tuple[str, ...] = ("", ""),
     gpu_indices: tuple[int, ...] = (2, 5),
 ):
+    """构造分配 ID 到节点 GPU 序号的绑定元组。"""
+
     from backend.scheduler.services.scheduler_runner_envelope_v3 import RunnerGpuIndexBinding
 
     return tuple(
@@ -182,6 +196,8 @@ def _bindings(
 
 
 def _build(*, runner_kind: str = "docker", **overrides):
+    """用意图、作业规格与绑定构造单条 Runner 信封。"""
+
     from backend.scheduler.services.scheduler_runner_envelope_v3 import (
         build_single_entry_runner_envelope,
     )
@@ -200,6 +216,8 @@ def _build(*, runner_kind: str = "docker", **overrides):
 
 
 def _reconstruct_public_dtos(payload: dict[str, object]) -> tuple[JobSpecForRunner, GpuAllocationForRunner]:
+    """从公开载荷反向重建 SDK DTO，校验字段形状完整。"""
+
     raw_job = payload["job_spec"]
     raw_allocation = payload["allocation"]
     assert type(raw_job) is dict
@@ -243,6 +261,8 @@ def _reconstruct_public_dtos(payload: dict[str, object]) -> tuple[JobSpecForRunn
 def test_v3_runner_envelope_builds_exact_public_payload_without_admin(
     runner_kind: str,
 ) -> None:
+    """公开载荷字段集合精确，且不含管理员特权。"""
+
     envelope = _build(runner_kind=runner_kind)
     payload = envelope.to_event_payload()
 
@@ -281,6 +301,8 @@ def test_v3_runner_envelope_builds_exact_public_payload_without_admin(
 
 
 def test_v3_runner_envelope_rebuilds_caller_values_and_returns_fresh_payloads() -> None:
+    """信封重建调用方嵌套值，每次输出都是独立副本。"""
+
     env_spec = {"kind": "docker", "nested": {"features": ["a", "b"]}}
     repro = {"seed": 11, "flags": [True, None]}
     dataset = {"dataset_id": "dataset-1", "parts": [1, 2]}
@@ -318,6 +340,8 @@ def test_v3_runner_envelope_rebuilds_caller_values_and_returns_fresh_payloads() 
 
 
 def test_v3_runner_envelope_dispatch_id_is_deterministic_and_mapping_order_independent() -> None:
+    """映射键序不同但语义相同时派发摘要保持一致。"""
+
     first = _build(
         job_spec=_job_spec(
             env_preset_version_spec={
@@ -350,6 +374,8 @@ def test_v3_runner_envelope_dispatch_id_ignores_presigned_dataset_urls() -> None
     """
 
     def refs(url: str, path: str = 'coco128/images/1.jpg') -> tuple[dict[str, object], ...]:
+        """构造带预签名地址的数据集版本清单。"""
+
         return (
             {
                 'version_id': 'version-1',
@@ -388,6 +414,8 @@ def test_v3_runner_envelope_dispatch_id_ignores_signed_venv_requirement_urls() -
     """
 
     def spec(url: str, key: str = 'requirements/abc.txt') -> dict[str, object]:
+        """构造注入预签名地址的 venv 预设规格。"""
+
         return {
             'kind': 'venv',
             'python_version': '3.11',
@@ -431,6 +459,8 @@ def test_v3_runner_envelope_dispatch_id_ignores_reissued_tracking_token() -> Non
     """
 
     def spec(token: str, *, include: bool = True) -> dict[str, object]:
+        """构造携带（或不携带）系统环境变量的 venv 预设。"""
+
         env_spec: dict[str, object] = {'kind': 'venv', 'python_version': '3.11'}
         if include:
             env_spec['_tenon_system_env_vars'] = [
@@ -459,6 +489,8 @@ def test_v3_runner_envelope_dispatch_id_ignores_reissued_tracking_token() -> Non
 
 
 def test_v3_runner_envelope_dispatch_id_binds_actor_and_canonical_job_payload() -> None:
+    """派发摘要同时绑定操作者与规范化后的作业载荷。"""
+
     baseline = _build()
     changed_actor = _build(actor_user_id=43)
     changed_job = _build(
@@ -472,6 +504,8 @@ def test_v3_runner_envelope_dispatch_id_binds_actor_and_canonical_job_payload() 
 
 
 def test_v3_runner_envelope_exposes_and_binds_authoritative_job_facts() -> None:
+    """信封暴露权威项目与版本，但不把它们写进公开载荷。"""
+
     envelope = _build(
         intent=_intent(project_id="project-1", job_version=41),
     )
@@ -506,16 +540,22 @@ def test_v3_dispatch_intent_rejects_invalid_authoritative_job_facts(
     field: str,
     value: object,
 ) -> None:
+    """非法项目标识与作业版本在意图构造阶段即被拒绝。"""
+
     with pytest.raises((TypeError, ValueError), match="project|项目|version|版本"):
         _intent(**{field: value})
 
 
 def test_v3_runner_envelope_rejects_job_spec_project_mismatch() -> None:
+    """作业规格与意图项目不一致时被拒绝。"""
+
     with pytest.raises(ValueError, match="project|项目|身份|intent"):
         _build(job_spec=_job_spec(project_id="project-other"))
 
 
 def test_v3_dispatch_digest_binds_project_and_job_version_as_distinct_fields() -> None:
+    """项目与作业版本作为独立字段参与摘要，互不混同。"""
+
     from dataclasses import replace
 
     from backend.scheduler.services.scheduler_runner_envelope_v3 import _dispatch_id
@@ -553,6 +593,8 @@ def test_v3_runner_envelope_binds_environment_kind_to_runner_kind(
     intent_kind: str,
     env_kind: str,
 ) -> None:
+    """环境预设类型与 runner 类型不一致时被拒绝。"""
+
     env_spec = (
         {"kind": "docker", "image": "python:3.12"}
         if env_kind == "docker"
@@ -588,6 +630,8 @@ def test_v3_runner_envelope_binds_environment_kind_to_runner_kind(
 def test_v3_runner_envelope_rejects_plaintext_sensitive_environment(
     name: str,
 ) -> None:
+    """疑似凭据的环境变量名不得以明文形式进入信封。"""
+
     job_spec = _job_spec()
     object.__setattr__(job_spec, "env_vars", ((name, "plaintext-secret"),))
 
@@ -596,6 +640,8 @@ def test_v3_runner_envelope_rejects_plaintext_sensitive_environment(
 
 
 def test_v3_runner_envelope_does_not_misclassify_tokenizer_configuration() -> None:
+    """分词器并行开关不被误判为敏感环境变量。"""
+
     job_spec = _job_spec()
     object.__setattr__(
         job_spec,
@@ -611,6 +657,8 @@ def test_v3_runner_envelope_does_not_misclassify_tokenizer_configuration() -> No
 
 
 def test_v3_runner_envelope_canonicalizes_negative_float_zero() -> None:
+    """负零被规范化为正零，不影响摘要且载荷符号稳定。"""
+
     positive = _build(
         job_spec=_job_spec(
             env_preset_version_spec={"kind": "docker", "scale": 0.0},
@@ -646,6 +694,8 @@ def test_v3_runner_envelope_canonicalizes_negative_float_zero() -> None:
     ),
 )
 def test_v3_runner_envelope_dispatch_id_binds_every_dispatch_fact(changed: str) -> None:
+    """任一派发事实变化都改变摘要，且时间戳不进入公开载荷。"""
+
     baseline = _build()
     intent_kwargs: dict[str, object] = {}
     binding_kwargs: dict[str, object] = {}
@@ -715,28 +765,42 @@ def test_v3_runner_envelope_dispatch_id_binds_every_dispatch_fact(changed: str) 
     ),
 )
 def test_v3_runner_envelope_rejects_non_exact_top_level_inputs(field: str, value: object) -> None:
+    """顶层入参类型或取值不精确时被拒绝。"""
+
     kwargs = {field: value}
     with pytest.raises((TypeError, ValueError)):
         _build(**kwargs)
 
 
 def test_v3_runner_envelope_rejects_top_level_and_binding_subclasses() -> None:
+    """意图、作业规格、绑定元组与整数的子类实例一律拒绝。"""
+
     from backend.scheduler.services.scheduler_runner_envelope_v3 import RunnerGpuIndexBinding
     from backend.scheduler.services.scheduler_tick_v3 import SingleEntryDispatchIntent
 
     class IntentSubclass(SingleEntryDispatchIntent):
+        """派发意图子类，用于验证精确类型校验。"""
+
         pass
 
     class JobSpecSubclass(JobSpecForRunner):
+        """作业规格子类，用于验证精确类型校验。"""
+
         pass
 
     class TupleSubclass(tuple):
+        """元组子类，用于验证绑定容器的精确类型校验。"""
+
         pass
 
     class BindingSubclass(RunnerGpuIndexBinding):
+        """GPU 绑定子类，用于验证精确类型校验。"""
+
         pass
 
     class IntSubclass(int):
+        """整数子类，用于验证操作者 ID 的精确类型校验。"""
+
         pass
 
     intent = _intent()
@@ -754,6 +818,8 @@ def test_v3_runner_envelope_rejects_top_level_and_binding_subclasses() -> None:
 
 @pytest.mark.parametrize("gpu_index", (True, -1, 65536, 1.0))
 def test_v3_gpu_binding_rejects_invalid_indices(gpu_index: object) -> None:
+    """布尔、越界与非整数 GPU 序号在绑定构造阶段被拒绝。"""
+
     from backend.scheduler.services.scheduler_runner_envelope_v3 import RunnerGpuIndexBinding
 
     with pytest.raises((TypeError, ValueError), match="gpu_index|GPU index|索引"):
@@ -773,12 +839,16 @@ def test_v3_gpu_binding_rejects_invalid_indices(gpu_index: object) -> None:
     ),
 )
 def test_v3_runner_envelope_rejects_binding_mismatch_order_count_and_duplicate_indices(bindings) -> None:
+    """绑定与意图不匹配、数量不符、顺序错位或序号重复时被拒绝。"""
+
     with pytest.raises((TypeError, ValueError), match="binding|绑定|GPU|allocation|node|数量|顺序|重复"):
         _build(bindings=bindings())
 
 
 @pytest.mark.parametrize("runner_kind", ("docker", "venv"))
 def test_v3_runner_envelope_rejects_mig_for_current_runners(runner_kind: str) -> None:
+    """当前 Runner 形态不接受 MIG 切片分配。"""
+
     with pytest.raises(ValueError, match="MIG"):
         _build(
             runner_kind=runner_kind,
@@ -788,15 +858,21 @@ def test_v3_runner_envelope_rejects_mig_for_current_runners(runner_kind: str) ->
 
 
 def test_v3_runner_envelope_rejects_job_identity_mismatch() -> None:
+    """作业规格与意图的作业标识不一致时被拒绝。"""
+
     with pytest.raises(ValueError, match="job|任务|身份"):
         _build(job_spec=_job_spec(job_id="job-other"))
 
 
 class _DictSubclass(dict):
+    """字典子类，用于验证嵌套 JSON 值的精确类型校验。"""
+
     pass
 
 
 class _ListSubclass(list):
+    """列表子类，用于验证嵌套 JSON 值的精确类型校验。"""
+
     pass
 
 
@@ -816,12 +892,16 @@ class _ListSubclass(list):
     ),
 )
 def test_v3_runner_envelope_rejects_non_exact_or_non_json_nested_values(env_spec: object) -> None:
+    """非精确类型或非 JSON 可序列化的嵌套值被拒绝。"""
+
     job_spec = _job_spec(env_preset_version_spec=env_spec)
     with pytest.raises((TypeError, ValueError), match="JSON|env|key|类型|精确|有限"):
         _build(job_spec=job_spec)
 
 
 def test_v3_runner_envelope_accepts_exact_tuple_json_sequences() -> None:
+    """精确元组序列被规范化为 JSON 数组输出。"""
+
     envelope = _build(
         job_spec=_job_spec(
             env_preset_version_spec={"kind": "docker", "tuple": (1, "two", False)},
@@ -843,11 +923,15 @@ def test_v3_runner_envelope_accepts_exact_tuple_json_sequences() -> None:
     ),
 )
 def test_v3_runner_envelope_rejects_deep_large_or_long_json(env_spec: dict[str, object]) -> None:
+    """超深、超大或超长的 JSON 结构被拒绝。"""
+
     with pytest.raises((TypeError, ValueError), match="JSON|depth|深度|容器|字符串|过长|节点"):
         _build(job_spec=_job_spec(env_preset_version_spec=env_spec))
 
 
 def test_v3_runner_envelope_rejects_malformed_sdk_nested_dtos() -> None:
+    """被篡改的密钥绑定与服务端点字段在信封层被拒绝。"""
+
     job_spec = _job_spec()
     bad_binding = SecretEnvBindingForRunner("TOKEN", "secret-1")
     object.__setattr__(bad_binding, "env_name", _StringSubclass("TOKEN"))
@@ -864,6 +948,8 @@ def test_v3_runner_envelope_rejects_malformed_sdk_nested_dtos() -> None:
 
 
 def test_v3_runner_envelope_rejects_duplicate_env_secret_and_endpoint_facts() -> None:
+    """环境变量、密钥引用与服务端点名称重复时被拒绝。"""
+
     env_job = _job_spec()
     object.__setattr__(env_job, "env_vars", (("A", "1"), ("A", "2")))
     with pytest.raises(ValueError, match="env|重复"):
@@ -903,6 +989,8 @@ def test_v3_runner_envelope_rejects_duplicate_env_secret_and_endpoint_facts() ->
     ),
 )
 def test_v3_runner_envelope_revalidates_all_job_spec_fields(field: str, value: object) -> None:
+    """作业规格逐字段重新校验，篡改值不被信任。"""
+
     job_spec = _job_spec()
     object.__setattr__(job_spec, field, value)
     with pytest.raises((TypeError, ValueError)):
@@ -910,6 +998,8 @@ def test_v3_runner_envelope_revalidates_all_job_spec_fields(field: str, value: o
 
 
 def test_v3_runner_envelope_rejects_binding_tuple_shape_forgery() -> None:
+    """绕过构造器伪造元组形状（长度或元素类型）的绑定被拒绝。"""
+
     from backend.scheduler.services.scheduler_runner_envelope_v3 import RunnerGpuIndexBinding
 
     valid = _bindings()[0]
@@ -922,6 +1012,8 @@ def test_v3_runner_envelope_rejects_binding_tuple_shape_forgery() -> None:
 
 
 def test_v3_runner_envelope_revalidates_its_tuple_shape_on_every_output() -> None:
+    """信封自身元组形状被伪造时，每次输出都重新校验。"""
+
     from backend.scheduler.services.scheduler_runner_envelope_v3 import RunnerDispatchEnvelope
 
     valid = _build()
@@ -941,6 +1033,8 @@ def test_v3_runner_envelope_revalidates_its_tuple_shape_on_every_output() -> Non
 
 
 def test_v3_runner_envelope_rejects_job_payload_replacement_under_stored_dispatch_id() -> None:
+    """在既有摘要下替换作业规格载荷被拒绝。"""
+
     from backend.scheduler.services.scheduler_runner_envelope_v3 import RunnerDispatchEnvelope
 
     valid = _build()
@@ -966,6 +1060,8 @@ def test_v3_runner_envelope_rejects_raw_authoritative_intent_replacement(
     field: str,
     value: object,
 ) -> None:
+    """替换原始意图中的项目或版本会暴露字段但拒绝输出载荷。"""
+
     from dataclasses import replace
 
     from backend.scheduler.services.scheduler_runner_envelope_v3 import RunnerDispatchEnvelope
@@ -985,6 +1081,8 @@ def test_v3_runner_envelope_rejects_raw_authoritative_intent_replacement(
 
 
 def test_v3_runner_envelope_import_and_source_boundary() -> None:
+    """信封模块只导入 SDK 与本地纯模块，不含动态属性访问。"""
+
     source = SERVICE_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source)
     forbidden = (
@@ -1021,6 +1119,8 @@ def test_v3_runner_envelope_import_and_source_boundary() -> None:
 
 
 def test_v3_runner_envelope_passes_real_plugin_sandbox_scan() -> None:
+    """整个插件目录通过真实沙箱静态扫描，无告警。"""
+
     import yaml
 
     manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))

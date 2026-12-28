@@ -1,3 +1,4 @@
+"""调度规划阶段回归：老化、候选读取、公平份额计算与排序边界。"""
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -85,11 +86,13 @@ def test_v3_planning_enabled_path_ages_then_reads_and_ranks() -> None:
     }
 
     def resolve_job_identity(job_id: str) -> JobFairShareIdentity:
+        """解析作业公平份额身份，并断言不在事务内。"""
         assert host.gateway.v3_transaction_snapshots == []
         resolver_calls.append(f"fair:{job_id}")
         return active_identities[job_id]
 
     def resolve_candidate_identity(job_id: str) -> CandidateFairShareIdentity:
+        """解析派发候选身份，并断言不在事务内。"""
         assert host.gateway.v3_transaction_snapshots == []
         resolver_calls.append(f"candidate:{job_id}")
         return CandidateFairShareIdentity(job_id, 10, "project-busy")
@@ -174,16 +177,19 @@ def test_v3_planning_rejects_malformed_waiting_before_fair_share_query() -> None
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int):
+            """校验请求上限为 1 并返回空 replay 页。"""
             assert limit == 1
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int):
+            """返回优先级被篡改为布尔值的畸形 waiting 候选。"""
             assert limit == 1
             return (candidate,)
 
         @staticmethod
         def active_allocation_counts_by_job():
+            """畸形 waiting 必须先拦截，不得走到公平份额查询。"""
             pytest.fail("malformed waiting must prevent fair-share query")
 
     with pytest.raises(ValueError, match="候选|priority"):
@@ -235,15 +241,18 @@ def test_v3_planning_rejects_waiting_page_over_requested_limit() -> None:
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """本轮无 replay 候选，返回空页。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int) -> tuple[object, ...]:
+            """返回条数超过本轮上限的 waiting 页。"""
             assert limit == 1
             return candidates
 
         @staticmethod
         def active_allocation_counts_by_job() -> dict[str, int]:
+            """超限 waiting 页必须先拦截，不得走到公平份额查询。"""
             pytest.fail("oversized waiting page must prevent fair-share query")
 
     with pytest.raises(ValueError, match="waiting|上限"):
@@ -292,15 +301,18 @@ def test_v3_planning_full_replay_short_circuits_waiting_and_fair_share() -> None
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """replay 候选填满派发上限。"""
             assert limit == 1
             return (replay,)
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int) -> tuple[object, ...]:
+            """replay 已满时不得再读取 waiting 候选。"""
             pytest.fail(f"waiting read must be skipped, got limit={limit}")
 
         @staticmethod
         def active_allocation_counts_by_job() -> dict[str, int]:
+            """公平份额阶段必须被跳过，不得查询活跃分配计数。"""
             pytest.fail("fair-share query must be skipped")
 
     result = plan_scheduler_cycle(
@@ -342,16 +354,19 @@ def test_v3_planning_no_waiting_short_circuits_fair_share() -> None:
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """记录 replay 读取的上限参数。"""
             calls.append(f"replay:{limit}")
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int) -> tuple[object, ...]:
+            """记录 waiting 读取的上限参数并返回空页。"""
             calls.append(f"waiting:{limit}")
             return ()
 
         @staticmethod
         def active_allocation_counts_by_job() -> dict[str, int]:
+            """公平份额阶段必须被跳过，不得查询活跃分配计数。"""
             pytest.fail("fair-share query must be skipped")
 
     result = plan_scheduler_cycle(
@@ -402,20 +417,24 @@ def test_v3_planning_disabled_aging_and_fair_share_use_zero_results() -> None:
 
         @staticmethod
         def list_priority_aging_candidates(*, cutoff: datetime, limit: int) -> object:
+            """老化关闭时不得读取老化候选。"""
             pytest.fail(f"aging read must be skipped: {cutoff=}, {limit=}")
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """校验上限为 1 并返回空 replay 页。"""
             assert limit == 1
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int) -> tuple[object, ...]:
+            """校验上限为 1 并返回预置 waiting 候选。"""
             assert limit == 1
             return (waiting,)
 
         @staticmethod
         def active_allocation_counts_by_job() -> dict[str, int]:
+            """公平份额阶段必须被跳过，不得查询活跃分配计数。"""
             pytest.fail("fair-share query must be skipped")
 
     result = plan_scheduler_cycle(
@@ -471,14 +490,17 @@ def test_v3_planning_zero_penalty_skips_candidate_owner_resolver() -> None:
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """本轮无 replay 候选，返回空页。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int) -> tuple[object, ...]:
+            """返回预置的 waiting 候选页。"""
             return (waiting,)
 
         @staticmethod
         def active_allocation_counts_by_job() -> dict[str, int]:
+            """返回按作业分组的活跃分配计数。"""
             return {"job-active": 1}
 
     result = plan_scheduler_cycle(
@@ -535,6 +557,7 @@ def test_v3_planning_rejects_non_exact_or_naive_now_before_data_access(
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """非法 now 必须在任何数据访问前失败。"""
             pytest.fail(f"invalid now must fail before data access: {limit=}")
 
     with pytest.raises(ValueError, match="now|datetime|时区"):
@@ -612,10 +635,12 @@ def test_v3_planning_revalidates_tampered_nested_config_before_data_access(
 
         @staticmethod
         def list_priority_aging_candidates(*, cutoff: datetime, limit: int) -> object:
+            """被篡改的配置必须在任何数据访问前失败。"""
             pytest.fail(f"tampered config must fail before data access: {cutoff=}, {limit=}")
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """被篡改的配置必须在任何数据访问前失败。"""
             pytest.fail(f"tampered config must fail before data access: {limit=}")
 
     with pytest.raises((TypeError, ValueError), match="aging|fair_share|limit|权重"):
@@ -775,6 +800,7 @@ def test_v3_planning_malformed_aging_output_prevents_candidate_reads(
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """老化结果畸形时必须阻止 replay 读取。"""
             pytest.fail(f"malformed aging must prevent replay read: {limit=}")
 
     with pytest.raises(TypeError, match="aging|精确"):
@@ -829,10 +855,12 @@ def test_v3_planning_malformed_fair_share_output_prevents_candidate_resolver(
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """本轮无 replay 候选，返回空页。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int) -> tuple[object, ...]:
+            """返回预置的 waiting 候选页。"""
             return (waiting,)
 
     with pytest.raises(ValueError, match="罚分|tuple"):
@@ -885,17 +913,21 @@ def test_v3_planning_propagates_ordinary_resolver_errors(
 
         @staticmethod
         def list_allocating_single_entry_replay_candidates(*, limit: int) -> tuple[object, ...]:
+            """本轮无 replay 候选，返回空页。"""
             return ()
 
         @staticmethod
         def list_waiting_single_entry_dispatch_candidates(*, limit: int) -> tuple[object, ...]:
+            """返回预置的 waiting 候选页。"""
             return (waiting,)
 
         @staticmethod
         def active_allocation_counts_by_job() -> dict[str, int]:
+            """返回产生非零罚分所需的活跃分配计数。"""
             return {"job-busy": 2, "job-idle": 1}
 
     def resolve_fair_share(job_id: str) -> JobFairShareIdentity:
+        """按阶段开关抛出普通异常或返回作业身份。"""
         if resolver_stage == "fair_share":
             raise RuntimeError("ordinary fair-share resolver failure")
         if job_id == "job-busy":
@@ -903,6 +935,7 @@ def test_v3_planning_propagates_ordinary_resolver_errors(
         return JobFairShareIdentity(job_id, 20, "project-idle")
 
     def resolve_candidate(job_id: str) -> CandidateFairShareIdentity:
+        """按阶段开关抛出普通异常或返回候选身份。"""
         if resolver_stage == "candidate":
             raise RuntimeError("ordinary candidate resolver failure")
         return CandidateFairShareIdentity(job_id, 10, "project-busy")

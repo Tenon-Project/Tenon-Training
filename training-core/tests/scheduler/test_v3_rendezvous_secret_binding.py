@@ -1,3 +1,4 @@
+"""Gang 会合密钥绑定回归：申领补偿、绑定释放与并发围栏。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,10 @@ pytestmark = pytest.mark.unit
 
 
 class _SecretHost:
+    """模拟宿主密钥申领/解析/删除三接口并统计调用次数的内存替身。"""
+
     def __init__(self, data_gateway) -> None:
+        """初始化申领存储、数据网关引用与各接口调用计数。"""
         self.data_gateway = data_gateway
         self.claims: dict[tuple[str, str], dict[str, object]] = {}
         self.claim_calls = 0
@@ -22,9 +26,11 @@ class _SecretHost:
         self.delete_calls = 0
 
     def _assert_outside_data_transaction(self) -> None:
+        """断言宿主密钥接口不会在数据事务内被调用。"""
         assert self.data_gateway.v3_transaction_snapshots == []
 
     def host_claim_secret(self, namespace, key, value, claim_token, **kwargs):
+        """申领密钥：未撤销时冲突，已撤销时代号自增后重新占位。"""
         self._assert_outside_data_transaction()
         self.claim_calls += 1
         identity = (namespace, key)
@@ -62,6 +68,7 @@ class _SecretHost:
         }
 
     def host_resolve_secret(self, namespace, key):
+        """解析已申领密钥，已撤销时抛 KeyError。"""
         self._assert_outside_data_transaction()
         self.resolve_calls += 1
         existing = self.claims[(namespace, key)]
@@ -87,6 +94,7 @@ class _SecretHost:
         claim_id,
         claim_generation,
     ):
+        """按令牌、claim_id 与代号精确比对后撤销密钥；不匹配视为过期。"""
         self._assert_outside_data_transaction()
         self.delete_calls += 1
         existing = self.claims.get((namespace, key))
@@ -104,6 +112,7 @@ class _SecretHost:
 
 
 def _host() -> FakeHost:
+    """构造声明 GangSet 与密钥绑定模型的测试宿主。"""
     host = FakeHost(plugin_id="training-core").declare_model(
         "GangSet",
         fields={
@@ -209,12 +218,14 @@ def _host() -> FakeHost:
 
 
 def _repository(host: FakeHost):
+    """从测试宿主构造调度器数据仓储。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     return SchedulerDataRepository(host.context().data)
 
 
 def _create_gang(repository):
+    """创建一个期望两名成员的双成员 Gang 集合并返回其根作业号。"""
     root_job_id = str(uuid4())
     gang = repository.create_gang_set(
         root_job_id=root_job_id,
@@ -225,6 +236,7 @@ def _create_gang(repository):
 
 
 def _bind(repository, gang, root_job_id, claim_id, generation=1):
+    """为指定 gang 绑定一次密钥申领声明。"""
     return repository.bind_gang_rendezvous_secret_claim(
         gang_id=gang.id,
         root_job_id=root_job_id,
@@ -238,6 +250,7 @@ def _bind(repository, gang, root_job_id, claim_id, generation=1):
 
 
 def test_v3_gang_secret_binding_persists_replays_and_releases_with_fencing():
+    """绑定可重放，释放要求代号匹配，库内不落令牌与明文。"""
     host = _host()
     repository = _repository(host)
     gang, root_job_id = _create_gang(repository)
@@ -281,12 +294,14 @@ def test_v3_gang_secret_binding_persists_replays_and_releases_with_fencing():
 
 @pytest.mark.parametrize("attack", ("extra_field", "boolean_generation"))
 def test_v3_gang_secret_binding_rejects_malformed_create_and_rolls_back(attack):
+    """绑定创建响应多出字段或代号为布尔时拒绝并回滚。"""
     host = _host()
     repository = _repository(host)
     gang, root_job_id = _create_gang(repository)
     original_call_data = host.gateway.call_data
 
     def call_data(model: str, operation: str, request: object):
+        """在绑定创建响应上注入额外字段或布尔代号。"""
         result = original_call_data(model, operation, request)
         if (model, operation) != ("GangRendezvousSecretBinding", "create"):
             return result
@@ -309,6 +324,7 @@ def test_v3_gang_secret_binding_rejects_malformed_create_and_rolls_back(attack):
 
 
 def test_v3_gang_secret_binding_retries_complete_release_transaction_after_cas():
+    """释放遇到 CAS 冲突后重试，整笔事务重跑且只回滚一次。"""
     host = _host()
     repository = _repository(host)
     gang, root_job_id = _create_gang(repository)
@@ -318,6 +334,7 @@ def test_v3_gang_secret_binding_retries_complete_release_transaction_after_cas()
     update_attempts = 0
 
     def call_data(model: str, operation: str, request: object):
+        """首次绑定更新注入 CAS 冲突，之后放行。"""
         nonlocal update_attempts
         if (model, operation) == ("GangRendezvousSecretBinding", "update"):
             update_attempts += 1
@@ -344,6 +361,7 @@ def test_v3_gang_secret_binding_retries_complete_release_transaction_after_cas()
 
 
 def test_v3_gang_secret_binding_rejects_wrong_root_without_partial_row():
+    """根作业号不匹配时拒绝绑定，不留下半条绑定记录。"""
     host = _host()
     repository = _repository(host)
     gang, _root_job_id = _create_gang(repository)
@@ -355,6 +373,7 @@ def test_v3_gang_secret_binding_rejects_wrong_root_without_partial_row():
 
 
 def test_v3_persisted_secret_recovers_in_new_process_without_reclaiming():
+    """新进程从既有绑定恢复同一密钥，不重新申领，且 repr 不泄漏凭据。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         ensure_persisted_gang_rendezvous_secret,
@@ -401,6 +420,7 @@ def test_v3_persisted_secret_recovers_in_new_process_without_reclaiming():
 
 
 def test_v3_persisted_secret_compensates_claim_after_binding_write_failure(monkeypatch):
+    """绑定落库失败时补偿撤销已申领密钥，下次重新申领且代号自增。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         ensure_persisted_gang_rendezvous_secret,
@@ -415,6 +435,7 @@ def test_v3_persisted_secret_compensates_claim_after_binding_write_failure(monke
     failures = 0
 
     def fail_first_binding(self, **kwargs):
+        """首次绑定落库注入崩溃，其余调用放行。"""
         nonlocal failures
         if self is first_repository and failures == 0:
             failures += 1
@@ -457,6 +478,7 @@ def test_v3_persisted_secret_compensates_claim_after_binding_write_failure(monke
 
 
 def test_v3_persisted_secret_finishes_binding_release_after_host_delete_crash(monkeypatch):
+    """宿主删除后绑定更新崩溃时，下次释放按重放补齐 released 状态。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         ensure_persisted_gang_rendezvous_secret,
@@ -480,6 +502,7 @@ def test_v3_persisted_secret_finishes_binding_release_after_host_delete_crash(mo
     failures = 0
 
     def fail_first_release(self, **kwargs):
+        """宿主删除成功后注入绑定释放崩溃，其余调用放行。"""
         nonlocal failures
         if self is first_repository and failures == 0:
             failures += 1
@@ -515,6 +538,7 @@ def test_v3_persisted_secret_finishes_binding_release_after_host_delete_crash(mo
 
 
 def test_v3_persisted_secret_recovers_committed_binding_after_response_loss(monkeypatch):
+    """绑定已提交但响应丢失时，下次直接恢复而不撤销密钥。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         ensure_persisted_gang_rendezvous_secret,
@@ -529,6 +553,7 @@ def test_v3_persisted_secret_recovers_committed_binding_after_response_loss(monk
     failures = 0
 
     def commit_then_lose_response(self, **kwargs):
+        """首次绑定先提交成功再抛异常，模拟响应丢失。"""
         nonlocal failures
         result = original_bind(self, **kwargs)
         if self is repository and failures == 0:
@@ -560,6 +585,7 @@ def test_v3_persisted_secret_recovers_committed_binding_after_response_loss(monk
 def test_v3_persisted_secret_bind_failure_remains_recoverable_when_compensation_fails(
     monkeypatch,
 ):
+    """绑定与补偿双双失败时抛出需恢复错误，密钥仍可事后恢复。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         GangRendezvousSecretRecoveryRequiredError,
@@ -575,6 +601,7 @@ def test_v3_persisted_secret_bind_failure_remains_recoverable_when_compensation_
     failures = 0
 
     def fail_first_binding(self, **kwargs):
+        """首次绑定注入失败，其余调用放行。"""
         nonlocal failures
         if self is repository and failures == 0:
             failures += 1
@@ -584,6 +611,7 @@ def test_v3_persisted_secret_bind_failure_remains_recoverable_when_compensation_
     delete_attempts = 0
 
     def fail_compensation(*args, **kwargs):
+        """补偿删除注入失败，模拟撤销未生效。"""
         nonlocal delete_attempts
         secret_host._assert_outside_data_transaction()
         delete_attempts += 1
@@ -625,6 +653,7 @@ def test_v3_persisted_secret_bind_failure_remains_recoverable_when_compensation_
 
 
 def test_v3_claim_compensation_invalidates_binding_that_races_after_delete(monkeypatch):
+    """删除后抢跑写入的绑定被判定过期作废，宿主密钥仍被撤销。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         ensure_persisted_gang_rendezvous_secret,
@@ -640,6 +669,7 @@ def test_v3_claim_compensation_invalidates_binding_that_races_after_delete(monke
     failures = 0
 
     def fail_first_binding(self, **kwargs):
+        """首次绑定注入提交前失败，其余调用放行。"""
         nonlocal failures
         if self is repository and failures == 0:
             failures += 1
@@ -647,6 +677,7 @@ def test_v3_claim_compensation_invalidates_binding_that_races_after_delete(monke
         return original_bind(self, **kwargs)
 
     def delete_then_bind(namespace, key, claim_token, claim_id, claim_generation):
+        """删除完成后抢跑写入一条绑定，模拟补偿期间的并发。"""
         result = original_delete(
             namespace,
             key,
@@ -693,6 +724,7 @@ def test_v3_claim_compensation_invalidates_binding_that_races_after_delete(monke
 
 
 def test_v3_bind_failure_does_not_delete_when_commit_state_cannot_be_read(monkeypatch):
+    """提交状态无法确认时不删除密钥，交由后续恢复流程处理。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         GangRendezvousSecretRecoveryRequiredError,
@@ -710,6 +742,7 @@ def test_v3_bind_failure_does_not_delete_when_commit_state_cannot_be_read(monkey
     reads = 0
 
     def fail_first_binding(self, **kwargs):
+        """首次绑定注入失败且提交状态不可知。"""
         nonlocal binding_failures
         if self is repository and binding_failures == 0:
             binding_failures += 1
@@ -717,6 +750,7 @@ def test_v3_bind_failure_does_not_delete_when_commit_state_cannot_be_read(monkey
         return original_bind(self, **kwargs)
 
     def fail_recovery_read(self, gang_id):
+        """恢复读取在第二次调用时注入失败。"""
         nonlocal reads
         if self is repository:
             reads += 1
@@ -769,6 +803,7 @@ def test_v3_bind_failure_does_not_delete_when_commit_state_cannot_be_read(monkey
     ),
 )
 def test_v3_active_binding_converges_when_host_material_is_unusable(failure, reason):
+    """宿主密钥缺失、过期或被替换时绑定收敛为作废，重放不再查宿主。"""
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         GangRendezvousSecretUnavailableError,
         ensure_persisted_gang_rendezvous_secret,
@@ -792,6 +827,7 @@ def test_v3_active_binding_converges_when_host_material_is_unusable(failure, rea
         del secret_host.claims[identity]
     elif failure == "expired":
         def expired(namespace, key):
+            """模拟宿主密钥已过期，解析时抛 KeyError。"""
             secret_host._assert_outside_data_transaction()
             secret_host.resolve_calls += 1
             raise KeyError("secret expired")
@@ -834,6 +870,7 @@ def test_v3_active_binding_converges_when_host_material_is_unusable(failure, rea
 
 
 def test_v3_release_marks_binding_invalid_when_host_claim_is_stale():
+    """宿主侧申领已被替换时，释放把绑定标为过期作废。"""
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         GangRendezvousSecretUnavailableError,
         ensure_persisted_gang_rendezvous_secret,
@@ -879,6 +916,7 @@ def test_v3_release_marks_binding_invalid_when_host_claim_is_stale():
 
 
 def test_v3_concurrent_release_normalizes_host_delete_and_database_replay(monkeypatch):
+    """并发释放的宿主删除与数据库重放被归一为一次真实删除。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.rendezvous_secret_binding_v3 import (
         ensure_persisted_gang_rendezvous_secret,
@@ -901,6 +939,7 @@ def test_v3_concurrent_release_normalizes_host_delete_and_database_replay(monkey
     original_release = SchedulerDataRepository.release_gang_rendezvous_secret_binding
 
     def concurrent_release_then_replay(self, **kwargs):
+        """先真实释放再重放一次，模拟并发释放窗口。"""
         first = original_release(self, **kwargs)
         assert first.released is True
         replay = original_release(self, **kwargs)

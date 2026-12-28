@@ -1,3 +1,4 @@
+"""V3 实时清单解析回归：遥测与 nvidia-smi 双通道契约及畸形数据容错。"""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ pytestmark = pytest.mark.unit
 
 
 def test_v3_inventory_live_parsers_preserve_telemetry_and_command_contracts() -> None:
+    """遥测行与 nvidia-smi 输出都解析出正确的显存与设备索引。"""
     from backend.scheduler.services.inventory_live_v3 import (
         nvidia_smi_to_items,
         telemetry_rows_to_gpu_indices,
@@ -35,6 +37,7 @@ def test_v3_inventory_live_parsers_preserve_telemetry_and_command_contracts() ->
 
 
 def test_unknown_memory_on_one_gpu_does_not_discard_sibling_gpus():
+    """单卡显存未知只记 0，同节点其他 GPU 仍正常解析。"""
     from backend.scheduler.services.inventory_live_v3 import nvidia_smi_to_items
 
     output = "0, GPU-p4, Tesla P4, [N/A]\n" + "".join(
@@ -45,6 +48,7 @@ def test_unknown_memory_on_one_gpu_does_not_discard_sibling_gpus():
 
 
 def test_inventory_refresh_fills_missing_memory_by_gpu_uuid(monkeypatch) -> None:
+    """遥测缺失显存时按 GPU UUID 回查 nvidia-smi 补齐，非 GPU 设备保持 0。"""
     from backend.scheduler.services import inventory_live_v3 as inventory
 
     rows = [
@@ -55,6 +59,7 @@ def test_inventory_refresh_fills_missing_memory_by_gpu_uuid(monkeypatch) -> None
     monkeypatch.setattr(inventory, "_run_nvidia_smi", lambda *_: "0, GPU-p4, Tesla P4, 7680\n")
     monkeypatch.setattr(inventory, "SchedulerDataRepository", lambda _: None)
     def refresh(_repo, *, online_node_uuids, snapshots: dict):
+        """替身刷新函数：校验在线节点与解析出的显存后返回固定统计。"""
         assert online_node_uuids == ("node-a",)
         devices = {item.accelerator_id: item.total_memory_bytes for item in snapshots["node-a"]}
         assert devices == {"GPU-p4": 7680 * 1024 ** 2, "other-npu": 0}
@@ -69,6 +74,7 @@ def test_inventory_refresh_fills_missing_memory_by_gpu_uuid(monkeypatch) -> None
 
 
 def test_v3_inventory_live_rejects_duplicate_or_malformed_host_data() -> None:
+    """重复 accelerator_id 与非字典行都被拒绝。"""
     from backend.scheduler.services.inventory_live_v3 import telemetry_rows_to_items
 
     with pytest.raises(ValueError, match="重复"):
@@ -81,6 +87,7 @@ def test_v3_inventory_live_rejects_duplicate_or_malformed_host_data() -> None:
 
 
 def test_v3_inventory_live_selects_latest_time_series_sample_per_accelerator() -> None:
+    """同一加速器有多个样本时只取时间戳最新的一条。"""
     from backend.scheduler.services.inventory_live_v3 import telemetry_rows_to_items
 
     items = telemetry_rows_to_items("node-a", [
@@ -100,6 +107,7 @@ def test_v3_inventory_live_selects_latest_time_series_sample_per_accelerator() -
 
 
 def test_v3_inventory_live_rejects_conflicting_samples_at_same_timestamp() -> None:
+    """同一时间点出现互相冲突的样本时报错，不猜测取哪条。"""
     from backend.scheduler.services.inventory_live_v3 import telemetry_rows_to_items
 
     with pytest.raises(ValueError, match="同一时间点"):

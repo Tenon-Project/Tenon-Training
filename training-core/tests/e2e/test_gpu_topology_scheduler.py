@@ -38,6 +38,7 @@ time.sleep(a.hold_seconds)
 
 
 def wait_for(check, *, timeout=180, message):
+    """轮询条件直到其为真；超时则按给定信息断言失败。"""
     deadline = monotonic() + timeout
     while True:
         value = check()
@@ -49,6 +50,7 @@ def wait_for(check, *, timeout=180, message):
 
 @pytest.fixture
 def topology_stack():
+    """搭建 1+1+2 GPU 拓扑验收栈：校验节点空闲、建池建项目并上传 CUDA 脚本。"""
     configured = os.environ.get('TRAINING_GPU_E2E_STATE')
     if not configured:
         pytest.skip('需要显式配置独立 GPU 拓扑验收栈')
@@ -119,16 +121,21 @@ def topology_stack():
 
 
 def test_mixed_topology_dispatch_queue_cancellation_and_network_recovery(topology_stack):
+    """混合拓扑下验证派发、排队、取消、断网摘除与复网自动恢复的完整链路。"""
     client, resources, spec, nodes, jobs, dual_container, environment = topology_stack
     pool_path = '/api/plugins/training-scheduler/gpu-pools/' + POOL
     project_path = '/api/plugins/training-core/projects/' + resources['project_id']
     def capacity():
+        """读取当前 GPU 池容量视图。"""
         return record(client.request('GET', pool_path + '/capacity').success())
     def allocations():
+        """读取当前活跃的设备分配列表。"""
         return record(client.request('GET', pool_path + '/allocations').success())['list']
     def job(job_id):
+        """读取指定作业的最新状态。"""
         return record(client.request('GET', '/api/plugins/training-core/jobs/' + job_id).success())
     def submit(count):
+        """提交指定 GPU 数量的作业并登记到清理列表。"""
         payload = {**spec, 'gpu_request': {**spec['gpu_request'], 'count': count},
             'args': ['train.py', '--expected-gpus', str(count), '--hold-seconds', '240'],
             'idempotency_key': 'topology-' + uuid4().hex}
@@ -137,6 +144,7 @@ def test_mixed_topology_dispatch_queue_cancellation_and_network_recovery(topolog
         jobs.append(created['job_id'])
         return created['job_id'], payload
     def ready(job_id, count):
+        """判断作业日志中是否已出现指定卡数的 CUDA 就绪标记。"""
         current = job(job_id)
         assert current['state'] not in TERMINAL_JOB_STATES, '拓扑 CUDA 任务提前结束'
         logs = json.dumps(client.request('GET', '/api/plugins/training-core/jobs/' + job_id + '/logs').success())

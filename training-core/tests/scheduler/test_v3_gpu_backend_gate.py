@@ -15,6 +15,7 @@ pytestmark = pytest.mark.unit
 
 
 def _request(entry_id: str, *, vendor: str = "nvidia"):
+    """构造用于 gang 派发准备的两成员 GPU 请求。"""
     from backend.scheduler.services.gang_dispatch_v3 import GangDispatchRequest
 
     return GangDispatchRequest(
@@ -31,6 +32,7 @@ def _request(entry_id: str, *, vendor: str = "nvidia"):
 
 
 def _prepare(repository, entry_id: str, *, vendor: str = "nvidia"):
+    """对指定队列条目执行 gang 派发准备。"""
     from backend.scheduler.services.gang_dispatch_v3 import prepare_gang_dispatch
 
     return prepare_gang_dispatch(
@@ -42,6 +44,7 @@ def _prepare(repository, entry_id: str, *, vendor: str = "nvidia"):
 
 def _save_device(repository, accelerator_id: str, *, node_uuid: str = "node-a",
                  **overrides: object) -> None:
+    """按快照模板写入一台设备，overrides 覆盖指定字段。"""
     snapshot = _device_snapshot(node_uuid=node_uuid, accelerator_id=accelerator_id)
     snapshot.update(overrides)
     repository.save_gpu_device(snapshot)

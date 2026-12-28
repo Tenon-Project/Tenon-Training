@@ -1,3 +1,4 @@
+"""验证 Redis 任务丢失后待处理代码快照仍能恢复为 ready。"""
 from __future__ import annotations
 
 import hashlib
@@ -21,6 +22,7 @@ pytestmark = pytest.mark.e2e
 
 
 def test_pending_code_upload_recovers_when_redis_loses_its_task():
+    """停掉调度与 Worker 并重启 Redis 清空队列后，代码快照仍能自行恢复到 ready。"""
     location = os.environ.get('TRAINING_GPU_E2E_STATE')
     if not location:
         pytest.skip('需要独立运行栈')

@@ -1,3 +1,4 @@
+"""真实宿主数据网关下的清单同步集成测试：ISO 时间戳与幂等语义。"""
 from __future__ import annotations
 
 from uuid import uuid4
@@ -15,6 +16,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
 
 
 def _plugin_model_grants():
+    """按调度器模型定义归一化出插件数据授权集合。"""
     from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS
 
     raw = {"api_version": 2, "database_models": SCHEDULER_DATABASE_MODELS}
@@ -25,6 +27,7 @@ class _CapturingGateway:
     """把 SDK DataClient 接到真实 PluginDataRepository 并保留出站 DTO。"""
 
     def __init__(self) -> None:
+        """以 training-core 调用方身份建立数据网关并初始化结果收集器。"""
         identity = PluginInvocationIdentity(
             caller_plugin_id="training-core",
             final_user_id=1,
@@ -40,6 +43,7 @@ class _CapturingGateway:
         self.gpu_results: list[RecordDTO | PageDTO] = []
 
     def call_data(self, repository: str, operation: str, request: object) -> object:
+        """转发到真实数据网关，并留存 GpuDevice 的出站 DTO 供断言。"""
         result = self._gateway.call(repository, operation, request)
         if repository == "GpuDevice" and type(result) in {RecordDTO, PageDTO}:
             self.gpu_results.append(result)
@@ -47,6 +51,7 @@ class _CapturingGateway:
 
 
 def _item(*, model: str):
+    """构造一条指向真实宿主节点的清单条目。"""
     from backend.scheduler.repositories import GpuInventoryItem
 
     return GpuInventoryItem(
@@ -66,6 +71,7 @@ def _item(*, model: str):
 
 
 def test_v3_inventory_consumes_real_host_iso_timestamps() -> None:
+    """同步创建、更新与重放计数正确，且出站时间戳是带时区的 ISO 字符串。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     gateway = _CapturingGateway()

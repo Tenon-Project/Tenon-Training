@@ -1,3 +1,4 @@
+"""管理面仓储回归：优先级调整、资源池独占与批量状态的篡改回滚。"""
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
@@ -15,6 +16,7 @@ pytestmark = pytest.mark.unit
 
 
 def _forge_record(record: RecordDTO, *, field: str, value: object) -> RecordDTO:
+    """在指定字段上注入篡改值后重建记录。"""
     fields = dict(record.fields)
     fields[field] = value
     return RecordDTO(
@@ -27,6 +29,7 @@ def _forge_record(record: RecordDTO, *, field: str, value: object) -> RecordDTO:
 
 
 def test_v3_priority_adjustment_returns_frozen_transaction_result() -> None:
+    """优先级调整在事务内执行并返回不可变结果对象。"""
     from backend.scheduler.repositories import QueuePriorityAdjustmentResult, SchedulerDataRepository
 
     host = _host()
@@ -50,6 +53,7 @@ def test_v3_priority_adjustment_returns_frozen_transaction_result() -> None:
 
 
 def test_v3_priority_adjustment_allows_same_value_cas() -> None:
+    """优先级设为同值仍走 CAS 写入并递增版本。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_host().context().data)
@@ -79,6 +83,7 @@ def test_v3_priority_adjustment_rejects_tampered_update_and_rolls_back(
     value: object,
     monkeypatch,
 ) -> None:
+    """更新响应字段被篡改时拒绝并回滚，原优先级不变。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -87,6 +92,7 @@ def test_v3_priority_adjustment_rejects_tampered_update_and_rolls_back(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在 update 响应上注入指定字段篡改。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name == "QueueEntry" and operation == "update":
             assert type(result) is RecordDTO
@@ -105,6 +111,7 @@ def test_v3_priority_adjustment_rejects_tampered_update_and_rolls_back(
 
 
 def test_v3_priority_adjustment_concurrent_version_change_rolls_back(monkeypatch) -> None:
+    """更新期间并发版本变化触发 CAS 冲突并回滚。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -113,6 +120,7 @@ def test_v3_priority_adjustment_concurrent_version_change_rolls_back(monkeypatch
     original_call_data = host.gateway.call_data
 
     def racing_call_data(repository_name: str, operation: str, request: object):
+        """在 update 前把行版本前移，制造并发竞争。"""
         if repository_name == "QueueEntry" and operation == "update":
             row = next(
                 item
@@ -138,6 +146,7 @@ def test_v3_management_allocation_query_rejects_tampered_page_or_device_relation
     malformation: str,
     monkeypatch,
 ) -> None:
+    """分配分页元数据或设备关系被篡改时拒绝返回。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -147,6 +156,7 @@ def test_v3_management_allocation_query_rejects_tampered_page_or_device_relation
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """篡改分配 list 响应的总数或设备关系主键。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuAllocation" or operation != "list":
             return result
@@ -184,6 +194,7 @@ def test_v3_management_allocation_query_rejects_tampered_page_or_device_relation
 
 
 def test_v3_management_pool_snapshot_rejects_tampered_member_relation(monkeypatch) -> None:
+    """成员关系分页总数被篡改时快照与容量查询均拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -198,6 +209,7 @@ def test_v3_management_pool_snapshot_rejects_tampered_member_relation(monkeypatc
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """把资源池 list 响应里的节点成员关系总数加一。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuResourcePool" or operation != "list":
             return result
@@ -238,6 +250,7 @@ def test_v3_management_pool_relation_uses_strict_shared_member_decoder(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """成员关系分页经共享解码器严格校验，非法键或乱序被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -253,6 +266,7 @@ def test_v3_management_pool_relation_uses_strict_shared_member_decoder(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在成员关系分页上注入非法键、版本错位、乱序或重复主键。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuResourcePool" or operation != "list" or not result.records:
             return result
@@ -306,6 +320,7 @@ def test_v3_management_pool_relation_uses_strict_shared_member_decoder(
 
 
 def test_v3_pool_member_decoder_preserves_int_and_string_record_key_types(monkeypatch) -> None:
+    """成员解码保留主键原始类型，不把整数键统一成字符串。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -320,6 +335,7 @@ def test_v3_pool_member_decoder_preserves_int_and_string_record_key_types(monkey
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """把成员记录主键替换为整数与字符串两种形态。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuResourcePoolNode" or operation != "list":
             return result
@@ -350,6 +366,7 @@ def test_v3_pool_member_create_accepts_exact_sdk_record_key_types(
     member_key: int | str,
     monkeypatch,
 ) -> None:
+    """成员创建接受 SDK 允许的精确实例主键类型。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -357,6 +374,7 @@ def test_v3_pool_member_create_accepts_exact_sdk_record_key_types(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """把成员创建响应的主键替换为参数化类型。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name == "GpuResourcePoolNode" and operation == "create":
             return RecordDTO(
@@ -385,6 +403,7 @@ def test_v3_management_pool_upsert_rejects_tampered_write_and_rolls_back(
     tamper_target: str,
     monkeypatch,
 ) -> None:
+    """资源池更新或成员创建响应被篡改时整笔回滚到变更前状态。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -400,6 +419,7 @@ def test_v3_management_pool_upsert_rejects_tampered_write_and_rolls_back(
     member_creates = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """按参数化目标篡改资源池更新或第二次成员创建响应。"""
         nonlocal member_creates
         result = original_call_data(repository_name, operation, request)
         if tamper_target == "pool_update" and repository_name == "GpuResourcePool" and operation == "update":
@@ -435,6 +455,7 @@ def test_v3_management_pool_upsert_rejects_tampered_write_and_rolls_back(
 
 
 def _two_resource_pools(repository):
+    """创建两个各含一个节点与一张卡成员的资源池并返回快照。"""
     first = repository.upsert_resource_pool_with_members(
         slug="first",
         name="First",
@@ -457,6 +478,7 @@ def test_v3_pool_member_owner_tamper_fails_closed_before_delete(
     operation: str,
     monkeypatch,
 ) -> None:
+    """成员归属被改成别的资源池时相关操作一律失败关闭。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -468,6 +490,7 @@ def test_v3_pool_member_owner_tamper_fails_closed_before_delete(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, data_operation: str, request: object):
+        """把成员记录的归属资源池改成第二个池。"""
         result = original_call_data(repository_name, data_operation, request)
         if repository_name != target_repository or data_operation != "list":
             return result
@@ -498,6 +521,7 @@ def test_v3_pool_member_owner_tamper_fails_closed_before_delete(
 
 
 def test_v3_pool_delete_rejects_tampered_member_page_and_rolls_back(monkeypatch) -> None:
+    """成员分页总数被篡改时删除被拒绝，资源池与成员完整保留。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -506,6 +530,7 @@ def test_v3_pool_delete_rejects_tampered_member_page_and_rolls_back(monkeypatch)
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """把成员分页响应的总数加一。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name == "GpuResourcePoolNode" and operation == "list" and result.records:
             return PageDTO(result.records, result.total + 1, result.page, result.page_size)
@@ -522,6 +547,7 @@ def test_v3_pool_delete_rejects_tampered_member_page_and_rolls_back(monkeypatch)
 
 
 def test_v3_pool_get_by_slug_rejects_wrong_slug_projection(monkeypatch) -> None:
+    """按 slug 查询返回的记录 slug 不匹配时拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -530,6 +556,7 @@ def test_v3_pool_get_by_slug_rejects_wrong_slug_projection(monkeypatch) -> None:
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """把返回记录的 slug 改成另一个资源池的 slug。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name == "GpuResourcePool" and operation == "list" and result.records:
             forged = _forge_record(result.records[0], field="slug", value="second")
@@ -544,6 +571,7 @@ def test_v3_pool_get_by_slug_rejects_wrong_slug_projection(monkeypatch) -> None:
 
 @pytest.mark.parametrize("slug", ("资源池", "é", "a.b", "with space"))
 def test_v3_repository_resource_pool_slug_is_ascii_before_data_access(slug: str) -> None:
+    """资源池 slug 必须为 ASCII，非法字符在访问数据层前被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -561,6 +589,7 @@ def test_v3_management_gpu_batch_state_rejects_tampered_host_and_rolls_back(
     tamper_target: str,
     monkeypatch,
 ) -> None:
+    """批量改卡状态时任一分页或更新响应被篡改都整批回滚。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -572,6 +601,7 @@ def test_v3_management_gpu_batch_state_rejects_tampered_host_and_rolls_back(
     updates = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """按参数化目标篡改设备/分配分页总数或第二次更新状态。"""
         nonlocal updates
         result = original_call_data(repository_name, operation, request)
         if repository_name == "GpuDevice" and operation == "list":
@@ -609,6 +639,7 @@ def _seed_allocation_rows(
     count: int,
     state: str,
 ) -> None:
+    """按幂等键批量写入指定状态的 GPU 分配行。"""
     allocations = host.context().data.repository("GpuAllocation")
     released_at = datetime(2026, 7, 16, tzinfo=timezone.utc) if state == "released" else None
     for index in range(count):
@@ -625,6 +656,7 @@ def _seed_allocation_rows(
 
 
 def test_v3_gpu_state_ignores_more_than_500_released_history_and_uses_active_query() -> None:
+    """改卡状态只查活跃分配，超量已释放历史不影响结果。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -659,6 +691,7 @@ def test_v3_gpu_state_ignores_more_than_500_released_history_and_uses_active_que
 
 
 def test_v3_gpu_state_rejects_more_than_500_active_allocations_without_updates() -> None:
+    """活跃分配超过单页上限时先拒绝，不产生任何状态更新。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -685,6 +718,7 @@ def test_v3_gpu_state_rejects_tampered_active_allocation_batch_before_updates(
     tamper: str,
     monkeypatch,
 ) -> None:
+    """活跃分配批次重复、越界或乱序时在更新前拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -696,6 +730,7 @@ def test_v3_gpu_state_rejects_tampered_active_allocation_batch_before_updates(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在活跃分配分页上注入重复、越界卡号或乱序。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuAllocation" or operation != "list":
             return result
@@ -751,6 +786,7 @@ def test_v3_gpu_state_rejects_tampered_active_allocation_batch_before_updates(
 def test_v3_allocation_page_rejects_non_exact_node_uuid_before_data_access(
     node_uuid: object,
 ) -> None:
+    """分配分页的 node_uuid 必须精确匹配，非法值不触达数据层。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -791,6 +827,7 @@ def test_v3_resource_pool_allocation_inputs_fail_before_data_access(
     limit: object,
     offset: object,
 ) -> None:
+    """资源池分配分页的 slug、限量与偏移非法时在数据层前失败。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -812,6 +849,7 @@ def test_v3_management_requeue_rejects_tampered_write_and_rolls_back(
     tamper_target: str,
     monkeypatch,
 ) -> None:
+    """重新入队时任一分配或队列更新被篡改都回滚到原状态。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -826,6 +864,7 @@ def test_v3_management_requeue_rejects_tampered_write_and_rolls_back(
     allocation_updates = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """按参数化目标篡改第二次分配更新或队列更新响应。"""
         nonlocal allocation_updates
         result = original_call_data(repository_name, operation, request)
         if repository_name == "GpuAllocation" and operation == "update":
@@ -858,6 +897,7 @@ def test_v3_management_requeue_rejects_tampered_write_and_rolls_back(
 
 
 def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> None:
+    """资源池成员跨池独占：单卡与整节点声明互斥且错误不泄漏他池信息。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -866,7 +906,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
     repository.save_gpu_device(_device(node_uuid="node-a", accelerator_id="gpu-1"))
     repository.save_gpu_device(_device(node_uuid="node-b", accelerator_id="gpu-0"))
 
-    # Pool 1 owns single GPU gpu-0 on node-a (even if disabled, it reserves the GPU).
+    # 池一独占 node-a 上的单卡 gpu-0（即使停用也算占用）。
     repository.upsert_resource_pool_with_members(
         slug="pool-p4",
         name="Tesla P4",
@@ -876,7 +916,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
         created_by_user_id=7,
     )
 
-    # Disjoint GPU gpu-1 on the same node-a is allowed in Pool 2.
+    # 同一 node-a 上互不重叠的 gpu-1 允许划入池二。
     repository.upsert_resource_pool_with_members(
         slug="pool-v100",
         name="Tesla V100",
@@ -886,7 +926,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
         created_by_user_id=7,
     )
 
-    # Duplicate single GPU across pools is rejected without leaking other pool names.
+    # 单卡跨池重复声明被拒绝，且错误信息不泄漏其它池名。
     with pytest.raises(ValueError, match="已分配至其他资源池") as dup_gpu_exc:
         repository.upsert_resource_pool_with_members(
             slug="pool-dup-gpu",
@@ -898,7 +938,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
     assert "Tesla P4" not in str(dup_gpu_exc.value)
     assert "pool-p4" not in str(dup_gpu_exc.value)
 
-    # Whole-node claim on a node whose GPU is already in another pool is rejected.
+    # 节点上已有卡属于其它池时，整节点声明被拒绝。
     with pytest.raises(ValueError, match="已有 GPU 分配至其他资源池") as whole_exc:
         repository.upsert_resource_pool_with_members(
             slug="pool-whole-conflict",
@@ -910,7 +950,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
     assert "Tesla P4" not in str(whole_exc.value)
     assert "node-a" not in str(whole_exc.value)
 
-    # Pool 3 claims whole-node node-b.
+    # 池三整节点声明 node-b。
     repository.upsert_resource_pool_with_members(
         slug="pool-node-b",
         name="Node B Pool",
@@ -919,7 +959,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
         created_by_user_id=7,
     )
 
-    # Another pool claiming whole-node node-b or any GPU on node-b (including case/hyphen variants) is rejected.
+    # 其它池声明 node-b 整节点或 node-b 上任意卡（含大小写与连字符变体）都被拒绝。
     with pytest.raises(ValueError, match="已有 GPU 分配至其他资源池"):
         repository.upsert_resource_pool_with_members(
             slug="pool-node-b-dup",
@@ -937,7 +977,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
             created_by_user_id=7,
         )
 
-    # replace_resource_pool_members also enforces cross-pool exclusivity (including whitespace variants).
+    # 整体替换成员同样强制跨池独占（含首尾空白变体）。
     pool_c = repository.save_resource_pool(
         slug="pool-c",
         name="Pool C",
@@ -967,7 +1007,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
             idempotency_key="replace-conflict-gpu",
         )
 
-    # Updating an existing pool with its own members succeeds without self-conflict.
+    # 用自身既有成员更新既有池不会自相冲突。
     updated = repository.upsert_resource_pool_with_members(
         slug="pool-p4",
         name="Tesla P4 Updated",
@@ -979,7 +1019,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
     assert updated.pool.name == "Tesla P4 Updated"
     assert updated.device_members == (("node-a", "gpu-0", ""),)
 
-    # Intra-pool duplicates across case/hyphen variants are also rejected.
+    # 同一池内跨大小写与连字符变体的重复成员也被拒绝。
     with pytest.raises(ValueError, match="节点成员无效或重复"):
         repository.upsert_resource_pool_with_members(
             slug="pool-intra-node-dup",
@@ -999,6 +1039,7 @@ def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> N
 
 
 def test_v3_management_pool_upsert_serializes_concurrent_node_guard_conflicts(monkeypatch) -> None:
+    """节点算力守卫并发冲突时池成员变更报并发冲突而非静默覆盖。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from src.plugin_sdk.errors import PluginConflictError
 
@@ -1008,6 +1049,7 @@ def test_v3_management_pool_upsert_serializes_concurrent_node_guard_conflicts(mo
     original_call_data = host.gateway.call_data
 
     def conflict_on_guard_update(repository_name: str, operation: str, request: object):
+        """在节点守卫更新时注入版本冲突。"""
         if repository_name == "NodeComputeGuard" and operation == "update":
             raise PluginConflictError("concurrent guard version mismatch")
         return original_call_data(repository_name, operation, request)

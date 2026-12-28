@@ -14,6 +14,7 @@ pytestmark = pytest.mark.e2e
 
 
 def test_real_job_combines_stderr_and_stdout_with_scoped_ticket():
+    """两路真实日志可按序号合并读取，且越权角色与匿名访问被拒。"""
     raw = os.environ.get('TRAINING_GPU_E2E_STATE')
     job_id = os.environ.get('TRAINING_LOG_E2E_JOB_ID')
     if not raw or not job_id:

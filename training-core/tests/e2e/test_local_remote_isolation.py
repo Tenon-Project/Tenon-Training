@@ -19,6 +19,7 @@ pytestmark = pytest.mark.e2e
 
 
 def test_local_cpu_outage_does_not_disrupt_remote_cuda_or_receive_gpu_jobs():
+    """本机无 GPU 节点断网不影响远端 CUDA 运行，且不会接到 GPU 作业。"""
     configured = os.getenv('TRAINING_MULTIHOST_E2E_STATE')
     if not configured:
         pytest.skip('需要本机节点和远端 GPU 节点的独立环境')
@@ -44,6 +45,7 @@ def test_local_cpu_outage_does_not_disrupt_remote_cuda_or_receive_gpu_jobs():
     try:
         client.login(Account.parse(json.loads((path.parent / 'http-accounts.json').read_text())['apiadmin']))
         def inventory_node():
+            """从 GPU 清单中取出本机节点条目。"""
             rows = record(client.request('GET', '/api/plugins/training-core/gpu-inventory').success())['nodes']
             return next((row for row in rows if row['node_id'] == local_node), None)
         local = wait_for(lambda: inventory_node(), message='本机节点没有进入真实目录')
@@ -81,6 +83,7 @@ def test_local_cpu_outage_does_not_disrupt_remote_cuda_or_receive_gpu_jobs():
         jobs.append(remote_job)
         job_path = '/api/plugins/training-core/jobs/' + remote_job
         def cuda_ready():
+            """等待远端作业日志出现 CUDA 就绪标记，提前结束则断言失败。"""
             current = record(client.request('GET', job_path).success())
             assert current['state'] not in TERMINAL_JOB_STATES
             logs = json.dumps(client.request('GET', job_path + '/logs').success())
@@ -99,6 +102,7 @@ def test_local_cpu_outage_does_not_disrupt_remote_cuda_or_receive_gpu_jobs():
         assert current['state'] == 'running' and current['assigned_node_uuids'] == running['assigned_node_uuids']
         client.request('POST', job_path + '/cancel', body={}).success()
         def resources_released():
+            """判断作业已取消且 GPU 分配与预留额度均已归还。"""
             current = record(client.request('GET', job_path).success())
             project = record(client.request('GET', project_path).success())
             allocated = record(client.request('GET', '/api/plugins/training-core/gpu-pools/acceptance-gpu-topology/allocations').success())['list']

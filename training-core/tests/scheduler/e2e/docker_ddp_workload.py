@@ -1,3 +1,4 @@
+"""跨容器 Gloo DDP 工作负载：验证多节点分布式训练的参数聚合与权重一致性。"""
 import os
 import socket
 from datetime import timedelta
@@ -9,6 +10,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 
 def train(local_rank):
+    """以 local_rank 派生全局 rank，建立 gloo 进程组并跑一小段 DDP 训练。"""
     rank = int(os.environ["RANK_OFFSET"]) + local_rank
     world = int(os.environ["WORLD_SIZE"])
     local_ip = socket.gethostbyname(socket.gethostname())

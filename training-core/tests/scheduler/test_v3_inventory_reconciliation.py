@@ -1,3 +1,4 @@
+"""GPU 清单对账回归：只把在线节点之外的设备标记为离线。"""
 from __future__ import annotations
 
 import pytest
@@ -9,6 +10,7 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造只声明 GpuDevice 模型的插件作用域测试宿主。"""
     fields = {
         "id": "uuid", "node_uuid": "str", "accelerator_id": "str", "vendor": "str",
         "model": "str", "accelerator_backend": "str", "architecture": "str",
@@ -31,6 +33,7 @@ def _host() -> FakeHost:
 
 
 def _device(node_uuid: str, accelerator_id: str) -> dict[str, object]:
+    """返回一台在线 H100 设备的完整快照字典。"""
     return {
         "node_uuid": node_uuid,
         "accelerator_id": accelerator_id,
@@ -51,6 +54,7 @@ def _device(node_uuid: str, accelerator_id: str) -> dict[str, object]:
 
 
 def test_v3_inventory_reconciliation_offlines_only_devices_outside_host_nodes() -> None:
+    """只有不在宿主在线节点集合内的设备被置为 offline，且节点 UUID 大小写不敏感。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_host().context().data)
@@ -65,6 +69,7 @@ def test_v3_inventory_reconciliation_offlines_only_devices_outside_host_nodes() 
 
 
 def test_v3_inventory_use_case_syncs_snapshots_and_reconciles_stale_nodes() -> None:
+    """清单刷新同步新快照并把失联节点的设备置为离线，统计口径正确。"""
     from backend.scheduler.repositories import GpuInventoryItem, SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import InventoryRefreshResult, refresh_inventory
 
@@ -99,6 +104,7 @@ def test_v3_inventory_use_case_syncs_snapshots_and_reconciles_stale_nodes() -> N
 
 
 def test_v3_inventory_use_case_rejects_a_snapshot_for_a_non_online_node() -> None:
+    """为不在在线节点集合内的节点提交快照时被拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.inventory_v3 import refresh_inventory
 
