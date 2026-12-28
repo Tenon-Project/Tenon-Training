@@ -114,6 +114,20 @@ def resolve_runner_plugin(kind: str) -> str | None:
 
 
 def _tick_shim(payload):
+    """校验调度参数并将本轮任务投递到执行队列。"""
+    from .services.scheduler_live_v3 import _planning_config
+
+    _planning_config(payload)
+    task_id = _require_plugin().host_enqueue_task(
+        "plugin-execution",
+        "training_core.execute_cycle",
+        dict(payload or {}),
+        coalesce_key="scheduler-cycle" if not payload else None,
+    )
+    return {"task_id": task_id}
+
+
+def _execute_cycle_shim(payload):
     """延迟导入调度主循环模块并执行一次调度 tick。"""
     from .services.scheduler_live_v3 import run_scheduler_tick_v3
     return run_scheduler_tick_v3(_require_plugin(), payload)

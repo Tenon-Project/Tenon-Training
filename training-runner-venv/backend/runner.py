@@ -40,7 +40,7 @@ class TrainingRunnerVenv(PluginService):
         self.host_register_worker_handler(
             "training_runner_venv.monitor_tick", self._monitor_tick_shim,
         )
-        self.host_register_worker_handler("training_runner_venv.cleanup", self._cleanup_task_shim)
+        self.host_register_worker_handler("training_runner_venv.cleanup", self._cleanup_task_shim, lane="plugin-cleanup")
         self.host_register_worker_handler(
             "training_runner_venv.recover_artifact_cleanup", self._artifact_recovery_shim,
         )

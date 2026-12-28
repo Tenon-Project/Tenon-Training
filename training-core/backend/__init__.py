@@ -241,12 +241,12 @@ class TrainingCore(PluginService):
         """
         failed: list = []
 
-        def _reg(task_type: str, handler, timeout_seconds: int | None = None) -> None:
+        def _reg(task_type: str, handler, timeout_seconds: int | None = None, *, lane: str = "") -> None:
             try:
                 if timeout_seconds is None:
                     self.host_register_worker_handler(task_type, handler)
                 else:
-                    self.host_register_worker_handler(task_type, handler, timeout_seconds=timeout_seconds)
+                    self.host_register_worker_handler(task_type, handler, timeout_seconds=timeout_seconds, **({"lane": lane} if lane else {}))
             except Exception as exc:
                 failed.append(task_type)
                 Log.error(f"[{self.plugin_id}] worker handler 注册失败 {task_type}: {type(exc).__name__}: {exc}")
@@ -513,8 +513,10 @@ class TrainingCore(PluginService):
                 _queue_wait_alerts_shim,
                 _refresh_inventory_shim,
                 _tick_shim,
+                _execute_cycle_shim,
             )
-            _reg('training_core.scheduler_tick', _tick_shim, timeout_seconds=3600)
+            _reg('training_core.execute_cycle', _execute_cycle_shim, timeout_seconds=3600, lane="plugin-execution")
+            _reg('training_core.scheduler_tick', _tick_shim)
             _reg(
                 'training_core.scheduler_refresh_inventory',
                 _refresh_inventory_shim,

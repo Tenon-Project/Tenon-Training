@@ -186,7 +186,7 @@ def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
                 try:
                     _delete_secret_redactions(plugin, handle)
                 except Exception:
-                    plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+                    plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
                         {"exec_handle_id": handle, "retain_artifacts": False},
                         idempotency_key="venv-cleanup-" + handle)
         Log.error(f"[{plugin.plugin_id}] launch failed job_id={job_spec.job_id} error={type(exc).__name__}")
@@ -565,7 +565,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                         state_cache.save_log_offset(handle_id, r["stream"], r["new_offset"])
                 _drop_secret_redactions(handle_id)
                 drop_bufs(handle_id)
-                plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+                plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
                     {"exec_handle_id": handle_id, "retain_artifacts": False},
                     idempotency_key="venv-cleanup-" + handle_id)
                 remove_active_exec(handle_id)
@@ -774,7 +774,7 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
             )
             pending = True
         if pending and (progressed or attempt < 60) and collection_round < 16384:
-            plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+            plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
                 {"exec_handle_id":handle, "retain_artifacts":retain,
                  "collection_attempt": 0 if progressed else attempt + 1,
                  "collection_round": collection_round + 1,
@@ -836,7 +836,7 @@ def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
             **({"attempt_generation": item["attempt_generation"]} if type(item.get("attempt_generation")) is int and item["attempt_generation"] > 0 else {}),
         })
         try:
-            plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+            plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
                 {"exec_handle_id": handle, "retain_artifacts": False, **({"publication_epoch":item["publication_epoch"]} if item.get("publication_epoch") else {})},
                 idempotency_key=f"runner-venv-artifact-recovery:{handle}:{int(time()) // 30}",
                 coalesce_key="artifact-recovery:" + hashlib.sha256(handle.encode("utf-8")).hexdigest())
@@ -1043,7 +1043,7 @@ def _cleanup_compensated_redactions(plugin, handle_id: str) -> None:
         _delete_secret_redactions(plugin, handle_id)
     except Exception:
         try:
-            plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+            plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
                 {"exec_handle_id": handle_id, "redactions_only": True},
                 idempotency_key="redaction-cleanup:" + handle_id)
         except Exception:
