@@ -583,6 +583,19 @@ def _https_exchange(
     *,
     ssl_context: ssl.SSLContext,
 ) -> dict[str, object]:
+    """向 Panel 注册接口 POST 一次 JSON 请求并解析响应。
+
+    Args:
+        url: 注册接口地址。
+        payload: 请求载荷。
+        ssl_context: 用于校验 Panel 身份的 SSL 上下文。
+
+    Returns:
+        解析出的响应字典。
+
+    Raises:
+        RuntimeError: 请求失败、状态码非 200、响应超过 128 KiB，或响应不是 JSON 对象。
+    """
     body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     request = urllib.request.Request(
         url,
@@ -611,6 +624,18 @@ def _https_exchange(
 
 
 def _prepare_output(target: Path) -> tuple[Path, bool]:
+    """准备注册产物输出目录，要求它是空目录且不以软链接形式存在。
+
+    Args:
+        target: 目标目录路径。
+
+    Returns:
+        (展开后的目录路径, 是否由本次调用新建) 二元组。
+
+    Raises:
+        ValueError: 目标目录是软链接或不是普通目录。
+        FileExistsError: 目录已存在且非空，拒绝覆盖既有注册产物。
+    """
     target = target.expanduser()
     if target.is_symlink():
         raise ValueError("output_dir cannot be a symbolic link")
@@ -629,6 +654,17 @@ def _prepare_output(target: Path) -> tuple[Path, bool]:
 
 
 def _exclusive_write(path: Path, value: bytes, mode: int) -> None:
+    """以 O_EXCL 独占方式写入文件并 fsync 落盘，失败时清理残留。
+
+    Args:
+        path: 目标文件路径，必须尚不存在。
+        value: 待写入的字节内容。
+        mode: 文件权限模式。
+
+    Raises:
+        FileExistsError: 文件已存在。
+        OSError: 写入或落盘失败。
+    """
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         with os.fdopen(descriptor, "wb", closefd=True) as stream:
@@ -646,6 +682,14 @@ def _exclusive_write(path: Path, value: bytes, mode: int) -> None:
 
 
 def _command_succeeds(arguments: tuple[str, ...]) -> bool:
+    """在 5 秒超时内执行一条探测命令，只关心是否成功。
+
+    Args:
+        arguments: 命令与参数元组，首项为可执行文件名。
+
+    Returns:
+        命令存在且返回码为 0 时返回 True；可执行文件缺失、超时或异常时返回 False。
+    """
     if shutil.which(arguments[0]) is None:
         return False
     try:
@@ -663,6 +707,14 @@ def _command_succeeds(arguments: tuple[str, ...]) -> bool:
 
 
 def _read_text(path: Path) -> str:
+    """读取小文本文件，任何不可读情形都降级为空串。
+
+    Args:
+        path: 目标文件路径。
+
+    Returns:
+        文件内容；路径不是普通文件、是软链接、超过 64 KiB 或读取失败时返回空串。
+    """
     try:
         if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024:
             return ""
@@ -672,6 +724,11 @@ def _read_text(path: Path) -> str:
 
 
 def main() -> int:
+    """命令行入口：从注册文档执行一次宿主注册。
+
+    Returns:
+        注册成功返回 0；注册文档非法时以 SystemExit 退出。
+    """
     parser = argparse.ArgumentParser(description="Enroll a Workspace Runtime Host")
     parser.add_argument("--panel-url", required=True)
     parser.add_argument("--enrollment-file", required=True, type=Path)
