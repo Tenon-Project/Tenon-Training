@@ -15,13 +15,15 @@ from ..serializers import (
     parse_str,
 )
 from ..services import project as project_service
-from ..services.identity import user_summary, user_summary_map
+from ..services.identity import user_summary_map
 from . import _helpers as H
 
 
 def _project_dto_to_response(dto, *, actor=None, identities: dict[int, dict[str, object]] | None = None):
-    created_by = user_summary(dto.created_by_id) if identities is None else identities[dto.created_by_id]
-    budget_source = user_summary(dto.budget_source_user_id) if identities is None else identities[dto.budget_source_user_id]
+    if identities is None:
+        identities = user_summary_map((dto.created_by_id, dto.budget_source_user_id))
+    created_by = identities[dto.created_by_id]
+    budget_source = identities[dto.budget_source_user_id]
     default_resource_pools = [{'slug': pool.slug, 'name': pool.name} for pool in dto.resource_pool_bindings]
     default_resource_pool = None
     if dto.default_resource_pool_slug:

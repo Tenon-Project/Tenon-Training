@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 
 def test_user_summary_does_not_turn_internal_id_into_display_name():
     from backend.services.identity import _normalize_user_summary
@@ -55,3 +57,36 @@ def test_commit_author_summary_uses_explicit_display_name_but_never_email(monkey
         8: {'username': 'Admin', 'avatar': ''},
     }
     assert 'email' not in str(result)
+
+
+@pytest.mark.unit
+def test_project_detail_batches_distinct_identity_summaries(monkeypatch):
+    """与列表一致，项目详情用一次同权限宿主批量读；未返回身份仍不展示内部编号。"""
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    import backend
+    from backend.api.projects import _project_dto_to_response
+    from backend.dtos import ProjectDTO
+
+    calls = []
+
+    def summaries(ids):
+        calls.append(tuple(ids))
+        return {7: {'userName': 'owner'}}
+
+    monkeypatch.setattr(backend, 'get_user_summaries', summaries)
+    # 未调用单个摘要 Port；它仍会走宿主审计，且不应重复读。
+    monkeypatch.setattr(backend, 'get_user_summary', lambda user_id: summaries([user_id]).get(user_id))
+    now = datetime.now(timezone.utc)
+    dto = ProjectDTO(
+        id='p', name='project', slug='project', description='', owner_user_id=7,
+        group_id=None, budget_source_user_id=8, pool_total_gpu_hours=Decimal(2),
+        pool_used_gpu_hours=Decimal(0), pool_reserved_gpu_hours=Decimal(0),
+        agent_auto_approve_threshold_gpu_hours=None, archived=False, over_committed=False,
+        default_image='', created_by_id=7, created_at=now, updated_at=now,
+    )
+    response = _project_dto_to_response(dto)
+    assert calls == [(7, 8)]
+    assert response['created_by']['display_name'] == 'owner'
+    assert response['budget_source']['display_name'] == ''
+    assert response['budget_source_username'] == ''
