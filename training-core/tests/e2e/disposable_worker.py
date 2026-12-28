@@ -84,6 +84,16 @@ def container_environment(
     state: dict,
     gateway_internal_address: str | None = None,
 ) -> dict[str, str]:
+    """构造 Worker/Scheduler/Panel 容器的环境变量（绑定容器侧可达地址）。
+
+    Args:
+        path: state.json 路径。
+        state: 验收栈状态字典。
+        gateway_internal_address: Gateway 内部地址，缺省用容器宿主端口。
+
+    Returns:
+        容器内可用的环境变量字典。
+    """
     network = network_for(path)
     source = environment_for(path, state)
     names = ('TRAINING_E2E_DISPOSABLE', 'DJANGO_SETTINGS_MODULE', 'DEBUG', 'SKIP_READY_DB_ACCESS',
@@ -121,6 +131,7 @@ def container_environment(
 
 
 def main() -> None:
+    """命令行入口：管理停机恢复测试的 Panel/Worker/Scheduler 容器。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=('start', 'status', 'stop'))
     parser.add_argument('--state', type=Path, required=True)

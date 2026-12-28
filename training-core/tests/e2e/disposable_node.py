@@ -22,6 +22,16 @@ else:
 
 
 def require_idle_gpu_node(owner: str, container: str, environment: dict[str, str]) -> None:
+    """校验节点容器归属且 GPU 无计算进程，确保空闲独占。
+
+    Args:
+        owner: 本轮验收的归属标签。
+        container: 容器名称。
+        environment: docker 命令环境变量。
+
+    Raises:
+        RuntimeError: 容器归属不一致或 GPU 存在计算进程时。
+    """
     actual_owner = docker('inspect', '--format', '{{index .Config.Labels "' + OWNER_LABEL + '"}}',
         container, environment=environment)
     if actual_owner != owner:
@@ -33,6 +43,16 @@ def require_idle_gpu_node(owner: str, container: str, environment: dict[str, str
 
 
 def verify_image_source(image: str, repository: Path, environment: dict[str, str]) -> None:
+    """在隔离容器内计算镜像源码哈希并与伴生仓库比对。
+
+    Args:
+        image: 待验证的节点镜像 ID。
+        repository: node 伴生仓库路径。
+        environment: docker 命令环境变量。
+
+    Raises:
+        RuntimeError: 镜像源码与当前伴生仓库不一致时。
+    """
     expected = {str(path.relative_to(repository)): hashlib.sha256(path.read_bytes()).hexdigest()
         for name in ('node_agent', 'utils') for path in (repository / name).rglob('*.py')}
     script = ('import hashlib,json,pathlib; root=pathlib.Path("/app"); '
@@ -45,6 +65,7 @@ def verify_image_source(image: str, repository: Path, environment: dict[str, str
 
 
 def _endpoint_host(value: object) -> str:
+    """从 URL 或 host:port 字符串中提取小写主机名。"""
     text = str(value or '').strip()
     if not text:
         return ''
@@ -54,6 +75,7 @@ def _endpoint_host(value: object) -> str:
 
 
 def _trusted_download_hosts(state_path: Path, state: dict, server_host: str) -> str:
+    """汇总节点可信下载主机列表（Panel 地址与 S3 公共端点主机）。"""
     public_endpoint = environment_for(state_path, state).get('S3_PUBLIC_ENDPOINT', '')
     hosts = {
         str(server_host).strip().lower(),
@@ -129,6 +151,7 @@ def _node_values(
     signing_key: str, trusted_download_hosts: str, server_port: int | None = None,
     host_data_root: str = '', gateway_endpoint: str = '',
 ) -> dict:
+    """组装节点 config.toml 的 server/safe/plugin_runtime 三段配置。"""
     safe = {
         'execute_command': True, 'process_kill': True, 'load_plugins': True,
         'load_plugin_dependencies': False, 'allow_plugin_sandbox_disable': False,
@@ -160,6 +183,7 @@ def _node_values(
 
 
 def _write_config(path: Path, values: dict) -> None:
+    """渲染节点 TOML 配置；已存在时要求与本轮身份完全一致否则报错。"""
     lines = []
     for section, fields in values.items():
         lines.append('[' + section + ']')
@@ -173,10 +197,12 @@ def _write_config(path: Path, values: dict) -> None:
 
 
 def _receipt_path(state_path: Path, local: bool) -> Path:
+    """返回本轮节点部署回执路径（本机或远程）。"""
     return state_path.parent / ('local-node.json' if local else 'remote-node.json')
 
 
 def _docker_environment(host: str | None) -> dict[str, str]:
+    """构造 docker CLI 环境；给定 host 时通过 SSH 连接远程 Docker。"""
     names = ('PATH', 'HOME', 'DOCKER_CONFIG', 'SSH_AUTH_SOCK', 'TMPDIR', 'LANG', 'LC_ALL',
         'DOCKER_CERT_PATH', 'DOCKER_TLS_VERIFY')
     environment = {name: os.environ[name] for name in names if name in os.environ}
@@ -186,6 +212,18 @@ def _docker_environment(host: str | None) -> dict[str, str]:
 
 
 def _node_resources(owner: str, slot: str = '') -> tuple[str, str]:
+    """按归属与槽位推导节点容器名与远端数据目录。
+
+    Args:
+        owner: 本轮验收归属标签（training-platform- 前缀 + 12 位十六进制）。
+        slot: 可选槽位后缀。
+
+    Returns:
+        (容器名, 远端目录路径) 二元组。
+
+    Raises:
+        ValueError: 归属或槽位格式非法时。
+    """
     if re.fullmatch(r'training-platform-[0-9a-f]{12}', owner) is None:
         raise ValueError('节点资源归属非法')
     if slot and re.fullmatch(r'[a-z][a-z0-9-]{0,15}', slot) is None:
@@ -194,6 +232,18 @@ def _node_resources(owner: str, slot: str = '') -> tuple[str, str]:
 
 
 def assigned_node_target(state_path: Path, node_uuid: str) -> tuple[str, str]:
+    """解析指定节点 UUID 的部署目标（SSH 测试机与容器名）。
+
+    Args:
+        state_path: 验收栈状态文件路径。
+        node_uuid: 目标节点 UUID。
+
+    Returns:
+        (测试机地址, 容器名) 二元组。
+
+    Raises:
+        ValueError: 回执缺失/非法、节点不属于本轮拓扑或地址无效时。
+    """
     state = read_state(state_path)
     node_uuid = str(UUID(node_uuid))
 
@@ -225,6 +275,7 @@ def assigned_node_target(state_path: Path, node_uuid: str) -> tuple[str, str]:
 
 
 def _gpu_request(value: str) -> str:
+    """校验并规范化 --gpus 参数（空/all/数量/device= 列表）。"""
     if len(value) > 1 and value.startswith('"') and value.endswith('"'):
         value = value[1:-1]
     if value in {'', 'all'} or re.fullmatch(r'[1-9][0-9]?', value):
@@ -239,6 +290,7 @@ def _gpu_request(value: str) -> str:
 
 
 def main() -> None:
+    """命令行入口：管理本轮独占验收节点的生命周期（start/status/stop/purge）。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=('start', 'status', 'stop', 'purge'))
     parser.add_argument('--state', type=Path, required=True)

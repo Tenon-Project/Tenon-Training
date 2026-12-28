@@ -1,3 +1,9 @@
+"""数据集导出包解压夹具：安全校验 zip 成员并解压为带清单的目录。
+
+校验项：成员数与总大小上限、路径穿越/绝对路径/空字节、特殊文件类型、
+加密标志、压缩算法白名单、单成员大小与压缩比（防 zip 炸弹）、
+路径重复；解压后逐成员校验实际大小与声明一致并生成 SHA-256 清单。
+"""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +15,18 @@ import zipfile
 
 
 def extract_dataset(archive: Path, output: Path) -> list[dict[str, object]]:
+    """将数据集 zip 安全解压到独立目录，返回成员清单。
+
+    Args:
+        archive: 数据集导出 zip 路径。
+        output: 解压目标目录，必须尚不存在。
+
+    Returns:
+        每个成员的 path/size/sha256 字典列表。
+
+    Raises:
+        ValueError: 目标已存在、超出数量/大小上限、成员不安全或大小不符时。
+    """
     if output.exists() or output.is_symlink():
         raise ValueError('解压目标必须是尚不存在的独立目录')
     with zipfile.ZipFile(archive) as source:
@@ -53,6 +71,7 @@ def extract_dataset(archive: Path, output: Path) -> list[dict[str, object]]:
 
 
 def main() -> None:
+    """命令行入口：解压数据集归档并把成员清单写入独立 JSON 文件。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('--archive', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)

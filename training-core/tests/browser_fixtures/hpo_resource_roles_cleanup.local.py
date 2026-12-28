@@ -1,3 +1,9 @@
+"""P15 资源角色验收的清理脚本：删除验收用 HPO 研究、账号与权限组并校验无残留。
+
+用法：``python hpo_resource_roles_cleanup.local.py all|residue``。
+all 删除研究与全部验收账号/角色；residue 仅清理 access_log 等残留引用。
+删除后对全库 iterdump 断言无残留字符串，并执行外键与完整性检查。
+"""
 import json
 import sqlite3
 import sys

@@ -1,3 +1,9 @@
+"""P03 浏览器缓存 SDK 夹具：经插件 SDK 上下文构造幂等的代码上传/快照数据。
+
+以 --nonce 派生确定性 UUID，向对象存储写入源码 zip 并在数据库事务中创建
+CodeUploadPackage 与 CodeSnapshot 记录；重入时校验已有夹具一致性而非覆盖。
+随后按 stdin JSON 行协议响应 create/exit 命令。
+"""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +29,7 @@ FILES = {
 
 
 def archive_bytes() -> bytes:
+    """将 FILES 打包为确定性的 zip 字节串（固定时间戳保证可复现哈希）。"""
     result = io.BytesIO()
     with zipfile.ZipFile(result, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for path, content in FILES.items():
@@ -33,6 +40,7 @@ def archive_bytes() -> bytes:
 
 
 def main() -> None:
+    """校验项目与成员身份后创建代码上传夹具，并进入命令循环。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('--nonce', required=True, type=lambda value: uuid.UUID(value).hex)
     args = parser.parse_args()
@@ -69,6 +77,7 @@ def main() -> None:
     }
 
     def matching_snapshot():
+        """查询期望的快照记录；存在时校验字段与本次收据完全一致。"""
         record = context.data.repository('CodeSnapshot').get(key=RecordKey(snapshot_id))
         if record is not None:
             expected = {'project_id': PROJECT_ID, 'upload_package_id': upload_id,
@@ -80,6 +89,7 @@ def main() -> None:
         return record
 
     def create():
+        """幂等创建上传包与快照：已存在则复用，冲突或半成品时报错。"""
         if matching_snapshot() is not None:
             if context.object_storage.read(source, max_bytes=len(content)) != content:
                 raise RuntimeError('Existing source object mismatch')

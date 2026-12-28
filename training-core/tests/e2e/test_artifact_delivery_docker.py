@@ -1,3 +1,9 @@
+"""Docker runner 产物交付与必需产物门控的 e2e 验收。
+
+验证两步流水线（训练产出必需产物 → 评估消费上游产物）在真实 Docker
+节点上的完整链路：产物下载哈希一致、必需产物缺失时流水线失败且下游
+不派发、容器创建事件与容器回收均被记录。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -24,6 +30,7 @@ VERIFIED = b'{"prediction_at_3": 6.0}\n'
 
 
 def _wait(read, predicate, *, seconds=180):
+    """轮询等待条件成立，超时抛 AssertionError。"""
     deadline = time.monotonic() + seconds
     while True:
         value = read()
@@ -35,6 +42,7 @@ def _wait(read, predicate, *, seconds=180):
 
 
 def _object_url(client, url):
+    """校验对象地址属于独立存储并改写为 Panel 可达 URL。"""
     parsed = urlsplit(url)
     if parsed.hostname not in (None, 'panel-internal', '127.0.0.1') or parsed.username or parsed.fragment:
         raise AssertionError('验收对象地址不属于独立存储')
@@ -43,6 +51,7 @@ def _object_url(client, url):
 
 
 def _code_snapshot(client, project_id):
+    """构造代码快照：上传 artifact_job.py 压缩包并等待状态 ready。"""
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, 'w') as output:
         output.writestr(
@@ -89,6 +98,7 @@ else:
 
 
 def _assert_downloaded(client, job_id, expected_name, expected_bytes):
+    """断言任务产物可经签名 URL 下载且内容与哈希完全一致。"""
     job = record(client.request('GET', f'{CORE}/jobs/{job_id}').success())
     assert job['state'] == 'completed' and job['exit_code'] == 0
     output = next(item for item in job['artifact_outputs'] if item['name'] == expected_name)
@@ -104,6 +114,7 @@ def _assert_downloaded(client, job_id, expected_name, expected_bytes):
 
 
 def _assert_docker_created(job_id, since):
+    """断言 Docker 事件流记录了该任务的容器创建。"""
     result = subprocess.run([
         'docker', 'events', '--since', str(int(since)), '--until', str(int(time.time())),
         '--filter', 'type=container', '--filter', 'event=create',
@@ -113,6 +124,7 @@ def _assert_docker_created(job_id, since):
 
 
 def _job_containers(job_id):
+    """列出仍带任务标签的容器 ID（用于等待回收完成）。"""
     result = subprocess.run([
         'docker', 'ps', '-aq', '--filter', f'label=sm.training.job_id={job_id}',
     ], capture_output=True, text=True, timeout=12, check=True)
@@ -120,6 +132,7 @@ def _job_containers(job_id):
 
 
 def test_docker_pipeline_delivers_and_gates_required_artifacts():
+    """验证产物交付流水线：必需产物缺失时失败且下游不派发。"""
     config = os.getenv('TRAINING_ARTIFACT_DOCKER_CONFIG')
     if not config or os.getenv('TRAINING_E2E_DISPOSABLE') != '1':
         pytest.skip('需要独立、连接真实 Docker 节点的验收栈')

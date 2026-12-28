@@ -1,3 +1,10 @@
+"""P15 Trial 列表验收脚本：建研究、播种模拟 Trial 并经真实 API 校验读取权限。
+
+用法：``python hpo_trials.local.py setup|seed|check|cleanup``。
+setup 建三身份与 HPO 研究；seed 直接写库注入 80 条模拟 Trial（不启动真实训练）；
+check 验证跨项目资源引用被拒、reader 可见全部 Trial 而 noperm 被拒；
+cleanup 删除全部验收数据并做全库残留与完整性校验。
+"""
 import json
 import os
 import secrets
@@ -22,10 +29,12 @@ TITLE = 'UI验收-P15-Trial列表-1014-道路巡检与夜间裂缝模型的超�
 LONG_VALUE = 'AdamW-道路巡检与夜间复杂场景的稳定收敛策略-' * 8
 
 def save(state):
+    """将验收状态落盘（0600 权限），供后续阶段复用。"""
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(state)); STATE.chmod(0o600)
 
 def request(path, token='', body=None):
+    """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
     req = Request('http://127.0.0.1:8001' + path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token}, data=json.dumps(body).encode() if body is not None else None)
     try:
         with urlopen(req, timeout=20) as response:
@@ -34,6 +43,7 @@ def request(path, token='', body=None):
         return error.code, json.load(error)
 
 def token_for(state, kind):
+    """获取指定角色的 access token，未登录时自动登录并缓存。"""
     if kind not in state['tokens']:
         account = state['accounts'][kind]
         status, data = request('/api/auth/login', body={'username': account['username'], 'password': account['password'], 'device_name': 'P15 Trial与资源API验收'})

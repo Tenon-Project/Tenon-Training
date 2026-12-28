@@ -1,3 +1,4 @@
+"""运行就绪只读检查：以 admin 身份请求集群容量与 GPU 池接口并落盘结果。"""
 import json
 from pathlib import Path
 from urllib.error import HTTPError
@@ -7,6 +8,7 @@ ROOT = next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_
 ACCOUNT = json.loads(Path(__file__).with_name('p14_actions_accounts.json.local').read_text())['accounts']['admin']
 
 def call(path, token='', body=None):
+    """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
     req = Request('http://127.0.0.1:8001' + path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token}, data=json.dumps(body).encode() if body is not None else None)
     try:
         with urlopen(req, timeout=20) as response:

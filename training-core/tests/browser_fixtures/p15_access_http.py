@@ -1,3 +1,10 @@
+"""P15 公共 HTTP 验收客户端：登录、请求封装与临时授权/恢复的交互协议。
+
+其他 p02/p03/p07/p08 等验收脚本复用本模块的 login/request/success。
+main 以 stdin/stdout JSON 行协议驱动 prepare/restore/exit 三阶段：
+prepare 临时授予 hpo.read 并采集权限矩阵快照，restore 还原角色与成员，
+exit 直接退出。账号密码来自环境变量 TRAINING_UIUX_TEST_PASSWORD。
+"""
 from __future__ import annotations
 
 import json
@@ -13,6 +20,7 @@ PASSWORD = os.environ['TRAINING_UIUX_TEST_PASSWORD']
 
 
 def request(path: str, token: str = '', *, body=None, method='GET'):
+    """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
     headers = {'Content-Type': 'application/json'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
@@ -25,6 +33,7 @@ def request(path: str, token: str = '', *, body=None, method='GET'):
 
 
 def success(path: str, token: str = '', **options):
+    """发起请求并要求成功（HTTP<400 且 status==1），否则抛 ValueError。"""
     status, envelope = request(path, token, **options)
     if status >= 400 or envelope.get('status') != 1:
         raise ValueError(f'{path}: HTTP {status}, {envelope.get("code", "")}')
@@ -32,11 +41,13 @@ def success(path: str, token: str = '', **options):
 
 
 def login(name: str):
+    """以指定账号登录，返回 (access_token, 用户信息)。"""
     value = success('/api/auth/login', body={'username': name, 'password': PASSWORD, 'device_name': 'Training UI 验收'}, method='POST')
     return value['access'], value['user']
 
 
 def main():
+    """执行临时授权 prepare/restore/exit 交互协议并输出权限矩阵快照。"""
     root, root_user = login('codex_uiux_p13_export_1005')
     member, member_user = login('codex_uiux_p13_member_1005')
     noperm, _ = login('codex_uiux_p13_noperm_1005')

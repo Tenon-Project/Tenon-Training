@@ -12,6 +12,8 @@ EXAMPLE_CONFIG = Path(__file__).with_name('acceptance-network.example.json')
 
 @dataclass(frozen=True)
 class AcceptanceNetwork:
+    """验收栈的网络拓扑：绑定/容器主机名、各服务端口与可信代理网段。"""
+
     bind_host: str
     container_host: str
     panel_port: int
@@ -27,22 +29,38 @@ class AcceptanceNetwork:
 
     @property
     def panel_url(self) -> str:
+        """返回 Panel 的 HTTP 访问地址。"""
         return f'http://{self.bind_host}:{self.panel_port}'
 
     @property
     def redis_url(self) -> str:
+        """返回 Redis 连接地址。"""
         return f'redis://{self.bind_host}:{self.redis_port}/0'
 
     @property
     def storage_endpoint(self) -> str:
+        """返回 S3 存储端点（host:port）。"""
         return f'{self.bind_host}:{self.storage_port}'
 
     @property
     def telemetry_url(self) -> str:
+        """返回 TDengine 遥测服务地址。"""
         return f'http://{self.bind_host}:{self.telemetry_port}'
 
 
 def load_network(path: Path) -> AcceptanceNetwork:
+    """读取并严格校验验收网络配置 JSON，返回冻结的拓扑对象。
+
+    Args:
+        path: 配置文件路径，必须为普通文件（拒绝符号链接）。
+
+    Returns:
+        校验通过的 AcceptanceNetwork 实例。
+
+    Raises:
+        ValueError: 文件缺失、字段不符、绑定地址非 IPv4 回环、
+            端口非互不重复的非特权端口或代理网段非明确私网时。
+    """
     if path.is_symlink() or not path.is_file():
         raise ValueError('验收网络配置必须为普通文件')
     value = json.loads(path.read_text())
@@ -70,13 +88,16 @@ def load_network(path: Path) -> AcceptanceNetwork:
 
 
 def network_path(state_path: Path) -> Path:
+    """返回验收网络配置路径：环境变量优先，否则取状态文件旁的 network.json。"""
     configured = os.getenv('TRAINING_E2E_NETWORK_CONFIG')
     return Path(configured).expanduser().absolute() if configured else state_path.parent / 'network.json'
 
 
 def network_for(state_path: Path) -> AcceptanceNetwork:
+    """加载与指定状态文件关联的验收网络配置。"""
     return load_network(network_path(state_path))
 
 
 def default_network() -> AcceptanceNetwork:
+    """加载默认（示例）验收网络配置。"""
     return load_network(Path(os.getenv('TRAINING_E2E_NETWORK_CONFIG', str(EXAMPLE_CONFIG))))

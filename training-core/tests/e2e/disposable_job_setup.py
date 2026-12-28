@@ -13,6 +13,21 @@ from live_http import Account, ApiClient, record
 
 
 def build_training_image(directory: Path, state: dict, remote: dict, *, suffix: str = '') -> str:
+    """在远程测试机构建验收训练镜像并返回镜像引用。
+
+    Args:
+        directory: 验收栈状态目录（含 tls/ca.pem）。
+        state: 验收栈状态字典。
+        remote: 远程节点信息（含 host）。
+        suffix: 可选镜像后缀，仅允许小写字母数字与连字符。
+
+    Returns:
+        构建出的镜像名称（含 owner 标签）。
+
+    Raises:
+        ValueError: 后缀非法时。
+        subprocess.CalledProcessError: docker build 失败时。
+    """
     if suffix and re.fullmatch(r'[a-z0-9-]{1,32}', suffix) is None:
         raise ValueError('验收镜像后缀非法')
     context = directory / ('training-image' + ('-' + suffix if suffix else ''))
@@ -36,6 +51,7 @@ def build_training_image(directory: Path, state: dict, remote: dict, *, suffix: 
 
 
 def main() -> None:
+    """命令行入口：构建镜像并经真实 API 建立 GPU 池、项目、实验与环境版本。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--host', required=True)

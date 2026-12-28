@@ -6,6 +6,7 @@ from urllib.request import Request, urlopen
 account = json.loads(Path(__file__).with_name('p14_actions_accounts.json.local').read_text())['accounts']['admin']
 origin = 'http://127.0.0.1:8001'
 def post(path, body, token=''):
+    """向本地 Panel 发起 JSON POST 请求，返回 (状态码, 响应体)。"""
     request = Request(origin + path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer '+token}, data=json.dumps(body).encode())
     with urlopen(request, timeout=20) as response:
         return response.status, json.load(response)

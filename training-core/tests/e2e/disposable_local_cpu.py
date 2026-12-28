@@ -22,6 +22,17 @@ else:
 
 
 def prepare_profile(path: Path) -> Path:
+    """为本机 CPU 节点生成独立 TLS 身份与私有配置目录。
+
+    Args:
+        path: 验收栈状态文件路径。
+
+    Returns:
+        本机节点专用 state.json 的路径。
+
+    Raises:
+        ValueError: 配置目录为符号链接或非私有目录时。
+    """
     state = read_state(path)
     root = path.parent / 'local-cpu'
     if not root.exists():
@@ -68,6 +79,7 @@ def prepare_profile(path: Path) -> Path:
 
 
 def main():
+    """命令行入口：重载 TLS 入口、注册本机 CPU 节点并启动节点容器。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('--state', required=True, type=Path)
     parser.add_argument('--image', required=True)

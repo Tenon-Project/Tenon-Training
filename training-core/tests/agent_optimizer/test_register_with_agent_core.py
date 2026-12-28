@@ -25,6 +25,7 @@ class TestManifestDeclaresAgentToolsService:
     """工具模块的注册必须经声明式系统服务授权。"""
 
     def test_system_services_declares_agent_tools(self, manifest):
+        """验证系统服务声明中 agent_tools 仅授权 module.register。"""
         services = manifest.get("system_services") or {}
         operations = services.get("agent_tools")
         assert isinstance(operations, list) and operations
@@ -32,6 +33,7 @@ class TestManifestDeclaresAgentToolsService:
         assert names == {"module.register"}
 
     def test_manifest_selects_provider_and_hook(self, manifest):
+        """验证清单正确选择 provider 与 Hook 组合。"""
         assert manifest["agent_tools"] == [{
             "module_id": "training-core",
             "hook_name": "invoke_operation",
@@ -46,10 +48,12 @@ class TestManifestDeclaresAgentToolsService:
             assert all(str(value).strip() for value in purpose.values())
 
     def test_no_agent_core_dependency(self, manifest):
+        """验证清单不再依赖已删除的 agent-core 插件。"""
         dep_ids = {item["id"] for item in manifest.get("dependencies") or []}
         assert "agent-core" not in dep_ids
 
     def test_no_agent_core_plugin_permissions(self, manifest):
+        """验证清单不再声明已删除插件的权限。"""
         names = {item["permission"] for item in manifest.get("permissions") or []}
         leaked = {name for name in names if "agent-core" in name}
         assert leaked == set(), f"仍声明了已删除插件的权限: {sorted(leaked)}"
@@ -74,6 +78,7 @@ class TestModuleSpecShape:
     """`build_module_spec()` 的产出必须是宿主能直接消费的结构。"""
 
     def test_spec_has_required_fields(self):
+        """验证模块声明包含 module_id、显示名与非空操作列表。"""
         spec = build_module_spec()
         assert spec.module_id == "training-core"
         assert spec.display_name
@@ -96,6 +101,7 @@ class TestModuleSpecShape:
 
 @pytest.mark.django_db(transaction=True)
 def test_restore_agent_catalog_keeps_loaded_runtime(ensure_training_core_runtime, monkeypatch):
+    """验证目录数据丢失后可重建且不触发插件重载。"""
     from src.apps.agent.models import AgentOperationModule
     from src.apps.plugin.core.manager import plugin_manager
 
@@ -116,6 +122,7 @@ def test_restore_agent_catalog_keeps_loaded_runtime(ensure_training_core_runtime
 
 @pytest.mark.django_db(transaction=True)
 def test_loader_registers_tools_and_catalog_applies_grants():
+    """验证加载器注册工具且目录按权限授权过滤工具集。"""
     from uuid import uuid4
 
     from src.apps.agent.models import AgentOperationModule

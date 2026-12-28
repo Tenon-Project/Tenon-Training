@@ -12,6 +12,12 @@ from disposable_stack import docker, private_write, read_state, network_for
 
 
 def require_quiescent_stack() -> None:
+    """确认当前为独立验收环境且 Panel/Worker/Scheduler 均已停止。
+
+    Raises:
+        RuntimeError: 环境不符、缺少状态目录、数据库归属不一致或
+            本轮核心服务仍在运行时。
+    """
     if (os.environ.get('TRAINING_E2E_DISPOSABLE') != '1'
             or os.environ.get('DJANGO_SETTINGS_MODULE') != 'disposable_settings'):
         raise RuntimeError('插件授权同步仅允许独立验收环境')
@@ -30,6 +36,14 @@ def require_quiescent_stack() -> None:
 
 
 def enable_plugin(plugin_id: str) -> None:
+    """在静默栈前提下同步清单到数据库并加载启用指定插件。
+
+    Args:
+        plugin_id: 待启用的插件 ID。
+
+    Raises:
+        RuntimeError: 前置条件不满足或插件最终未加载时。
+    """
     require_quiescent_stack()
     from src.apps.plugin.core.manager import PermissionNotApprovedError, plugin_manager
     from src.apps.plugin.permissions import get_manifest_approval_ids
@@ -139,6 +153,7 @@ def prepare_http_accounts() -> None:
 
 
 def main() -> None:
+    """命令行入口：在全新验收库建立账户、证书绑定节点、存储账户与插件。"""
     if os.environ.get('TRAINING_E2E_DISPOSABLE') != '1':
         raise RuntimeError('拒绝对非临时数据库写入验收数据')
     directory = Path(os.environ['TRAINING_E2E_STATE_DIRECTORY'])

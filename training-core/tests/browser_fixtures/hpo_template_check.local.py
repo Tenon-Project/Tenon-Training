@@ -11,6 +11,7 @@ base = f'/api/plugins/training-core/projects/{project}/hpo-studies'
 
 
 def request(path, token='', body=None):
+    """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
     req = Request(origin + path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
                   data=json.dumps(body).encode() if body is not None else None)
     try:

@@ -1,3 +1,4 @@
+"""P02 设置类读取的角色权限 HTTP 验收：通知偏好与 Secrets 的可见性矩阵。"""
 from __future__ import annotations
 
 from p15_access_http import login, request
@@ -7,6 +8,7 @@ OTHER_PROJECT = 'bc9254f3-f73e-4890-9676-833aaf23539c'
 
 
 def main():
+    """以三种角色请求通知偏好与 Secrets，断言权限矩阵符合预期。"""
     root, _ = login('codex_uiux_p13_export_1005')
     member, _ = login('codex_uiux_p13_member_1005')
     denied, _ = login('codex_uiux_p13_noperm_1005')

@@ -1,3 +1,8 @@
+"""P08 数据集动作权限的交互式 HTTP 验收：临时授予 dataset.read 后恢复原授权。
+
+以 stdin/stdout JSON 行协议驱动：prepare 授予权限（必要时加入项目），
+restore 校验未被外部修改后还原角色与成员关系，exit 校验已还原后退出。
+"""
 from __future__ import annotations
 
 import json

@@ -1,7 +1,9 @@
+"""P02 概览读取的角色权限 HTTP 验收：代码仓库列表与项目成员可见性。"""
 from p15_access_http import login, request
 
 
 def main():
+    """以三种角色请求仓库与成员列表，断言权限矩阵与重复快照一致性。"""
     tokens = {name: login('codex_uiux_p13_' + suffix + '_1005')[0] for name, suffix in [('admin', 'export'), ('member', 'member'), ('noperm', 'noperm')]}
     own = 'a932d74e-9376-4aba-8e59-7d6eccf14f89'
     foreign = 'bc9254f3-f73e-4890-9676-833aaf23539c'

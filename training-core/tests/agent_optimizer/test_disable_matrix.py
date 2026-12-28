@@ -24,10 +24,12 @@ TRAINING_ROOT = plugin_paths_for(__file__).root.parent
 
 
 def _plugin_model():
+    """返回插件 ORM 模型类，避免模块级导入触发应用未就绪。"""
     return import_module("src.apps.plugin.models").Plugin
 
 
 def _manifest(plugin_id: str) -> dict:
+    """读取指定插件的 plugin.yaml 清单并解析为字典。"""
     path = TRAINING_ROOT / plugin_id / "plugin.yaml"
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
@@ -40,6 +42,7 @@ class TestMergedDependencyMatrix(BaseTestCase):
         self.Plugin = _plugin_model()
 
     def test_retired_plugins_have_no_manifest(self):
+        """验证已退役插件既无清单文件也无残留源码。"""
         for retired in ("training-scheduler", "training-agent-optimizer"):
             root = TRAINING_ROOT / retired
             assert not (root / "plugin.yaml").exists()
@@ -65,6 +68,7 @@ class TestMergedDependencyMatrix(BaseTestCase):
         assert "agent-core" not in dep_ids
 
     def test_runner_docker_depends_only_on_core(self):
+        """验证 Docker runner 仅依赖 training-core。"""
         manifest = _manifest("training-runner-docker")
         dep_ids = {
             item["id"] for item in manifest.get("dependencies") or [] if isinstance(item, dict)
@@ -72,6 +76,7 @@ class TestMergedDependencyMatrix(BaseTestCase):
         assert dep_ids == {"training-core"}
 
     def test_runner_venv_depends_only_on_core(self):
+        """验证 venv runner 仅依赖 training-core。"""
         manifest = _manifest("training-runner-venv")
         dep_ids = {
             item["id"] for item in manifest.get("dependencies") or [] if isinstance(item, dict)
@@ -79,6 +84,7 @@ class TestMergedDependencyMatrix(BaseTestCase):
         assert dep_ids == {"training-core"}
 
     def test_core_disable_is_not_blocked_by_retired_dependents(self):
+        """验证已退役依赖者不会阻止 training-core 被禁用。"""
         self.Plugin.objects.update_or_create(
             name="training-core",
             defaults={

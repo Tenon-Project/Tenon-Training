@@ -1,3 +1,10 @@
+"""P16 只读账号脚本：创建 pipeline.read 只读账号并验证流水线权限矩阵。
+
+用法：``python p16_reader_accounts.local.py setup|check``。
+setup 原子创建只读角色与账号（已存在则仅校验）；check 以 admin/reader/noperm
+三身份请求 14 组流水线接口，断言读取放行、写入/跨项目被拒且流水线与
+运行记录不变。
+"""
 from __future__ import annotations
 import json
 import os
@@ -15,6 +22,7 @@ PROJECT = '66c00f28-53c0-4988-80e7-5b362f73feb7'
 PIPELINE = '34f1063b-3e09-4d8c-a150-397a7b9ddd02'
 
 def setup():
+    """创建 P16 只读角色与账号；状态已存在时仅校验账号仍存在。"""
     import django
     django.setup()
     from django.db import transaction
@@ -41,11 +49,13 @@ def setup():
     print(json.dumps({'reader_id': user.id, 'role_id': role.id}))
 
 def check():
+    """登录三身份并请求流水线接口，断言权限矩阵与数据不变。"""
     from urllib.request import Request, urlopen
     from urllib.error import HTTPError
     state = json.loads(STATE.read_text())
     existing = json.loads(Path(__file__).with_name('p14_actions_accounts.json.local').read_text())
     def request(path, token='', body=None):
+        """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
         req = Request(os.environ.get('TRAINING_UIUX_BASE_URL', 'http://127.0.0.1:8000') + path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token}, data=json.dumps(body).encode() if body is not None else None, method='POST' if body is not None else 'GET')
         try:
             with urlopen(req, timeout=20) as response:

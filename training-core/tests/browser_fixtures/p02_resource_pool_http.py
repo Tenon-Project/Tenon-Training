@@ -1,7 +1,9 @@
+"""P02 资源池绑定的 HTTP 验收：权限矩阵、非法 slug 拒绝与解绑幂等。"""
 from p15_access_http import login, request
 
 
 def main():
+    """执行资源池选项读取、绑定校验与解绑幂等的验收。"""
     own = 'a932d74e-9376-4aba-8e59-7d6eccf14f89'
     project = 'bc9254f3-f73e-4890-9676-833aaf23539c'
     tokens = {name: login('codex_uiux_p13_' + suffix + '_1005')[0] for name, suffix in [('admin', 'export'), ('member', 'member'), ('noperm', 'noperm')]}

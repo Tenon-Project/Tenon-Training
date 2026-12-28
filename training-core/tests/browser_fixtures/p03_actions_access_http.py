@@ -1,3 +1,8 @@
+"""P03 作业动作权限的交互式 HTTP 验收：临时授权 job.read 后验证列表可见性。
+
+以 stdin/stdout JSON 行协议驱动：prepare 授予权限并采集三身份的作业列表
+快照，restore 还原角色与成员关系，exit 校验已还原后退出。
+"""
 from __future__ import annotations
 
 import json
@@ -9,6 +14,7 @@ EXPERIMENT = '9d8af9d3-f466-476b-bfac-8ecc3dae9e62'
 PERMISSION = 'plugin.training-core.job.read'
 
 def main() -> None:
+    """按 stdin 指令执行 prepare/restore/exit 三阶段权限验收。"""
     root, _ = client.login('codex_uiux_p13_export_1005')
     _, member = client.login('codex_uiux_p13_member_1005')
     role_path = f"/api/permissions/roles/{member['roleId']}"

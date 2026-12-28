@@ -22,6 +22,7 @@ PARTITIONS = (('single-a', '单卡节点 A', ('0',)), ('single-b', '单卡节点
 
 
 def _private_json(path: Path) -> dict:
+    """读取必须为私有文件（非符号链接、无组/他人权限）的 JSON 状态。"""
     if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
         raise ValueError('拓扑状态必须为私有文件')
     value = json.loads(path.read_text())
@@ -31,6 +32,18 @@ def _private_json(path: Path) -> dict:
 
 
 def prepare_profiles(state_path: Path) -> list[dict]:
+    """为三个 GPU 分区生成 TLS 证书、节点状态并在 Panel 注册节点。
+
+    Args:
+        state_path: 验收栈状态文件路径。
+
+    Returns:
+        每个分区的 slot/name/devices/node_uuid/state_path 字典列表。
+
+    Raises:
+        ValueError: 拓扑目录非私有或节点身份与拓扑不一致时。
+        RuntimeError: TLS 入口归属不一致时。
+    """
     state = read_state(state_path)
     root = state_path.parent / 'gpu-topology'
     if not root.exists():
@@ -101,6 +114,7 @@ def prepare_profiles(state_path: Path) -> list[dict]:
 
 
 def main():
+    """命令行入口：按 1/1/2 GPU 分区启动三个 mTLS 验收节点并写回执。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--host', required=True)

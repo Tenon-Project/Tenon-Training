@@ -39,12 +39,26 @@ IMAGES = {
 
 
 def private_write(path: Path, content: str | bytes) -> None:
+    """以独占创建方式写入 0600 私有文件；目标已存在时报错。"""
     with path.open('xb') as output:
         path.chmod(0o600)
         output.write(content.encode() if isinstance(content, str) else content)
 
 
 def docker(*arguments: str, environment: dict[str, str] | None = None) -> str:
+    """执行 docker CLI；DOCKER_HOST 为 SSH 时对只读/管理子命令改走 SSH 透传。
+
+    Args:
+        arguments: docker 子命令与参数。
+        environment: 子进程环境变量。
+
+    Returns:
+        命令 stdout（去除首尾空白）。
+
+    Raises:
+        ValueError: 远程 Docker SSH 目标格式非法时。
+        RuntimeError: 命令失败或超时时。
+    """
     command = ['docker', *arguments]
     target = urlsplit((environment or {}).get('DOCKER_HOST', ''))
     if target.scheme == 'ssh' and arguments and arguments[0] in {'inspect', 'ps', 'info', 'network', 'restart', 'start', 'stop', 'rm'}:
@@ -66,6 +80,16 @@ def docker(*arguments: str, environment: dict[str, str] | None = None) -> str:
 
 
 def certificates(directory: Path, address: str, *, container_host: str | None = None) -> str:
+    """生成验收栈 TLS 材料：CA、服务端/节点证书与 ML-DSA-87 发布密钥。
+
+    Args:
+        directory: TLS 材料输出目录。
+        address: 验收入口地址（写入服务端证书 SAN）。
+        container_host: 容器宿主名，缺省取默认网络配置。
+
+    Returns:
+        节点客户端证书的 SHA-256 指纹（十六进制）。
+    """
     network = default_network()
     container_host = container_host or network.container_host
     now = datetime.now(timezone.utc)
@@ -117,6 +141,15 @@ def certificates(directory: Path, address: str, *, container_host: str | None = 
 
 
 def ensure_client_ca(directory: Path, ca_bytes: bytes) -> None:
+    """把额外的客户端 CA 追加进信任链；要求原始信任完整且文件私有。
+
+    Args:
+        directory: TLS 目录。
+        ca_bytes: 待追加的 PEM CA 证书串。
+
+    Raises:
+        ValueError: 追加内容不是 CA 证书、信任链不完整或文件非私有普通文件时。
+    """
     added = x509.load_pem_x509_certificates(ca_bytes)
     if not added or any(not cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca for cert in added):
         raise ValueError('客户端信任必须为 CA 证书')
@@ -140,6 +173,19 @@ def ensure_client_ca(directory: Path, ca_bytes: bytes) -> None:
 
 
 def ingress_configuration(state: dict, *, client_ca_file: str = 'ca.pem', network=None) -> str:
+    """渲染 nginx TLS 入口配置（Panel/存储/CVAT 三 server 块）。
+
+    Args:
+        state: 验收栈状态字典。
+        client_ca_file: 客户端 CA 文件名，仅允许 ca.pem 或 client-ca.pem。
+        network: 网络配置，缺省取默认网络。
+
+    Returns:
+        完整的 nginx.conf 文本。
+
+    Raises:
+        ValueError: CA 文件名非法、Docker 宿主地址非明确私网 IPv4 时。
+    """
     network = network or default_network()
     if client_ca_file not in {'ca.pem', 'client-ca.pem'}:
         raise ValueError('客户端 CA 文件名非法')
@@ -187,6 +233,17 @@ def ingress_configuration(state: dict, *, client_ca_file: str = 'ca.pem', networ
 
 
 def initialize(address: str) -> Path:
+    """创建独占验收栈：私有目录、随机凭据、TLS 证书与状态文件。
+
+    Args:
+        address: 验收入口地址，必须为私网地址。
+
+    Returns:
+        state.json 的路径。
+
+    Raises:
+        ValueError: 入口地址非私网时。
+    """
     network = default_network()
     if not ipaddress.ip_address(address).is_private:
         raise ValueError('验收入口必须绑定私网地址')
@@ -219,6 +276,17 @@ def initialize(address: str) -> Path:
 
 
 def read_state(path: Path) -> dict:
+    """读取并严格校验验收状态文件（私有、owner 合法、镜像固定摘要）。
+
+    Args:
+        path: state.json 路径。
+
+    Returns:
+        校验通过的状态字典。
+
+    Raises:
+        ValueError: 文件或父目录非私有、标识非法或镜像未固定摘要时。
+    """
     if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.parent.stat().st_mode & 0o077:
         raise ValueError('验收状态及其目录必须为私有文件')
     state = json.loads(path.read_text())
@@ -230,6 +298,19 @@ def read_state(path: Path) -> dict:
 
 
 def nginx_options(directory: Path, state: dict, *, publish: bool = True) -> list[str]:
+    """构造 nginx 容器的挂载与端口发布参数。
+
+    Args:
+        directory: 验收栈状态目录。
+        state: 验收栈状态字典。
+        publish: 是否发布 TLS 入口端口。
+
+    Returns:
+        docker run 的附加参数列表。
+
+    Raises:
+        ValueError: 客户端 CA 文件非私有普通文件时。
+    """
     network = network_for(directory / 'state.json')
     options = ['--memory=128m', '--mount', f'type=bind,src={directory}/nginx.conf,dst=/etc/nginx/nginx.conf,readonly']
     names = ('server.pem', 'server.key', 'ca.pem')
@@ -249,6 +330,15 @@ def nginx_options(directory: Path, state: dict, *, publish: bool = True) -> list
 
 
 def refresh_ingress(path: Path, state: dict) -> None:
+    """校验入口归属后原子替换 nginx 配置并重建入口容器。
+
+    Args:
+        path: state.json 路径。
+        state: 验收栈状态字典。
+
+    Raises:
+        RuntimeError: 现有 nginx 容器不属于本轮验收时。
+    """
     name = state['owner'] + '-nginx'
     owner = docker('inspect', '--format', '{{index .Config.Labels "' + OWNER_LABEL + '"}}', name)
     if owner != state['owner']:
@@ -266,6 +356,15 @@ def refresh_ingress(path: Path, state: dict) -> None:
 
 
 def start(path: Path, state: dict) -> None:
+    """启动本轮独占的 PostgreSQL、Redis、RustFS 与 TLS 入口容器。
+
+    Args:
+        path: state.json 路径。
+        state: 验收栈状态字典。
+
+    Raises:
+        RuntimeError: 同名基础容器已存在时（要求先查看状态或明确回收）。
+    """
     network = network_for(path)
     directory, owner = path.parent, state['owner']
     existing = docker('ps', '-a', '--filter', f'label={OWNER_LABEL}={owner}', '--format', '{{.Names}}').splitlines()
@@ -297,6 +396,18 @@ def start(path: Path, state: dict) -> None:
 
 
 def environment_for(path: Path, state: dict) -> dict[str, str]:
+    """组装独立验收栈子进程环境变量（数据库/Redis/S3/TDengine/mTLS 等）。
+
+    Args:
+        path: state.json 路径。
+        state: 验收栈状态字典。
+
+    Returns:
+        合并后的环境变量字典。
+
+    Raises:
+        RuntimeError: TDengine 回执缺失、非私有或不属于本轮验收时。
+    """
     network = network_for(path)
     telemetry = path.parent / 'telemetry.json'
     if telemetry.is_symlink() or not telemetry.is_file() or telemetry.stat().st_mode & 0o077:
@@ -340,6 +451,15 @@ def environment_for(path: Path, state: dict) -> dict[str, str]:
 
 
 def start_telemetry(path: Path, state: dict) -> None:
+    """启动独立 TDengine 容器，等待就绪并轮换初始 root 口令。
+
+    Args:
+        path: state.json 路径。
+        state: 验收栈状态字典。
+
+    Raises:
+        RuntimeError: 回执非法、同名容器归属不符或 60 秒内未就绪时。
+    """
     network = network_for(path)
     import requests
     receipt = path.parent / 'telemetry.json'
@@ -407,6 +527,7 @@ def start_telemetry(path: Path, state: dict) -> None:
 
 
 def main() -> int:
+    """命令行入口：init/start/telemetry/ingress/status/stop/run 子命令分发。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=('init', 'start', 'telemetry', 'ingress', 'status', 'stop', 'run'))
     parser.add_argument('--state', type=Path)

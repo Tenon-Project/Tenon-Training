@@ -18,6 +18,7 @@ pytestmark = pytest.mark.e2e
 
 @pytest.mark.parametrize('crash', [False, True], ids=['graceful', 'sigkill'])
 def test_committed_project_survives_and_uncommitted_update_rolls_back(crash):
+    """验证已提交项目跨 PostgreSQL 重启存活且未提交更新回滚。"""
     configured = os.getenv('TRAINING_DATABASE_E2E_STATE')
     if not configured:
         pytest.skip('需要显式配置独立 PostgreSQL 验收环境')

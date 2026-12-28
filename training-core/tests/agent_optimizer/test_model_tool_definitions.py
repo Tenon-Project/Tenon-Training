@@ -1,3 +1,8 @@
+"""训练模块工具定义投影到 Agent 模型工具的正向测试。
+
+验证 build_module_spec 产出的操作规格经 _spec_from_operation 转换后，
+在各权限模式下到达 LLM 的描述、JSON Schema、审批标记与权限码均正确。
+"""
 from dataclasses import asdict
 
 import pytest
@@ -14,6 +19,7 @@ from src.apps.agent.tools.plugin_tools import _spec_from_operation
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", sorted(PermissionMode.ALL))
 async def test_declared_tools_reach_model_with_approval_and_schema(monkeypatch, mode):
+    """验证声明的工具按权限模式到达模型且携带审批标记与正确 Schema。"""
     module = build_module_spec()
     specs = tuple(
         _spec_from_operation(module.module_id, module.hook_name, asdict(operation))
@@ -23,6 +29,7 @@ async def test_declared_tools_reach_model_with_approval_and_schema(monkeypatch, 
     captured = {}
 
     def respond(messages, info):
+        """模型替身：捕获到达的工具定义并返回固定文本。"""
         captured.update({tool.name: tool for tool in info.function_tools})
         return ModelResponse(parts=[TextPart("已读取工具定义")])
 

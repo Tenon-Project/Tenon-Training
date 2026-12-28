@@ -8,6 +8,7 @@ import pytest
 
 
 def test_scheduler_job_transition_accepts_internal_actor_and_rejects_claimed_identity(monkeypatch):
+    """验证作业状态迁移只接受内部 actor 而拒绝调用方伪造身份。"""
     from backend.exceptions import CrossPluginAuthzError
     from backend.scheduler.services.plugin_apis_v3 import _scheduler_service_actor
     from backend.services import job_query
@@ -32,6 +33,7 @@ def test_scheduler_job_transition_accepts_internal_actor_and_rejects_claimed_ide
 
 
 def test_public_queue_write_api_checks_the_host_user_and_permission(monkeypatch):
+    """验证公共队列写 API 校验宿主用户身份与队列管理权限。"""
     from backend.scheduler import hooks
     from backend.scheduler.services import plugin_apis_v3
     from src.plugin_sdk.errors import PluginPermissionError
@@ -58,6 +60,7 @@ def test_public_queue_write_api_checks_the_host_user_and_permission(monkeypatch)
 
 
 def _scheduler_admin(*, granted: bool = True) -> MagicMock:
+    """构造带权限校验开关的插件 mock，granted 控制校验结果。"""
     plugin = MagicMock()
     plugin.host_check_user_permission.return_value = granted
     return plugin
@@ -81,7 +84,10 @@ def _plugin_api(monkeypatch) -> MagicMock:
 
 
 class TestSchedulerReadTools:
+    """调度器只读工具适配器测试。"""
+
     def test_list_queue_projects_read_actor(self, monkeypatch):
+        """验证队列快照查询携带 scheduler.read 权限的 actor。"""
         from backend.agent_optimizer.adapters.scheduler import execute_scheduler_read
 
         stub = _plugin_api(monkeypatch)
@@ -100,6 +106,7 @@ class TestSchedulerReadTools:
         assert actor['permissions'] == ('training.scheduler.read',)
 
     def test_list_gpu_pools_passes_read_permission(self, monkeypatch):
+        """验证资源池列表查询传递读权限 actor。"""
         from backend.agent_optimizer.adapters.scheduler import execute_scheduler_read
 
         stub = _plugin_api(monkeypatch)
@@ -112,6 +119,7 @@ class TestSchedulerReadTools:
         assert actor['permissions'] == ('training.scheduler.read',)
 
     def test_gpu_inventory_serializes_dataclass(self, monkeypatch):
+        """验证 GPU 库存 dataclass 结果被序列化为字典。"""
         from dataclasses import dataclass
 
         from backend.agent_optimizer.adapters.scheduler import execute_scheduler_read
@@ -132,6 +140,7 @@ class TestSchedulerReadTools:
         }
 
     def test_invalid_actor_fails_closed(self, monkeypatch):
+        """验证缺少 user_id 的 actor 以失败关闭方式拒绝。"""
         from backend.agent_optimizer.adapters.scheduler import execute_scheduler_read
 
         _plugin_api(monkeypatch)
@@ -141,6 +150,7 @@ class TestSchedulerReadTools:
         assert result['error'] == 'scheduler_error'
 
     def test_unknown_read_operation_rejected(self, monkeypatch):
+        """验证未知只读操作被拒绝并返回明确错误。"""
         from backend.agent_optimizer.adapters.scheduler import execute_scheduler_read
 
         _plugin_api(monkeypatch)
@@ -151,10 +161,14 @@ class TestSchedulerReadTools:
 
 
 class TestSchedulerWriteApproval:
+    """调度器写操作审批门控测试。"""
+
     def _plugin(self) -> MagicMock:
+        """返回具备调度管理权限的插件 mock。"""
         return _scheduler_admin()
 
     def test_non_admin_never_requests_approval(self, monkeypatch):
+        """验证无管理权限的用户不会发起审批请求。"""
         from backend.agent_optimizer.adapters import training_write
 
         request = MagicMock()
@@ -168,12 +182,14 @@ class TestSchedulerWriteApproval:
         request.assert_not_called()
 
     def test_requeue_requests_approval_with_kind(self, monkeypatch):
+        """验证重排请求携带正确的审批 kind 与资源 ID。"""
         from backend.agent_optimizer.adapters import training_write
         from src.plugin_sdk.services.business_approval import BusinessApprovalDecision
 
         captured: list[object] = []
 
         def fake_request(request):
+            """审批请求替身：捕获请求并返回 pending 决策。"""
             captured.append(request)
             return BusinessApprovalDecision(
                 approval_id='a1',
@@ -202,6 +218,7 @@ class TestSchedulerWriteApproval:
         assert result['decision'] == 'pending'
 
     def test_adjust_priority_validation_rejects_out_of_range(self, monkeypatch):
+        """验证优先级越界时在审批前被参数校验拒绝。"""
         from backend.agent_optimizer.adapters import training_write
 
         called: list[object] = []
@@ -222,6 +239,7 @@ class TestSchedulerWriteApproval:
         assert called == []
 
     def test_missing_job_id_rejected_before_approval(self, monkeypatch):
+        """验证缺少 job_id 时在发起审批前即被拒绝。"""
         from backend.agent_optimizer.adapters import training_write
 
         called: list[object] = []
@@ -243,7 +261,10 @@ class TestSchedulerWriteApproval:
 
 
 class TestApprovedSchedulerReplay:
+    """已批准调度操作重放测试。"""
+
     def test_revoked_permission_blocks_approved_replay(self, monkeypatch):
+        """验证权限被回收后已批准的重放被阻断。"""
         from backend.agent_optimizer.adapters import training_write
 
         stub = _plugin_api(monkeypatch)
@@ -259,6 +280,7 @@ class TestApprovedSchedulerReplay:
         stub.api_queue_requeue.assert_not_called()
 
     def test_requeue_replays_with_admin_actor(self, monkeypatch):
+        """验证重放以 admin 权限 actor 调用队列 API。"""
         from backend.agent_optimizer.adapters import training_write
 
         stub = _plugin_api(monkeypatch)
@@ -278,6 +300,7 @@ class TestApprovedSchedulerReplay:
         assert actor['user_id'] == 5
 
     def test_adjust_priority_replays_with_priority(self, monkeypatch):
+        """验证调优先级重放携带正确的 job_id 与 priority 参数。"""
         from backend.agent_optimizer.adapters import training_write
 
         stub = _plugin_api(monkeypatch)
@@ -297,6 +320,7 @@ class TestApprovedSchedulerReplay:
         }
 
     def test_invalid_priority_never_calls_scheduler(self, monkeypatch):
+        """验证非法优先级（如 bool）被拦截且不调用调度 API。"""
         from backend.agent_optimizer.adapters import training_write
 
         stub = _plugin_api(monkeypatch)
@@ -314,7 +338,10 @@ class TestApprovedSchedulerReplay:
 
 
 class TestInvokeOperationRouting:
+    """调度器操作路由测试。"""
+
     def test_scheduler_read_routed_to_adapter(self, monkeypatch):
+        """验证只读调度操作路由到调度适配器。"""
         from backend.agent_optimizer import hooks
 
         called: list[tuple] = []
@@ -336,6 +363,7 @@ class TestInvokeOperationRouting:
         assert called and called[0][0] == 'training.list_queue'
 
     def test_scheduler_write_routed_to_write_adapter(self, monkeypatch):
+        """验证写调度操作路由到写适配器并带插件实例。"""
         from backend.agent_optimizer import hooks
 
         called: list[tuple] = []
@@ -361,7 +389,10 @@ class TestInvokeOperationRouting:
 
 
 class TestModuleSpecSchedulerTools:
+    """模块声明中调度器工具的契约测试。"""
+
     def test_scheduler_tools_declared_with_permissions(self):
+        """验证调度器读写工具的风险级别与权限声明正确。"""
         from backend.agent_optimizer.operations import build_module_spec
 
         operations = {op.operation_id: op for op in build_module_spec().operations}
@@ -387,6 +418,7 @@ class TestModuleSpecSchedulerTools:
             assert operation.requires_approval is True
 
     def test_adjust_priority_schema_bounds(self):
+        """验证调优先级 Schema 的边界与必填字段正确。"""
         from backend.agent_optimizer.operations import get_spec
 
         schema = get_spec('training.adjust_job_priority')['parameters_schema']

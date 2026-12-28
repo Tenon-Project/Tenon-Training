@@ -15,12 +15,14 @@ STATE = Path(__file__).with_name('p15_reader_recovery.json.local')
 PROJECT = 'bc9254f3-f73e-4890-9676-833aaf23539c'
 
 def request(path, token='', body=None):
+    """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
     req = Request('http://127.0.0.1:8001'+path, headers={'Content-Type':'application/json','Authorization':'Bearer '+token}, data=json.dumps(body).encode() if body is not None else None)
     try:
         with urlopen(req, timeout=20) as response: return response.status, json.load(response)
     except HTTPError as exc: return exc.code, json.load(exc)
 
 def login(account):
+    """以指定账号登录并返回 access token。"""
     status, data = request('/api/auth/login', body={'username':account['username'],'password':account['password'],'device_name':'P15读取恢复验收'})
     assert status == 200 and data['status'] == 1
     return data['data']['access']

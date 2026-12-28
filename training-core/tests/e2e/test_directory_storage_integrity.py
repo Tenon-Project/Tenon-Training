@@ -17,6 +17,7 @@ pytestmark = pytest.mark.e2e
 
 
 def test_uploaded_directory_preserves_every_path_size_and_sha256():
+    """验证目录上传后每个路径、大小与 SHA-256 与清单一致且对象可回读。"""
     configured = os.environ.get('TRAINING_DATASET_E2E_STATE')
     if not configured:
         pytest.skip('需要显式配置独立目录上传验收环境')
@@ -64,6 +65,7 @@ def test_uploaded_directory_preserves_every_path_size_and_sha256():
         secret_key=state['s3_password'], secure=False)
     unique = {(digest, size) for size, digest in expected.values()}
     def verify(item):
+        """从对象存储回读单个内容对象并校验大小与哈希。"""
         digest, expected_size = item
         response = storage.get_object('training-acceptance',
             f'plugin/training-core/cas/{digest[:2]}/{digest}')

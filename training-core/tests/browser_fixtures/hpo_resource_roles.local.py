@@ -1,3 +1,9 @@
+"""P15 资源角色验收脚本：创建受限角色账号并经真实 API 验证 HPO 权限矩阵。
+
+用法：``python hpo_resource_roles.local.py setup|members|check``。
+setup 创建 writer/noenv 两个受限角色并加入项目；members 补授权实验读取；
+check 以多角色身份发起 14 组越权/非法参数请求，断言拒绝状态码且研究列表不变。
+"""
 import json
 import os
 import secrets
@@ -17,6 +23,7 @@ EXPERIMENT = '9d8af9d3-f466-476b-bfac-8ecc3dae9e62'
 BASE = f'/api/plugins/training-core/projects/{PROJECT}/hpo-studies'
 
 def request(path, token='', body=None):
+    """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
     req = Request('http://127.0.0.1:8001' + path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token}, data=json.dumps(body).encode() if body is not None else None)
     try:
         with urlopen(req, timeout=20) as response:
@@ -25,6 +32,7 @@ def request(path, token='', body=None):
         return error.code, json.load(error)
 
 def login(account):
+    """以指定账号登录并返回 access token。"""
     status, data = request('/api/auth/login', body={'username': account['username'], 'password': account['password'], 'device_name': 'P15普通身份配置验收'})
     assert status == 200 and data['status'] == 1
     return data['data']['access']

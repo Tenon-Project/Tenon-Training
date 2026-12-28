@@ -1,3 +1,10 @@
+"""P14 模型动作权限验收账号脚本：创建三身份账号并验证模型列表权限矩阵。
+
+用法：``python p14_actions_accounts.local.py setup|check``。
+setup 原子创建 admin/reader/noperm 账号与只读角色（已存在则仅校验）；
+check 登录三身份、把 reader 加入项目后请求 10 组模型接口，断言读取放行、
+写入/跨项目/无权限被拒且模型列表无残留变化。
+"""
 from __future__ import annotations
 
 import json
@@ -16,6 +23,7 @@ PROJECT = '66c00f28-53c0-4988-80e7-5b362f73feb7'
 
 
 def setup():
+    """创建 P14 三身份账号与只读角色；状态已存在时仅校验账号仍存在。"""
     import django
     django.setup()
     from django.db import transaction
@@ -48,10 +56,12 @@ def setup():
 
 
 def check():
+    """登录三身份并请求模型接口，断言权限矩阵与列表最终状态。"""
     from urllib.request import Request, urlopen
     from urllib.error import HTTPError
     state = json.loads(STATE.read_text())
     def request(path, token='', body=None):
+        """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
         req = Request('http://127.0.0.1:8000' + path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
                       data=json.dumps(body).encode() if body is not None else None, method='POST' if body is not None else 'GET')
         try:

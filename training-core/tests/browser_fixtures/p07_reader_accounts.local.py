@@ -1,3 +1,9 @@
+"""P07 只读验收账号脚本：创建受限只读角色账号并验证环境预设权限矩阵。
+
+用法：``python p07_reader_accounts.local.py setup|check``。
+setup 创建只读角色与账号（已存在则仅校验）；check 以 admin/reader/noperm
+三身份请求 14 组环境预设接口，断言读取放行、写入与跨项目被拒且版本不变。
+"""
 from __future__ import annotations
 import json
 import os
@@ -15,6 +21,7 @@ PRESET = '5a99ef63-d06e-55ef-9e3e-76730805ccf6'
 VERSION = 'ebe89841-ae3a-5d95-a95e-98b1baca5941'
 
 def setup():
+    """创建 P07 只读角色与账号；状态文件已存在时仅校验账号仍存在。"""
     import django
     django.setup()
     from django.db import transaction
@@ -41,11 +48,13 @@ def setup():
     print(json.dumps({'reader_id': user.id, 'role_id': role.id}))
 
 def check():
+    """以三身份请求环境预设接口，断言只读矩阵与版本数据不变。"""
     from urllib.request import Request, urlopen
     from urllib.error import HTTPError
     state = json.loads(STATE.read_text())
     existing = json.loads(Path(__file__).with_name('p14_actions_accounts.json.local').read_text())
     def request(path, token='', body=None):
+        """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
         req = Request('http://127.0.0.1:8001' + path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token}, data=json.dumps(body).encode() if body is not None else None, method='POST' if body is not None else 'GET')
         try:
             with urlopen(req, timeout=20) as response: return response.status, json.load(response)

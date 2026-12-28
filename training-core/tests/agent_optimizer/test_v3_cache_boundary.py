@@ -12,6 +12,7 @@ PLUGIN_ROOT = plugin_paths_for(__file__).root
 
 
 def test_manifest_no_longer_declares_optimizer_tensorboard_namespace() -> None:
+    """验证清单不再声明优化器时代的 tensorboard_scan 缓存命名空间。"""
     manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
     assert manifest["api_version"] == 2
@@ -23,6 +24,7 @@ def test_manifest_no_longer_declares_optimizer_tensorboard_namespace() -> None:
 
 
 def test_core_tensorboard_scan_has_no_redis_escape_hatch() -> None:
+    """验证 TensorBoard 扫描服务源码不含绕过 SDK 的 Redis 直访。"""
     source = (PLUGIN_ROOT / "backend" / "services" / "tensorboard_scan.py").read_text(
         encoding="utf-8"
     )

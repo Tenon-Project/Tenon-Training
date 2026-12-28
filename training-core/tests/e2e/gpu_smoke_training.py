@@ -12,6 +12,7 @@ from ultralytics import YOLO
 
 
 def main() -> None:
+    """命令行入口：执行单批次 CUDA 训练冒烟，可选恢复探针模式。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('--recovery-probe', action='store_true')
     parser.add_argument('--canary-env', default='TRAINING_ACCEPTANCE_CANARY')

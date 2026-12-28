@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""HTTP-level e2e tests against running training-core stack at localhost:8100.
+"""针对 localhost:8100 运行中的 training-core 栈执行 HTTP 级 e2e 测试。
 
-Usage:
+用法：
   docker compose -f docker-compose.training-e2e.yml up -d
   E2E_TOKEN=... E2E_PANEL_CONTAINER=... python3 plugins/training-core/tests/e2e_http_runner.py
 
-The live Panel must expose a host-reachable S3 storage public endpoint and use a
-non-root S3 storage service account capable of AssumeRole STS issuance.
+在线 Panel 必须暴露主机可达的 S3 存储公共端点，并使用能够签发
+AssumeRole STS 的非 root S3 存储服务账号。
 """
 from __future__ import annotations
 import json, os, sys, uuid, time
@@ -17,6 +17,7 @@ PANEL_CONTAINER = os.environ.get('E2E_PANEL_CONTAINER', '').strip()
 
 
 def _load_token() -> str:
+    """从环境变量或令牌文件加载 E2E access token，缺失时退出。"""
     token = os.environ.get('E2E_TOKEN', '').strip()
     if token:
         return token
@@ -40,6 +41,7 @@ HEADERS = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json
 
 
 def req(method: str, path: str, body=None, headers=None) -> tuple[int, dict]:
+    """向 E2E 栈发起 HTTP 请求，返回 (状态码, 响应体)；非 JSON 响应包装为 _raw。"""
     url = f'{BASE}{path}'
     data = None
     if body is not None:
@@ -66,6 +68,7 @@ def unwrap(body: dict) -> dict:
 
 passed, failed = 0, 0
 def assert_eq(a, b, label):
+    """比较实际与期望值并累计通过/失败计数。"""
     global passed, failed
     if a == b:
         print(f'  ✓ {label}')
@@ -76,6 +79,7 @@ def assert_eq(a, b, label):
 
 
 def step(title):
+    """打印测试阶段分隔标题。"""
     print(f'\n=== {title} ===')
 
 

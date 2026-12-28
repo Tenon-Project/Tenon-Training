@@ -1,3 +1,8 @@
+"""P12 Tracking 只读账号脚本：创建 tracking.read 受限角色与两个对照账号。
+
+状态文件已存在时仅校验账号仍存在并输出；否则原子创建角色、reader/noperm
+两个账号（reader 绑定角色），并以 0600 权限落盘账号信息。
+"""
 import json
 import os
 import secrets
@@ -9,6 +14,7 @@ STATE = Path(__file__).with_name('p12_read_scope_20261016.json.local')
 
 
 def main():
+    """创建或校验 P12 Tracking 只读验收账号。"""
     django.setup()
     from django.db import transaction
     from src.apps.user_manager.models import User

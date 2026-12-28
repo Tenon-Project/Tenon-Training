@@ -1,3 +1,4 @@
+"""P02 Webhook 的 HTTP 验收：权限矩阵、幂等键语义与临时夹具清理。"""
 import json
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -5,6 +6,7 @@ from p15_access_http import BASE, login, request
 
 
 def keyed_post(path, token, body, key):
+    """发起带 Idempotency-Key 的 POST 请求，返回 (状态码, 响应体)。"""
     req = Request(BASE + path, method='POST', data=json.dumps(body).encode(), headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', 'Idempotency-Key': key})
     try:
         with urlopen(req, timeout=45) as response:
@@ -14,6 +16,7 @@ def keyed_post(path, token, body, key):
 
 
 def main():
+    """执行 Webhook 读取权限、幂等创建、载荷校验拒绝与清理验收。"""
     project = 'bc9254f3-f73e-4890-9676-833aaf23539c'
     own = 'a932d74e-9376-4aba-8e59-7d6eccf14f89'
     base = '/api/plugins/training-core/projects/' + project + '/notifications/webhooks'

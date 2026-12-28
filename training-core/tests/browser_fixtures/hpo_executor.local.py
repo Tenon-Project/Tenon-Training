@@ -1,3 +1,10 @@
+"""HPO 执行身份验收脚本：创建非项目成员账号并通过真实 API 验证启动被拒。
+
+用法：``python hpo_executor.local.py setup|check|cleanup``。
+setup 创建超管账号并建立 HPO 研究；check 以该身份重复请求启动，断言被
+403 executor_not_member 拒绝且研究状态与 trial 表无任何变化；cleanup
+删除研究、账号及关联数据并做库完整性校验。
+"""
 import json
 import os
 import secrets
@@ -19,10 +26,12 @@ BASE = f'/api/plugins/training-core/projects/{PROJECT}/hpo-studies'
 NAME = 'UI验收-P15-执行身份-1014'
 
 def save(state):
+    """将验收状态落盘（0600 权限），供后续阶段复用。"""
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(state)); STATE.chmod(0o600)
 
 def call(path, token='', body=None):
+    """向本地 Panel 发起 JSON API 请求，返回 (状态码, 响应体)。"""
     req = Request('http://127.0.0.1:8001'+path, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer '+token}, data=json.dumps(body).encode() if body is not None else None)
     try:
         with urlopen(req, timeout=20) as response: return response.status, json.load(response)

@@ -7,6 +7,7 @@ import pytest
 
 
 def _context(operation: str, *, args: dict | None = None, actor: dict | None = None):
+    """构造 Guard 执行上下文，用于模拟已批准 Agent 写操作的重放场景。"""
     from src.plugin_sdk import guard
 
     return guard.ExecuteContext(
@@ -30,6 +31,7 @@ def _context(operation: str, *, args: dict | None = None, actor: dict | None = N
 
 
 def _handlers():
+    """加载 training-core 的 Guard 处理器模块。"""
     from src.apps.plugin.core.sandbox import enter_plugin_context, exit_plugin_context
     from pathlib import Path
 
@@ -43,6 +45,7 @@ def _handlers():
 
 
 def test_submit_job_executor_replays_approved_submit(monkeypatch):
+    """验证提交作业执行器能正确重放已批准的提交操作。"""
     handlers = _handlers()
     plugin = MagicMock()
     calls = []
@@ -65,6 +68,7 @@ def test_submit_job_executor_replays_approved_submit(monkeypatch):
 
 
 def test_kill_job_executor_surfaces_business_failure(monkeypatch):
+    """验证终止作业执行器在业务失败时正确上报错误信息。"""
     handlers = _handlers()
 
     monkeypatch.setattr(handlers, "get_plugin", lambda plugin_id: MagicMock())
@@ -82,6 +86,7 @@ def test_kill_job_executor_surfaces_business_failure(monkeypatch):
 
 
 def test_executor_fails_closed_when_plugin_unavailable(monkeypatch):
+    """验证插件不可用时执行器以失败关闭（fail-closed）方式拒绝执行。"""
     handlers = _handlers()
 
     monkeypatch.setattr(
@@ -102,6 +107,7 @@ def test_executor_fails_closed_when_plugin_unavailable(monkeypatch):
     ("adjust_job_priority", "api_queue_adjust_priority", {"priority": 10}),
 ])
 def test_scheduler_executor_rechecks_requester(operation, api_name, options, monkeypatch):
+    """验证调度器执行器会重新校验请求者权限并拒绝伪造身份。"""
     from backend.agent_optimizer.adapters import scheduler
     from backend.scheduler.services import plugin_apis_v3
 
