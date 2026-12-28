@@ -23,6 +23,14 @@ import training_core_test_factories as F
 
 @pytest.fixture
 def actor():
+    """构造带用户池的超管操作者上下文。
+
+    Args:
+        无（夹具不接收外部参数）。
+
+    Returns:
+        ActorContext: 用户标识为 1001 的超管操作者上下文。
+    """
     from backend.dtos import ActorContext
     pool = F.make_user_pool(user_id=1001, total='1000')
     return ActorContext(user_id=1001, username='e2e-user', is_superuser=True)
@@ -30,11 +38,27 @@ def actor():
 
 @pytest.fixture
 def project(actor):
+    """为操作者创建一个配额 100 的测试项目。
+
+    Args:
+        actor: 项目归属的操作者夹具。
+
+    Returns:
+        Project: 归属该操作者的项目模型实例。
+    """
     return F.make_project(owner_user_id=actor.user_id, pool_total='100')
 
 
 @pytest.fixture(autouse=True)
 def declared_project_plugin(monkeypatch):
+    """绑定已声明的项目插件，并把数据集服务的数据网关指向该插件上下文。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        已绑定 SDK 上下文的插件对象。
+    """
     plugin = F.bind_declared_worker_plugin(monkeypatch)
     from backend.services import dataset
 
@@ -44,6 +68,7 @@ def declared_project_plugin(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_large_directory_pages(actor, project, django_assert_max_num_queries):
+    """万级文件目录的分页、搜索、大小写前缀与跨项目校验均按预期工作。"""
     from backend.services import dataset as ds
 
     version = F.make_dataset_version(project_id=project.id)
@@ -71,6 +96,7 @@ def test_large_directory_pages(actor, project, django_assert_max_num_queries):
 
 @pytest.mark.django_db(transaction=True)
 def test_dataset_version_with_manifest_enqueues_index_worker(actor, project, monkeypatch):
+    """带清单的数据集版本在事务提交后入队索引任务，且幂等键稳定不泄漏长 key。"""
     import backend as training_backend
     from backend.services import dataset as ds
 
@@ -115,6 +141,7 @@ def test_dataset_version_with_manifest_enqueues_index_worker(actor, project, mon
 
 @pytest.mark.django_db(transaction=True)
 def test_b1_list_dataset_versions(actor, project):
+    """列出数据集的全部版本，且版本号与创建顺序一致。"""
     from backend.services import dataset as ds
 
     v1 = ds.create_dataset(
@@ -134,6 +161,7 @@ def test_b1_list_dataset_versions(actor, project):
 
 @pytest.mark.django_db(transaction=True)
 def test_dataset_file_preview_returns_presigned_url_without_backend_stream(actor, project, monkeypatch):
+    """文件预览返回预签名 URL，后端不得代为读取对象内容。"""
     from backend.services import dataset as ds
 
     class FakePlugin:
@@ -180,6 +208,7 @@ def test_dataset_file_preview_returns_presigned_url_without_backend_stream(actor
 
 @pytest.mark.django_db(transaction=True)
 def test_reserve_dataset_allows_first_committed_version(actor, project, monkeypatch):
+    """预留的数据集可以提交首个版本，版本号与数据集归属正确。"""
     from backend.services import dataset as ds
 
     class FakePlugin:
@@ -213,6 +242,7 @@ def test_reserve_dataset_allows_first_committed_version(actor, project, monkeypa
 
 @pytest.mark.django_db(transaction=True)
 def test_b2_list_preset_versions(actor, project, monkeypatch):
+    """环境预设版本按序号倒序列出，且各版本的镜像配置完整保留。"""
     from backend.services import envpreset as ep
     F.bind_declared_worker_plugin(monkeypatch)
 
@@ -235,6 +265,7 @@ def test_b2_list_preset_versions(actor, project, monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_b3_prepare_upload_web_normalizes_storage_port_result(actor, project, monkeypatch):
+    """Web 直传预签名地址按对外端口归一，提交后用 etag 推导内容哈希。"""
     from backend.services import dataset as ds
 
     class FakePlugin:
@@ -287,6 +318,7 @@ def test_b3_prepare_upload_web_normalizes_storage_port_result(actor, project, mo
 
 @pytest.mark.django_db(transaction=True)
 def test_b3_directory_upload_prepares_chunks_completes_manifest_and_indexes(actor, project, monkeypatch):
+    """目录上传全链路：分片预签名、大文件分片、清单合并、提交后索引可见。"""
     from backend.dtos import DatasetUploadFileSpec
     from backend.services import dataset as ds
 
@@ -415,6 +447,7 @@ def test_b3_directory_upload_prepares_chunks_completes_manifest_and_indexes(acto
 
 @pytest.mark.django_db(transaction=True)
 def test_directory_presign_failure_is_retryable_without_exposing_storage_details(actor, project, monkeypatch):
+    """存储预签名失败时返回 503 可重试错误，且不泄漏内部地址与凭据。"""
     from backend.exceptions import UpstreamUnavailable
     from backend.services import dataset as ds
 
@@ -440,6 +473,7 @@ def test_directory_presign_failure_is_retryable_without_exposing_storage_details
 
 @pytest.mark.django_db(transaction=True)
 def test_b3_directory_upload_skips_file_when_sha256_matches_cas(actor, project, monkeypatch):
+    """文件 SHA-256 命中 CAS 时标记跳过上传，且不签发任何分块地址。"""
     from backend.dtos import DatasetUploadFileSpec
     from backend.services import dataset as ds
 
@@ -538,6 +572,7 @@ def test_b3_directory_upload_skips_file_when_sha256_matches_cas(actor, project, 
 
 @pytest.mark.django_db(transaction=True)
 def test_b3_directory_tree_reads_worker_indexed_manifest(actor, project, monkeypatch):
+    """索引任务未执行时目录树为空，执行后按清单回填文件行。"""
     from backend.services import dataset as ds
 
     class FakePlugin:
@@ -600,6 +635,7 @@ def test_b3_directory_tree_reads_worker_indexed_manifest(actor, project, monkeyp
 
 @pytest.mark.django_db(transaction=True)
 def test_b3_directory_manifest_index_does_not_require_tempfile(actor, project, monkeypatch):
+    """清单索引在临时目录不可用时仍能流式解析并落库文件行。"""
     from backend.services import dataset as ds
 
     import hashlib
@@ -632,6 +668,7 @@ def test_b3_directory_manifest_index_does_not_require_tempfile(actor, project, m
 
 @pytest.mark.django_db(transaction=True)
 def test_b3_directory_upload_rejects_path_traversal(actor, project):
+    """目录上传拒绝含路径回溯的文件名，抛出校验错误。"""
     from backend.dtos import DatasetUploadFileSpec
     from backend.exceptions import ValidationError
     from backend.services import dataset as ds
@@ -818,6 +855,7 @@ def test_b3_prepare_upload_sftp_rejects_unsafe_version(actor, project):
 
 @pytest.mark.django_db(transaction=True)
 def test_b3_prepare_upload_invalid_type(actor, project):
+    """不支持的上传类型被拒绝，抛出校验错误。"""
     from backend.services import dataset as ds
     from backend.exceptions import ValidationError
     v1 = ds.create_dataset(
@@ -827,7 +865,7 @@ def test_b3_prepare_upload_invalid_type(actor, project):
     with pytest.raises(ValidationError):
         ds.prepare_upload(
             actor, project_id=str(project.id), dataset_id=v1.dataset_id,
-            version='v2', upload_type='ftp', file_name='x',  # invalid
+            version='v2', upload_type='ftp', file_name='x',  # 非法上传类型
         )
 
 

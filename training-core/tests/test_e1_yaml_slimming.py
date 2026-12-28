@@ -30,9 +30,19 @@ def _plugin_dir(plugin_id: str) -> Path:
 
 @pytest.fixture(autouse=True)
 def _sensitive_cache_master_key(monkeypatch):
+    """注入测试专用的插件密钥缓存主密钥。
+
+    Args:
+        monkeypatch: pytest 的补丁夹具，用于在测试结束后自动还原改动。
+
+    Returns:
+        None: 仅设置环境变量，不返回夹具产物。
+    """
     monkeypatch.setenv("PLUGIN_SECRET_MASTER_KEY", "test-e1-plugin-cache-key")
 
 
+# E1 阶段各插件的瘦身期望：hook_keys 列出必须从 plugin.yaml 移除的业务段，
+# counts 给出这些段经声明式来源合并后应有的条目数量。
 E1_EXPECTATIONS = {
     "training-runner-docker": {
         "hook_keys": ("events", "audit_actions", "scheduler_jobs"),
@@ -84,11 +94,28 @@ E1_EXPECTATIONS = {
 
 
 def _load_raw_manifest(plugin_id: str) -> dict:
+    """读取插件 plugin.yaml 的原始内容，不做任何加载期加工。
+
+    Args:
+        plugin_id: 插件标识。
+
+    Returns:
+        dict: plugin.yaml 解析出的字典，文件为空时返回空字典。
+    """
     plugin_dir = _plugin_dir(plugin_id)
     return yaml.safe_load((plugin_dir / "plugin.yaml").read_text(encoding="utf-8")) or {}
 
 
 def _effective_hook_manifest(plugin_id: str) -> tuple[dict, dict]:
+    """合并插件类的 Hook 定义与 YAML 声明，得到生效的 Hook 清单。
+
+    Args:
+        plugin_id: 插件标识。
+
+    Returns:
+        tuple[dict, dict]: 前一项为插件类内声明的 Hook 清单，后一项为与 YAML
+        合并后的生效清单。
+    """
     loader = PluginLoader()
     plugin_dir = _plugin_dir(plugin_id)
     manifest = loader.load_manifest(str(plugin_dir))
@@ -108,6 +135,7 @@ def _effective_hook_manifest(plugin_id: str) -> tuple[dict, dict]:
 
 @pytest.mark.parametrize("plugin_id,expectation", E1_EXPECTATIONS.items())
 def test_e1_plugins_keep_hook_business_sections_out_of_yaml(plugin_id, expectation):
+    """验证 E1 插件的 Hook 业务段已从 plugin.yaml 中移除。"""
     raw = _load_raw_manifest(plugin_id)
 
     for key in expectation["hook_keys"]:
@@ -118,6 +146,7 @@ def test_e1_plugins_keep_hook_business_sections_out_of_yaml(plugin_id, expectati
 
 @pytest.mark.parametrize("plugin_id,expectation", E1_EXPECTATIONS.items())
 def test_e1_plugins_expose_business_sections_through_declared_sources(plugin_id, expectation):
+    """验证业务段仍可通过声明式来源暴露且条目数符合预期。"""
     hook_manifest, effective = _effective_hook_manifest(plugin_id)
 
     for key, count in expectation["counts"].items():
@@ -128,6 +157,7 @@ def test_e1_plugins_expose_business_sections_through_declared_sources(plugin_id,
 
 @pytest.mark.django_db(transaction=True)
 def test_sdk_hook_callable_handlers_receive_sdk_context():
+    """验证 SDK Hook 注册的可调用 handler 能收到 SDK 上下文并正常响应请求。"""
     from src.apps.plugin.models import Plugin as PluginModel
     from src.apps.plugin.permissions import get_manifest_approval_ids
 
