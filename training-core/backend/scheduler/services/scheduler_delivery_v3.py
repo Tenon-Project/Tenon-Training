@@ -1276,6 +1276,7 @@ def deliver_prepared_single_entries(
     deliver_core: Callable[[str, dict[str, object]], object],
     deliver_runner: Callable[[str, str, str, dict[str, object]], object],
     durable_dispatch: bool = False,
+    on_core_ensured: Callable[[str], None] | None = None,
 ) -> SchedulerDeliveryBatch:
     """按 Core ensure、Runner、Core commit、Queue ACK 顺序协调派发。
 
@@ -1291,6 +1292,7 @@ def deliver_prepared_single_entries(
         deliver_core: 调用 Core 服务的回调。
         deliver_runner: 向 Runner 派发任务的回调。
         durable_dispatch: 是否走持久派发台账路径（记录补偿账本与版本证明）。
+        on_core_ensured: Core 确认首次预留状态后、调用可能耗时的 Runner 前通知队列。
 
     Returns:
         含逐条交付结论与精确状态计数的冻结批次。
@@ -1307,6 +1309,7 @@ def deliver_prepared_single_entries(
         not callable(build_envelope)
         or not callable(deliver_core)
         or not callable(deliver_runner)
+        or (on_core_ensured is not None and not callable(on_core_ensured))
     ):
         raise TypeError("delivery callbacks 必须可调用")
     results: list[SchedulerDeliveryItem] = []
@@ -1435,6 +1438,17 @@ def deliver_prepared_single_entries(
                 None,
             ))
             continue
+        # QueueEntry resource reservation and the authoritative Core allocating
+        # transition are committed now. Runner may synchronously prepare an
+        # environment for minutes; publish this exact state before its RPC.
+        # A best-effort SSE failure must never undo an already committed
+        # reservation or turn it into a retryable dispatch failure.
+        if (on_core_ensured is not None and _phase == "prepared"
+                and (not _replayed or prepared.status == "prepared")):
+            try:
+                on_core_ensured(prepared.job_id)
+            except Exception as exc:
+                Log.warning("[training-scheduler] reservation notification failed: {}", type(exc).__name__)
         runner_intent = _rebuild_intent(intent)
         try:
             current_envelope, payload = _envelope_payload(

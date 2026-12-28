@@ -263,6 +263,11 @@ def run_scheduler_tick_v3(
         now=current_time,
         limit=config.dispatch_limit,
     )
+    def notify_reserved(job_id: str) -> None:
+        from ...services.queue_realtime_stream import publish_queue_job_updates
+
+        publish_queue_job_updates((job_id,))
+
     result = run_single_entry_scheduler_cycle(
         repository,
         now=current_time,
@@ -274,6 +279,7 @@ def run_scheduler_tick_v3(
         build_envelope=adapter.build_envelope,
         deliver_core=adapter.deliver_core,
         deliver_runner=adapter.deliver_runner, durable_dispatch=True,
+        on_core_ensured=notify_reserved,
     )
     for item in result.delivery.items:
         if item.status in {"acknowledged", "ack_replayed"} and item.receipt is not None:

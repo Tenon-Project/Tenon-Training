@@ -58,6 +58,7 @@ def run_single_entry_scheduler_cycle(
     deliver_core: Callable[[str, dict[str, object]], object],
     deliver_runner: Callable[[str, str, str, dict[str, object]], object],
     durable_dispatch: bool = False,
+    on_core_ensured: Callable[[str], None] | None = None,
 ) -> SchedulerCycleResult:
     """执行一轮有界调度周期，所有外部副作用都通过回调注入。
 
@@ -73,6 +74,7 @@ def run_single_entry_scheduler_cycle(
         deliver_core: 向 Core 侧投递事件的回调。
         deliver_runner: 向 runner 投递派发指令的回调。
         durable_dispatch: 是否走持久化派发路径。
+        on_core_ensured: Core 确认资源已预留、Runner 尚未开始调用时通知队列。
 
     Returns:
         含规划、准备与投递三段结果的 SchedulerCycleResult。
@@ -91,7 +93,8 @@ def run_single_entry_scheduler_cycle(
         deliver_core,
         deliver_runner,
     )
-    if any(not callable(callback) for callback in callbacks):
+    if (any(not callable(callback) for callback in callbacks)
+            or (on_core_ensured is not None and not callable(on_core_ensured))):
         raise TypeError("scheduler cycle callbacks 必须可调用")
     planning = plan_scheduler_cycle(
         repository,
@@ -112,6 +115,7 @@ def run_single_entry_scheduler_cycle(
         build_envelope=build_envelope,
         deliver_core=deliver_core,
         deliver_runner=deliver_runner, durable_dispatch=durable_dispatch,
+        on_core_ensured=on_core_ensured,
     )
     return SchedulerCycleResult(planning, preparation, delivery)
 

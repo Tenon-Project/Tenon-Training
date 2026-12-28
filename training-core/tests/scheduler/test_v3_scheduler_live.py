@@ -12,7 +12,7 @@ from test_v3_scheduler_host_adapter import _job_payload
 pytestmark = pytest.mark.unit
 
 
-def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
+def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch) -> None:
     from backend.scheduler.services.scheduler_live_v3 import run_scheduler_tick_v3
 
     from backend.repositories.dispatch_ledger import EVENT
@@ -58,10 +58,27 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
     core = SchedulerJobStateV3Service(data, caller_plugin_id="training-scheduler")
     plugin_calls: list[tuple[str, str]] = []
     core_calls: list[str] = []
+    queue_notifications = []
+
+    def queue_changed(job_ids):
+        assert tuple(job_ids) == (job_id,)
+        current_entry = repository.get_queue_entry_by_job(job_id)
+        persisted = data.repository("TrainingJob").get(key=RecordKey(job_id))
+        # This observes the transactionally committed projection, not a
+        # speculative scheduling or running phase.
+        queue_notifications.append((current_entry.state, persisted.fields["state"]))
+
+    monkeypatch.setattr(
+        "backend.services.queue_realtime_stream.publish_queue_job_updates",
+        queue_changed,
+    )
 
     def call_plugin_api(plugin_id: str, api_name: str, payload: dict[str, object]):
         plugin_calls.append((plugin_id, api_name))
         assert (plugin_id, api_name) == ("training-runner-docker", "training.runner.dispatch.v3")
+        # Actual runner can take minutes to prepare. The user must already be
+        # notified of the resource reservation before the blocking RPC starts.
+        assert queue_notifications == [("allocating", "allocating")]
         return _receipt_payload(payload)
 
     plugin = SimpleNamespace(
@@ -143,6 +160,7 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
     assert entry is not None and entry.state == "dispatched"
     persisted = data.repository("TrainingJob").get(key=RecordKey(job_id))
     assert persisted.fields["state"] == "running"
+    assert queue_notifications == [("allocating", "allocating"), ("dispatched", "running")]
     events = data.repository("JobOutboxEvent").list(DataQuery(
         filters=(DataFilter("event_type", "eq", EVENT),), page_size=2,
     ))
