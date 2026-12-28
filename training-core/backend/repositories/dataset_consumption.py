@@ -1,4 +1,4 @@
-"""Declared-data repository for dataset consumption profiles."""
+"""数据集消费模板的声明式数据仓储。"""
 
 from __future__ import annotations
 
@@ -29,6 +29,11 @@ _FIELDS = frozenset({
 
 
 def _text(value: object, *, field: str, maximum: int) -> str:
+    """校验文本字段非空且未超长。
+
+    Raises:
+        ValueError: 非字符串、为空或超长。
+    """
     if type(value) is not str:
         raise ValueError(f"{field} 必须是字符串")
     result = value.strip()
@@ -38,6 +43,11 @@ def _text(value: object, *, field: str, maximum: int) -> str:
 
 
 def _json_object(value: object) -> Mapping[str, Any]:
+    """把校验摘要归一为键排序的不可变映射。
+
+    Raises:
+        ValueError: 值不是对象。
+    """
     if type(value) is not dict:
         raise ValueError("validation_json 必须是对象")
     normalized = json.loads(json.dumps(value, ensure_ascii=False, sort_keys=True))
@@ -46,6 +56,25 @@ def _json_object(value: object) -> Mapping[str, Any]:
 
 @dataclass(frozen=True, slots=True)
 class DatasetConsumptionProfileRecord:
+    """数据集消费模板的只读记录。
+
+    Attributes:
+        id: 模板记录 ID。
+        project_id: 所属项目 ID。
+        dataset_version_id: 关联的数据集版本 ID。
+        provider_plugin_id: 提供方插件 ID。
+        template_id: 提供方模板 ID。
+        display_name: 展示名。
+        data_entry_path: 数据入口路径。
+        entrypoint: 消费入口命令。
+        args: 入口参数。
+        environment_requirement: 环境要求。
+        validation_summary: 校验摘要。
+        created_at: 创建时间。
+        version: 乐观锁版本号。
+        created: 本次调用是否为新建。
+    """
+
     id: str
     project_id: str
     dataset_version_id: str
@@ -63,6 +92,11 @@ class DatasetConsumptionProfileRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "DatasetConsumptionProfileRecord":
+        """从宿主数据记录构造只读记录，校验字段集与并发版本。
+
+        Raises:
+            ValueError: 记录类型、字段集、版本号、args 或时间字段非法。
+        """
         if type(value) is not RecordDTO or value.relations or set(value.fields) != _FIELDS:
             raise ValueError("消费模板返回字段无效")
         if type(value.version) is not int or value.version < 0:
@@ -98,6 +132,21 @@ class DatasetConsumptionProfileRecord:
 
 @dataclass(frozen=True, slots=True)
 class DatasetConsumptionProfileDraft:
+    """注册数据集消费模板的入参草稿。
+
+    Attributes:
+        project_id: 所属项目 ID。
+        dataset_version_id: 关联的数据集版本 ID。
+        provider_plugin_id: 提供方插件 ID。
+        template_id: 提供方模板 ID。
+        display_name: 展示名。
+        data_entry_path: 数据入口路径。
+        entrypoint: 消费入口命令。
+        args: 入口参数。
+        environment_requirement: 环境要求。
+        validation_summary: 校验摘要。
+    """
+
     project_id: str
     dataset_version_id: str
     provider_plugin_id: str
@@ -111,15 +160,23 @@ class DatasetConsumptionProfileDraft:
 
 
 class DatasetConsumptionRepository:
+    """数据集消费模板仓储：按自然键幂等注册，并提供版本内查询。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定插件声明式数据客户端。
+
+        Raises:
+            TypeError: 传入的不是精确的 ``DataClient``。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _filters(draft: DatasetConsumptionProfileDraft) -> tuple[DataFilter, ...]:
+        """构造自然键过滤条件：数据集版本 + 提供方插件 + 模板。"""
         return (
             DataFilter("dataset_version_id", "eq", draft.dataset_version_id),
             DataFilter("provider_plugin_id", "eq", draft.provider_plugin_id),
@@ -128,6 +185,7 @@ class DatasetConsumptionRepository:
 
     @staticmethod
     def _values(draft: DatasetConsumptionProfileDraft) -> dict[str, object]:
+        """把草稿展开为记录字段字典。"""
         return {
             "project_id": draft.project_id,
             "dataset_version_id": draft.dataset_version_id,
@@ -142,6 +200,18 @@ class DatasetConsumptionRepository:
         }
 
     def register(self, draft: DatasetConsumptionProfileDraft) -> DatasetConsumptionProfileRecord:
+        """按自然键幂等注册消费模板：已存在则带版本号更新，否则新建。
+
+        Args:
+            draft: 模板草稿。
+
+        Returns:
+            注册后的模板记录。
+
+        Raises:
+            TypeError: 草稿类型不符。
+            ValueError: 自然键查询响应形状非法。
+        """
         if type(draft) is not DatasetConsumptionProfileDraft:
             raise TypeError("draft 类型无效")
         with self.__data.transaction() as transaction:
@@ -172,6 +242,14 @@ class DatasetConsumptionRepository:
         return DatasetConsumptionProfileRecord.from_dto(record)
 
     def list_for_version(self, dataset_version_id: str) -> tuple[DatasetConsumptionProfileRecord, ...]:
+        """列出某数据集版本下的全部消费模板。
+
+        Returns:
+            模板记录元组，最多 200 条。
+
+        Raises:
+            ValueError: 数量超过单页上限或响应形状非法。
+        """
         page = self.__data.repository("DatasetConsumptionProfile").list(DataQuery(
             filters=(DataFilter("dataset_version_id", "eq", dataset_version_id),),
             ordering=(DataSort("provider_plugin_id"), DataSort("template_id"), DataSort("id")),
@@ -182,6 +260,14 @@ class DatasetConsumptionRepository:
         return tuple(DatasetConsumptionProfileRecord.from_dto(item) for item in page.records)
 
     def get(self, profile_id: str) -> DatasetConsumptionProfileRecord | None:
+        """按 ID 读取单个消费模板。
+
+        Returns:
+            模板记录；不存在时返回 ``None``。
+
+        Raises:
+            ValueError: 响应形状非法。
+        """
         page = self.__data.repository("DatasetConsumptionProfile").list(DataQuery(
             filters=(DataFilter("id", "eq", profile_id),), page_size=1,
         ))

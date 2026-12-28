@@ -1,4 +1,4 @@
-"""Crash-recoverable declared-data materialization for ExperimentArchive."""
+"""ExperimentArchive 归档物化的崩溃可恢复声明式数据工作流。"""
 
 from __future__ import annotations
 
@@ -35,12 +35,22 @@ _LOG_FIELDS = frozenset({"object_key", "seq", "level", "byte_size"})
 
 
 def _one(page: object, *, label: str) -> RecordDTO | None:
+    """把分页响应收敛为至多一条记录。
+
+    Raises:
+        ValueError: 响应类型、总数或记录数不一致。
+    """
     if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
         raise ValueError(f"{label} Host 响应无效")
     return page.records[0] if page.records else None
 
 
 def _record(value: object, fields: frozenset[str], *, label: str, versioned: bool = False) -> RecordDTO:
+    """校验记录字段集与（可选的）并发版本一致性。
+
+    Raises:
+        ValueError: 记录类型、字段集不符或并发版本不一致。
+    """
     if type(value) is not RecordDTO or value.relations or set(value.fields) != fields:
         raise ValueError(f"{label} Host 返回字段无效")
     if versioned and (
@@ -51,6 +61,11 @@ def _record(value: object, fields: frozenset[str], *, label: str, versioned: boo
 
 
 def _time(value: object, *, label: str) -> datetime:
+    """把时间取值解析为带时区的 datetime。
+
+    Raises:
+        ValueError: 无法解析或缺少时区信息。
+    """
     parsed = value if type(value) is datetime else parse_datetime_value(value)
     if type(parsed) is not datetime or parsed.tzinfo is None:
         raise ValueError(f"{label} 无效")
@@ -59,12 +74,31 @@ def _time(value: object, *, label: str) -> datetime:
 
 @dataclass(frozen=True, slots=True)
 class ArchiveJobSnapshot:
+    """归档物化所需的最小任务快照。
+
+    Attributes:
+        id: 任务 ID。
+        fields: 任务字段字典，键集合固定为 ``_JOB_FIELDS``。
+    """
+
     id: str
     fields: dict[str, object]
 
 
 @dataclass(frozen=True, slots=True)
 class ArchiveMaterializationClaim:
+    """一次归档物化声明的结果。
+
+    Attributes:
+        id: 声明记录 ID；无声明时为空。
+        job: 关联的任务快照。
+        version: 声明乐观锁版本号。
+        state: 声明状态，running、completed、busy 或 failed。
+        reused: 是否复用了已有声明或已完成归档。
+        guarded: 是否属于受保护日志归档路径。
+        capture_incomplete: 日志采集是否不完整。
+    """
+
     id: str
     job: ArchiveJobSnapshot
     version: int
@@ -76,6 +110,15 @@ class ArchiveMaterializationClaim:
 
 @dataclass(frozen=True, slots=True)
 class ArchiveMetric:
+    """归档用的训练指标点。
+
+    Attributes:
+        step: 步数。
+        name: 指标名。
+        value: 指标值。
+        recorded_at: 记录时间。
+    """
+
     step: int
     name: str
     value: object
@@ -84,6 +127,17 @@ class ArchiveMetric:
 
 @dataclass(frozen=True, slots=True)
 class ArchiveLogChunk:
+    """归档用的日志分块引用。
+
+    Attributes:
+        id: 分块记录 ID。
+        object_key: 日志对象键。
+        seq: 全局序号。
+        level: 日志等级。
+        byte_size: 字节数。
+        attempt_handle: 受保护路径下的执行尝试句柄，普通路径为空。
+    """
+
     id: str
     object_key: str
     seq: int
@@ -94,6 +148,15 @@ class ArchiveLogChunk:
 
 @dataclass(frozen=True, slots=True)
 class ArchiveCommitResult:
+    """归档提交结论。
+
+    Attributes:
+        archive_id: 归档记录 ID；未提交时为空。
+        status: 提交后的声明状态。
+        reused: 是否复用了已存在的归档。
+        superseded: 声明是否已被替换而放弃提交。
+    """
+
     archive_id: str
     status: str
     reused: bool
@@ -101,15 +164,27 @@ class ArchiveCommitResult:
 
 
 class ArchiveMaterializationRepository:
+    """归档物化仓储：声明领取、有界读取、凭证校验与提交或放弃。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定插件声明式数据客户端。
+
+        Raises:
+            TypeError: 传入的不是精确的 ``DataClient``。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _archive(repository, job_id: str) -> RecordDTO | None:
+        """按任务 ID 读取已提交的归档记录。
+
+        Raises:
+            ValueError: 分页响应形状非法或字段集不符。
+        """
         value = _one(repository.list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),), page_size=1,
             select=tuple(sorted(_ARCHIVE_FIELDS)),
@@ -118,6 +193,11 @@ class ArchiveMaterializationRepository:
 
     @staticmethod
     def _claim(repository, job_id: str) -> RecordDTO | None:
+        """按任务 ID 读取归档物化声明记录。
+
+        Raises:
+            ValueError: 分页响应形状非法、字段集或并发版本不符。
+        """
         value = _one(repository.list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),), page_size=1,
             select=tuple(sorted(_CLAIM_FIELDS)),
@@ -128,6 +208,12 @@ class ArchiveMaterializationRepository:
 
     @staticmethod
     def _job(repository, job_id: str) -> ArchiveJobSnapshot:
+        """读取任务快照并要求已终态结算。
+
+        Raises:
+            NotFound: 任务不存在。
+            ValidationError: 任务尚未终态或未结算实际 GPU 时。
+        """
         value = repository.get(key=RecordKey(job_id), select=tuple(sorted(_JOB_FIELDS)))
         if value is None:
             raise NotFound("训练任务不存在")
@@ -139,13 +225,26 @@ class ArchiveMaterializationRepository:
 
     @staticmethod
     def _guarded_ready(transaction,job_id):
+        """判定任务的受保护日志是否已完整就绪。
+
+        Args:
+            transaction: 当前数据事务。
+            job_id: 任务 ID。
+
+        Returns:
+            三元组 ``(guarded, ready, incomplete)``：是否走受保护归档路径、
+            是否已就绪可归档、日志采集是否不完整。
+
+        Raises:
+            ValueError: 游标分页响应形状非法。
+        """
         page=transaction.repository('TrainingReliableOutputCursor').list(DataQuery(
             filters=(DataFilter('job_id','eq',job_id),),page_size=100,
             select=('terminal_final_sequence','terminal_ack_sequence','next_sequence','capture_incomplete')))
         if page.total>len(page.records):
             return True,False,True
-        # Prep-only failed tasks and collection-only tasks may have guarded
-        # platform logs even without a formal process cursor.
+        # 仅预处理失败的任务和仅采集的任务，即使没有正式进程游标，
+        # 也可能存在受保护的平台日志。
         intents=_rows(transaction.repository('JobOutboxEvent'),(DataFilter('aggregate_id','eq',job_id),
             DataFilter('event_type','eq',PLATFORM_LOG_INTENT_EVENT)),('payload_json',),ordering=('id',))
         if any(not isinstance(row.fields['payload_json'],dict) or row.fields['payload_json'].get('state')!='committed'
@@ -166,6 +265,12 @@ class ArchiveMaterializationRepository:
 
     @staticmethod
     def _lock_guarded_job(transaction,job):
+        """复验任务归属与终态并借乐观锁写入固定任务行。
+
+        Raises:
+            NotFound: 任务已删除。
+            IDORError: 项目、实验归属或终态不匹配。
+        """
         repository=transaction.repository('TrainingJob')
         row=repository.get(key=RecordKey(job.id),select=('project_id','experiment_id','state'))
         if row is None:
@@ -178,6 +283,19 @@ class ArchiveMaterializationRepository:
     def claim(
         self, job_id: str, *, now: datetime, claim_timeout: timedelta,
     ) -> ArchiveMaterializationClaim:
+        """领取或复用归档物化声明，超时未完成的声明可被抢占。
+
+        Args:
+            job_id: 任务 ID。
+            now: 当前时间，必须带时区。
+            claim_timeout: 声明有效期，介于 1 分钟到 1 小时之间。
+
+        Returns:
+            归档物化声明结果。
+
+        Raises:
+            ValidationError: 任务 ID、时间或超时参数非法。
+        """
         if type(job_id) is not str or not job_id or len(job_id) > 64:
             raise ValidationError("job_id 无效")
         if type(now) is not datetime or now.tzinfo is None:
@@ -224,6 +342,24 @@ class ArchiveMaterializationRepository:
 
     def _paged(self, repository_name: str, job_id: str, fields: frozenset[str], *,
                ordering: tuple[DataSort, ...], maximum: int, extra_filters=(),require_complete=False) -> tuple[RecordDTO, ...]:
+        """分页读取指定仓储的记录，受最大行数上限约束。
+
+        Args:
+            repository_name: 目标仓储名。
+            job_id: 任务 ID。
+            fields: 允许的字段集合。
+            ordering: 排序声明。
+            maximum: 最大读取行数。
+            extra_filters: 附加过滤条件。
+            require_complete: 为真时要求总量不超过 ``maximum``，否则报冲突。
+
+        Returns:
+            记录元组。
+
+        Raises:
+            ValueError: 分页响应形状非法或超过行数上限。
+            Conflict: 要求完整读取但总量超出上限。
+        """
         records: list[RecordDTO] = []
         page_number = 1
         while len(records) < maximum:
@@ -245,6 +381,14 @@ class ArchiveMaterializationRepository:
         return tuple(_record(item, fields, label=f"{repository_name} archive") for item in records)
 
     def metrics(self, job_id: str) -> tuple[ArchiveMetric, ...]:
+        """读取任务的训练指标点用于归档。
+
+        Returns:
+            指标元组，最多 10000 条。
+
+        Raises:
+            ValueError: 分页响应形状非法或超过上限。
+        """
         records = self._paged(
             "TrainingJobMetric", job_id, _METRIC_FIELDS,
             ordering=(DataSort("recorded_at"), DataSort("id")), maximum=10_000,
@@ -255,15 +399,27 @@ class ArchiveMaterializationRepository:
         ) for item in records)
 
     def log_chunks(self, job_id: str, *, guarded=False) -> tuple[ArchiveLogChunk, ...]:
+        """读取归档所需日志分块，受保护路径额外并入历史迟到回执。
+
+        Args:
+            job_id: 任务 ID。
+            guarded: 是否走受保护日志归档路径。
+
+        Returns:
+            日志分块元组。
+
+        Raises:
+            IDORError: 历史回执游标或日志对象归属不匹配。
+            Conflict: 受保护路径日志数量超出有界读取上限。
+        """
         records = self._paged("TrainingJobLogChunk",job_id,_LOG_FIELDS,
             ordering=(DataSort("seq"),DataSort("id")),maximum=5000,require_complete=guarded)
         result=[ArchiveLogChunk(id=str(item.key.id),object_key=str(item.fields['object_key']),
             seq=int(item.fields['seq']),level=str(item.fields['level'] or 'info'),byte_size=int(item.fields['byte_size']))
             for item in records]
         if guarded:
-            # Only historical late receipts lack a global TrainingJobLogChunk.
-            # Include them in distinct per-attempt archive files, never splice
-            # old late bytes into current stdout/stderr.
+            # 仅历史迟到回执缺少对应的 TrainingJobLogChunk 行。它们按执行尝试
+            # 归入独立的归档文件，绝不把迟到的旧字节拼接进当前 stdout/stderr。
             receipts=self._paged('TrainingReliableOutputReceipt',job_id,
                 frozenset(('cursor_id','object_key','sequence','stream','byte_size')),
                 ordering=(DataSort('sequence'),DataSort('id')),maximum=5000,require_complete=True,
@@ -285,6 +441,16 @@ class ArchiveMaterializationRepository:
         return tuple(result)
 
     def reserve_guarded_write(self,claim,payload):
+        """校验并持久化受保护归档的写入凭证。
+
+        Args:
+            claim: 归档物化声明，必须是受保护路径且版本一致。
+            payload: 归档写入意图载荷。
+
+        Raises:
+            IDORError: 非受保护声明、意图与声明不匹配。
+            Conflict: 声明已被替换。
+        """
         if not claim.guarded:
             raise IDORError('普通归档不能写入保护日志归档')
         job,project,experiment=claim.job.id,str(claim.job.fields['project_id']),str(claim.job.fields['experiment_id'])
@@ -302,14 +468,25 @@ class ArchiveMaterializationRepository:
             }),idempotency_key=_key('guarded-archive-intent',job,claim.id,claim.version),select=('event_type',))
 
     def abandon_guarded_write(self,claim,payload):
-        # A superseded/failed archive may have written some immutable parts.
-        # Persist exact tombstones only if this manifest is not the committed archive;
-        # delayed writes of that claim cannot resurrect any part afterwards.
+        """为被替换或失败的受保护归档写入精确墓碑。
+
+        仅在该清单不是已提交归档时写入：此声明的延迟写入此后无法复活任何分片。
+
+        Args:
+            claim: 归档物化声明。
+            payload: 归档写入意图载荷。
+
+        Raises:
+            IDORError: 销毁意图与原始写入凭证不符。
+        """
+        # 被替换或失败的归档可能已经写入部分不可变分片。
+        # 仅当该清单不是已提交归档时才持久化精确墓碑；
+        # 此后该声明的延迟写入无法复活任何分片。
         job,project,experiment=claim.job.id,str(claim.job.fields['project_id']),str(claim.job.fields['experiment_id'])
         manifest,parts=validate_archive_intent(payload,job=job,project=project,experiment=experiment)
         with self.__data.transaction() as transaction:
             if transaction.repository('TrainingJob').get(key=RecordKey(job),select=('state',)) is None:
-                return  # owned-job deletion already included all durable intents
+                return  # 归属任务的删除流程已包含全部持久意图
             self._lock_guarded_job(transaction,claim.job)
             existing=self._archive(transaction.repository('ExperimentArchive'),job)
             if existing is not None and existing.fields['bundle_object_key']==manifest['key']:
@@ -318,7 +495,7 @@ class ArchiveMaterializationRepository:
             found=outbox.list(DataQuery(filters=(DataFilter('idempotency_key','eq',_key('guarded-archive-intent',job,claim.id,claim.version)),),
                 page_size=1,select=('payload_json',)))
             if not found.records:
-                return  # no external guarded write was permitted
+                return  # 未获准任何外部受保护写入
             intent=found.records[0]
             if intent.fields['payload_json']!=payload:
                 raise IDORError('可靠归档销毁意图与原始写入凭证不符')
@@ -329,6 +506,22 @@ class ArchiveMaterializationRepository:
         self, claim: ArchiveMaterializationClaim, *, object_key: str, size_bytes: int,
         digest: str, summary: dict[str, object],
     ) -> ArchiveCommitResult:
+        """提交归档：写入归档记录与完成事件，并把声明置为 completed。
+
+        Args:
+            claim: 归档物化声明。
+            object_key: 归档包对象键。
+            size_bytes: 归档包字节数。
+            digest: 归档包 SHA-256。
+            summary: 归档摘要。
+
+        Returns:
+            提交结论；已存在归档或声明被替换时返回相应标记。
+
+        Raises:
+            IDORError: 受保护路径对象键越界或与写入凭证不匹配。
+            Conflict: 受保护路径缺少持久写入凭证。
+        """
         with self.__data.transaction() as transaction:
             if claim.guarded:
                 self._lock_guarded_job(transaction,claim.job)
@@ -376,6 +569,7 @@ class ArchiveMaterializationRepository:
             return ArchiveCommitResult(str(archive.key.id), "completed", False, False)
 
     def fail(self, claim: ArchiveMaterializationClaim, *, error_message: str) -> None:
+        """把仍在 running 的声明标记为 failed 并记录截断后的错误信息。"""
         with self.__data.transaction() as transaction:
             claims = transaction.repository("ExperimentArchiveClaim")
             current = self._claim(claims, claim.job.id)
@@ -388,6 +582,7 @@ class ArchiveMaterializationRepository:
             )
 
     def delete_log_rows(self, chunks: tuple[ArchiveLogChunk, ...]) -> None:
+        """在单事务内删除已归档的日志分块元数据行。"""
         with self.__data.transaction() as transaction:
             repository = transaction.repository("TrainingJobLogChunk")
             for chunk in chunks:

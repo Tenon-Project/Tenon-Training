@@ -1,7 +1,6 @@
-"""Operation specs for training-agent-optimizer.
+"""training-agent-optimizer 的 Agent 工具操作声明。
 
-Read-only specs and approval-gated write specs.
-Analysis: read-only curve analysis and HPO proposal specs.
+含只读操作声明与审批门控的写操作声明；分析类为只读的曲线分析与 HPO 试验建议。
 """
 
 from __future__ import annotations
@@ -63,6 +62,7 @@ def _op_write(
     *,
     required_permission: str = WRITE_PERMISSION,
 ) -> dict[str, object]:
+    """构造单条审批门控的写操作声明。"""
     return {
         "operation_id": operation_id,
         "name": name,
@@ -79,6 +79,7 @@ def _op_write(
 
 
 def _list_projects() -> dict:
+    """声明「列出训练项目」只读操作。"""
     return _op(
         operation_id="training.list_projects",
         name="列出训练项目",
@@ -92,6 +93,7 @@ def _list_projects() -> dict:
 
 
 def _list_experiments() -> dict:
+    """声明「列出实验」只读操作。"""
     return _op(
         operation_id="training.list_experiments",
         name="列出实验",
@@ -111,6 +113,7 @@ def _list_experiments() -> dict:
 
 
 def _list_jobs() -> dict:
+    """声明「列出训练任务」只读操作。"""
     return _op(
         operation_id="training.list_jobs",
         name="列出训练任务",
@@ -145,6 +148,7 @@ def _list_jobs() -> dict:
 
 
 def _describe_job() -> dict:
+    """声明「描述训练任务」只读操作。"""
     return _op(
         operation_id="training.describe_job",
         name="描述训练任务",
@@ -164,6 +168,7 @@ def _describe_job() -> dict:
 
 
 def _get_job_metrics() -> dict:
+    """声明「获取任务指标」只读操作。"""
     return _op(
         operation_id="training.get_job_metrics",
         name="获取任务指标",
@@ -193,6 +198,7 @@ def _get_job_metrics() -> dict:
 
 
 def _get_job_gpu_series() -> dict:
+    """声明「获取 GPU 时序数据」只读操作。"""
     return _op(
         operation_id="training.get_job_gpu_series",
         name="获取 GPU 时序数据",
@@ -220,6 +226,7 @@ def _get_job_gpu_series() -> dict:
 
 
 def _get_budget() -> dict:
+    """声明「获取预算快照」只读操作。"""
     return _op(
         operation_id="training.get_budget",
         name="获取预算快照",
@@ -292,6 +299,7 @@ def _submit_job() -> dict[str, object]:
 
 
 def _kill_job() -> dict:
+    """声明「终止训练任务」审批门控写操作。"""
     return _op_write(
         operation_id="training.kill_job",
         name="终止训练任务",
@@ -311,6 +319,7 @@ def _kill_job() -> dict:
 
 
 def _modify_envpreset() -> dict:
+    """声明「修改环境预设」审批门控写操作。"""
     return _op_write(
         operation_id="training.modify_envpreset",
         name="修改环境预设",
@@ -345,6 +354,7 @@ def _modify_envpreset() -> dict:
 
 
 def _delete_dataset() -> dict:
+    """声明「删除数据集」审批门控写操作。"""
     return _op_write(
         operation_id="training.delete_dataset",
         name="删除数据集",
@@ -364,6 +374,7 @@ def _delete_dataset() -> dict:
 
 
 def _delete_project() -> dict:
+    """声明「删除训练项目」审批门控写操作。"""
     return _op_write(
         operation_id="training.delete_project",
         name="删除训练项目",
@@ -383,6 +394,7 @@ def _delete_project() -> dict:
 
 
 def _delete_experiment() -> dict:
+    """声明「删除实验」审批门控写操作。"""
     return _op_write(
         operation_id="training.delete_experiment",
         name="删除实验",
@@ -402,6 +414,7 @@ def _delete_experiment() -> dict:
 
 
 def _delete_envpreset() -> dict:
+    """声明「删除环境预设」审批门控写操作。"""
     return _op_write(
         operation_id="training.delete_envpreset",
         name="删除环境预设",
@@ -421,6 +434,7 @@ def _delete_envpreset() -> dict:
 
 
 def _analyze_curves() -> dict:
+    """声明「分析训练曲线」只读分析操作。"""
     return _op(
         operation_id="training.analyze_curves",
         name="分析训练曲线",
@@ -445,6 +459,7 @@ def _analyze_curves() -> dict:
 
 
 def _propose_hpo() -> dict:
+    """声明「提议 HPO 试验」只读分析操作。"""
     return _op(
         operation_id="training.propose_hpo",
         name="提议 HPO 试验",
@@ -514,6 +529,7 @@ def _propose_hpo() -> dict:
 
 
 def _list_queue() -> dict:
+    """声明「查看调度队列」调度读取操作。"""
     return _op(
         operation_id="training.list_queue",
         name="查看调度队列",
@@ -528,6 +544,7 @@ def _list_queue() -> dict:
 
 
 def _list_gpu_pools() -> dict:
+    """声明「列出 GPU 资源池」调度读取操作。"""
     return _op(
         operation_id="training.list_gpu_pools",
         name="列出 GPU 资源池",
@@ -542,6 +559,7 @@ def _list_gpu_pools() -> dict:
 
 
 def _get_gpu_inventory() -> dict:
+    """声明「查看节点 GPU 库存」调度读取操作。"""
     return _op(
         operation_id="training.get_gpu_inventory",
         name="查看节点 GPU 库存",
@@ -556,6 +574,7 @@ def _get_gpu_inventory() -> dict:
 
 
 def _requeue_job() -> dict:
+    """声明「重新入队任务」调度管理写操作。"""
     return _op_write(
         operation_id="training.requeue_job",
         name="重新入队任务",
@@ -581,6 +600,7 @@ def _requeue_job() -> dict:
 
 
 def _cancel_job_scheduler() -> dict:
+    """声明「取消队列条目」调度管理写操作。"""
     return _op_write(
         operation_id="training.cancel_job",
         name="取消队列条目",
@@ -606,6 +626,7 @@ def _cancel_job_scheduler() -> dict:
 
 
 def _adjust_job_priority() -> dict:
+    """声明「调整队列优先级」调度管理写操作。"""
     return _op_write(
         operation_id="training.adjust_job_priority",
         name="调整队列优先级",
@@ -683,7 +704,14 @@ _SPECS_BY_ID: dict[str, dict] = {
 
 
 def get_spec(operation_id: str) -> dict | None:
-    """Look up an operation spec by ID."""
+    """按操作 ID 查找已注册的操作声明。
+
+    Args:
+        operation_id: Agent 工具操作 ID。
+
+    Returns:
+        对应的操作声明 dict；未注册时返回 ``None``。
+    """
     return _SPECS_BY_ID.get(operation_id)
 
 
@@ -693,10 +721,8 @@ def build_module_spec() -> AgentToolModuleDeclaration:
     内部操作清单仍是 dict（便于单测与按 id 查找），这里转成 SDK 的
     冻结声明对象——跨进程契约必须是不可变 DTO。
 
-    Returns
-    -------
-    AgentToolModuleDeclaration
-        模块声明；执行经 `invoke_operation` Hook 回到本插件。
+    Returns:
+        模块声明；工具执行经 ``invoke_operation`` Hook 回到本插件。
     """
     return AgentToolModuleDeclaration(
         module_id=MODULE_ID,

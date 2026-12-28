@@ -29,11 +29,20 @@ READ_PERMISSION = 'training.scheduler.read'
 ADMIN_PERMISSION = 'training.scheduler.admin'
 
 class SchedulerPermissionChecker(Protocol):
+    """调度器管理写操作所需的宿主权限校验能力。"""
+
     def host_check_user_permission(self, user_id: int, permission_code: str) -> bool: ...
 
 
 def _jsonable(value: object) -> object:
-    """把 DTO / 容器转换为宿主 Agent 可序列化的纯 JSON 结构。"""
+    """把 DTO / 容器递归转换为宿主 Agent 可序列化的纯 JSON 结构。
+
+    Args:
+        value: 任意 DTO、映射、序列或标量。
+
+    Returns:
+        仅含 ``None``/bool/int/float/str/dict/list 的等价结构；无法识别的对象退化为 ``str``。
+    """
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if is_dataclass(value) and not isinstance(value, type):
@@ -46,7 +55,18 @@ def _jsonable(value: object) -> object:
 
 
 def _scheduler_actor(actor_context: object, *, permission: str) -> dict[str, object]:
-    """把 Agent actor_context 收敛为调度器可接受的受信 actor。"""
+    """把 Agent actor_context 收敛为调度器可接受的受信 actor。
+
+    Args:
+        actor_context: 宿主透传的冻结上下文，允许是非映射对象。
+        permission: 写入 actor 权限集合的本地权限码。
+
+    Returns:
+        含 ``user_id``/``is_superuser``/``permissions`` 的 actor 字典。
+
+    Raises:
+        PermissionError: ``user_id`` 非正整数或 ``is_superuser`` 非布尔值。
+    """
     source = actor_context if isinstance(actor_context, Mapping) else {}
     user_id = source.get('user_id')
     if type(user_id) is not int or user_id <= 0:
@@ -73,7 +93,14 @@ def _require_scheduler_admin(
 
     宿主 Agent 工具门会按 ``required_permission`` 在请求时拦截；这里在请求与
     guard 重放两处再做一次纵深校验，避免只有审批、没有管理员身份的执行。
-    通过返回 None，否则返回错误结构。
+    校验通过返回 None，否则返回错误结构。
+
+    Args:
+        plugin: 提供宿主权限校验能力的插件实例。
+        actor_context: 宿主透传的冻结上下文。
+
+    Returns:
+        校验通过返回 ``None``；否则返回含 ``error`` 码的失败结构。
     """
     source = actor_context if isinstance(actor_context, Mapping) else {}
     user_id = source.get('user_id')
@@ -94,7 +121,16 @@ def execute_scheduler_read(
     args: dict[str, object],
     actor_context: object,
 ) -> dict[str, object]:
-    """执行调度器域只读工具。"""
+    """执行调度器域只读工具。
+
+    Args:
+        operation_id: 只读操作 ID，如 ``training.list_queue``。
+        args: 来自 Agent 工具调用的参数。
+        actor_context: 宿主透传的冻结上下文。
+
+    Returns:
+        ``{'success': True, ...}`` 的结果结构，或含 ``error`` 码的失败结构。
+    """
     try:
         actor = _scheduler_actor(actor_context, permission=READ_PERMISSION)
         if operation_id == 'training.list_queue':
@@ -132,7 +168,19 @@ def execute_approved_scheduler_operation(
     *,
     execution: QueueGuardExecution | None = None,
 ) -> dict[str, object]:
-    """审批通过后重放调度器管理写操作（重放前再次校验管理员身份）。"""
+    """审批通过后重放调度器管理写操作（重放前再次校验管理员身份）。
+
+    Args:
+        plugin: 提供宿主权限校验能力的插件实例。
+        operation: 已审批的管理操作 ID，须落在 ``QUEUE_GUARD_ACTIONS`` 中。
+        args: 工具调用参数，``job_id`` 必填。
+        actor_context: 宿主透传的冻结上下文。
+        execution: guard 执行记录，用于幂等复用已有结果。
+
+    Returns:
+        含 ``success`` 与操作结果的结构；缺 ``job_id``、操作未知、
+        优先级越界或管理员校验失败时返回对应 ``error`` 码。
+    """
     job_id = canonical_uuid_text(str(args.get('job_id') or ''))
     if not job_id:
         return {'success': False, 'error': 'missing_job_id'}

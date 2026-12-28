@@ -1,4 +1,4 @@
-"""Training notification preference and webhook HTTP views."""
+"""训练通知偏好与 Webhook 的 HTTP 视图。"""
 from __future__ import annotations
 
 from src.plugin_sdk.http import HttpRequest, JsonResponse
@@ -11,6 +11,7 @@ from . import _helpers as H
 
 
 def get_my_preferences(request: HttpRequest, project_id) -> JsonResponse:
+    """读取当前用户在项目内的通知偏好。"""
     try:
         actor = H.require_actor(request)
         return H.json_response(notification_service.get_my_preferences(actor, str(project_id)))
@@ -19,6 +20,7 @@ def get_my_preferences(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def update_my_preferences(request: HttpRequest, project_id) -> JsonResponse:
+    """更新当前用户在项目内的通知偏好。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -46,6 +48,7 @@ def update_my_preferences(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def list_webhooks(request: HttpRequest, project_id) -> JsonResponse:
+    """分页列出项目的 Webhook。"""
     try:
         actor = H.require_actor(request)
         result = notification_service.list_webhooks(actor, str(project_id))
@@ -55,6 +58,7 @@ def list_webhooks(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def create_webhook(request: HttpRequest, project_id) -> JsonResponse:
+    """在项目中创建 Webhook，支持 Idempotency-Key 去重。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -77,6 +81,7 @@ def create_webhook(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def update_webhook(request: HttpRequest, project_id, webhook_id) -> JsonResponse:
+    """更新指定 Webhook 的名称、地址、事件或启用状态。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -98,6 +103,7 @@ def update_webhook(request: HttpRequest, project_id, webhook_id) -> JsonResponse
 
 
 def delete_webhook(request: HttpRequest, project_id, webhook_id) -> JsonResponse:
+    """删除指定 Webhook。"""
     try:
         actor = H.require_actor(request)
         body = {}
@@ -110,6 +116,7 @@ def delete_webhook(request: HttpRequest, project_id, webhook_id) -> JsonResponse
 
 
 def list_alerts(request: HttpRequest, project_id) -> JsonResponse:
+    """分页列出项目告警，支持状态、类型、级别与关键词过滤。"""
     try:
         actor = H.require_actor(request)
         _assert_single_value_query_params(
@@ -149,6 +156,7 @@ def list_alerts(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def summarize_alerts(request: HttpRequest, project_id) -> JsonResponse:
+    """汇总项目告警的数量与分布。"""
     try:
         actor = H.require_actor(request)
         _assert_single_value_query_params(request, allowed=set())
@@ -158,6 +166,16 @@ def summarize_alerts(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def _assert_single_value_query_params(request: HttpRequest, *, allowed: set[str]) -> None:
+    """拒绝未知查询字段与重复键。
+
+    Args:
+        request: HTTP 请求。
+        allowed: 允许的查询键集合。
+
+    Raises:
+        UnknownFieldError: 存在未知键。
+        ValidationError: 某个允许键重复提供。
+    """
     unknown = set(request.GET.keys()) - allowed
     if unknown:
         raise UnknownFieldError(unknown)
@@ -167,6 +185,7 @@ def _assert_single_value_query_params(request: HttpRequest, *, allowed: set[str]
 
 
 def resolve_alert(request: HttpRequest, project_id, alert_id) -> JsonResponse:
+    """标记指定告警为已解决。"""
     try:
         actor = H.require_actor(request)
         body = {}

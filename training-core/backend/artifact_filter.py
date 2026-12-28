@@ -1,4 +1,4 @@
-"""Bounded output-path filters shared by Panel and Node implementations."""
+"""Panel 与 Node 共享的有界输出路径匹配过滤器。"""
 from __future__ import annotations
 
 import fnmatch
@@ -6,6 +6,18 @@ import re
 
 
 def compile_path_filter(kind: object, value: object) -> re.Pattern[str] | None:
+    """把声明的匹配规则编译为有界的正则表达式。
+
+    Args:
+        kind: 规则类型，glob 或 regex。
+        value: 规则文本，最长 128 字符。
+
+    Returns:
+        编译后的正则；regex 类型且规则为空时返回 ``None``。
+
+    Raises:
+        ValueError: 规则类型未知、含控制字符或超出安全复杂度上限。
+    """
     if type(value) is not str or len(value) > 128 or any(
         ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in value
     ):
@@ -20,9 +32,8 @@ def compile_path_filter(kind: object, value: object) -> re.Pattern[str] | None:
         raise ValueError("invalid artifact filter kind")
     if not value:
         return None
-    # One unbounded atom repeat, two optional atoms, at most four
-    # alternations; no repeated groups, lookarounds, backreferences or
-    # counted repetitions. Relative names and enumeration are bounded too.
+    # 只允许一个无界原子重复、两个可选原子和至多四个分支；
+    # 禁止重复分组、环视、反向引用与计数重复，相对名与枚举同样受限。
     escaped = in_class = atom = False
     repeats = optional = alternatives = depth = 0
     index = 0

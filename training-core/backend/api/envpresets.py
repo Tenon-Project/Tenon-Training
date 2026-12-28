@@ -1,4 +1,4 @@
-"""EnvPreset HTTP views."""
+"""环境预设（EnvPreset）与 wheel 缓存的 HTTP 视图。"""
 from __future__ import annotations
 
 import re
@@ -21,6 +21,7 @@ _ENV_PRESET_ENV_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
 
 def _wheelhouse_summary(actor, version_id: str, *, preset_id: str = ''):
+    """返回版本对应的 wheel 缓存摘要，取不到时返回 None。"""
     try:
         from ..services import wheelhouse as wheelhouse_service
         build = wheelhouse_service.get_wheelhouse_for_version(
@@ -36,6 +37,7 @@ def _wheelhouse_summary(actor, version_id: str, *, preset_id: str = ''):
 
 
 def _version_to_response(dto, actor=None):
+    """把环境预设版本 DTO 序列化为响应字典，venv 版本附带 wheel 缓存摘要。"""
     data = {
         'id': dto.id,
         'preset_id': dto.preset_id,
@@ -52,6 +54,7 @@ def _version_to_response(dto, actor=None):
 
 
 def list_presets(request: HttpRequest, project_id) -> JsonResponse:
+    """分页列出项目环境预设，支持搜索、框架与构建状态过滤。"""
     try:
         actor = H.require_actor(request)
         _assert_single_value_query_params(
@@ -116,6 +119,7 @@ def list_presets(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def _clean_spec_text(value: object) -> str | None:
+    """把 spec 文本字段归一为去空白字符串，空值归一为 None。"""
     if value is None:
         return None
     text = str(value).strip()
@@ -160,6 +164,7 @@ def _latest_spec_display(latest) -> dict[str, object]:
 
 
 def _preset_row_to_response(row, latest_versions, version_counts, job_counts, statuses=None) -> dict:
+    """把预设记录与其最新版本、版本数、任务数和状态合并为列表行。"""
     latest = (latest_versions or {}).get(str(row.id))
     display = _latest_spec_display(latest)
     fallback_status = 'archived' if row.archived else 'available'
@@ -190,6 +195,16 @@ def _preset_row_to_response(row, latest_versions, version_counts, job_counts, st
 
 
 def _assert_single_value_query_params(request: HttpRequest, *, allowed: set[str]) -> None:
+    """拒绝未知查询字段与重复键。
+
+    Args:
+        request: HTTP 请求。
+        allowed: 允许的查询键集合。
+
+    Raises:
+        UnknownFieldError: 存在未知键。
+        ValidationError: 某个允许键重复出现。
+    """
     unknown = set(request.GET.keys()) - allowed
     if unknown:
         raise UnknownFieldError(unknown)
@@ -224,6 +239,7 @@ def _parse_container_image_query(request: HttpRequest) -> tuple[str, str, int]:
 
 
 def list_container_images(request: HttpRequest, project_id) -> JsonResponse:
+    """列出项目可选用的就绪容器镜像。"""
     try:
         actor = H.require_actor(request)
         search, architecture, limit = _parse_container_image_query(request)
@@ -257,6 +273,7 @@ def list_catalog_container_images(request: HttpRequest) -> JsonResponse:
 
 
 def create_preset(request: HttpRequest, project_id) -> JsonResponse:
+    """在项目中创建环境预设及其首个版本。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -282,6 +299,7 @@ def create_preset(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def create_preset_version(request: HttpRequest, preset_id) -> JsonResponse:
+    """为环境预设申请新的不可变版本；需审批时返回 202。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -307,6 +325,7 @@ def create_preset_version(request: HttpRequest, preset_id) -> JsonResponse:
 
 
 def get_preset_version(request: HttpRequest, preset_id, version_id) -> JsonResponse:
+    """读取指定环境预设下的单个版本。"""
     try:
         actor = H.require_actor(request)
         dto = envpreset_service.resolve_version(actor, str(version_id), data=get_context().data)
@@ -351,6 +370,7 @@ def list_preset_versions(request: HttpRequest, project_id, preset_id) -> JsonRes
 
 
 def delete_preset(request: HttpRequest, preset_id) -> JsonResponse:
+    """删除环境预设及其全部版本；需审批时返回 202。"""
     try:
         actor = H.require_actor(request)
         body = {}
@@ -366,6 +386,7 @@ def delete_preset(request: HttpRequest, preset_id) -> JsonResponse:
 
 
 def delete_preset_version(request: HttpRequest, preset_id, version_id) -> JsonResponse:
+    """删除环境预设的单个版本；需审批时返回 202。"""
     try:
         actor = H.require_actor(request)
         dto = envpreset_service.resolve_version(actor, str(version_id), data=get_context().data)
@@ -384,6 +405,7 @@ def delete_preset_version(request: HttpRequest, preset_id, version_id) -> JsonRe
 
 
 def get_wheelhouse(request: HttpRequest, preset_id, version_id) -> JsonResponse:
+    """列出该版本的 wheel 缓存构建记录，含预签名下载地址。"""
     try:
         actor = H.require_actor(request)
         from ..services import wheelhouse as wheelhouse_service
@@ -403,6 +425,7 @@ def get_wheelhouse(request: HttpRequest, preset_id, version_id) -> JsonResponse:
 
 
 def build_wheelhouse(request: HttpRequest, preset_id, version_id) -> JsonResponse:
+    """为该版本触发或复用 wheel 缓存构建，返回 202 受理结果。"""
     try:
         actor = H.require_actor(request)
         body = {}

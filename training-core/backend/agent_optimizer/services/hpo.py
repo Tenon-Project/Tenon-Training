@@ -1,20 +1,16 @@
-"""HPO (Hyperparameter Optimization) search space definition and proposal.
+"""超参优化（HPO）搜索空间定义与试验方案生成。
 
-Defines search spaces for hyperparameter optimization and generates trial
-configurations using Grid, Random, or ASHA (Asynchronous Successive Halving
-Algorithm) strategies.
+定义超参优化的搜索空间，并用 Grid、Random 或 ASHA（异步逐次减半算法）
+策略生成候选试验配置。
 
-This service only defines search spaces and proposes trial configurations;
-it does NOT execute trials directly. Trial execution goes through the
-normal job submission path (training.submit_job operation) with approval
-gating as needed.
+本服务只定义搜索空间并给出试验建议，不直接执行试验；试验执行仍走常规任务
+提交路径（training.submit_job 操作），按需经过审批门控。
 
-Safety properties:
-- HPO proposals are read-only suggestions; actual submission requires
-  explicit approval via the approval gate.
-- Total GPU hours are bounded by max_total_gpu_hours.
-- Max concurrent trials are enforced by the caller.
-- Agent never directly modifies existing jobs or experiments.
+安全属性：
+- HPO 建议是只读产物，实际提交必须经审批门显式批准。
+- 总 GPU 小时受 max_total_gpu_hours 约束。
+- 最大并发试验数由调用方负责控制。
+- Agent 不会直接修改已有任务或实验。
 """
 from __future__ import annotations
 
@@ -28,6 +24,14 @@ from src.plugin_sdk import Log
 
 @dataclass(frozen=True)
 class IntRange:
+    """整数超参的取值区间。
+
+    Attributes:
+        low: 区间下界（含）。
+        high: 区间上界（含）。
+        log: 为真时按对数均匀采样，要求下界为正。
+    """
+
     low: int
     high: int
     log: bool = False
@@ -35,6 +39,14 @@ class IntRange:
 
 @dataclass(frozen=True)
 class FloatRange:
+    """浮点超参的取值区间。
+
+    Attributes:
+        low: 区间下界（含）。
+        high: 区间上界（含）。
+        log: 为真时按对数均匀采样，要求下界为正。
+    """
+
     low: float
     high: float
     log: bool = False
@@ -42,18 +54,37 @@ class FloatRange:
 
 @dataclass(frozen=True)
 class CategoricalChoice:
+    """分类型超参的候选取值集合。
+
+    Attributes:
+        choices: 非空候选值元组。
+    """
+
     choices: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class SearchSpace:
-    """A named hyperparameter search space."""
+    """带名称的超参搜索空间。
+
+    Attributes:
+        name: 搜索空间名称。
+        params: 参数名到取值区间或候选集合的映射。
+    """
+
     name: str
     params: dict[str, IntRange | FloatRange | CategoricalChoice]
 
 
 def _sample_param(spec: IntRange | FloatRange | CategoricalChoice) -> Any:
-    """Sample a single parameter value uniformly."""
+    """按取值区间或候选集合均匀采样单个超参值。
+
+    Args:
+        spec: 参数取值规格。
+
+    Returns:
+        采样得到的超参值；规格类型无法识别时返回 ``None``。
+    """
     if isinstance(spec, CategoricalChoice):
         return random.choice(spec.choices)
     elif isinstance(spec, IntRange):
@@ -72,7 +103,16 @@ def generate_random_trials(
     num_trials: int,
     seed: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Generate random trial configurations from a search space."""
+    """从搜索空间随机生成试验配置。
+
+    Args:
+        space: 搜索空间定义。
+        num_trials: 要生成的试验数量。
+        seed: 随机种子，提供后结果可复现。
+
+    Returns:
+        试验配置列表，每项是参数名到采样值的映射。
+    """
     if seed is not None:
         random.seed(seed)
 
@@ -86,11 +126,17 @@ def generate_random_trials(
 
 
 def generate_grid_trials(space: SearchSpace, num_points_per_dim: int = 5) -> list[dict[str, Any]]:
-    """Generate grid trial configurations from a search space.
+    """从搜索空间生成网格试验配置。
 
-    For continuous params, generates num_points_per_dim evenly spaced values.
-    For categorical params, uses all choices.
-    For integer params, generates num_points_per_dim evenly spaced integers.
+    连续参数按 ``num_points_per_dim`` 生成等距取值；分类参数取全部候选值；
+    整数参数生成等距整数。
+
+    Args:
+        space: 搜索空间定义。
+        num_points_per_dim: 每个维度的采样点数。
+
+    Returns:
+        各维取值的笛卡尔积配置列表；搜索空间无参数时返回空列表。
     """
     param_values: dict[str, list[Any]] = {}
 
@@ -113,11 +159,11 @@ def generate_grid_trials(space: SearchSpace, num_points_per_dim: int = 5) -> lis
                     for i in range(num_points_per_dim)
                 ]
 
-    # Generate Cartesian product
+    # 生成笛卡尔积
     if not param_values:
         return []
 
-    # Build product iteratively
+    # 逐维迭代累积乘积
     result = [{}]
     for param_name, values in param_values.items():
         new_result = []
@@ -129,21 +175,34 @@ def generate_grid_trials(space: SearchSpace, num_points_per_dim: int = 5) -> lis
     return result
 
 
-# ASHA (Async Successive Halving Algorithm)
+# ASHA（异步逐次减半算法）
 
 @dataclass(frozen=True)
 class ASHAConfig:
-    """Configuration for ASHA early-stopping HPO strategy."""
-    min_resource: int = 1          # minimum resource (epochs) for a trial
-    max_resource: int = 100        # maximum resource (epochs) for a trial
-    reduction_factor: int = 3      # reduction factor for each rung
-    max_concurrent: int = 4        # maximum concurrent trials
+    """ASHA 早停策略的配置。
+
+    Attributes:
+        min_resource: 单个试验的最小资源（轮数）。
+        max_resource: 单个试验的最大资源（轮数）。
+        reduction_factor: 每级淘汰后保留的比例分母。
+        max_concurrent: 最大并发试验数。
+    """
+
+    min_resource: int = 1          # 单个试验的最小资源（轮数）
+    max_resource: int = 100        # 单个试验的最大资源（轮数）
+    reduction_factor: int = 3      # 每级的缩减因子
+    max_concurrent: int = 4        # 最大并发试验数
 
 
 def compute_asha_rungs(config: ASHAConfig) -> list[dict[str, int]]:
-    """Compute ASHA rungs (successive halving brackets).
+    """计算 ASHA 的各级资源档位（逐次减半阶梯）。
 
-    Returns list of {rung, resource, num_promoted} dicts.
+    Args:
+        config: ASHA 配置。
+
+    Returns:
+        档位列表，每项含 ``rung``、``resource`` 与 ``reduction_factor``；
+        资源超过 ``max_resource`` 时停止生成。
     """
     s_max = int(math.log(config.max_resource / config.min_resource, config.reduction_factor))
     rungs = []
@@ -165,10 +224,18 @@ def should_promote_trial(
     reduction_factor: int,
     metric_name: str = 'loss',
 ) -> bool:
-    """Determine if a trial should be promoted to the next ASHA rung.
+    """判断试验是否应晋级到 ASHA 的下一级档位。
 
-    Promotes the top 1/reduction_factor fraction of trials.
-    For loss-like metrics (lower is better), promotes the lowest.
+    每级只保留前 ``1/reduction_factor`` 的试验：损失类指标（越小越好）晋级最低值。
+
+    Args:
+        trial_metric: 待判定试验的指标值。
+        rung_metrics: 同档内全部试验的指标值。
+        reduction_factor: 每级的缩减因子。
+        metric_name: 指标名称，用于判定优化方向。
+
+    Returns:
+        应晋级返回 ``True``；同档为空时直接放行。
     """
     if not rung_metrics:
         return True
@@ -187,18 +254,18 @@ def should_promote_trial(
 
 
 def propose_hpo_trials(payload: Mapping[str, Any]) -> dict:
-    """Generate HPO trial proposals from a search space definition.
+    """按搜索空间定义生成 HPO 试验建议与成本估算。
 
-    Payload: {
-        search_space: {name: str, params: {param_name: {type, ...}}},
-        strategy: 'random' | 'grid' | 'asha',
-        num_trials: int (for random),
-        num_points_per_dim: int (for grid),
-        asha_config: {min_resource, max_resource, reduction_factor, max_concurrent} (for asha),
-        max_total_gpu_hours: float,
-        seed: int (optional, for reproducibility),
-    }
-    Returns: {trials, strategy, search_space_name, estimated_total_gpu_hours, budget_ok}.
+    Args:
+        payload: 含 ``search_space``（``name`` 与 ``params``），可选 ``strategy``
+            （random/grid/asha）、``num_trials``、``num_points_per_dim``、
+            ``asha_config``、``max_total_gpu_hours``、
+            ``estimated_gpu_hours_per_trial`` 与 ``seed``。
+
+    Returns:
+        含 ``trials``、``strategy``、``search_space_name``、
+        ``estimated_total_gpu_hours`` 与 ``budget_ok`` 的建议；
+        ASHA 策略额外返回 ``rungs`` 与 ``asha_config``。
     """
     raw_space = payload.get('search_space') or {}
     strategy = str(payload.get('strategy') or 'random')
@@ -231,7 +298,7 @@ def propose_hpo_trials(payload: Mapping[str, Any]) -> dict:
     if strategy == 'grid':
         trials = generate_grid_trials(space, num_points_per_dim)
     elif strategy == 'asha':
-        # ASHA: generate initial random trials for the first rung
+        # ASHA：为首个档位生成初始随机试验
         asha_raw = payload.get('asha_config') or {}
         asha_config = ASHAConfig(
             min_resource=int(asha_raw.get('min_resource', 1)),
@@ -240,7 +307,7 @@ def propose_hpo_trials(payload: Mapping[str, Any]) -> dict:
             max_concurrent=int(asha_raw.get('max_concurrent', 4)),
         )
         rungs = compute_asha_rungs(asha_config)
-        # For ASHA, generate trials for the first rung
+        # ASHA 只针对首个档位生成试验
         first_rung_trials = max(asha_config.max_concurrent, num_trials)
         trials = generate_random_trials(space, first_rung_trials, seed=seed)
         return {
@@ -254,13 +321,13 @@ def propose_hpo_trials(payload: Mapping[str, Any]) -> dict:
                 'reduction_factor': asha_config.reduction_factor,
                 'max_concurrent': asha_config.max_concurrent,
             },
-            'estimated_total_gpu_hours': 0,  # Unknown until trials run
+            'estimated_total_gpu_hours': 0,  # 试验实际运行前无法估算
             'budget_ok': True,
         }
     else:
         trials = generate_random_trials(space, num_trials, seed=seed)
 
-    # Estimate GPU hours (rough: assume 1 GPU-hour per trial if not specified)
+    # 估算 GPU 小时：未指定时按每个试验 1 GPU·小时粗略估算
     estimated_per_trial = float(payload.get('estimated_gpu_hours_per_trial') or 1.0)
     estimated_total = len(trials) * estimated_per_trial
     budget_ok = estimated_total <= max_total_gpu_hours

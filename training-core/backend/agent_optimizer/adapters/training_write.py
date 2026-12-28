@@ -40,11 +40,13 @@ def _call_core(api_name: str, /, **kwargs):
 
 
 def _api_error(operation_id: str, exc: Exception) -> dict:
+    """记录领域 API 调用失败并返回统一的失败结构。"""
     Log.warning(f"[training-agent-optimizer] {operation_id} failed: {exc}")
     return {"success": False, "error": "training_core_error", "detail": str(exc)}
 
 
 def _approval_error(operation_id: str, exc: Exception) -> dict:
+    """记录审批服务调用失败并返回统一的失败结构。"""
     Log.warning(f"[training-agent-optimizer] {operation_id} approval service error: {exc}")
     return {"success": False, "error": "approval_service_error", "detail": str(exc)}
 
@@ -80,7 +82,7 @@ def _identity_payload(actor: dict) -> dict:
 
 
 def _to_decimal(value) -> Decimal | None:
-    """安全地将值转为 Decimal，失败时返回 None。"""
+    """安全地将值转为 Decimal，无法解析时返回 None。"""
     if value is None:
         return None
     try:
@@ -183,6 +185,17 @@ def execute_write_operation(
     actor_context: Any,
     plugin: Any,
 ) -> dict:
+    """按操作 ID 分发训练 Agent 写操作。
+
+    Args:
+        operation_id: 写操作 ID，如 ``training.submit_job``。
+        args: 来自 Agent 工具调用的参数。
+        actor_context: 宿主透传的冻结上下文。
+        plugin: training-core 插件实例。
+
+    Returns:
+        含 ``success`` 的结果结构；操作未知或执行异常时返回失败结构。
+    """
     actor = _resolve_actor(actor_context)
 
     try:
@@ -230,6 +243,7 @@ def _request_scheduler_approval(
 
 
 def _submit_job(plugin: Any, args: dict, actor: dict) -> dict:
+    """提交训练任务：命中自动批准条件时直提，否则转审批门控。"""
     project_id = args.get("project_id")
     if project_id is None:
         return {"success": False, "error": "missing_project_id"}
@@ -302,6 +316,7 @@ def _check_budget(plugin: Any, actor: dict, project_id: str, estimated_gpu_hours
 
 
 def _do_submit_job(plugin: Any, args: dict, actor: dict) -> dict:
+    """组装并提交训练任务，注入归一化优先级与幂等键。"""
     kwargs: dict[str, Any] = {"actor_context": _identity_payload(actor)}
     for key in ("project_id", "experiment_id", "name", "config",
                 "estimated_gpu_hours", "priority", "tags"):
@@ -338,6 +353,7 @@ def _do_submit_job(plugin: Any, args: dict, actor: dict) -> dict:
 
 
 def _kill_job(plugin: Any, args: dict, actor: dict) -> dict:
+    """终止训练任务：本人经 Agent 提交的任务自动批准，其余转审批门控。"""
     job_id = args.get("job_id")
     if job_id is None:
         return {"success": False, "error": "missing_job_id"}
@@ -386,6 +402,7 @@ def _kill_job(plugin: Any, args: dict, actor: dict) -> dict:
 
 
 def _do_kill_job(plugin: Any, args: dict, actor: dict, job: dict) -> dict:
+    """携带乐观锁版本号取消任务，并回传取消后的真实状态。"""
     # 传递 version 以支持乐观锁，避免竞态下取消已完成任务
     kwargs: dict[str, Any] = {
         "actor_context": _identity_payload(actor),
@@ -407,6 +424,16 @@ def _do_kill_job(plugin: Any, args: dict, actor: dict, job: dict) -> dict:
 
 
 def _domain_write_result(operation: str, result: object, success_field: str) -> dict:
+    """把领域写操作的返回值归一为 Agent 可见的结果结构。
+
+    Args:
+        operation: 原始写操作 ID，回填到结果的 ``operation`` 字段。
+        result: training-core 领域 API 的返回值。
+        success_field: 表示操作已完成的成功标志字段名（如 ``deleted``）。
+
+    Returns:
+        已完成、待审批、审批不可用或失败四种形态之一。
+    """
     if not isinstance(result, dict):
         return {"success": False, "error": "training_core_error", "detail": "training-core 返回异常"}
     approval_id = result.get("approval_id")
@@ -441,6 +468,7 @@ def _domain_write_result(operation: str, result: object, success_field: str) -> 
 
 
 def _resource_id(args: dict, field: str) -> tuple[str, dict | None]:
+    """从参数中取出必填资源 ID，缺失时返回对应错误结构。"""
     resource_id = str(args.get(field) or "").strip()
     if not resource_id:
         return "", {"success": False, "error": f"missing_{field}"}
@@ -448,6 +476,7 @@ def _resource_id(args: dict, field: str) -> tuple[str, dict | None]:
 
 
 def _delete_dataset(plugin: Any, args: dict, actor: dict) -> dict:
+    """删除数据集，必要时转审批门控。"""
     dataset_id, error = _resource_id(args, "dataset_id")
     if error:
         return error
@@ -460,6 +489,7 @@ def _delete_dataset(plugin: Any, args: dict, actor: dict) -> dict:
 
 
 def _delete_project(plugin: Any, args: dict, actor: dict) -> dict:
+    """删除训练项目，必要时转审批门控。"""
     project_id, error = _resource_id(args, "project_id")
     if error:
         return error
@@ -472,6 +502,7 @@ def _delete_project(plugin: Any, args: dict, actor: dict) -> dict:
 
 
 def _delete_experiment(plugin: Any, args: dict, actor: dict) -> dict:
+    """删除训练实验，必要时转审批门控。"""
     experiment_id, error = _resource_id(args, "experiment_id")
     if error:
         return error
@@ -484,6 +515,7 @@ def _delete_experiment(plugin: Any, args: dict, actor: dict) -> dict:
 
 
 def _delete_envpreset(plugin: Any, args: dict, actor: dict) -> dict:
+    """删除环境预设，必要时转审批门控。"""
     preset_id, error = _resource_id(args, "preset_id")
     if error:
         return error
@@ -496,6 +528,7 @@ def _delete_envpreset(plugin: Any, args: dict, actor: dict) -> dict:
 
 
 def _modify_envpreset(plugin: Any, args: dict, actor: dict) -> dict:
+    """修改环境预设规格，校验 kind 与 spec_json 后转领域审批。"""
     preset_id = str(args.get("preset_id") or "").strip()
     kind = str(args.get("kind") or "").strip()
     spec_json = args.get("spec_json")
@@ -688,6 +721,19 @@ def execute_approved_operation(
     由插件自有 Guard 类型的执行器调用，不再走审批门控，直接执行。
 
     审批重放也必须执行预算预检，防止审批期间预算已耗尽。
+
+    Args:
+        plugin: training-core 插件实例。
+        operation: 已审批的写操作 ID。
+        args: 审批时保存的原始工具参数。
+        actor: 审批时保存的调用上下文。
+        queue_execution: 调度器队列类操作的 Guard 执行记录。
+
+    Returns:
+        含 ``success`` 的执行结果；操作未知时返回 ``unknown approved operation``。
+
+    Raises:
+        PluginError: 队列类操作重放遇到可重试的插件异常时向上抛出，交由 outbox 重试。
     """
     try:
         if operation == "training.submit_job":

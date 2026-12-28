@@ -1,14 +1,13 @@
-"""Training curve analysis — automatic detection of training issues.
+"""训练曲线分析——自动识别训练过程中的常见问题。
 
-Analyzes job metrics to identify:
-- Overfitting (train loss decreasing, val loss increasing)
-- Underfitting (both train and val loss high / not decreasing)
-- No convergence (loss oscillating or flat)
-- Learning rate issues (loss diverging or too slow)
-- Best checkpoint recommendation
+分析任务已上报的指标，识别以下情形：
+- 过拟合（训练损失下降、验证损失上升）
+- 欠拟合（训练与验证损失均偏高且几乎不下降）
+- 未收敛（损失振荡或长期停滞）
+- 学习率问题（损失发散或下降过慢）
+- 最优检查点建议
 
-This is a read-only analysis service; it produces suggestions but never
-modifies jobs, experiments, or training configurations directly.
+本服务是只读分析能力：只产出建议，绝不修改任务、实验或训练配置。
 """
 from __future__ import annotations
 
@@ -18,7 +17,7 @@ from typing import Any, Mapping, Sequence
 from src.plugin_sdk import Log
 
 
-# Injection seam
+# 依赖注入接缝
 
 # training-core 的身份载荷只接受纯身份字段；allowed_tools / permission_codes
 # 等上游本地策略键必须剥离，否则下游会判为非法身份并整条调用失败。
@@ -46,19 +45,38 @@ _call_training_core = _default_call_training_core
 
 
 def configure_analysis(call_training_core=None) -> None:
+    """注入自定义的 training-core 调用实现，供测试替换领域 API。
+
+    Args:
+        call_training_core: 替代默认实现的调用函数；传 ``None`` 时保持现状。
+    """
     global _call_training_core
     if call_training_core is not None:
         _call_training_core = call_training_core
 
 
 def reset_analysis() -> None:
+    """把 training-core 调用实现恢复为默认进程内实现。"""
     global _call_training_core
     _call_training_core = _default_call_training_core
 
 
 @dataclass(frozen=True)
 class AnalysisResult:
-    """Result of training curve analysis for a single job."""
+    """单个训练任务的曲线分析结论。
+
+    Attributes:
+        job_id: 被分析的训练任务 ID。
+        issues: 命中的问题标签，如 ``overfitting``。
+        suggestions: 面向用户的改进建议文本。
+        best_step: 最优指标值所在的训练步；无数据时为 ``None``。
+        best_metric_value: 最优指标值；无数据时为 ``None``。
+        metric_name: 参与分析的主指标名称。
+        total_steps: 参与分析的采样点数量。
+        convergence_status: 收敛判定，取值 converging / overfitting /
+            underfitting / no_convergence / diverging / insufficient_data。
+    """
+
     job_id: str
     issues: tuple[str, ...]
     suggestions: tuple[str, ...]
@@ -66,11 +84,19 @@ class AnalysisResult:
     best_metric_value: float | None
     metric_name: str
     total_steps: int
-    convergence_status: str  # 'converging', 'overfitting', 'underfitting', 'no_convergence', 'diverging', 'insufficient_data'
+    convergence_status: str  # 取值：'converging'、'overfitting'、'underfitting'、'no_convergence'、'diverging'、'insufficient_data'
 
 
 def _compute_moving_average(values: Sequence[float], window: int = 5) -> list[float]:
-    """Compute simple moving average."""
+    """计算简单移动平均，用于平滑指标序列。
+
+    Args:
+        values: 原始指标序列。
+        window: 平滑窗口长度。
+
+    Returns:
+        与输入等长的平滑序列；输入短于窗口时原样返回。
+    """
     if len(values) < window:
         return list(values)
     result = []
@@ -85,10 +111,17 @@ def _detect_overfitting(
     val_loss: Sequence[float],
     patience: int = 10,
 ) -> bool:
-    """Detect overfitting: train loss decreasing while val loss increasing.
+    """检测过拟合：训练损失持续下降而验证损失上升。
 
-    Checks the last `patience` steps: if val_loss trend is upward while
-    train_loss trend is downward, it's overfitting.
+    取最近 ``patience`` 步，比较前后半段均值：训练损失下降且验证损失上升即判定过拟合。
+
+    Args:
+        train_loss: 训练损失序列。
+        val_loss: 验证损失序列。
+        patience: 观察窗口步数。
+
+    Returns:
+        判定为过拟合返回 ``True``；样本不足或趋势不符返回 ``False``。
     """
     if len(train_loss) < patience * 2 or len(val_loss) < patience * 2:
         return False
@@ -96,7 +129,7 @@ def _detect_overfitting(
     recent_train = train_loss[-patience:]
     recent_val = val_loss[-patience:]
 
-    # Check trends using simple comparison of first/second half averages
+    # 趋势判定：比较窗口内前一半与后一半的均值
     mid = patience // 2
     train_first_half = sum(recent_train[:mid]) / mid
     train_second_half = sum(recent_train[mid:]) / mid
@@ -111,22 +144,31 @@ def _detect_underfitting(
     val_loss: Sequence[float],
     threshold: float = 0.5,
 ) -> bool:
-    """Detect underfitting: both losses remain high and barely decreasing."""
+    """检测欠拟合：训练与验证损失都仍偏高且下降极慢。
+
+    Args:
+        train_loss: 训练损失序列。
+        val_loss: 验证损失序列。
+        threshold: 判定「损失仍偏高」的绝对阈值。
+
+    Returns:
+        判定为欠拟合返回 ``True``；样本不足或下降明显返回 ``False``。
+    """
     if len(train_loss) < 10 or len(val_loss) < 10:
         return False
 
-    # Check if recent losses are still high
+    # 最近 5 步均值仍处高位
     recent_train_avg = sum(train_loss[-5:]) / 5
     recent_val_avg = sum(val_loss[-5:]) / 5
 
-    # Check if losses are barely decreasing
+    # 与最初 5 步均值比较下降幅度
     early_train_avg = sum(train_loss[:5]) / 5
     early_val_avg = sum(val_loss[:5]) / 5
 
     train_decrease = early_train_avg - recent_train_avg
     val_decrease = early_val_avg - recent_val_avg
 
-    # Underfitting if losses are still high and decreasing very slowly
+    # 损失仍高于阈值且下降幅度不足阈值的 10% 时判定欠拟合
     return (recent_train_avg > threshold and recent_val_avg > threshold
             and train_decrease < threshold * 0.1 and val_decrease < threshold * 0.1)
 
@@ -135,7 +177,15 @@ def _detect_no_convergence(
     loss_values: Sequence[float],
     patience: int = 20,
 ) -> bool:
-    """Detect non-convergence: loss oscillating or flat over many steps."""
+    """检测未收敛：损失在最近若干步内振荡或长期停滞。
+
+    Args:
+        loss_values: 损失序列。
+        patience: 观察窗口步数。
+
+    Returns:
+        判定为未收敛返回 ``True``；样本不足或趋势正常返回 ``False``。
+    """
     if len(loss_values) < patience:
         return False
 
@@ -143,11 +193,11 @@ def _detect_no_convergence(
     avg = sum(recent) / len(recent)
     variance = sum((x - avg) ** 2 for x in recent) / len(recent)
 
-    # High variance relative to mean → oscillating
+    # 相对均值方差过大 → 判定为振荡
     if avg > 0 and variance / (avg ** 2) > 0.1:
         return True
 
-    # Check if loss is essentially flat
+    # 极差相对均值极小 → 判定为停滞
     max_val = max(recent)
     min_val = min(recent)
     if avg > 0 and (max_val - min_val) / avg < 0.001:
@@ -157,15 +207,22 @@ def _detect_no_convergence(
 
 
 def _detect_diverging(loss_values: Sequence[float]) -> bool:
-    """Detect diverging training: loss increasing or becoming NaN/Inf."""
+    """检测训练发散：损失持续上升或出现 NaN/Inf。
+
+    Args:
+        loss_values: 损失序列。
+
+    Returns:
+        判定为发散返回 ``True``；样本不足或趋势正常返回 ``False``。
+    """
     if len(loss_values) < 5:
         return False
 
-    # Check for NaN/Inf
+    # NaN 与 Inf 检查
     if any(v != v or abs(v) == float('inf') for v in loss_values[-5:]):
         return True
 
-    # Check if recent loss is much larger than early loss
+    # 最近 5 步均值远超最初 5 步均值（3 倍以上）时判定发散
     early_avg = sum(loss_values[:5]) / 5
     recent_avg = sum(loss_values[-5:]) / 5
 
@@ -177,10 +234,18 @@ def _find_best_step(
     metric_name: str,
     steps: Sequence[int],
 ) -> tuple[int | None, float | None]:
-    """Find the step with the best metric value.
+    """定位指标最优值所在的训练步。
 
-    For loss-like metrics (lower is better), find minimum.
-    For accuracy-like metrics (higher is better), find maximum.
+    损失类指标（越小越好，名称含 loss/error/cost）取最小值；
+    精度类指标（越大越好）取最大值。
+
+    Args:
+        metric_values: 指标值序列。
+        metric_name: 指标名称，用于判定方向。
+        steps: 与指标值一一对应的训练步序列。
+
+    Returns:
+        ``(最优步, 最优值)``；序列为空时返回 ``(None, None)``。
     """
     if not metric_values:
         return None, None
@@ -199,11 +264,15 @@ def _find_best_step(
 
 
 def analyze_training_curves(payload: Mapping[str, Any]) -> dict:
-    """Analyze training curves for a job and return issues/suggestions.
+    """分析指定任务的训练曲线，返回问题标签、建议与最优检查点。
 
-    Payload: {job_id: str, metric_name: str (default 'loss')}
-    Returns: {job_id, issues, suggestions, best_step, best_metric_value,
-              metric_name, total_steps, convergence_status}
+    Args:
+        payload: 含 ``job_id``，可选 ``metric_name``（默认 loss）与 ``actor_context``。
+
+    Returns:
+        含 ``job_id``、``issues``、``suggestions``、``best_step``、
+        ``best_metric_value``、``metric_name``、``total_steps`` 与
+        ``convergence_status`` 的分析结论；缺 ``job_id`` 或指标拉取失败时含 ``error``。
     """
     job_id = str(payload.get('job_id') or '')
     metric_name = str(payload.get('metric_name') or 'loss')
@@ -212,7 +281,7 @@ def analyze_training_curves(payload: Mapping[str, Any]) -> dict:
     if not job_id:
         return {'error': 'job_id is required'}
 
-    # Fetch job metrics from training-core
+    # 从 training-core 拉取任务指标
     try:
         metric_kwargs = {
             'job_id': job_id,
@@ -241,12 +310,12 @@ def analyze_training_curves(payload: Mapping[str, Any]) -> dict:
             'convergence_status': 'insufficient_data',
         }
 
-    # Parse metrics into step/value sequences
+    # 解析为步 / 值序列
     raw_metrics = metrics_response['metrics']
     steps = [int(m.get('step', i)) for i, m in enumerate(raw_metrics)]
     values = [float(m.get('value', 0)) for m in raw_metrics]
 
-    # Also try to get validation metrics
+    # 按命名约定推导验证指标名并尝试拉取
     val_metric_name = metric_name.replace('train_', 'val_')
     if val_metric_name == metric_name:
         val_metric_name = f'val_{metric_name}'

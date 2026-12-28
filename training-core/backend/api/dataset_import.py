@@ -71,6 +71,7 @@ def start_import(request: HttpRequest, project_id, job_id=None) -> JsonResponse:
 
 
 def get_import_source(request: HttpRequest, project_id, dataset_id, version_id) -> JsonResponse:
+    """读取数据集版本的导入来源信息。"""
     try:
         actor = H.require_actor(request)
         _reject_unknown_query(request, set())
@@ -82,6 +83,7 @@ def get_import_source(request: HttpRequest, project_id, dataset_id, version_id) 
 
 
 def update_import(request: HttpRequest, project_id, dataset_id, version_id) -> JsonResponse:
+    """更新数据集版本的导入来源配置。"""
     try:
         actor = H.require_actor(request)
         _reject_unknown_query(request, set())
@@ -142,6 +144,7 @@ def cancel_import(request: HttpRequest, project_id, job_id) -> JsonResponse:
 
 
 def dismiss_import(request: HttpRequest, project_id, job_id) -> JsonResponse:
+    """从列表中忽略一个已结束的外部数据集导入作业。"""
     try:
         actor = H.require_actor(request)
         _reject_unknown_query(request, set())

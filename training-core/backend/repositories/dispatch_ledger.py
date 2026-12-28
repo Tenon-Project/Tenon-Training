@@ -1,7 +1,7 @@
-"""Private durable singleton dispatch intent and exact contiguous job CAS proof.
+"""单实例派发意图的私有持久账本与精确连续任务 CAS 世代证明。
 
-No raw job specs, URLs, environment values, credentials or delegated tokens are
-persisted. The original dispatch hash binds the immutable projected envelope.
+不持久化任何原始任务规格、URL、环境取值、凭据或委派令牌。
+原始派发哈希绑定不可变的投影信封。
 """
 from __future__ import annotations
 from src.plugin_sdk.optional_member import read_optional_member
@@ -20,12 +20,18 @@ _JOB_FIELDS=('project_id','experiment_id','submitted_by_user_id','state','runner
 
 
 def _plain(v):
+    """把映射与序列递归转换为可比较的普通字典与列表。"""
     if isinstance(v,Mapping):return {k:_plain(x) for k,x in v.items()}
     if isinstance(v,(tuple,list)):return [_plain(x) for x in v]
     return v
 
 
 def _lookup(data,handle):
+    """按执行句柄读取派发账本记录。
+
+    Raises:
+        PluginConflictError: 命中多条记录，或记录的事件类型与发布状态不符。
+    """
     if not isinstance(handle,str) or not _HANDLE.fullmatch(handle):return None
     page=data.repository('JobOutboxEvent').list(DataQuery(filters=(DataFilter('idempotency_key','eq','dispatch-ledger:'+handle[9:]),),page_size=2,select=_FIELDS))
     if page.total>1:raise PluginConflictError('dispatch ledger ambiguous')
@@ -36,6 +42,11 @@ def _lookup(data,handle):
 
 
 def _payload(row):
+    """校验并归一账本载荷，复验派发身份与连续版本证明链。
+
+    Raises:
+        PluginConflictError: 字段集、阶段、身份、版本证明链或末端版本不符。
+    """
     p=_plain(row.fields['payload_json'])
     if (set(p)!={'intent','request','actor_user_id','experiment_id','compute','last_job_version','advances','phase','compensation_type'}
         or p['phase'] not in ('issued','committed','done','compensating','compensated') or not isinstance(p['advances'],list)):
@@ -55,6 +66,11 @@ def _payload(row):
 
 
 def active(data,handle):
+    """读取仍处于活跃阶段的派发账本。
+
+    Returns:
+        ``(记录, 载荷)``；句柄未知或阶段已收敛时返回 ``None``。
+    """
     row=_lookup(data,handle)
     if row is None:return None
     p=_payload(row)
@@ -62,7 +78,15 @@ def active(data,handle):
 
 
 def assigned_cpu_capacity(data, job) -> int | None:
-    """Return the immutable CPU reservation for the current singleton dispatch only."""
+    """仅在当前单实例派发可被证明时返回其不可变的 CPU 预留。
+
+    Args:
+        data: 插件声明式数据客户端。
+        job: 任务对象，需带执行句柄、节点、提交人与 GPU 分配信息。
+
+    Returns:
+        预留的 CPU 核数；派发不可证明、身份不匹配或非单实例算力时返回 ``None``。
+    """
     handle = read_optional_member(job, lambda member: member.runner_exec_handle, None)
     nodes = tuple(read_optional_member(job, lambda member: member.assigned_node_uuids, ()) or ())
     if not handle or len(nodes) != 1:
@@ -92,11 +116,19 @@ def assigned_cpu_capacity(data, job) -> int | None:
 
 
 def block_ordinary_replay(data,handle):
+    """判断是否应阻断普通重放：账本存在且阶段尚未 done 时为真。"""
     row=_lookup(data,handle)
     return row is not None and _payload(row)['phase']!='done'
 
 
 def _current_ledger(data,job_id):
+    """扫描任务账本，返回当前执行句柄与其载荷。
+
+    发现仍处 issued 或 compensating 的旧派发时直接冲突拒绝。
+
+    Raises:
+        PluginConflictError: 扫描不完整、当前身份歧义或存在未确认回收的旧派发。
+    """
     candidates=data.repository('JobOutboxEvent').list(DataQuery(filters=(DataFilter('aggregate_id','eq',job_id),DataFilter('event_type','eq',EVENT)),page_size=500,select=_FIELDS))
     if candidates.total==0:return None,None
     if candidates.total!=len(candidates.records):raise PluginConflictError('dispatch ledger scan incomplete')
@@ -114,6 +146,16 @@ def _current_ledger(data,job_id):
 
 
 def require_issue_resolved(data,job_id,*,allow_venv_cleanup=False):
+    """要求当前派发已得到节点确认，否则禁止释放资源或重新派发。
+
+    Args:
+        data: 插件声明式数据客户端。
+        job_id: 任务 ID。
+        allow_venv_cleanup: 为真时允许 Venv 派发在清理回执与围栏完全一致后放行。
+
+    Raises:
+        PluginConflictError: 派发仍处 issued 或 compensating 且未满足放行条件。
+    """
     _handle,p=_current_ledger(data,job_id)
     if p is None or p['phase'] not in ('issued','compensating'):return
     if p['phase']=='compensating':
@@ -129,6 +171,11 @@ def require_issue_resolved(data,job_id,*,allow_venv_cleanup=False):
 
 
 def require_requeue_safe(data,job_id):
+    """判断任务是否可以安全重新入队。
+
+    Raises:
+        PluginConflictError: 训练进程已退出正在保护日志产物，或当前派发尚待确认。
+    """
     from ..services.reliable_exit import current_exit_for_id
     if current_exit_for_id(data,job_id) is not None:
         raise PluginConflictError("训练进程已退出，正在保护日志和产物；禁止重新派发")
@@ -138,12 +185,22 @@ def require_requeue_safe(data,job_id):
 
 
 def require_docker_issue_resolved(data,job_id):
+    """阻断 Docker 派发在初始化结果未确认时的停止、重置与资源释放。
+
+    Raises:
+        PluginConflictError: Docker 派发仍处 issued 阶段。
+    """
     _handle,p=_current_ledger(data,job_id)
     if p is not None and p['phase']=='issued' and p['request']['runner_kind']=='docker':
         raise PluginConflictError('Docker 初始化结果尚未得到节点确认，暂不允许停止、重置或释放资源；系统正在核对原执行')
 
 
 def require_reset_safe(data,job_id,dispatch_id):
+    """判断指定派发是否允许清除缓存或重新派发。
+
+    Raises:
+        PluginConflictError: 当前派发仍受原执行绑定保护，或该派发结果仍由原执行接管。
+    """
     handle,p=_current_ledger(data,job_id)
     if p is not None and (p['phase'] in ('issued','committed','compensating') or handle!='dispatch-'+dispatch_id):
         raise PluginConflictError('当前派发仍受原执行绑定保护，禁止清除缓存或重新派发')
@@ -154,6 +211,11 @@ def require_reset_safe(data,job_id,dispatch_id):
             raise PluginConflictError('派发结果仍由原执行接管，禁止清除缓存或重新派发')
 
 def _compute_snapshot(data,job_id):
+    """读取任务的活跃算力预留快照。
+
+    Raises:
+        PluginConflictError: 单实例任务出现多条算力预留。
+    """
     from ..scheduler.compute_resources import active_reservations
     rows=list(active_reservations(data,DataFilter('job_id','eq',job_id)))
     if len(rows)>1:raise PluginConflictError('singleton compute reservations ambiguous')
@@ -163,6 +225,11 @@ def _compute_snapshot(data,job_id):
 
 
 def _assert_allocations(data,p):
+    """复验 GPU 分配与算力预留和账本记录完全一致。
+
+    Raises:
+        PluginConflictError: 分配数量、身份、状态或算力预留发生变化。
+    """
     i,r=p['intent'],p['request']
     rows=data.repository('GpuAllocation').list(DataQuery(filters=(DataFilter('job_id','eq',r['job_id']),
         DataFilter('state','in',('reserved','active'))),page_size=500,
@@ -178,6 +245,12 @@ def _assert_allocations(data,p):
 
 
 def _assert_bound(data,p):
+    """复验任务、队列世代与取消围栏仍与派发账本绑定一致。
+
+    Raises:
+        PluginConflictError: 任务缺失、绑定变化、队列世代变化、存在待清理取消，
+            或状态与版本证明不成立。
+    """
     i,r=p['intent'],p['request'];job=data.repository('TrainingJob').get(key=RecordKey(r['job_id']),select=_JOB_FIELDS)
     if job is None:raise PluginConflictError('dispatch job absent')
     f=job.fields
@@ -197,7 +270,19 @@ def _assert_bound(data,p):
 
 
 def begin(data,intent,request):
-    """Called after exact Core ensure and before any external request."""
+    """在 Core 精确 ensure 之后、任何外部请求之前落账派发意图。
+
+    Args:
+        data: 插件声明式数据客户端。
+        intent: 调度意图。
+        request: 派发请求。
+
+    Returns:
+        本次是否新建账本；意图与请求完全一致时返回 ``False`` 表示幂等复用。
+
+    Raises:
+        PluginConflictError: 意图或请求被改动、任务缺失或绑定证明失败。
+    """
     from dataclasses import asdict
     from ..scheduler.repositories import SchedulerDataRepository
     i=asdict(intent);i['transitioned_at']=intent.transitioned_at.isoformat();i['allocations']=list(i['allocations'])
@@ -221,10 +306,23 @@ def begin(data,intent,request):
 
 
 def record_advance(tx,*,job_id,handle,previous,updated,source):
-    """Only called by enumerated trusted no-op CAS paths, in SAME transaction."""
+    """仅由枚举出的可信无副作用 CAS 路径在同一事务内登记版本推进。
+
+    Args:
+        tx: 当前数据事务。
+        job_id: 任务 ID。
+        handle: 执行句柄。
+        previous: 推进前的任务版本号。
+        updated: 推进后的任务版本号。
+        source: 受信任的推进来源。
+
+    Raises:
+        ValueError: 来源不在受信任集合内。
+        PluginConflictError: 版本推进不被识别或证明容量超限。
+    """
     if source not in _SOURCES:raise ValueError('unknown dispatch CAS source')
     row=_lookup(tx,handle)
-    if row is None:return # historical or non-scheduler job, unchanged old behavior
+    if row is None:return  # 历史任务或非调度任务，保持旧行为不变
     p=_payload(row)
     if p['phase']!='issued':return
     if p['request']['job_id']!=str(job_id) or type(previous) is not int or updated!=previous+1 or p['last_job_version']!=previous:
@@ -235,6 +333,18 @@ def record_advance(tx,*,job_id,handle,previous,updated,source):
 
 
 def commit_request(data,request):
+    """把派发请求的期望版本对齐到账本证明的末端版本。
+
+    Args:
+        data: 插件声明式数据客户端。
+        request: 原始派发请求。
+
+    Returns:
+        版本已对齐的请求；无账本时原样返回。
+
+    Raises:
+        PluginConflictError: 原始请求与账本不一致或绑定证明失败。
+    """
     row=_lookup(data,request['exec_handle_id'])
     if row is None:return request
     p=_payload(row)
@@ -244,6 +354,11 @@ def commit_request(data,request):
 
 
 def before_commit(tx,binding):
+    """在提交事务前复验提交绑定与版本证明。
+
+    Raises:
+        PluginConflictError: 绑定身份、分配、迁移时间或版本证明不匹配。
+    """
     row=_lookup(tx,binding.exec_handle_id)
     if row is None:return None
     p=_payload(row);r=p['request']
@@ -257,6 +372,7 @@ def before_commit(tx,binding):
 
 
 def set_phase(tx,row,p,phase):
+    """推进账本阶段；进入终态时同时释放发布占用声明。"""
     p={**p,'phase':phase}
     values={'payload_json':p}
     if phase in ('done','compensated'):values.update({'publish_claimed_at':None,'publish_claim_token':''})
@@ -268,6 +384,12 @@ _COMPENSATED_TYPES=frozenset(('RunnerDispatchCompensatedError','RunnerQuotaConfl
 
 
 def begin_compensation(data,handle,error_type):
+    """把账本推进到 compensating，仅接受已证明的补偿错误类型。
+
+    Raises:
+        ValueError: 错误类型未被证明可补偿。
+        PluginConflictError: 账本缺失或阶段不允许补偿。
+    """
     if error_type not in _COMPENSATED_TYPES:raise ValueError('unproven dispatch compensation')
     with data.transaction() as tx:
         row=_lookup(tx,handle)
@@ -283,6 +405,11 @@ def begin_compensation(data,handle,error_type):
 
 
 def require_compensating(tx,handle,job_id,entry):
+    """复验补偿凭证仍与当前执行、队列条目一致。
+
+    Raises:
+        PluginConflictError: 凭证缺失、过期，或当前执行、队列与终态已变化。
+    """
     row=_lookup(tx,handle)
     if row is None:raise PluginConflictError('compensation proof missing')
     p=_payload(row);r=p['request'];i=p['intent']
@@ -299,11 +426,21 @@ def require_compensating(tx,handle,job_id,entry):
 
 
 def compensate_in_transaction(tx,handle):
+    """在调用方事务内把账本阶段收敛为 compensated。
+
+    Raises:
+        PluginConflictError: 账本阶段已不是 compensating。
+    """
     row=_lookup(tx,handle);p=_payload(row)
     if p['phase']!='compensating':raise PluginConflictError('compensation ledger phase changed')
     set_phase(tx,row,p,'compensated')
 
 def finish_terminal_compensation(data,handle):
+    """在队列完成、任务结算且资源已释放后收敛终态补偿。
+
+    Raises:
+        PluginConflictError: 账本缺失、队列未完成、结算未完成或仍占用资源。
+    """
     from ..scheduler.repositories import SchedulerDataRepository
     from ..scheduler.compute_resources import active_reservations
     with data.transaction() as tx:
@@ -324,6 +461,7 @@ def finish_terminal_compensation(data,handle):
 
 
 def finish(data,handle,phase):
+    """按合法前驱阶段收敛账本：committed→done 或 compensating→compensated。"""
     with data.transaction() as tx:
         row=_lookup(tx,handle)
         if row is None:return

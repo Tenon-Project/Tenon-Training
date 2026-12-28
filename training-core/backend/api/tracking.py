@@ -1,4 +1,4 @@
-"""Tracking HTTP API。"""
+"""实验跟踪的 HTTP 视图：跟踪运行的起止、指标写入、令牌签发与产物上传。"""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from . import _helpers as H
 
 
 def get_experiment_context(request: HttpRequest, experiment_id) -> JsonResponse:
+    """读取实验的 Tracking 上下文（ID、所属项目与名称）。"""
     try:
         actor = H.require_actor(request)
         if request.GET:

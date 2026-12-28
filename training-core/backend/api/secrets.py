@@ -1,4 +1,4 @@
-"""Project Secret HTTP views."""
+"""项目 Secret 的 HTTP 视图。"""
 from __future__ import annotations
 
 from src.plugin_sdk.http import HttpRequest, JsonResponse
@@ -12,6 +12,18 @@ from . import _helpers as H
 
 
 def _parse_optional_datetime(body: dict, field: str):
+    """解析可选的 ISO 时间字段，并区分「未提供」与「显式置空」。
+
+    Args:
+        body: 已校验形状的请求体。
+        field: 时间字段名。
+
+    Returns:
+        ``(解析结果, 字段是否出现)``；未出现时结果为 ``None``。
+
+    Raises:
+        ValidationError: 字段出现但不是合法 ISO datetime。
+    """
     if field not in body:
         return None, False
     value = body.get(field)
@@ -24,6 +36,7 @@ def _parse_optional_datetime(body: dict, field: str):
 
 
 def list_secrets(request: HttpRequest, project_id) -> JsonResponse:
+    """列出项目 Secret，可按查询参数包含已吊销项。"""
     try:
         actor = H.require_actor(request)
         query = ProjectSecretListQuery.parse(request)
@@ -34,6 +47,7 @@ def list_secrets(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def create_secret(request: HttpRequest, project_id) -> JsonResponse:
+    """在项目中创建新的 Secret。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -57,6 +71,7 @@ def create_secret(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def update_secret(request: HttpRequest, project_id, secret_id) -> JsonResponse:
+    """更新 Secret 的描述、元数据或过期时间，不改动明文值。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -77,6 +92,7 @@ def update_secret(request: HttpRequest, project_id, secret_id) -> JsonResponse:
 
 
 def rotate_secret(request: HttpRequest, project_id, secret_id) -> JsonResponse:
+    """轮换 Secret 的明文值，可同时调整过期时间。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -95,6 +111,7 @@ def rotate_secret(request: HttpRequest, project_id, secret_id) -> JsonResponse:
 
 
 def delete_secret(request: HttpRequest, project_id, secret_id) -> JsonResponse:
+    """删除项目 Secret。"""
     try:
         actor = H.require_actor(request)
         if H.has_request_body(request):

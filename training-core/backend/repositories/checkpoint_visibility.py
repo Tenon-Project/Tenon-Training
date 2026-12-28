@@ -1,4 +1,4 @@
-"""Declared checkpoint visibility checks for submission resume inputs."""
+"""提交恢复输入所用检查点的可见性校验。"""
 
 from __future__ import annotations
 
@@ -10,15 +10,30 @@ from .project_access import ProjectAccessRepository
 
 
 class CheckpointVisibilityRepository:
+    """检查点可见性仓库：校验调用者能否引用指定检查点。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定插件声明式数据客户端。
+
+        Args:
+            data: 宿主数据客户端。
+
+        Raises:
+            TypeError: 传入的不是精确的 ``DataClient``。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _one(page: object, *, label: str) -> RecordDTO | None:
+        """把分页响应收敛为至多一条记录，形状不符时拒绝。
+
+        Raises:
+            ValueError: 响应类型、总数或记录数不一致。
+        """
         if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
             raise ValueError(f"{label} Host 响应无效")
         return page.records[0] if page.records else None
@@ -30,6 +45,18 @@ class CheckpointVisibilityRepository:
         *,
         project_id: object | None = None,
     ) -> None:
+        """校验检查点对调用者可见且归属一致。
+
+        Args:
+            actor: 调用者上下文，不允许匿名。
+            checkpoint_id: 待校验的检查点 ID。
+            project_id: 可选的目标项目约束，给出时检查点必须属于该项目。
+
+        Raises:
+            IDORError: 匿名、不是项目成员或检查点不属于目标项目。
+            NotFound: 检查点或其产出物不存在。
+            ValueError: Host 响应字段或项目归属不一致。
+        """
         if type(actor) is not ActorContext or actor.is_anonymous:
             raise IDORError("未授权")
         checkpoint = self._one(self.__data.repository("Checkpoint").list(DataQuery(

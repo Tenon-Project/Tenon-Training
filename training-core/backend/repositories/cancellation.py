@@ -1,4 +1,4 @@
-"""Atomic declared-data cancellation workflow for TrainingJob."""
+"""TrainingJob 取消流程的原子声明式数据工作流。"""
 
 from __future__ import annotations
 
@@ -37,12 +37,22 @@ _ACTIVE = frozenset({JobState.ALLOCATING, JobState.DISPATCHING, JobState.RUNNING
 
 
 def _one(page: object, *, label: str) -> RecordDTO | None:
+    """把分页响应收敛为至多一条记录，形状不符时拒绝。
+
+    Raises:
+        ValueError: 响应类型、总数或记录数不一致。
+    """
     if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
         raise ValueError(f"{label} Host 响应无效")
     return page.records[0] if page.records else None
 
 
 def _decimal(value: object, *, field: str) -> Decimal:
+    """把取值解析为非负有限 Decimal。
+
+    Raises:
+        ValueError: 无法解析、非有限或为负。
+    """
     try:
         result = Decimal(str(value))
     except Exception as exc:
@@ -54,6 +64,18 @@ def _decimal(value: object, *, field: str) -> Decimal:
 
 @dataclass(frozen=True, slots=True)
 class CancellationResult:
+    """取消流程的执行结论。
+
+    Attributes:
+        job_id: 任务 ID。
+        project_id: 所属项目 ID。
+        state: 取消后的任务状态。
+        version: 任务乐观锁版本号。
+        event_type: 派发的 Outbox 事件类型；无事件时为空。
+        event_id: Outbox 事件 ID。
+        replayed: 是否为重放收敛结果（任务已处于终态或事件已存在）。
+    """
+
     job_id: str
     project_id: str
     state: str
@@ -64,14 +86,27 @@ class CancellationResult:
 
 
 class CancellationUnitOfWork:
+    """取消流程的事务边界：状态迁移、额度退款与事件派发原子提交。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定插件声明式数据客户端。
+
+        Raises:
+            TypeError: 传入的不是精确的 ``DataClient``。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def _job(self, repository, job_id: str) -> RecordDTO:
+        """读取任务记录并校验字段集与版本号一致性。
+
+        Raises:
+            NotFound: 任务不存在。
+            ValueError: 字段集或版本号非法。
+        """
         record = repository.get(key=RecordKey(job_id), select=tuple(sorted(_JOB_FIELDS)))
         if record is None:
             raise NotFound("训练任务不存在")
@@ -82,12 +117,28 @@ class CancellationUnitOfWork:
         return record
 
     def inspect(self, job_id: str) -> RecordDTO:
+        """读取任务记录供授权与状态预检使用。"""
         return self._job(self.__data.repository("TrainingJob"), job_id)
 
     def cancel(
         self, job_id: str, *, actor_user_id: int, now: datetime,
         transaction: DataTransaction | None = None,
     ) -> CancellationResult:
+        """执行取消，遇到并发冲突时按终态或重放语义收敛。
+
+        Args:
+            job_id: 任务 ID。
+            actor_user_id: 发起取消的用户 ID。
+            now: 取消时间，必须带时区。
+            transaction: 外部传入的事务；为空时自建事务。
+
+        Returns:
+            取消结论。
+
+        Raises:
+            ValidationError: 用户 ID 或时间参数非法。
+            PluginConflictError: 非终态下的并发冲突。
+        """
         if type(actor_user_id) is not int or actor_user_id < 0:
             raise ValidationError("取消用户无效")
         if type(now) is not datetime or now.tzinfo is None:
@@ -112,6 +163,7 @@ class CancellationUnitOfWork:
         self, job_id: str, *, actor_user_id: int, now: datetime,
         transaction: DataTransaction | None = None,
     ) -> CancellationResult:
+        """在单事务内完成取消：活跃任务派发取消事件，非活跃任务直接退款结算。"""
         scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
         with scope as transaction:
             from ..scheduler.repositories import SchedulerDataRepository
@@ -151,9 +203,8 @@ class CancellationUnitOfWork:
                     fence = prepare_fence(transaction, queue, job_id=job_id)
                     if fence is not None:
                         mark_pending(transaction, queue, fence)
-                        # Legacy uncertain generation is kept fenced but never
-                        # accepted as proof. A request without generation is
-                        # still durable and visible to the runner.
+                        # 历史不确定的世代只保留围栏，绝不当作派发凭据；
+                        # 不带世代的取消请求同样持久化，且对 Runner 可见。
                         payload.update({k: fence[k] for k in ("dispatch_id", "queue_entry_version", "node_uuid")})
                         payload["cancel_cleanup_required"] = True
                 event_type = "training.job.cancel_requested"
@@ -230,9 +281,16 @@ class CancellationUnitOfWork:
 
 
 class CancellationV3Service:
+    """取消用例服务：先做授权判定，再进入事务工作流并按需派发事件。"""
+
     __slots__ = ("__data", "__publish", "__uow")
 
     def __init__(self, data: DataClient, publish) -> None:
+        """绑定数据客户端与事件派发回调。
+
+        Raises:
+            TypeError: 数据客户端类型不符或派发回调不可调用。
+        """
         if type(data) is not DataClient or not callable(publish):
             raise TypeError("CancellationV3Service 依赖无效")
         self.__data = data
@@ -240,6 +298,20 @@ class CancellationV3Service:
         self.__uow = CancellationUnitOfWork(data)
 
     def cancel(self, actor, job_id: str, *, now: datetime, transaction: DataTransaction | None = None) -> CancellationResult:
+        """校验取消授权后执行取消，并在事务外派发 Outbox 事件。
+
+        Args:
+            actor: 调用者上下文，不允许匿名。
+            job_id: 任务 ID。
+            now: 取消时间。
+            transaction: 外部事务；传入时由调用方负责派发。
+
+        Returns:
+            取消结论。
+
+        Raises:
+            IDORError: 匿名调用者，或既非提交人也非管理员。
+        """
         if actor.is_anonymous:
             raise IDORError("未授权的取消操作")
         inspected = self.__uow.inspect(job_id)

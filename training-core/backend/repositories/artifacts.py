@@ -1,4 +1,4 @@
-"""Declared persistence for artifacts, checkpoints, legacy model versions, and evaluations."""
+"""产物、检查点、历史模型版本与评估结果的声明式持久化仓储。"""
 
 from __future__ import annotations
 
@@ -50,11 +50,13 @@ _TENSORBOARD_FIELDS = (
 
 
 def _key(prefix: str, *values: object) -> str:
+    """按取值摘要派生稳定幂等键。"""
     payload = "\0".join(str(value) for value in values).encode()
     return f"{prefix}:{hashlib.sha256(payload).hexdigest()}"
 
 
 def _time(value: object) -> datetime | None:
+    """把时间字段归一为 datetime，空值归一为 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -63,11 +65,17 @@ def _time(value: object) -> datetime | None:
 
 
 def _one(repository, filters, fields):
+    """按过滤条件读取首条记录。"""
     page = repository.list(DataQuery(filters=tuple(filters), page_size=1, select=fields))
     return page.records[0] if page.records else None
 
 
 def _all(repository, *, filters=(), ordering=(), fields=(), max_rows=10_000):
+    """分页读取全部匹配记录，受最大行数上限约束。
+
+    Raises:
+        ValueError: 超过 ``max_rows`` 上限。
+    """
     rows = []
     page_no = 1
     while True:
@@ -85,6 +93,17 @@ def _all(repository, *, filters=(), ordering=(), fields=(), max_rows=10_000):
 
 @dataclass(frozen=True, slots=True)
 class ArtifactJob:
+    """产物登记所需的最小任务快照。
+
+    Attributes:
+        id: 任务 ID。
+        project_id: 所属项目 ID。
+        experiment_id: 所属实验 ID。
+        repro_bundle_json: 对外可见的复现包内容。
+        dataset_version_ids_json: 关联的数据集版本 ID。
+        env_preset_version_id: 环境预设版本 ID。
+    """
+
     id: str
     project_id: str
     experiment_id: str
@@ -94,6 +113,7 @@ class ArtifactJob:
 
     @classmethod
     def from_dto(cls, value):
+        """从宿主数据记录构造任务快照，并抽取公开复现包。"""
         fields = value.fields
         return cls(
             str(value.key.id), str(fields["project_id"]), str(fields["experiment_id"]),
@@ -105,6 +125,29 @@ class ArtifactJob:
 
 @dataclass(frozen=True, slots=True)
 class ArtifactRecord:
+    """训练产物的只读记录。
+
+    Attributes:
+        id: 产物 ID。
+        project_id: 所属项目 ID。
+        experiment_id: 所属实验 ID。
+        job_id: 来源任务 ID。
+        artifact_type: 产物类型。
+        name: 产物名。
+        object_key: 对象存储键。
+        size_bytes: 字节数。
+        sha256: 内容 SHA-256。
+        content_type: MIME 类型。
+        source: 来源。
+        metadata_json: 附加元数据。
+        created_by_user_id: 创建者用户 ID。
+        created_by_plugin: 创建方插件 ID。
+        deleted: 是否已软删除。
+        deleted_at: 删除时间。
+        created_at: 创建时间。
+        version: 乐观锁版本号。
+    """
+
     id: str
     project_id: str
     experiment_id: str
@@ -126,6 +169,7 @@ class ArtifactRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从宿主数据记录构造产物记录，缺省值按业务默认填充。"""
         f = value.fields
         return cls(
             str(value.key.id), str(f["project_id"]), str(f["experiment_id"]), str(f["job_id"]),
@@ -140,6 +184,24 @@ class ArtifactRecord:
 
 @dataclass(frozen=True, slots=True)
 class CheckpointRecord:
+    """检查点的只读记录。
+
+    Attributes:
+        id: 检查点 ID。
+        artifact_id: 关联产物 ID。
+        project_id: 所属项目 ID。
+        experiment_id: 所属实验 ID。
+        job_id: 来源任务 ID。
+        step: 训练步数。
+        metric_name: 指标名。
+        metric_value: 指标值。
+        is_latest: 是否为最新检查点。
+        is_best: 是否为最优检查点。
+        retention_policy: 保留策略。
+        created_at: 创建时间。
+        version: 乐观锁版本号。
+    """
+
     id: str
     artifact_id: str
     project_id: str
@@ -156,6 +218,7 @@ class CheckpointRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从宿主数据记录构造检查点记录，保留策略缺省为 keep。"""
         f = value.fields
         return cls(
             str(value.key.id), str(f["artifact_id"]), str(f["project_id"]),
@@ -168,6 +231,28 @@ class CheckpointRecord:
 
 @dataclass(frozen=True, slots=True)
 class ModelVersionRecord:
+    """模型版本的只读记录。
+
+    Attributes:
+        id: 模型版本 ID。
+        project_id: 所属项目 ID。
+        experiment_id: 所属实验 ID。
+        job_id: 来源任务 ID。
+        artifact_id: 关联产物 ID。
+        version_name: 版本号名称，项目内唯一。
+        dataset_version_ids_json: 关联的数据集版本 ID。
+        git_commit_sha: 代码提交 SHA。
+        env_preset_version_id: 环境预设版本 ID。
+        status: 版本状态。
+        approval_state: 审批状态。
+        metrics_json: 指标数据。
+        metadata_json: 附加元数据。
+        created_by_user_id: 创建者用户 ID。
+        created_at: 创建时间。
+        published_at: 发布时间。
+        row_version: 乐观锁版本号。
+    """
+
     id: str
     project_id: str
     experiment_id: str
@@ -188,6 +273,7 @@ class ModelVersionRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从宿主数据记录构造模型版本记录，状态缺省为 draft、免审批。"""
         f = value.fields
         return cls(
             str(value.key.id), str(f["project_id"]), str(f["experiment_id"]), str(f["job_id"]),
@@ -204,6 +290,23 @@ class ModelVersionRecord:
 
 @dataclass(frozen=True, slots=True)
 class EvaluationRecord:
+    """评估结果的只读记录。
+
+    Attributes:
+        id: 评估记录 ID。
+        model_version_id: 关联模型版本 ID。
+        project_id: 所属项目 ID。
+        experiment_id: 所属实验 ID。
+        job_id: 来源任务 ID。
+        evaluator: 评估器标识。
+        dataset_version_id: 评估所用数据集版本 ID。
+        metrics_json: 评估指标。
+        status: 评估状态。
+        summary: 评估摘要。
+        created_at: 创建时间。
+        version: 乐观锁版本号。
+    """
+
     id: str
     model_version_id: str
     project_id: str
@@ -219,6 +322,7 @@ class EvaluationRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从宿主数据记录构造评估记录，状态缺省为 completed。"""
         f = value.fields
         return cls(
             str(value.key.id), str(f["model_version_id"]), str(f["project_id"]),
@@ -230,18 +334,23 @@ class EvaluationRecord:
 
 
 class ArtifactRepository:
+    """产物、检查点、模型版本与评估结果的声明式读写仓储。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """绑定插件声明式数据客户端。"""
         self.__data = data
 
     def job(self, job_id: str) -> ArtifactJob | None:
+        """读取产物登记所需的最小任务快照。"""
         value = self.__data.repository("TrainingJob").get(
             key=RecordKey(job_id), select=_JOB_FIELDS,
         )
         return None if value is None else ArtifactJob.from_dto(value)
 
     def artifact(self, artifact_id: str, *, include_deleted: bool = False) -> ArtifactRecord | None:
+        """按 ID 读取单个产物，默认过滤已软删除的记录。"""
         value = self.__data.repository("TrainingArtifact").get(
             key=RecordKey(artifact_id), select=_ARTIFACT_FIELDS,
         )
@@ -251,6 +360,14 @@ class ArtifactRepository:
         return record if include_deleted or not record.deleted else None
 
     def artifacts_by_ids(self, artifact_ids: tuple[str, ...]):
+        """按 ID 集合批量读取未删除的产物。
+
+        Returns:
+            产物元组，顺序不保证与入参一致。
+
+        Raises:
+            ValueError: ID 数量超过 500 条上限。
+        """
         if not artifact_ids:
             return ()
         if len(artifact_ids) > 500:
@@ -265,6 +382,7 @@ class ArtifactRepository:
         return tuple(ArtifactRecord.from_dto(value) for value in values)
 
     def artifacts_for_job(self, job_id: str, *, include_deleted: bool = False):
+        """列出任务下的产物，按创建时间倒序。"""
         filters = [DataFilter("job_id", "eq", job_id)]
         if not include_deleted:
             filters.append(DataFilter("deleted", "eq", False))
@@ -276,6 +394,7 @@ class ArtifactRepository:
         return tuple(ArtifactRecord.from_dto(value) for value in values)
 
     def checkpoints_for_job(self, job_id: str):
+        """列出任务下的检查点，按步数与创建时间倒序。"""
         values = _all(
             self.__data.repository("Checkpoint"),
             filters=(DataFilter("job_id", "eq", job_id),),
@@ -285,12 +404,18 @@ class ArtifactRepository:
         return tuple(CheckpointRecord.from_dto(value) for value in values)
 
     def checkpoint(self, checkpoint_id: str) -> CheckpointRecord | None:
+        """按 ID 读取单个检查点。"""
         value = self.__data.repository("Checkpoint").get(
             key=RecordKey(checkpoint_id), select=_CHECKPOINT_FIELDS,
         )
         return None if value is None else CheckpointRecord.from_dto(value)
 
     def latest_tracking_run(self, job_id: str, project_id: str) -> tuple[str, str | None] | None:
+        """读取任务在项目内最新的跟踪运行。
+
+        Returns:
+            ``(run_id, attempt_id)``；不存在时返回 ``None``。
+        """
         page = self.__data.repository("TrackingRun").list(DataQuery(
             filters=(
                 DataFilter("job_id", "eq", job_id),
@@ -307,6 +432,11 @@ class ArtifactRepository:
     def tracking_run(
         self, run_id: str, job_id: str, project_id: str,
     ) -> tuple[str, str | None] | None:
+        """按 ID 读取跟踪运行，并复验任务与项目归属。
+
+        Returns:
+            ``(run_id, attempt_id)``；不存在或归属不匹配时返回 ``None``。
+        """
         value = self.__data.repository("TrackingRun").get(
             key=RecordKey(run_id), select=_RUN_FIELDS,
         )
@@ -322,6 +452,16 @@ class ArtifactRepository:
         repository, *, event_type: str, aggregate_id: str, project_id: str,
         payload: dict, idempotency_key: str | None = None,
     ):
+        """按幂等键写入未发布的 Outbox 事件。
+
+        Args:
+            repository: JobOutboxEvent 仓储。
+            event_type: 事件类型。
+            aggregate_id: 聚合根 ID。
+            project_id: 所属项目 ID。
+            payload: 事件载荷。
+            idempotency_key: 幂等键，缺省时按事件类型与聚合根派生。
+        """
         idem = idempotency_key or _key("artifact-outbox", event_type, aggregate_id)
         repository.create(CreateRecord({
             "aggregate_id": aggregate_id, "project_id": project_id, "event_type": event_type,
@@ -333,6 +473,23 @@ class ArtifactRepository:
         tensorboard_event: dict | None = None,
         transaction=None,
     ):
+        """登记产物：按任务与对象键幂等，可复现被软删除的普通产物。
+
+        受保护命名空间（``guarded/``）下的产物一旦被删除即不得复活。
+
+        Args:
+            job: 任务快照。
+            values: 产物创建字段。
+            checkpoint: 检查点字段；为空时不写检查点。
+            tensorboard_event: TensorBoard 事件文件字段。
+            transaction: 外部事务；为空时自建事务。
+
+        Returns:
+            ``(产物记录, 检查点记录)``，无检查点时第二项为 ``None``。
+
+        Raises:
+            ValueError: 试图复活受保护产物。
+        """
         with (self.__data.transaction() if transaction is None else nullcontext(transaction)) as transaction:
             from ..services.job_deletion import touch_project_scope
             touch_project_scope(transaction,project_id=str(job.project_id),experiment_id=str(job.experiment_id))
@@ -387,6 +544,10 @@ class ArtifactRepository:
 
     @staticmethod
     def _upsert_tensorboard_event(transaction, values: dict) -> None:
+        """按任务与对象键幂等写入或合并 TensorBoard 事件文件。
+
+        已存在时只吸收更大的字节数与更新的摘要、时间和运行标识。
+        """
         files = transaction.repository("TensorBoardEventFile")
         current = _one(files, (
             DataFilter("job_id", "eq", values["job_id"]),
@@ -411,6 +572,17 @@ class ArtifactRepository:
         )
 
     def _upsert_checkpoint(self, transaction, job, artifact, values):
+        """按产物 ID 幂等写入检查点，并按需重新标记 latest/best。
+
+        Args:
+            transaction: 当前数据事务。
+            job: 任务快照。
+            artifact: 关联产物记录。
+            values: 检查点字段，可含 ``is_latest`` 与 ``is_best`` 意图标记。
+
+        Returns:
+            写入后的检查点记录。
+        """
         checkpoints = transaction.repository("Checkpoint")
         current_value = _one(
             checkpoints, (DataFilter("artifact_id", "eq", artifact.id),), _CHECKPOINT_FIELDS,
@@ -436,6 +608,17 @@ class ArtifactRepository:
         return current
 
     def _mark(self, transaction, current, *, latest: bool, best: bool):
+        """把指定检查点标记为 latest/best，并清除同任务的其它标记。
+
+        Args:
+            transaction: 当前数据事务。
+            current: 当前检查点记录。
+            latest: 是否标记为最新。
+            best: 是否标记为最优。
+
+        Returns:
+            标记后的检查点记录；无变化时返回原记录。
+        """
         checkpoints = transaction.repository("Checkpoint")
         changed = False
         for field, requested in (("is_latest", latest), ("is_best", best)):
@@ -477,6 +660,11 @@ class ArtifactRepository:
         return current
 
     def mark_checkpoint(self, checkpoint_id: str, *, latest: bool, best: bool):
+        """按 ID 重新标记检查点的 latest/best。
+
+        Returns:
+            标记后的检查点记录；检查点不存在时返回 ``None``。
+        """
         with self.__data.transaction() as transaction:
             value = transaction.repository("Checkpoint").get(
                 key=RecordKey(checkpoint_id), select=_CHECKPOINT_FIELDS,
@@ -488,6 +676,16 @@ class ArtifactRepository:
             )
 
     def delete_artifact(self, artifact_id: str, *, reason: str, now: datetime):
+        """软删除产物并连带删除其检查点，同时派发删除事件。
+
+        Args:
+            artifact_id: 产物 ID。
+            reason: 删除原因，写入事件载荷。
+            now: 删除时间。
+
+        Returns:
+            删除后的产物记录；产物不存在时返回 ``None``，已删除时返回原记录。
+        """
         with self.__data.transaction() as transaction:
             artifacts = transaction.repository("TrainingArtifact")
             value = artifacts.get(key=RecordKey(artifact_id), select=_ARTIFACT_FIELDS)
@@ -520,6 +718,14 @@ class ArtifactRepository:
             return result
 
     def retention_checkpoints(self, *, limit: int):
+        """列出受保留策略约束的检查点，供清理任务评估。
+
+        Args:
+            limit: 期望的处理规模，用于换算读取上限。
+
+        Returns:
+            检查点元组，最多读取 ``limit * 4`` 条且不超过 500 条。
+        """
         values = self.__data.repository("Checkpoint").list(DataQuery(
             filters=(DataFilter(
                 "retention_policy", "in", ("delete", "latest_only", "best_only", "ttl"),
@@ -529,6 +735,7 @@ class ArtifactRepository:
         return tuple(CheckpointRecord.from_dto(value) for value in values.records)
 
     def job_has_marked_checkpoint(self, job_id: str, *, field: str) -> bool:
+        """判断任务下是否已存在指定标记字段的检查点。"""
         page = self.__data.repository("Checkpoint").list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id), DataFilter(field, "eq", True)),
             page_size=1, select=(field,),
@@ -536,6 +743,7 @@ class ArtifactRepository:
         return bool(page.records)
 
     def model_versions(self, job_id: str):
+        """列出任务下的模型版本，按创建时间倒序。"""
         values = _all(
             self.__data.repository("ModelVersion"),
             filters=(DataFilter("job_id", "eq", job_id),),
@@ -544,12 +752,21 @@ class ArtifactRepository:
         return tuple(ModelVersionRecord.from_dto(value) for value in values)
 
     def model_version(self, model_version_id: str) -> ModelVersionRecord | None:
+        """按 ID 读取单个模型版本。"""
         value = self.__data.repository("ModelVersion").get(
             key=RecordKey(model_version_id), select=_MODEL_FIELDS,
         )
         return None if value is None else ModelVersionRecord.from_dto(value)
 
     def register_model_version(self, values: dict):
+        """按项目内版本号名称幂等注册模型版本。
+
+        Args:
+            values: 模型版本创建字段。
+
+        Returns:
+            模型版本记录；同名版本已存在时返回原记录。
+        """
         with self.__data.transaction() as transaction:
             from ..services.job_deletion import touch_artifact_reference, touch_project_scope
             touch_project_scope(transaction,project_id=str(values["project_id"]),experiment_id=str(values.get("experiment_id") or "") or None)
@@ -578,6 +795,7 @@ class ArtifactRepository:
             return record
 
     def evaluations(self, model_version_id: str):
+        """列出模型版本下的评估结果，按创建时间倒序。"""
         values = _all(
             self.__data.repository("EvaluationResult"),
             filters=(DataFilter("model_version_id", "eq", model_version_id),),
@@ -587,6 +805,14 @@ class ArtifactRepository:
         return tuple(EvaluationRecord.from_dto(value) for value in values)
 
     def register_evaluation(self, values: dict):
+        """按字段规范化摘要派生的幂等键注册评估结果。
+
+        Args:
+            values: 评估结果创建字段。
+
+        Returns:
+            评估记录；相同内容已注册时返回原记录。
+        """
         canonical = json.dumps(values, sort_keys=True, separators=(",", ":"), default=str)
         idem = _key("evaluation", canonical)
         with self.__data.transaction() as transaction:

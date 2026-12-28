@@ -1,3 +1,5 @@
+"""Git 仓库地址的协议与凭据安全校验。"""
+
 from __future__ import annotations
 
 import ipaddress
@@ -7,7 +9,7 @@ from .exceptions import ValidationError
 
 
 def _is_loopback_hostname(hostname: str) -> bool:
-    """Recognize literal loopback addresses and the RFC 6761 localhost zone."""
+    """识别字面回环地址与 RFC 6761 定义的 localhost 域。"""
     normalized = hostname.rstrip('.').lower()
     if (
         normalized in {'localhost', 'localhost.localdomain'}
@@ -21,7 +23,18 @@ def _is_loopback_hostname(hostname: str) -> bool:
 
 
 def validate_git_url(raw_url: str, *, allow_loopback_ssh: bool = False) -> str:
-    """校验 Git URL，仅允许本机回环地址使用明文 HTTP。"""
+    """校验 Git 仓库地址，仅允许本机回环地址使用明文 HTTP。
+
+    Args:
+        raw_url: 待校验的仓库地址。
+        allow_loopback_ssh: 是否允许指向回环地址的 ``ssh://`` 地址。
+
+    Returns:
+        去除首尾空白后的地址文本。
+
+    Raises:
+        ValidationError: 协议、端口、回环限制、内嵌凭据或 query/fragment 非法。
+    """
     value = str(raw_url or '').strip()
     if not value or len(value) > 500 or any(char.isspace() for char in value):
         raise ValidationError('Git 仓库地址格式非法')

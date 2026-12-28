@@ -55,6 +55,8 @@ class JobState:
 
 # SubmittedVia —— 任务提交来源；Agent 自动批准取消操作时据此判定是否为 Agent 提交
 class SubmittedVia:
+    """任务的提交来源。"""
+
     HUMAN: Final = 'human'
     AGENT: Final = 'agent'
 
@@ -103,6 +105,8 @@ class JobEnvNamespace:
 
 # ProjectRole —— 项目级角色，决定成员在单个项目内能做什么
 class ProjectRole:
+    """项目级角色取值。"""
+
     OWNER: Final = 'owner'
     ADMIN: Final = 'admin'
     DEVELOPER: Final = 'developer'
@@ -113,6 +117,8 @@ class ProjectRole:
 
 # RunnerKind —— 任务可用的运行器类型，目前支持容器与虚拟环境两种
 class RunnerKind:
+    """任务运行器类型取值。"""
+
     DOCKER: Final = 'docker'
     VENV: Final = 'venv'
 
@@ -135,7 +141,7 @@ PROJECT_SCOPED_FIELD: Final = 'project_id'
 USER_SCOPED_FIELD: Final = 'user_id'
 
 MULTI_TENANT_REQUIRED_FIELDS: Final[Mapping[str, str]] = MappingProxyType({
-    # model_name → tenant field that must exist
+    # 模型名 → 必须存在的租户定位字段
     'Project': 'owner_user_id',
     'ProjectMember': PROJECT_SCOPED_FIELD,
     'Experiment': PROJECT_SCOPED_FIELD,
@@ -181,9 +187,7 @@ MULTI_TENANT_REQUIRED_FIELDS: Final[Mapping[str, str]] = MappingProxyType({
 })
 
 
-# Models that are required to expose an optimistic-lock `version` column
-# (TrainingJob; resource pool rows are protected by `select_for_update`, not
-# optimistic lock).
+# 必须暴露乐观锁 version 列的模型（TrainingJob；资源池行用 select_for_update 保护，不用乐观锁）
 OPTIMISTIC_LOCK_MODELS: Final[FrozenSet[str]] = frozenset({
     'TrainingJob',
 })

@@ -446,6 +446,7 @@ __all__ = [
 
 
 def download_guarded_version(request,version_id):
+    """校验模型版本绑定的保护产物后以受控流方式下载。"""
     try:
         actor=H.require_actor(request)
         project=str(model_registry.resolve_version_project_id(actor,str(version_id)))

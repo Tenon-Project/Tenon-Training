@@ -39,6 +39,7 @@ def _context(ctx: guard.ExecuteContext) -> dict[str, object]:
 
 
 def _resource_name(payload: Mapping[str, object]) -> str:
+    """从业务上下文读取待操作资源的展示名，缺失时返回空串。"""
     context = payload.get("context")
     return str(context.get("resource_name") or "") if isinstance(context, Mapping) else ""
 
@@ -99,7 +100,7 @@ def _failed(error: str, exc: Exception | None = None) -> guard.ExecuteResult:
 
 @guard.summary("envpreset_delete")
 def _summary_envpreset_delete(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    """生成环境预设删除审批的摘要。"""
     return f"删除环境预设 {_resource_name(payload)}".strip()
 
 
@@ -117,7 +118,7 @@ def _execute_envpreset_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
 @guard.summary("envpreset_modify")
 def _summary_envpreset_modify(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    """生成环境预设修改审批的摘要。"""
     return f"修改环境预设：{payload.get('resource_id')}"
 
 
@@ -135,7 +136,7 @@ def _execute_envpreset_modify(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
 @guard.summary("dataset_delete")
 def _summary_dataset_delete(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    """生成数据集删除审批的摘要，按操作类型区分版本、分支与标签。"""
     label = {
         "training.delete.dataset_version": "数据集版本",
         "training.delete.dataset_branch": "数据集分支",
@@ -158,6 +159,7 @@ def _execute_dataset_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
 @guard.summary("project_delete")
 def _summary_project_delete(payload: Mapping[str, object]) -> str:
+    """生成项目删除审批的摘要，按删除范围与影响面给出可释放配额说明。"""
     context = payload.get("context")
     counts = context.get("preview_counts") if isinstance(context, Mapping) else None
     quota_bytes = context.get("preview_quota_bytes") if isinstance(context, Mapping) else None
@@ -218,11 +220,13 @@ def _execute_project_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
 @guard.summary("job_delete")
 def _summary_job_delete(payload: Mapping[str, object]) -> str:
+    """生成训练任务删除审批的摘要。"""
     return f"永久删除训练任务及所属数据 {_resource_name(payload)}".strip()
 
 
 @guard.executor("job_delete")
 def _execute_job_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行训练任务删除。"""
     try:
         from .services.approval_callback import replay_approved_job_delete
         result = replay_approved_job_delete(_replay_request(ctx))
@@ -233,7 +237,7 @@ def _execute_job_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
 @guard.summary("experiment_delete")
 def _summary_experiment_delete(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    """生成实验删除审批的摘要。"""
     return f"删除实验 {_resource_name(payload)}".strip()
 
 
@@ -251,7 +255,7 @@ def _execute_experiment_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult
 
 @guard.summary("model_promotion")
 def _summary_model_promotion(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    """生成模型版本晋级审批的摘要。"""
     return f"模型版本晋级：{payload.get('resource_id')}"
 
 
@@ -282,7 +286,7 @@ def _execute_model_promotion(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
 @guard.summary("project_budget_transfer")
 def _summary_project_budget_transfer(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    """生成项目预算源转移审批的摘要。"""
     return f"转移项目预算源：{payload.get('resource_id')}"
 
 
@@ -306,11 +310,13 @@ def _execute_project_budget_transfer(ctx: guard.ExecuteContext) -> guard.Execute
 
 @guard.summary("artifact_discard_unpublished")
 def _summary_artifact_discard(payload: Mapping[str, object]) -> str:
+    """生成放弃未上传训练产物审批的摘要。"""
     return f"永久放弃未上传训练产物并清理节点原文件：{_resource_name(payload)}"
 
 
 @guard.executor("artifact_discard_unpublished")
 def _execute_artifact_discard(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行未上传产物放弃；必须由真人审批且审批人身份完整。"""
     try:
         from .services.artifact_delivery import DISCARD_OPERATION, execute_publication_discard
         if (ctx.kind_id not in ("artifact_discard_unpublished","plugin:training-core/artifact_discard_unpublished") or ctx.payload.get("operation") != DISCARD_OPERATION
@@ -325,7 +331,7 @@ def _execute_artifact_discard(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
 @guard.summary("runner_cleanup_replay")
 def _summary_runner_cleanup_replay(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    """生成 Runner 清理重放审批的摘要。"""
     return f"重放 Runner 清理：{payload.get('resource_id')}"
 
 
@@ -350,7 +356,7 @@ def _execute_runner_cleanup_replay(ctx: guard.ExecuteContext) -> guard.ExecuteRe
 
 @guard.summary("hpo_study_start")
 def _summary_hpo_study_start(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    """生成 HPO Study 启动审批的摘要。"""
     return f"启动 HPO Study：{payload.get('resource_id')}"
 
 

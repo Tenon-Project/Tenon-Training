@@ -1,4 +1,4 @@
-"""Validate and freeze the exact expanded output paths of a runner manifest."""
+"""校验并冻结运行器清单展开后的确切输出路径。"""
 from __future__ import annotations
 
 import re
@@ -20,11 +20,23 @@ SAFE_EXPANSION_DETAILS = frozenset({"输出目录扫描超过4096项","匹配文
 
 
 def expanded_outputs(outputs) -> bool:
+    """判断输出声明中是否存在需要展开的目录或多文件产物。"""
     return any(output.mode != "file" for output in outputs)
 
 
 def validate_expansion(outputs, rows: object) -> list[dict]:
-    """Each transfer index has exactly one declared rule and one immutable path."""
+    """校验展开清单：每条传输索引恰好对应一条声明规则和一个不可变路径。
+
+    Args:
+        outputs: 已解析的产物输出声明序列。
+        rows: 运行器上报的展开清单。
+
+    Returns:
+        归一后的清单条目列表。
+
+    Raises:
+        ValidationError: 数量、索引、大小、摘要、路径或匹配规则不合法。
+    """
     if type(rows) is not list or not len(outputs) <= len(rows) <= MAX_FILES:
         raise ValidationError("产物展开清单数量非法")
     result = []
@@ -56,6 +68,7 @@ def validate_expansion(outputs, rows: object) -> list[dict]:
             if set(row) - (required | {"detail"}) or ("detail" in row and
                     (type(row["detail"]) is not str or len(row["detail"]) > 500)):
                 raise ValidationError("产物展开失败清单非法")
+            # 只透传白名单内的失败原因，避免回传节点内部细节
             if row.get("detail") in SAFE_EXPANSION_DETAILS:
                 item["detail"]=row["detail"]
         else:
@@ -64,7 +77,7 @@ def validate_expansion(outputs, rows: object) -> list[dict]:
             if path != output.path:
                 raise ValidationError("产物展开超出声明路径")
         elif status in {"missing", "failed"} and path == output.path:
-            pass  # one sentinel for an empty/unsafe matching directory
+            pass  # 匹配目录为空或不安全时，用声明路径本身作为唯一哨兵条目
         else:
             canonical = _path(path, "expanded.path")
             prefix = "" if output.path == "." else output.path + "/"

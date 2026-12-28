@@ -15,6 +15,11 @@ _MAX_BATCH_SIZE = 500
 
 
 def _identifier(value: object, *, field: str) -> str:
+    """校验并归一标识文本为规范 UUID。
+
+    Raises:
+        ValueError: 文本为空、超长或不是规范 UUID。
+    """
     text = str(value or "").strip()
     if not text or len(text) > _MAX_IDENTIFIER_LENGTH:
         raise ValueError(f"{field} 无效")
@@ -22,6 +27,12 @@ def _identifier(value: object, *, field: str) -> str:
 
 
 def _identifiers(values: tuple[object, ...] | list[object]) -> tuple[str, ...]:
+    """批量校验数据集版本 ID，去重并保持原顺序。
+
+    Raises:
+        TypeError: 入参不是数组。
+        ValueError: 去重后为空或超过批量上限。
+    """
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
         raise TypeError("dataset_version_ids 必须是数组")
     result: list[str] = []
@@ -37,6 +48,7 @@ def _identifiers(values: tuple[object, ...] | list[object]) -> tuple[str, ...]:
 
 
 def _timestamp(value: object) -> str | None:
+    """把时间字段归一为 ISO 文本，空值归一为 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -46,6 +58,23 @@ def _timestamp(value: object) -> str | None:
 
 @dataclass(frozen=True)
 class DatasetVersionReadRecord:
+    """数据集版本的只读视图。
+
+    Attributes:
+        id: 版本 ID。
+        dataset_id: 所属数据集 ID。
+        project_id: 所属项目 ID。
+        version: 版本号文本。
+        content_hash: 内容哈希。
+        manifest_object_key: 清单对象键。
+        total_size_bytes: 总字节数。
+        source_uri: 外部来源地址，未设置时为 None。
+        branch_id: 所属分支 ID。
+        parent_version_id: 父版本 ID。
+        created_by_id: 创建者用户 ID。
+        created_at: 创建时间 ISO 文本。
+    """
+
     id: str
     dataset_id: str
     project_id: str
@@ -61,6 +90,7 @@ class DatasetVersionReadRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "DatasetVersionReadRecord":
+        """从宿主数据记录构造只读视图。"""
         fields = record.fields
         source_uri = fields.get("source_uri")
         return cls(
@@ -85,6 +115,7 @@ class DatasetVersionReadRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data):
+        """绑定插件声明式数据客户端。"""
         self.__data = data
 
     def get_for_project(
@@ -92,6 +123,11 @@ class DatasetVersionReadRepository:
         project_id: object,
         dataset_version_id: object,
     ) -> DatasetVersionReadRecord | None:
+        """在项目范围内按 ID 读取单个数据集版本。
+
+        Returns:
+            匹配的版本记录；不存在时返回 ``None``。
+        """
         page = self.__data.repository("DatasetVersion").list(DataQuery(
             filters=(
                 DataFilter("project_id", "eq", _identifier(project_id, field="project_id")),
@@ -102,6 +138,14 @@ class DatasetVersionReadRepository:
         return DatasetVersionReadRecord.from_dto(page.records[0]) if page.records else None
 
     def get(self, dataset_version_id: object) -> DatasetVersionReadRecord | None:
+        """不限项目按 ID 读取单个数据集版本，供内部已授权链路使用。
+
+        Returns:
+            匹配的版本记录；不存在时返回 ``None``。
+
+        Raises:
+            ValueError: Host 响应形状不一致。
+        """
         page = self.__data.repository("DatasetVersion").list(DataQuery(
             filters=(
                 DataFilter("id", "eq", _identifier(dataset_version_id, field="dataset_version_id")),
@@ -117,6 +161,18 @@ class DatasetVersionReadRepository:
         project_id: object,
         dataset_version_ids: tuple[object, ...] | list[object],
     ) -> tuple[DatasetVersionReadRecord, ...]:
+        """批量读取项目内的数据集版本，结果顺序与入参一致。
+
+        Args:
+            project_id: 项目 ID，用于跨项目拒绝。
+            dataset_version_ids: 待读取的版本 ID 集合。
+
+        Returns:
+            与入参顺序一致的版本记录元组。
+
+        Raises:
+            PermissionError: 存在不属于当前项目或不存在的版本 ID。
+        """
         normalized_project_id = _identifier(project_id, field="project_id")
         normalized_version_ids = _identifiers(dataset_version_ids)
         page = self.__data.repository("DatasetVersion").list(DataQuery(

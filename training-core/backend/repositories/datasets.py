@@ -1,4 +1,4 @@
-"""Declared persistence for dataset versions, files, branches, and tags."""
+"""数据集版本、文件、分支与标签的声明式持久化仓储。"""
 
 from __future__ import annotations
 
@@ -43,11 +43,13 @@ VERSIONED = frozenset({"Dataset", "DatasetVersion", "DatasetBlobReference", "Dat
 
 
 def stable_key(prefix: str, *values: object) -> str:
+    """按取值摘要派生稳定幂等键。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
     return f"{prefix}:{digest}"
 
 
 def _time(value: object) -> datetime | None:
+    """把时间字段归一为 datetime，空值归一为 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -57,6 +59,43 @@ def _time(value: object) -> datetime | None:
 
 @dataclass(frozen=True, slots=True)
 class DatasetRecord:
+    """数据集领域模型的统一只读视图。
+
+    各模型字段并集于此，按 ``model`` 区分实际使用的字段子集。
+
+    Attributes:
+        model: 模型名。
+        id: 记录 ID。
+        project_id: 所属项目 ID。
+        dataset_id: 所属数据集 ID。
+        version_id: 所属数据集版本 ID。
+        name: 名称。
+        archived: 数据集是否已归档。
+        version_name: 版本号名称，仅 DatasetVersion 使用。
+        content_hash: 内容哈希。
+        manifest_object_key: 清单对象键。
+        total_size_bytes: 版本总字节数。
+        source_uri: 来源 URI。
+        branch_id: 分支 ID。
+        parent_version_id: 父版本 ID。
+        head_version_id: 分支头版本 ID。
+        path: 文件路径。
+        blob_hash: 内容块哈希。
+        size_bytes: 字节数。
+        mime_type: MIME 类型。
+        is_symlink: 是否符号链接。
+        link_target: 链接目标。
+        ref_count: 引用计数。
+        is_locked: 是否锁定。
+        message: 标签说明。
+        created_by_id: 创建者用户 ID。
+        created_at: 创建时间。
+        updated_at: 更新时间。
+        concurrency_version: 乐观锁版本号。
+        idempotency_key: 幂等键。
+        created: 本次调用是否为新建。
+    """
+
     model: str
     id: str
     project_id: str = ""
@@ -90,10 +129,16 @@ class DatasetRecord:
 
     @property
     def version(self):
+        """对外暴露的并发版本：数据集版本用版本号名称，其余用行版本号。"""
         return self.version_name if self.model == "DatasetVersion" else self.concurrency_version
 
     @classmethod
     def from_dto(cls, model: str, value) -> "DatasetRecord":
+        """从宿主数据记录构造统一视图，校验字段集与并发版本。
+
+        Raises:
+            ValueError: 字段集与模型声明不符或并发版本不一致。
+        """
         fields = value.fields
         if set(fields) != set(FIELDS[model]):
             raise ValueError(f"{model} Host 返回字段无效")
@@ -137,6 +182,14 @@ class DatasetRecord:
 
 @dataclass(frozen=True, slots=True)
 class DatasetJobReference:
+    """训练任务对数据集版本的引用摘要。
+
+    Attributes:
+        id: 任务 ID。
+        state: 任务状态。
+        dataset_version_ids: 引用的数据集版本 ID。
+    """
+
     id: str
     state: str
     dataset_version_ids: tuple[str, ...]
@@ -144,17 +197,32 @@ class DatasetJobReference:
 
 @dataclass(frozen=True, slots=True)
 class DatasetRecordPage:
+    """数据集记录分页结果。
+
+    Attributes:
+        records: 当页记录。
+        total: 总条数。
+    """
+
     records: tuple[DatasetRecord, ...]
     total: int
 
 
 class DatasetRepository:
+    """数据集领域模型的通用声明式读写仓储。"""
+
     __slots__ = ("data",)
 
     def __init__(self, data) -> None:
+        """绑定插件声明式数据客户端。"""
         self.data = data
 
     def first(self, model: str, filters=(), *, ordering=()) -> DatasetRecord | None:
+        """按过滤条件读取首条记录。
+
+        Returns:
+            首条记录；无匹配时返回 ``None``。
+        """
         page = self.data.repository(model).list(DataQuery(
             filters=tuple(filters), ordering=tuple(ordering), page_size=1,
             select=FIELDS[model],
@@ -162,6 +230,7 @@ class DatasetRepository:
         return DatasetRecord.from_dto(model, page.records[0]) if page.records else None
 
     def get(self, model: str, record_id: str) -> DatasetRecord | None:
+        """按 ID 读取单条记录。"""
         return self.first(model, (DataFilter("id", "eq", record_id),))
 
     def count(self, model: str, filters=()) -> int:
@@ -172,6 +241,7 @@ class DatasetRepository:
         return int(page.total or 0)
 
     def active_page(self, project_id: str, *, page: int, page_size: int) -> DatasetRecordPage:
+        """分页列出项目内未归档的数据集，按名称排序。"""
         result = self.data.repository('Dataset').list(DataQuery(
             filters=(DataFilter('project_id', 'eq', project_id), DataFilter('archived', 'eq', False)),
             ordering=(DataSort('name'), DataSort('id')),
@@ -182,6 +252,7 @@ class DatasetRepository:
         )
 
     def version_page(self, dataset_id: str, *, page: int, page_size: int) -> DatasetRecordPage:
+        """分页列出数据集的版本，按创建时间倒序。"""
         result = self.data.repository('DatasetVersion').list(DataQuery(
             filters=(DataFilter('dataset_id', 'eq', dataset_id),),
             ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
@@ -193,7 +264,20 @@ class DatasetRepository:
         )
 
     def top(self, model: str, filters=(), *, ordering=(), limit: int = 10):
-        """Return the bounded first page without requiring the entire catalog."""
+        """只读取受限的首页数据，不要求加载整个目录。
+
+        Args:
+            model: 模型名。
+            filters: 过滤条件。
+            ordering: 排序声明，缺少排序主键时自动补上。
+            limit: 期望条数，实际夹在 1 到 500 之间。
+
+        Returns:
+            记录元组。
+
+        Raises:
+            ValueError: 首页记录数与总数不一致。
+        """
         page_size = max(1, min(int(limit), 500))
         ordering = tuple(ordering)
         key_field = 'blob_hash' if model == 'DatasetBlobReference' else 'id'
@@ -208,6 +292,20 @@ class DatasetRepository:
         return tuple(DatasetRecord.from_dto(model, value) for value in page.records)
 
     def all(self, model: str, filters=(), *, ordering=(), maximum=10_000):
+        """分页读取全部匹配记录，校验总量稳定且无重复。
+
+        Args:
+            model: 模型名。
+            filters: 过滤条件。
+            ordering: 排序声明，缺少排序主键时自动补上。
+            maximum: 总量上限。
+
+        Returns:
+            记录元组。
+
+        Raises:
+            ValueError: 上限非正、超过上限，或分页过程出现总量漂移与重复记录。
+        """
         records = []
         seen = set()
         page_number = 1
@@ -241,12 +339,18 @@ class DatasetRepository:
             page_number += 1
 
     def create(self, model: str, values: Mapping[str, object], *, write_key: str):
+        """按幂等键创建记录。"""
         value = self.data.repository(model).create(
             CreateRecord(dict(values)), idempotency_key=write_key, select=FIELDS[model],
         )
         return DatasetRecord.from_dto(model, value)
 
     def update(self, current: DatasetRecord, changes: Mapping[str, object]):
+        """按乐观锁版本号更新记录。
+
+        Raises:
+            ValueError: 模型不支持更新（无并发版本字段）。
+        """
         if current.model not in VERSIONED:
             raise ValueError(f"{current.model} 不支持更新")
         value = self.data.repository(current.model).update(
@@ -256,6 +360,7 @@ class DatasetRepository:
         return DatasetRecord.from_dto(current.model, value)
 
     def delete(self, current: DatasetRecord) -> None:
+        """删除记录；支持并发版本的模型带版本号删除。"""
         expected = current.concurrency_version if current.model in VERSIONED else None
         self.data.repository(current.model).delete(
             RecordKey(current.id), expected_version=expected,
@@ -265,6 +370,7 @@ class DatasetRepository:
         self, *, event_type: str, aggregate_id: str, project_id: str,
         payload: Mapping[str, object], generation: object,
     ) -> None:
+        """按事件类型、聚合根与世代派生的幂等键写入未发布的 Outbox 事件。"""
         self.data.repository("JobOutboxEvent").create(
             CreateRecord({
                 "aggregate_id": aggregate_id, "project_id": project_id,
@@ -281,6 +387,17 @@ class DatasetRepository:
         approval_id: str,
         project_id: str,
     ) -> bool:
+        """判断最近的事件中是否已有指定审批 ID 触发的删除事件。
+
+        Args:
+            aggregate_id: 聚合根 ID。
+            event_type: 事件类型。
+            approval_id: 审批 ID。
+            project_id: 所属项目 ID。
+
+        Returns:
+            命中时返回真；任一参数为空时直接返回假。
+        """
         if not aggregate_id or not event_type or not approval_id or not project_id:
             return False
         result = self.data.repository("JobOutboxEvent").list(DataQuery(
@@ -301,6 +418,18 @@ class DatasetRepository:
         return False
 
     def jobs_for_project(self, project_id: str, *, maximum=10_000):
+        """分页列出项目内任务的数据集版本引用。
+
+        Args:
+            project_id: 项目 ID。
+            maximum: 总量上限。
+
+        Returns:
+            任务引用元组。
+
+        Raises:
+            ValueError: 超过总量上限或数据集版本引用字段类型非法。
+        """
         records = []
         page_number = 1
         while True:

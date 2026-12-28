@@ -1,4 +1,4 @@
-"""Artifact/checkpoint/model-version HTTP views."""
+"""产物、检查点与模型版本的 HTTP 视图。"""
 from __future__ import annotations
 
 from src.plugin_sdk.http import HttpRequest, JsonResponse
@@ -19,6 +19,17 @@ from . import _helpers as H
 
 
 def _parse_checkpoint(body: dict) -> dict | None:
+    """解析可选的检查点字段，拒绝未知子字段。
+
+    Args:
+        body: 已校验形状的请求体。
+
+    Returns:
+        归一后的检查点字段字典；未提供检查点时返回 ``None``。
+
+    Raises:
+        TrainingCoreError: ``checkpoint`` 不是对象、含未知字段或取值非法。
+    """
     if 'checkpoint' not in body or body.get('checkpoint') in (None, ''):
         return None
     checkpoint = parse_json_object(body.get('checkpoint'), 'checkpoint')
@@ -41,6 +52,7 @@ def _parse_checkpoint(body: dict) -> dict | None:
 
 
 def list_job_artifacts(request: HttpRequest, job_id) -> JsonResponse:
+    """分页列出任务的产物。"""
     try:
         actor = H.require_actor(request)
         return H.paginated_response(artifact_service.list_artifacts(actor, str(job_id)))
@@ -49,6 +61,7 @@ def list_job_artifacts(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def retry_job_artifact_collection(request: HttpRequest, job_id) -> JsonResponse:
+    """重试任务产物的收集与发布流程。"""
     try:
         actor = H.require_actor(request)
         return H.json_response(artifact_delivery.api_retry_artifact_collection(actor, str(job_id)))
@@ -57,6 +70,7 @@ def retry_job_artifact_collection(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def discard_job_artifact_collection(request: HttpRequest, job_id) -> JsonResponse:
+    """申请放弃未上传的任务产物集合，需显式确认并携带请求令牌。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(request, allowed={'confirm_discard','request_token'}, required={'confirm_discard','request_token'})
@@ -69,6 +83,7 @@ def discard_job_artifact_collection(request: HttpRequest, job_id) -> JsonRespons
 
 
 def list_job_checkpoints(request: HttpRequest, job_id) -> JsonResponse:
+    """分页列出任务产生的检查点。"""
     try:
         actor = H.require_actor(request)
         return H.paginated_response(artifact_service.list_checkpoints(actor, str(job_id)))
@@ -77,6 +92,7 @@ def list_job_checkpoints(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def register_artifact(request: HttpRequest, job_id) -> JsonResponse:
+    """为任务登记产物，校验对象存在性与字段形状后落库。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -108,6 +124,7 @@ def register_artifact(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def delete_artifact(request: HttpRequest, artifact_id) -> JsonResponse:
+    """删除指定产物记录及其对象。"""
     try:
         actor = H.require_actor(request)
         H.parse_request_body(request, allowed=set())
@@ -117,6 +134,7 @@ def delete_artifact(request: HttpRequest, artifact_id) -> JsonResponse:
 
 
 def get_artifact_download_url(request: HttpRequest, artifact_id) -> JsonResponse:
+    """签发产物下载地址；受控流式下载模式额外签发下载票据。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(request, allowed={'expires_seconds'})
@@ -131,6 +149,7 @@ def get_artifact_download_url(request: HttpRequest, artifact_id) -> JsonResponse
 
 
 def mark_checkpoint_latest(request: HttpRequest, checkpoint_id) -> JsonResponse:
+    """把检查点标记为任务内最新检查点。"""
     try:
         actor = H.require_actor(request)
         H.parse_request_body(request, allowed=set())
@@ -140,6 +159,7 @@ def mark_checkpoint_latest(request: HttpRequest, checkpoint_id) -> JsonResponse:
 
 
 def mark_checkpoint_best(request: HttpRequest, checkpoint_id) -> JsonResponse:
+    """把检查点标记为任务内最优检查点。"""
     try:
         actor = H.require_actor(request)
         H.parse_request_body(request, allowed=set())
@@ -149,6 +169,7 @@ def mark_checkpoint_best(request: HttpRequest, checkpoint_id) -> JsonResponse:
 
 
 def list_job_model_versions(request: HttpRequest, job_id) -> JsonResponse:
+    """分页列出任务产出的模型版本。"""
     try:
         actor = H.require_actor(request)
         return H.paginated_response(artifact_service.list_model_versions(actor, str(job_id)))
@@ -157,6 +178,7 @@ def list_job_model_versions(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def register_model_version(request: HttpRequest, job_id) -> JsonResponse:
+    """从产物登记模型版本，并记录数据集版本、代码提交与环境预设关联。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -192,6 +214,7 @@ def register_model_version(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def list_model_evaluations(request: HttpRequest, model_version_id) -> JsonResponse:
+    """分页列出模型版本的评估记录。"""
     try:
         actor = H.require_actor(request)
         return H.paginated_response(artifact_service.list_evaluations(actor, str(model_version_id)))
@@ -200,6 +223,7 @@ def list_model_evaluations(request: HttpRequest, model_version_id) -> JsonRespon
 
 
 def register_evaluation(request: HttpRequest, model_version_id) -> JsonResponse:
+    """为模型版本登记一次评估结果与指标。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -237,6 +261,7 @@ __all__ = (
 
 
 def download_guarded_artifact(request, artifact_id):
+    """经可见性校验后以受控流方式下载产物。"""
     try:
         actor=H.require_actor(request)
         artifact=artifact_service._artifact_visible(actor,str(artifact_id))

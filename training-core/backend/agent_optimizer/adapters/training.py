@@ -24,6 +24,7 @@ def _call_core(api_name: str, /, **kwargs: object) -> object:
 
 
 def _api_error(operation_id: str, exc: Exception) -> dict[str, object]:
+    """记录下游调用失败并返回统一的失败结构。"""
     Log.warning(f"[training-core/agent-optimizer] {operation_id} failed: {exc}")
     return {"success": False, "error": "training_core_error", "detail": str(exc)}
 
@@ -70,6 +71,9 @@ def execute_operation(
         args: 来自 Agent 工具调用的已校验参数。
         actor_context: 来自宿主的冻结上下文（仅 user_id/username/is_superuser）。
         plugin: training-core 插件实例（保留以兼容调用约定）。
+
+    Returns:
+        ``{'success': True, ...}`` 的结果结构；操作未知或下游异常时返回失败结构。
     """
     actor = _resolve_actor(actor_context)
 
@@ -94,6 +98,7 @@ def execute_operation(
 
 
 def _list_projects(plugin: object, actor: dict[str, object]) -> dict[str, object]:
+    """读取当前最终用户可见的训练项目列表。"""
     result = _call_core(
         "training.project.list",
         actor_context=_identity_payload(actor),
@@ -106,6 +111,7 @@ def _list_experiments(
     args: dict[str, object],
     actor: dict[str, object],
 ) -> dict[str, object]:
+    """读取指定项目下的训练实验列表。"""
     result = _call_core(
         "training.experiment.list",
         actor_context=_identity_payload(actor),
@@ -119,6 +125,7 @@ def _list_jobs(
     args: dict[str, object],
     actor: dict[str, object],
 ) -> dict[str, object]:
+    """按项目、状态与实验筛选读取训练任务列表。"""
     filters: dict[str, object] = {
         "project_id": args["project_id"],
     }
@@ -143,6 +150,7 @@ def _describe_job(
     args: dict[str, object],
     actor: dict[str, object],
 ) -> dict[str, object]:
+    """读取单个训练任务的详情快照。"""
     # describe_job 不接受 project_id 参数，依赖 training-core 的 job.get 下游
     # 做项目成员资格校验。本层不再重复校验。
     job = _call_core(
@@ -191,6 +199,7 @@ def _get_job_gpu_series(
     args: dict[str, object],
     actor: dict[str, object],
 ) -> dict[str, object]:
+    """读取任务在指定时间窗内的 GPU 时序数据。"""
     result = _call_core(
         "training.job.gpu_series",
         actor_context=_identity_payload(actor),
@@ -206,6 +215,7 @@ def _get_budget(
     args: dict[str, object],
     actor: dict[str, object],
 ) -> dict[str, object]:
+    """读取项目的训练预算快照。"""
     snapshot = _call_core(
         "training.budget.snapshot",
         actor_context=_identity_payload(actor),

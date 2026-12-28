@@ -1,4 +1,4 @@
-"""Declared persistence for dataset governance and lineage facts."""
+"""数据集治理与血缘事实的声明式持久化仓储。"""
 
 from __future__ import annotations
 
@@ -45,11 +45,13 @@ FIELDS = {
 
 
 def stable_key(prefix: str, *values: object) -> str:
+    """按取值摘要派生稳定幂等键。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
     return f"{prefix}:{digest}"
 
 
 def _time(value: object) -> datetime | None:
+    """把时间字段归一为 datetime，空值归一为 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -58,12 +60,22 @@ def _time(value: object) -> datetime | None:
 
 
 def _mapping(value: object) -> Mapping[str, object]:
+    """把 Host 返回的 JSON 对象归一为普通字典。
+
+    Raises:
+        ValueError: 值不是映射。
+    """
     if not isinstance(value, Mapping):
         raise ValueError("Governance Host JSON 对象无效")
     return dict(value)
 
 
 def _tuple(value: object) -> tuple[object, ...]:
+    """把 Host 返回的 JSON 列表归一为元组。
+
+    Raises:
+        ValueError: 值不是列表或元组。
+    """
     if not isinstance(value, (list, tuple)):
         raise ValueError("Governance Host JSON 列表无效")
     return tuple(value)
@@ -71,6 +83,11 @@ def _tuple(value: object) -> tuple[object, ...]:
 
 @dataclass(frozen=True, slots=True)
 class GovernanceRecord:
+    """治理与血缘记录的统一只读视图。
+
+    各治理模型字段并集于此，按 ``model`` 区分实际使用的字段子集。
+    """
+
     model: str
     id: str
     project_id: str = ""
@@ -118,6 +135,11 @@ class GovernanceRecord:
 
     @classmethod
     def from_dto(cls, model: str, value) -> "GovernanceRecord":
+        """从宿主数据记录构造统一视图，校验字段集与并发版本。
+
+        Raises:
+            ValueError: 字段集与模型声明不符或并发版本不一致。
+        """
         fields = value.fields
         if set(fields) != set(FIELDS[model]):
             raise ValueError(f"{model} Host 返回字段无效")
@@ -169,12 +191,20 @@ class GovernanceRecord:
 
 
 class GovernanceRepository:
+    """治理与血缘记录的通用声明式读写仓储。"""
+
     __slots__ = ("data",)
 
     def __init__(self, data) -> None:
+        """绑定插件声明式数据客户端。"""
         self.data = data
 
     def first(self, model: str, filters=(), *, ordering=()) -> GovernanceRecord | None:
+        """按过滤条件读取首条记录。
+
+        Returns:
+            首条记录；无匹配时返回 ``None``。
+        """
         page = self.data.repository(model).list(DataQuery(
             filters=tuple(filters), ordering=tuple(ordering), page_size=1,
             select=FIELDS[model],
@@ -182,9 +212,18 @@ class GovernanceRepository:
         return GovernanceRecord.from_dto(model, page.records[0]) if page.records else None
 
     def get(self, model: str, record_id: str) -> GovernanceRecord | None:
+        """按 ID 读取单条记录。"""
         return self.first(model, (DataFilter("id", "eq", record_id),))
 
     def all(self, model: str, filters=(), *, ordering=(), maximum=10_000):
+        """分页读取全部匹配记录，受总量上限约束。
+
+        Returns:
+            记录元组。
+
+        Raises:
+            ValueError: 超过 ``maximum`` 上限。
+        """
         records = []
         page_number = 1
         while True:
@@ -203,12 +242,14 @@ class GovernanceRepository:
             page_number += 1
 
     def create(self, model: str, values: Mapping[str, object], *, write_key: str):
+        """按幂等键创建记录。"""
         value = self.data.repository(model).create(
             CreateRecord(dict(values)), idempotency_key=write_key, select=FIELDS[model],
         )
         return GovernanceRecord.from_dto(model, value)
 
     def update(self, current: GovernanceRecord, changes: Mapping[str, object]):
+        """按乐观锁版本号更新记录。"""
         value = self.data.repository(current.model).update(
             RecordKey(current.id), UpdateRecord(dict(changes)),
             expected_version=current.version, select=FIELDS[current.model],
@@ -216,6 +257,7 @@ class GovernanceRepository:
         return GovernanceRecord.from_dto(current.model, value)
 
     def delete(self, current: GovernanceRecord) -> None:
+        """按乐观锁版本号删除记录。"""
         self.data.repository(current.model).delete(
             RecordKey(current.id), expected_version=current.version,
         )

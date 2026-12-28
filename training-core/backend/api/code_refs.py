@@ -121,6 +121,7 @@ def read_repository_file(request: HttpRequest, repository_id: object) -> JsonRes
 
 
 def commit_repository_file(request: HttpRequest, repository_id: object) -> JsonResponse:
+    """向仓库分支提交单个文件的修改。"""
     from ..services.code_file_edit import commit_file
     try:
         actor = H.require_actor(request)
@@ -132,6 +133,7 @@ def commit_repository_file(request: HttpRequest, repository_id: object) -> JsonR
 
 
 def commit_repository_files(request: HttpRequest, repository_id: object) -> JsonResponse:
+    """向仓库分支一次性提交多个文件的修改。"""
     from ..services.code_file_edit import commit_files
     try:
         actor = H.require_actor(request)

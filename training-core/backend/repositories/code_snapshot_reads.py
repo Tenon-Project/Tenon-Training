@@ -13,6 +13,11 @@ _READY_STATUS = "ready"
 
 
 def _identifier(value: object, *, field: str) -> str:
+    """校验标识文本非空且未超长。
+
+    Raises:
+        ValueError: 文本为空或超长。
+    """
     text = str(value or "").strip()
     if not text or len(text) > _MAX_IDENTIFIER_LENGTH:
         raise ValueError(f"{field} 无效")
@@ -20,6 +25,7 @@ def _identifier(value: object, *, field: str) -> str:
 
 
 def _timestamp(value: object) -> str | None:
+    """把时间字段归一为 ISO 文本，空值归一为 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -29,6 +35,28 @@ def _timestamp(value: object) -> str | None:
 
 @dataclass(frozen=True)
 class CodeSnapshotReadRecord:
+    """代码快照的只读视图。
+
+    Attributes:
+        id: 快照 ID。
+        project_id: 所属项目 ID。
+        repository_id: 关联托管仓库 ID，上传来源时为空。
+        upload_package_id: 关联上传包 ID，Git 来源时为空。
+        source_kind: 来源类型，git 或 upload。
+        commit_sha: 提交 SHA。
+        content_hash: 内容哈希。
+        object_key: 归档对象键。
+        size_bytes: 归档字节数。
+        branch: 分支名。
+        ref: 引用名。
+        archive_format: 归档格式。
+        status: 物化状态。
+        created_by_id: 创建者用户 ID。
+        created_at: 创建时间 ISO 文本。
+        updated_at: 更新时间 ISO 文本。
+        upload_public_id: 上传包的对外标识，仅在解析上传身份时填充。
+    """
+
     id: str
     project_id: str
     repository_id: str | None
@@ -49,6 +77,7 @@ class CodeSnapshotReadRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "CodeSnapshotReadRecord":
+        """从宿主数据记录构造只读视图。"""
         fields = record.fields
         repository_id = fields.get("repository_id")
         upload_package_id = fields.get("upload_package_id")
@@ -78,6 +107,7 @@ class CodeSnapshotReadRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data):
+        """绑定插件声明式数据客户端。"""
         self.__data = data
 
     def is_pending_for_project(
@@ -109,6 +139,14 @@ class CodeSnapshotReadRepository:
         return bool(page.records)
 
     def project_code(self, project_id: str) -> CodeSnapshotReadRecord | None:
+        """读取项目的默认代码快照，优先返回已物化完成的一个。
+
+        Args:
+            project_id: 项目 ID。
+
+        Returns:
+            最新快照记录；项目没有 Git 来源快照时返回 ``None``。
+        """
         repository = self.__data.repository("CodeSnapshot")
         filters = (
             DataFilter("project_id", "eq", _identifier(project_id, field="project_id")),
@@ -130,6 +168,16 @@ class CodeSnapshotReadRepository:
         snapshot_id: object,
         *, resolve_upload_identity: bool = False,
     ) -> CodeSnapshotReadRecord | None:
+        """在项目范围内读取已物化完成的代码快照。
+
+        Args:
+            project_id: 项目 ID。
+            snapshot_id: 快照 ID。
+            resolve_upload_identity: 上传来源时是否解析并复验上传包身份。
+
+        Returns:
+            匹配且状态为 ready 的快照；不满足条件时返回 ``None``。
+        """
         page = self.__data.repository("CodeSnapshot").list(DataQuery(
             filters=(
                 DataFilter("project_id", "eq", _identifier(project_id, field="project_id")),

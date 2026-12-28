@@ -1,3 +1,8 @@
+"""项目托管代码仓库的冻结契约 DTO 与入参校验。
+
+所有跨层传入托管仓库的数据都必须经此处的类型化解析器校验，未知字段一律拒绝。
+"""
+
 from __future__ import annotations
 
 import re
@@ -20,6 +25,11 @@ _KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9:._-]{0,127}')
 
 
 def canonical_id(value: object) -> str:
+    """校验值为规范形式的 UUID 字符串。
+
+    Raises:
+        ValidationError: 非字符串或不是规范 UUID 文本。
+    """
     try:
         if type(value) is not str or str(UUID(value)) != value:
             raise ValueError
@@ -29,24 +39,44 @@ def canonical_id(value: object) -> str:
 
 
 def positive(value: object) -> int:
+    """校验值为 64 位有符号范围内的正整数。
+
+    Raises:
+        ValidationError: 非整数或超出范围。
+    """
     if type(value) is not int or not 1 <= value < 2**63:
         raise ValidationError(code='training.repository.invalid_identity')
     return value
 
 
 def repository_name(value: object) -> str:
+    """校验仓库名格式。
+
+    Raises:
+        ValidationError: 非字符串或不符合命名规则。
+    """
     if type(value) is not str or _NAME.fullmatch(value) is None:
         raise ValidationError(code='training.repository.invalid_name')
     return value
 
 
 def description(value: object) -> str:
+    """校验描述文本长度与控制字符。
+
+    Raises:
+        ValidationError: 超过 500 字符或含非法控制字符。
+    """
     if type(value) is not str or len(value) > 500 or any(ord(char) < 32 and char not in '\n\t' for char in value):
         raise ValidationError(code='training.repository.invalid_description')
     return value
 
 
 def instant(value: object) -> datetime:
+    """解析并校验带时区的时间值。
+
+    Raises:
+        ValidationError: 无法解析或结果不带时区偏移。
+    """
     parsed = parse_datetime_value(value) if type(value) is str else value
     if type(parsed) is not datetime or parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValidationError(code='training.repository.invalid_state')
@@ -55,6 +85,16 @@ def instant(value: object) -> datetime:
 
 @dataclass(frozen=True)
 class ManagedRepositoryCreate:
+    """创建托管仓库的请求契约。
+
+    Attributes:
+        project_id: 目标项目 ID。
+        user_id: 发起人用户 ID。
+        name: 仓库名。
+        description: 仓库描述。
+        idempotency_key: 幂等键。
+    """
+
     project_id: str
     user_id: int
     name: str
@@ -62,6 +102,7 @@ class ManagedRepositoryCreate:
     idempotency_key: str
 
     def __post_init__(self) -> None:
+        """逐字段校验，任一字段非法即拒绝构造。"""
         canonical_id(self.project_id)
         positive(self.user_id)
         repository_name(self.name)
@@ -71,6 +112,7 @@ class ManagedRepositoryCreate:
 
     @classmethod
     def parse(cls, payload: object, *, project_id: str, user_id: int, idempotency_key: str) -> 'ManagedRepositoryCreate':
+        """从请求体解析创建契约，拒绝未知字段。"""
         if type(payload) is not dict or set(payload) - {'name', 'description'} or 'name' not in payload:
             raise ValidationError(code='training.repository.invalid_fields')
         return cls(project_id, user_id, payload['name'], payload.get('description', ''), idempotency_key)
@@ -78,15 +120,24 @@ class ManagedRepositoryCreate:
 
 @dataclass(frozen=True)
 class ManagedRepositoryTask:
+    """托管仓库异步任务的派发契约。
+
+    Attributes:
+        operation_id: 仓库操作 ID。
+        generation: 操作世代号，用于拒绝过期派发。
+    """
+
     operation_id: str
     generation: int
 
     def __post_init__(self) -> None:
+        """校验操作 ID 与世代号。"""
         canonical_id(self.operation_id)
         positive(self.generation)
 
     @classmethod
     def parse(cls, payload: object) -> 'ManagedRepositoryTask':
+        """从任务载荷解析派发契约，字段必须精确匹配。"""
         if type(payload) is not dict or set(payload) != {'operation_id', 'generation'}:
             raise ValidationError(code='training.repository.invalid_fields')
         return cls(**payload)
@@ -94,6 +145,17 @@ class ManagedRepositoryTask:
 
 @dataclass(frozen=True)
 class ManagedRepositoryRemote:
+    """托管仓库的远端信息契约。
+
+    Attributes:
+        project_id: 所属项目 ID。
+        repository_id: 仓库 ID。
+        url: 仓库克隆地址。
+        default_branch: 默认分支，当前固定为 main。
+        web_url: 底层代码托管服务的网页入口。平台不向用户暴露该服务，因此该值可缺省；
+            即便上游传入也不会下发给前端，只为兼容旧版调用方而保留字段。
+    """
+
     project_id: str
     repository_id: str
     url: str
@@ -103,6 +165,7 @@ class ManagedRepositoryRemote:
     web_url: str = ''
 
     def __post_init__(self) -> None:
+        """校验标识、克隆地址、网页入口与默认分支。"""
         canonical_id(self.project_id)
         canonical_id(self.repository_id)
         if type(self.url) is not str or not self.url or len(self.url) > 500:
@@ -127,6 +190,7 @@ class ManagedRepositoryRemote:
 
     @classmethod
     def parse(cls, payload: object) -> 'ManagedRepositoryRemote':
+        """从上游载荷解析远端信息，拒绝缺失字段与未知字段。"""
         fields = {'project_id', 'repository_id', 'url', 'default_branch'}
         if type(payload) is not dict or not fields.issubset(set(payload)):
             raise ValidationError(code='training.repository.invalid_remote')
@@ -141,12 +205,32 @@ class ManagedRepositoryRemote:
         )
 
     def payload(self) -> dict[str, object]:
+        """序列化为可跨进程传递的远端信息字典。"""
         return {'project_id': self.project_id, 'repository_id': self.repository_id, 'url': self.url,
             'web_url': self.web_url, 'default_branch': self.default_branch}
 
 
 @dataclass(frozen=True)
 class ManagedRepositoryOperation:
+    """托管仓库操作的完整领域视图。
+
+    Attributes:
+        id: 操作 ID。
+        project_id: 所属项目 ID。
+        repository_id: 关联仓库 ID。
+        name: 仓库名。
+        description: 仓库描述。
+        requested_by_user_id: 发起人用户 ID。
+        execution_user_id: 执行身份用户 ID。
+        state: 操作状态，取值见 ``STATES``。
+        attempts: 已尝试次数。
+        error_code: 失败错误码。
+        remote: 远端信息；尚未创建时为空。
+        version: 乐观锁版本号。
+        generation: 操作世代号。
+        updated_at: 最近更新时间。
+    """
+
     id: str
     project_id: str
     repository_id: str
@@ -164,6 +248,12 @@ class ManagedRepositoryOperation:
 
     @classmethod
     def from_record(cls, record: RecordDTO) -> 'ManagedRepositoryOperation':
+        """从数据层记录构造操作视图，逐字段校验一致性。
+
+        Raises:
+            ValidationError: 记录类型不符、状态/版本/计数/错误码非法，
+                或远端信息与记录标识不一致。
+        """
         if type(record) is not RecordDTO or record.relations:
             raise ValidationError(code='training.repository.invalid_state')
         fields = record.fields
@@ -189,6 +279,7 @@ class ManagedRepositoryOperation:
             fields['error_code'], remote, positive(record.version), positive(fields['generation']), instant(fields['updated_at']))
 
     def public(self) -> dict[str, object]:
+        """输出面向前端的公开字段，已就绪的排队态对外呈现为 syncing。"""
         return {'id': self.id, 'project_id': self.project_id, 'repository_id': self.repository_id,
             'name': self.name, 'state': 'syncing' if self.state == 'queued' and self.remote is not None else self.state,
             'error_code': self.error_code, 'version': self.version, 'attempts': self.attempts,

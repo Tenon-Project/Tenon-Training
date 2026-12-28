@@ -1,4 +1,4 @@
-"""Hook handler: agent-core dispatches Agent tool calls here."""
+"""Agent 工具调用 Hook：agent-core 把 Agent 的工具调用派发到此处。"""
 
 from __future__ import annotations
 
@@ -104,6 +104,14 @@ def _validate_operation_args(operation_id: str, args: Mapping[str, object]) -> d
 
 @plugin_hook("invoke_operation", description="agent-core dispatches Agent tool calls here")
 def invoke_operation(payload: object) -> dict[str, object]:
+    """处理 Agent 工具调用请求，按操作类别分发到只读、写、分析与调度器适配器。
+
+    Args:
+        payload: Hook 原始载荷，须含 ``operation_id``，可含 ``args`` 与 ``actor_context``。
+
+    Returns:
+        执行结果结构；载荷非法、操作未知或插件实例不可用时返回对应错误结构。
+    """
     parsed, error = _parse_invoke_payload(payload)
     if error:
         return error
@@ -185,16 +193,19 @@ def invoke_operation(payload: object) -> dict[str, object]:
 
 @event("training.agent.suggestion_proposed")
 def _event_training_agent_suggestion_proposed(*args, **kwargs):
+    """声明 Agent 提议变更事件的订阅点，无额外处理逻辑。"""
     return None
 
 
 @event("training.agent.unauthorized_attempt")
 def _event_training_agent_unauthorized_attempt(*args, **kwargs):
+    """声明 Agent 越权调用被拒事件的订阅点，无额外处理逻辑。"""
     return None
 
 
 @event("training.agent.budget_exhausted")
 def _event_training_agent_budget_exhausted(*args, **kwargs):
+    """声明项目预算不足事件的订阅点，无额外处理逻辑。"""
     return None
 
 
@@ -204,6 +215,7 @@ def _event_training_agent_budget_exhausted(*args, **kwargs):
     description="Agent 调用了工具",
 )
 def _audit_training_agent_tool_invoked():
+    """声明工具调用审计动作。"""
     return None
 
 
@@ -213,6 +225,7 @@ def _audit_training_agent_tool_invoked():
     description="Agent 越权调用被拒(高优)",
 )
 def _audit_training_agent_unauthorized_attempt():
+    """声明越权调用被拒审计动作。"""
     return None
 
 
@@ -222,6 +235,7 @@ def _audit_training_agent_unauthorized_attempt():
     description="Agent 提议变更",
 )
 def _audit_training_agent_suggestion_proposed():
+    """声明 Agent 提议变更的审计动作。"""
     return None
 
 
@@ -231,6 +245,7 @@ def _audit_training_agent_suggestion_proposed():
     description="项目池预算不足",
 )
 def _audit_training_agent_budget_check_failed():
+    """声明项目预算不足的审计动作。"""
     return None
 
 
@@ -240,6 +255,7 @@ def _audit_training_agent_budget_check_failed():
     description="Agent 分析训练曲线",
 )
 def _audit_training_agent_curve_analyzed():
+    """声明训练曲线分析的审计动作。"""
     return None
 
 
@@ -249,4 +265,5 @@ def _audit_training_agent_curve_analyzed():
     description="Agent 生成 HPO 试验方案",
 )
 def _audit_training_agent_hpo_proposed():
+    """声明 HPO 试验方案生成的审计动作。"""
     return None

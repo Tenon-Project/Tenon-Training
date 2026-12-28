@@ -1,4 +1,4 @@
-"""Experiments HTTP views."""
+"""实验的 HTTP 视图。"""
 from __future__ import annotations
 from typing import TYPE_CHECKING
 
@@ -41,6 +41,7 @@ def _exp_to_response(
 
 
 def list_experiments(request: HttpRequest, project_id) -> JsonResponse:
+    """分页列出项目实验，按权限决定是否附带运行中任务数。"""
     try:
         actor = H.require_actor(request)
         query = parse_project_activity_query({key: request.GET.getlist(key) for key in request.GET.keys()})
@@ -71,6 +72,7 @@ def list_experiments(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def create_experiment(request: HttpRequest, project_id) -> JsonResponse:
+    """在项目中创建实验，支持 Idempotency-Key 去重。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -101,6 +103,7 @@ def create_experiment(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def get_experiment(request: HttpRequest, experiment_id) -> JsonResponse:
+    """读取单个实验详情。"""
     try:
         actor = H.require_actor(request)
         dto = experiment_service.get_experiment(
@@ -112,6 +115,7 @@ def get_experiment(request: HttpRequest, experiment_id) -> JsonResponse:
 
 
 def delete_experiment(request: HttpRequest, experiment_id) -> JsonResponse:
+    """删除实验；需要审批时返回 202 并等待审批令牌。"""
     try:
         actor = H.require_actor(request)
         body = {}
@@ -132,6 +136,7 @@ def delete_experiment(request: HttpRequest, experiment_id) -> JsonResponse:
 
 
 def analyze_experiment(request: HttpRequest, experiment_id) -> JsonResponse:
+    """汇总实验内任务的指标曲线，用于对比分析。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(

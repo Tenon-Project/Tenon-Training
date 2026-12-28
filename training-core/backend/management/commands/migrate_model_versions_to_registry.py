@@ -1,4 +1,4 @@
-"""Migrate legacy ModelVersion rows through the declared plugin data contract."""
+"""按声明式插件数据契约把旧 ModelVersion 记录迁移到新模型注册表体系。"""
 
 from __future__ import annotations
 
@@ -10,14 +10,23 @@ from ...repositories.model_version_migration import ModelVersionMigrationReposit
 
 
 class Command(BaseCommand):
+    """把旧 ModelVersion 迁移到新 Model Registry 的管理命令。"""
+
     help = "迁移旧 ModelVersion 到新 Model Registry 体系"
     plugin: object
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        """声明命令参数：项目过滤与预览模式。"""
         parser.add_argument("--project-id", type=str, default="", help="只迁移指定项目（UUID），默认全部")
         parser.add_argument("--dry-run", action="store_true", help="预览不写入")
 
     def handle(self, *args: object, **options: object) -> None:
+        """执行迁移并汇总结果；存在失败项时以非零退出码结束。
+
+        Raises:
+            RuntimeError: 命令未绑定插件实例或缺少声明式数据上下文。
+            CommandError: 迁移过程中出现错误条目。
+        """
         del args
         plugin = self.plugin
         if plugin is None:

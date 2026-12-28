@@ -1,8 +1,7 @@
-"""Archive HTTP views — list + detail for ExperimentArchive rows.
+"""归档 HTTP 视图——ExperimentArchive 记录的列表与详情。
 
-Read-only endpoints; archive creation happens inside `archival.archive_job_handler`
-worker. Frontend can list archives for a project or fetch an individual one
-(presigned URL provided by the storage adapter port).
+只读端点；归档创建发生在 ``archival.archive_job_handler`` worker 内。
+前端可按项目列出归档或读取单个归档（预签名 URL 由存储适配器端口提供）。
 """
 from __future__ import annotations
 
@@ -15,6 +14,15 @@ from . import _helpers as H
 
 
 def list_project_archives(request: HttpRequest, project_id) -> JsonResponse:
+    """分页列出指定项目的实验归档。
+
+    Args:
+        request: 当前 HTTP 请求。
+        project_id: 目标项目 ID。
+
+    Returns:
+        分页归档列表；未认证或项目无权访问时返回错误响应。
+    """
     try:
         actor = H.require_actor(request)
         page, page_size = H.parse_pagination(request)
@@ -36,6 +44,15 @@ def list_project_archives(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def get_archive(request: HttpRequest, archive_id) -> JsonResponse:
+    """读取单个实验归档的详情。
+
+    Args:
+        request: 当前 HTTP 请求。
+        archive_id: 归档记录 ID。
+
+    Returns:
+        归档详情；未认证或归档不存在时返回错误响应。
+    """
     try:
         actor = H.require_actor(request)
         return H.json_response(
