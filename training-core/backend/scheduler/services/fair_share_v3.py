@@ -11,6 +11,7 @@ from ..repositories import SchedulerDataRepository
 
 
 def _strict_identity(value: object, *, field_name: str) -> str:
+    """严格校验标识字符串：非空、无空白与控制字符、长度受限且可 UTF-8 编码。"""
     if type(value) is not str or not value or value != value.strip() or len(value) > 128:
         raise ValueError(f"{field_name} 无效")
     try:
@@ -30,6 +31,7 @@ def _strict_identity(value: object, *, field_name: str) -> str:
 
 
 def _strict_penalty(value: object, *, field_name: str) -> int:
+    """严格校验罚分为 0 到 1000 之间的整数。"""
     if type(value) is not int or not 0 <= value <= 1_000:
         raise ValueError(f"{field_name} 无效")
     return value
@@ -41,10 +43,13 @@ class RetryableFairShareResolutionError(RuntimeError):
 
 @dataclass(frozen=True)
 class FairShareConfig:
+    """公平调度计算配置：用户权重与最大罚分。"""
+
     weight: float
     max_penalty: int
 
     def __post_init__(self) -> None:
+        """校验权重为 0 到 1 的有限值，罚分为 0 到 1000 的整数。"""
         if type(self.weight) not in {int, float}:
             raise ValueError("公平调度权重必须为数值")
         if not 0 <= self.weight <= 1 or not isfinite(self.weight):
@@ -57,11 +62,14 @@ class FairShareConfig:
 
 @dataclass(frozen=True)
 class JobFairShareIdentity:
+    """公平份额计算所需的任务归属：任务 ID、提交用户与所属项目。"""
+
     job_id: str
     submitted_by_user_id: int
     project_id: str
 
     def __post_init__(self) -> None:
+        """严格校验任务 ID、提交用户 ID 与项目 ID。"""
         _strict_identity(self.job_id, field_name="训练任务 ID")
         if type(self.submitted_by_user_id) is not int:
             raise ValueError("训练提交用户 ID 必须为整数")
@@ -75,6 +83,15 @@ def _validate_penalties(
     *,
     key_kind: str,
 ) -> None:
+    """校验罚分序列为精确 tuple，键类型正确、已排序且唯一。
+
+    Args:
+        value: 待校验的 (键, 罚分) 二元组序列。
+        key_kind: 键种类描述，用于生成错误文案（用户或项目）。
+
+    Raises:
+        ValueError: 类型不符、键或罚分越界、键未排序或存在重复。
+    """
     if type(value) is not tuple:
         raise ValueError(f"{key_kind}罚分必须是精确 tuple")
     keys: list[int | str] = []
@@ -95,12 +112,15 @@ def _validate_penalties(
 
 @dataclass(frozen=True)
 class FairShareResult:
+    """公平份额计算结果：用户与项目罚分、活跃分配总数及未解析任务。"""
+
     user_penalties: tuple[tuple[int, int], ...]
     project_penalties: tuple[tuple[str, int], ...]
     active_allocations: int
     unresolved_job_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        """校验罚分序列、活跃分配总数与未解析任务列表的合法性。"""
         _validate_penalties(self.user_penalties, key_kind="用户")
         _validate_penalties(self.project_penalties, key_kind="项目")
         if type(self.active_allocations) is not int or self.active_allocations < 0:
@@ -125,6 +145,18 @@ def compute_fair_share(
 
     ``resolve_job_identity`` 是事务外的跨插件读取边界。只有显式可重试异常和
     ``None`` 会把任务归类为未解析；其余异常与畸形 DTO 必须向调用方传播。
+
+    Args:
+        repository: 调度器声明式数据仓储，提供活跃分配计数。
+        resolve_job_identity: 按任务 ID 解析归属身份的回调。
+        config: 公平调度配置，决定权重与罚分上限。
+
+    Returns:
+        公平份额计算结果，含用户/项目罚分与未解析任务列表。
+
+    Raises:
+        TypeError: config 不是 FairShareConfig，或归属解析结果类型不符。
+        ValueError: 解析出的任务 ID 与请求不一致。
     """
     if type(config) is not FairShareConfig:
         raise TypeError("config 必须是精确 FairShareConfig")
@@ -174,6 +206,16 @@ def _penalties(
     total: int,
     config: FairShareConfig,
 ) -> tuple[tuple[int, int], ...] | tuple[tuple[str, int], ...]:
+    """按平均占用比例计算各分组罚分，低于或等于均值的分组不罚分。
+
+    Args:
+        counts: 各分组（用户 ID 或项目 ID）的活跃分配数。
+        total: 活跃分配总数，作为均分基准。
+        config: 公平调度配置。
+
+    Returns:
+        按键升序排列的 (键, 罚分) 元组；无活跃分配时返回空元组。
+    """
     if total == 0 or not counts:
         return ()
     expected = total / len(counts)

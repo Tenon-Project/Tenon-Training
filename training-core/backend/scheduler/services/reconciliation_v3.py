@@ -25,6 +25,7 @@ JOB_STATES = frozenset({
 
 
 def _strict_identity(value: object, *, field_name: str) -> str:
+    """严格校验标识字符串：非空、无空白与控制字符、长度受限且可 UTF-8 编码。"""
     if (
         not isinstance(value, str)
         or not value
@@ -42,6 +43,7 @@ def _strict_identity(value: object, *, field_name: str) -> str:
 
 
 def _strict_count(value: object, *, field_name: str, maximum: int = 500) -> int:
+    """严格校验计数为区间内的整数，并拒绝 bool 冒充整数。"""
     if (
         not isinstance(value, int)
         or isinstance(value, bool)
@@ -59,6 +61,7 @@ class TerminalJobState:
     state: str
 
     def __post_init__(self) -> None:
+        """校验任务 ID 与状态取值是否合法。"""
         _strict_identity(self.job_id, field_name="job_id")
         if not isinstance(self.state, str) or self.state not in JOB_STATES:
             raise ValueError("训练任务状态无效")
@@ -74,6 +77,7 @@ class TerminalJobRecoveryIntent:
     queue_completed: bool
 
     def __post_init__(self) -> None:
+        """校验恢复原因格式、释放分配数上限，并拒绝空恢复结果生成意图。"""
         _strict_identity(self.job_id, field_name="job_id")
         if not isinstance(self.reason, str):
             raise ValueError("恢复原因无效")
@@ -98,6 +102,8 @@ class TerminalJobRecoveryIntent:
 
 @dataclass(frozen=True)
 class TerminalJobReconciliationResult:
+    """终态任务恢复的汇总计数与逐任务恢复意图集合。"""
+
     scanned: int
     orphaned: int
     recovered: int
@@ -105,6 +111,7 @@ class TerminalJobReconciliationResult:
     recovery_intents: tuple[TerminalJobRecoveryIntent, ...]
 
     def __post_init__(self) -> None:
+        """校验计数之间的偏序关系，并要求恢复意图与 recovered 计数一致且身份唯一。"""
         scanned = _strict_count(self.scanned, field_name="scanned")
         orphaned = _strict_count(self.orphaned, field_name="orphaned")
         recovered = _strict_count(self.recovered, field_name="recovered")
@@ -139,6 +146,18 @@ def reconcile_terminal_jobs(
     ``resolve_job_state`` 是事务外的跨插件查询；它只能返回已校验的冻结 DTO
     或 ``None``（任务不存在）。恢复数据时统一委托仓储的原子操作，调用方在
     函数成功返回后再依据 ``recovery_intents`` 发布审计、事件或实时通知。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        resolve_job_state: 按任务 ID 解析任务状态的回调，返回 None 表示任务已不存在。
+        limit: 单轮扫描的候选条目上限，取值 1..500。
+        dry_run: 为 True 时只统计孤儿计数，不执行任何恢复写入。
+
+    Returns:
+        终态任务恢复汇总结果，含扫描、孤儿、恢复、错误计数与恢复意图集合。
+
+    Raises:
+        ValueError: limit 或 dry_run 非法，或候选批次校验失败。
     """
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
         raise ValueError("恢复扫描条目上限无效")
@@ -195,6 +214,7 @@ def reconcile_terminal_jobs(
 
 
 def _validated_candidate_job_ids(value: object, *, limit: int) -> tuple[str, ...]:
+    """校验恢复候选任务 ID 批次：类型、上限、身份合法性、唯一性与排序。"""
     if not isinstance(value, tuple) or len(value) > limit:
         raise ValueError("恢复候选批次无效")
     try:
@@ -211,6 +231,7 @@ def _recovery_intent(
     reason: str,
     recovery: AllocationLeakRecoveryResult,
 ) -> TerminalJobRecoveryIntent:
+    """由泄漏恢复结果构造提交后可发布的恢复事件意图。"""
     return TerminalJobRecoveryIntent(
         job_id=job_id,
         reason=reason,

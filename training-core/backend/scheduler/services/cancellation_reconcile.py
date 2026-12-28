@@ -1,4 +1,4 @@
-"""Retry exact fenced cancellation and persisted cleanup after worker/Node restart."""
+"""在 worker/Node 重启后重试被闸门锁定的取消清理与持久回执。"""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -17,7 +17,7 @@ SCAN_TASK = "training_core.scan_pending_cancellations"
 RETRY_TASK = "training_core.retry_pending_cancellation"
 _PENDING = "cancel-reconcile-pending"
 _DONE = "cancel-reconcile-done"
-# Node stop 60s + serial cleanup 600s, allow transport/worker overhead.
+# Node 停止超时 60s + 串行清理 600s，再预留传输与 worker 开销。
 _CLAIM_SECONDS = 900
 _BACKOFF = (5, 15, 30, 60, 120, 300)
 _FIELDS = ("id", "aggregate_id", "project_id", "event_type", "payload_json", "idempotency_key",
@@ -25,10 +25,12 @@ _FIELDS = ("id", "aggregate_id", "project_id", "event_type", "payload_json", "id
 
 
 def _backoff(attempts: int) -> int:
+    """按尝试次数返回递增的重试退避秒数，超出档位后取最大间隔。"""
     return _BACKOFF[min(max(attempts - 1, 0), len(_BACKOFF) - 1)]
 
 
 def _eligible(row, now) -> bool:
+    """判断 outbox 行是否处于可重试的取消闸门状态且租约已到期。"""
     if row is None or row.fields["event_type"] != _FENCE_EVENT or row.fields["published"] is not True:
         return False
     if row.fields.get("publish_claim_token") not in ("", _PENDING):
@@ -38,10 +40,16 @@ def _eligible(row, now) -> bool:
 
 
 def _get(data, fence_id):
+    """按主键读取取消闸门对应的 outbox 行。"""
     return data.repository("JobOutboxEvent").get(key=RecordKey(str(fence_id)), select=_FIELDS)
 
 
 def _current(data, fence):
+    """读取闸门绑定的当前任务与队列条目，并校验身份与绑定关系未漂移。
+
+    Raises:
+        ValueError: 任务或队列条目缺失，或项目、执行句柄、节点绑定与闸门不符。
+    """
     job = data.repository("TrainingJob").get(key=RecordKey(fence["job_id"]),
         select=("project_id", "state", "runner_kind", "runner_exec_handle", "assigned_node_uuids_json",
                 "submitted_by_user_id", "actual_gpu_hours"))
@@ -56,6 +64,7 @@ def _current(data, fence):
 
 
 def _done(data, fence, job, entry, receipt):
+    """判定取消清理是否已完全收敛：状态终态、GPU 已结算且无残留分配与预留。"""
     if (receipt is None or job.fields["state"] != "cancelled" or job.fields["actual_gpu_hours"] is None
             or entry.fields["state"] != "done"):
         return False
@@ -67,13 +76,14 @@ def _done(data, fence, job, entry, receipt):
 
 
 def _enqueue(plugin, row):
+    """把取消闸门行按 fence 版本入队重试任务，以幂等键防止重复派发。"""
     task = {"fence_id": str(row.key.id), "expected_version": row.version}
     plugin.host_enqueue_task("default", RETRY_TASK, task,
         idempotency_key=f"cancel-reconcile:{row.key.id}:{row.version}")
 
 
 def enqueue_cancel_fence(plugin, job_id):
-    """Urgent event path: same CAS/version task as periodic scan."""
+    """事件紧急路径：与周期扫描使用同一套 CAS/版本重试任务。"""
     now = system_now()
     data = plugin.ctx.data
     result = data.repository("JobOutboxEvent").list(DataQuery(
@@ -88,14 +98,26 @@ def enqueue_cancel_fence(plugin, job_id):
 
 
 def scan_pending_cancellations(plugin, payload):
+    """周期扫描待重试的取消闸门并入队，返回本轮入队数量。
+
+    Args:
+        plugin: training-core 插件实例，提供数据网关与任务队列。
+        payload: worker 任务载荷，必须是空字典。
+
+    Returns:
+        含 queued 计数的结果字典。
+
+    Raises:
+        ValueError: payload 不是空字典对象。
+    """
     if type(payload) is not dict or payload:
         raise ValueError("invalid cancellation scan payload")
     now = system_now()
     repository = plugin.ctx.data.repository("JobOutboxEvent")
     seen = set()
     queued = 0
-    # Each query is indexed by existing event/claim fields, bounded independently.
-    # Internal fence rows remain published=True; the ordinary publisher ignores them.
+    # 每个查询都命中既有的事件/认领字段索引，彼此独立设界。
+    # 内部闸门行仍保持 published=True；普通发布器会忽略它们。
     for token in ("", _PENDING):
         for due in (DataFilter("publish_claimed_at", "is_null", True),
                     DataFilter("publish_claimed_at", "lt", now)):
@@ -118,6 +140,19 @@ def scan_pending_cancellations(plugin, payload):
 
 
 def retry_pending_cancellation(plugin, payload):
+    """按 CAS 认领单个取消闸门并重放清理，收敛状态、结算与资源释放。
+
+    Args:
+        plugin: training-core 插件实例。
+        payload: 重试载荷，必须恰好含 fence_id 与非负整数 expected_version。
+
+    Returns:
+        状态字典：stale 表示版本或资格已失效，superseded 表示被更新的认领取代，
+        done/retry 表示本轮是否收敛。
+
+    Raises:
+        ValueError: payload 结构非法或取消闸门身份发生变化。
+    """
     if (type(payload) is not dict or set(payload) != {"fence_id", "expected_version"}
             or type(payload["fence_id"]) is not str or not payload["fence_id"]
             or type(payload["expected_version"]) is not int):
@@ -138,8 +173,8 @@ def retry_pending_cancellation(plugin, payload):
         if not _eligible(current, now) or current.version != row.version:
             return {"status": "stale"}
         attempts = min(int(row.fields.get("failure_count") or 0) + 1, 2**31-1)
-        # Persist claim BEFORE any external Node/Runner event. A crash or long
-        # action cannot hammer the same generation; expiry is later retried.
+        # 先持久化认领再发出任何外部 Node/Runner 事件：崩溃或长时间动作
+        # 不会重复击打同一代次；认领到期后由后续扫描重试。
         claim = tx.repository("JobOutboxEvent").update(RecordKey(fence_id), UpdateRecord({
             "publish_claim_token": _PENDING, "publish_claimed_at": now + timedelta(seconds=_CLAIM_SECONDS),
             "failure_count": attempts, "last_attempted_at": now,
@@ -152,8 +187,8 @@ def retry_pending_cancellation(plugin, payload):
         if _done(data, fence, job, entry, receipt):
             completed = True
         elif receipt is not None:
-            # Already-proven cleanup: never touch the Node again. Replay the
-            # exact persisted receipt until state/accounting/resource release converge.
+            # 已证实的清理：绝不再触碰 Node，只重放持久化的原始回执，
+            # 直到状态、结算与资源释放全部收敛。
             from .terminal_events_v3 import handle_cancel_cleanup_confirmed_v3
             handle_cancel_cleanup_confirmed_v3(plugin, PluginEvent(ACK_EVENT, receipt, "training-core"))
         else:
@@ -163,8 +198,7 @@ def retry_pending_cancellation(plugin, payload):
                 raise ValueError("取消任务当前状态不允许重发节点清理")
             request = wire_fence(fence)
             request["actor_context"] = {"user_id": int(job.fields["submitted_by_user_id"]), "service_caller_plugin_id": "training-scheduler"}
-            # Strict host event transport: subscriber failure cannot be silently
-            # mistaken for a cleanup acknowledgment.
+            # 严格宿主事件传输：订阅方失败不能被静默当作清理已确认。
             plugin.publish_event_strict("training.scheduler.job.cancel_requested", request)
         job, entry = _current(data, fence)
         completed = _done(data, fence, job, entry, cleanup_receipt(data, job_id))
@@ -178,6 +212,6 @@ def retry_pending_cancellation(plugin, payload):
             "last_error": "" if completed else error,
         }), expected_version=claim.version, select=("version",))
     except PluginConflictError:
-        # A newer reconcile claim owns recovery. Never overwrite it.
+        # 更新的协调认领已接管恢复流程，绝不覆盖它。
         return {"status": "superseded"}
     return {"status": "done" if completed else "retry", "attempts": attempts}

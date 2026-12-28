@@ -23,12 +23,14 @@ _MAX_GPU_RUNTIME_SECONDS = 315_537_897_599
 
 
 def _aware_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为带时区的 datetime，拒绝 naive 时间。"""
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field_name} 必须是带时区的 datetime")
     return value
 
 
 def _identity_text(value: object, *, field_name: str, max_length: int) -> str:
+    """严格校验标识文本：不允许任何空白字符，且长度与控制字符受限。"""
     if (
         not isinstance(value, str)
         or not value
@@ -46,6 +48,7 @@ def _identity_text(value: object, *, field_name: str, max_length: int) -> str:
 
 
 def _display_text(value: object, *, field_name: str, max_length: int) -> str:
+    """严格校验展示文本：允许普通空格但禁止其它空白与控制字符。"""
     if (
         not isinstance(value, str)
         or not value
@@ -63,12 +66,14 @@ def _display_text(value: object, *, field_name: str, max_length: int) -> str:
 
 
 def _exact_bounded_int(value: object, *, field_name: str, minimum: int, maximum: int) -> int:
+    """严格校验整数值在闭区间内，并拒绝 bool 冒充整数。"""
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise ValueError(f"{field_name} 必须在 {minimum} 到 {maximum} 之间")
     return value
 
 
 def _finite_percent(value: object, *, field_name: str) -> float:
+    """校验百分比为 0 到 100 之间的有限数值。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} 必须是有限数值")
     try:
@@ -91,6 +96,7 @@ class GpuAlertConfig:
     min_samples: int = 1
 
     def __post_init__(self) -> None:
+        """校验扫描上限、时间窗、最短运行时长、利用率阈值与最小样本数。"""
         _exact_bounded_int(self.limit, field_name="limit", minimum=1, maximum=500)
         _exact_bounded_int(
             self.window_seconds,
@@ -123,6 +129,7 @@ class GpuTelemetrySummary:
     sample_count: int
 
     def __post_init__(self) -> None:
+        """校验节点与加速器标识、样本数范围，并要求平均值与样本数同时有或同时无。"""
         _identity_text(self.node_uuid, field_name="node_uuid", max_length=64)
         _identity_text(self.accelerator_id, field_name="accelerator_id", max_length=128)
         if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int):
@@ -146,6 +153,7 @@ class GpuJobIdentity:
     job_id: str
 
     def __post_init__(self) -> None:
+        """校验项目 ID 与任务 ID 的身份文本约束。"""
         _identity_text(self.project_id, field_name="project_id", max_length=128)
         _identity_text(self.job_id, field_name="job_id", max_length=128)
 
@@ -173,6 +181,7 @@ class GpuUtilizationAlertIntent:
     resolved: bool
 
     def __post_init__(self) -> None:
+        """校验各项标识、时间与计数，并核对 resolved 与阈值判定及 payload 字节预算。"""
         _identity_text(self.project_id, field_name="project_id", max_length=128)
         _identity_text(self.job_id, field_name="job_id", max_length=128)
         _identity_text(self.allocation_id, field_name="allocation_id", max_length=128)
@@ -224,6 +233,7 @@ class GpuUtilizationAlertIntent:
             raise ValueError("GPU 告警 payload 超过字节预算")
 
     def _payload_values(self) -> dict[str, object]:
+        """构造事件 payload 字典，仅在已恢复时附带 resolved 标记。"""
         values: dict[str, object] = {
             "project_id": self.project_id,
             "job_id": self.job_id,
@@ -247,10 +257,12 @@ class GpuUtilizationAlertIntent:
 
     @property
     def payload(self) -> Mapping[str, object]:
+        """返回不可就地修改的只读事件 payload 视图。"""
         return MappingProxyType(self._payload_values())
 
     @property
     def event_name(self) -> str:
+        """按是否已恢复选择低利用率告警或恢复事件名。"""
         return (
             EVENT_GPU_LOW_UTILIZATION_RECOVERED
             if self.resolved
@@ -269,6 +281,7 @@ class GpuAlertScanResult:
     intents: tuple[GpuUtilizationAlertIntent, ...]
 
     def __post_init__(self) -> None:
+        """校验各计数为非负整数、intents 类型正确，且计数与意图集合自洽。"""
         for field_name, value in (
             ("scanned_allocations", self.scanned_allocations),
             ("events_published", self.events_published),
@@ -295,7 +308,21 @@ def scan_gpu_utilization_alerts(
     resolve_telemetry: Callable[[str, str, int], GpuTelemetrySummary | None],
     resolve_job_identity: Callable[[str], GpuJobIdentity | None],
 ) -> GpuAlertScanResult:
-    """先完成声明式查询，再逐项解析 telemetry 和任务身份。"""
+    """先完成声明式查询，再逐项解析 telemetry 和任务身份。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        now: 当前时间基准，必须带时区。
+        config: 告警扫描配置，决定时间窗、最短运行时长、阈值与扫描上限。
+        resolve_telemetry: 按节点与加速器 ID 解析利用率摘要的回调。
+        resolve_job_identity: 按任务 ID 解析项目归属的回调。
+
+    Returns:
+        只读扫描结果，含各类计数与可发布的冻结事件意图元组。
+
+    Raises:
+        TypeError: repository、config 类型不符，或 resolver 回调不可调用。
+    """
     if not isinstance(repository, SchedulerDataRepository):
         raise TypeError("repository 必须是 SchedulerDataRepository")
     current_time = _aware_datetime(now, field_name="now")

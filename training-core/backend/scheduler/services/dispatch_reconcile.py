@@ -1,4 +1,4 @@
-"""Bounded exact singleton recovery, never invoke the ordinary Runner executor."""
+"""有界精确的单条目派发恢复，绝不重放常规 Runner 执行器。"""
 from __future__ import annotations
 from datetime import timedelta
 from uuid import uuid4
@@ -15,10 +15,21 @@ API='training.runner.dispatch.reconcile.v3'
 _BACKOFF=(15,30,60,120,300)
 
 def _intent(p):
+    """从台账载荷还原单条目派发意图及其分配记录。"""
     i=p['intent'];return SingleEntryDispatchIntent(**{**i,'transitioned_at':parse_datetime_value(i['transitioned_at']),
         'allocations':tuple(DispatchAllocation(**a) for a in i['allocations'])})
 
 def _claim(data,row,now):
+    """按 CAS 认领一条到期且处于未收敛相位的派发台账行。
+
+    Args:
+        data: 声明式数据网关。
+        row: 待认领的台账 outbox 行。
+        now: 当前时间基准，用于比较认领租约到期时间。
+
+    Returns:
+        (认领令牌, 台账载荷, 失败计数) 三元组；版本不符、相位不符或租约未到期时返回 None。
+    """
     with data.transaction() as tx:
         rr=tx.repository('JobOutboxEvent').get(key=row.key,select=ledger._FIELDS)
         if rr is None or rr.version!=row.version:return None
@@ -30,6 +41,7 @@ def _claim(data,row,now):
         return token,p,count
 
 def _reschedule(data,row,token,count,now):
+    """释放本轮认领并按退避档位设置下次重试时间；认领已被他人接管时跳过。"""
     with data.transaction() as tx:
         rr=tx.repository('JobOutboxEvent').get(key=row.key,select=ledger._FIELDS)
         if rr is None or rr.fields.get('publish_claim_token')!=token:return
@@ -39,8 +51,21 @@ def _reschedule(data,row,token,count,now):
             'publish_claimed_at':now+timedelta(seconds=_BACKOFF[min(count-1,len(_BACKOFF)-1)])}),expected_version=rr.version,select=('event_type',))
 
 def _ack_proven(data,p):
-    # Commit was marked in the same transaction as attempt and dispatch outbox;
-    # acknowledge existing queue allocation only, never invent state/start time.
+    """核实派发已被真实收敛：提交证据完整时确认队列分配，终态时校验全部结算证据。
+
+    Args:
+        data: 声明式数据网关。
+        p: 派发台账载荷，含 intent 与 request。
+
+    Returns:
+        True 表示任务已达终态且证据齐全可退役台账；False 表示仍需常规确认。
+
+    Raises:
+        PluginConflictError: 任务绑定漂移、提交证据缺失或不匹配、终态未结算、
+            队列未回收、预留未释放、清理证据缺失或终态采集 ACK 不完整。
+    """
+    # 提交与 attempt、派发 outbox 在同一事务内标记；
+    # 只确认已存在的队列分配，绝不虚构状态或启动时间。
     r=p['request'];job=data.repository('TrainingJob').get(key=RecordKey(r['job_id']),select=ledger._JOB_FIELDS+('finished_at','actual_gpu_hours'))
     if job is None:raise PluginConflictError('reconcile job absent')
     f=job.fields
@@ -63,8 +88,8 @@ def _ack_proven(data,p):
         or tuple(a['assigned_node_uuids_json'])!=(r['node_uuid'],) or list(a['assigned_gpu_alloc_ids_json'])!=r['allocation_ids']
         or (f['state']=='running' and a['state']!='running')):raise PluginConflictError('committed attempt binding changed')
     if not terminal:return False
-    # No synthetic ACK or release for a job which already reached terminal.
-    # Retire only exact durable settlement and a proven cleanup/reclaimed queue.
+    # 已达终态的任务不做任何合成 ACK 或资源释放。
+    # 只退役有精确持久结算与已证实清理/队列回收的记录。
     if f.get('finished_at') is None or f.get('actual_gpu_hours') is None or a['state'] not in ('completed','failed','cancelled','preempted','killed'):
         raise PluginConflictError('terminal dispatch not settled')
     entry=SchedulerDataRepository._terminal_queue_entry_by_job(data.repository('QueueEntry'),r['job_id'])
@@ -87,8 +112,8 @@ def _ack_proven(data,p):
             and x.get('exec_handle_id')==r['exec_handle_id']==x.get('handle_id')
             and x.get('container_id' if r['runner_kind']=='docker' else 'process_id')):valid=True
     if not valid:raise PluginConflictError('verified runner cleanup proof absent')
-    # Exact formal cursor seal + terminal node ACK is mandatory, even when the
-    # old queue happens to report done. Count alone is not cleanup proof.
+    # 即使旧队列恰好上报 done，也必须具备精确的形式游标封版与终态节点 ACK。
+    # 仅有计数不能当作清理证明。
     cursors=data.repository('TrainingReliableOutputCursor').list(DataQuery(filters=(DataFilter('job_id','eq',r['job_id']),DataFilter('exec_handle_id','eq',r['exec_handle_id']),DataFilter('node_uuid','eq',r['node_uuid'])),page_size=2,select=('terminal_final_sequence','terminal_ack_sequence','next_sequence')))
     if cursors.total!=1:raise PluginConflictError('terminal capture proof absent')
     c=cursors.records[0].fields
@@ -98,7 +123,16 @@ def _ack_proven(data,p):
 
 
 def _retire_issued_venv_cancel(data,row,p):
-    """Only exact existing cancellation protocol proof may retire uncommitted Venv."""
+    """只有既有取消协议的精确证明齐全时，才退役未提交的 Venv 派发台账。
+
+    Args:
+        data: 声明式数据网关。
+        row: 处于 issued 相位的台账 outbox 行。
+        p: 派发台账载荷。
+
+    Returns:
+        True 表示已把台账置为 done 并退役；证据不足时返回 False 不做任何改动。
+    """
     from ...repositories.cancellation_fence import pending_fence,cleanup_receipt
     from ..compute_resources import active_reservations
     r=p['request'];i=p['intent']
@@ -127,6 +161,18 @@ def _retire_issued_venv_cancel(data,row,p):
 
 
 def run_due_dispatch_reconciles(plugin,adapter,repository,*,now=None,limit=5):
+    """扫描到期的派发台账并逐条精确恢复，返回本轮成功恢复的条数。
+
+    Args:
+        plugin: training-core 插件实例，提供数据网关与调用委托签发能力。
+        adapter: 派发适配器，负责构造信封与向 Core/Runner 投递。
+        repository: 调度器声明式数据仓储。
+        now: 时间基准，缺省取系统当前时间。
+        limit: 本轮最多处理的台账条数，硬上限 10。
+
+    Returns:
+        本轮成功恢复（含补偿重试与台账退役）的条数。
+    """
     now=now or system_now();data=plugin.ctx.data
     page=data.repository('JobOutboxEvent').list(DataQuery(filters=(DataFilter('event_type','eq',ledger.EVENT),DataFilter('published','eq',True),DataFilter('publish_claimed_at','lt',now)),
         page_size=min(limit,10),ordering=(DataSort('created_at'),DataSort('id')),select=ledger._FIELDS))
@@ -147,7 +193,7 @@ def run_due_dispatch_reconciles(plugin,adapter,repository,*,now=None,limit=5):
             if p['phase']=='issued':
                 if intent.runner_kind!='docker':
                     if _retire_issued_venv_cancel(data,row,p):recovered+=1
-                    continue # no unsafe replay
+                    continue # 不做不安全的重放
                 ledger._assert_bound(data,p)
                 envelope,payload=_envelope_payload(adapter.build_envelope(intent),intent=intent)
                 if _core_request(intent=intent,envelope=envelope)!=request:raise PluginConflictError('original immutable envelope no longer matches')

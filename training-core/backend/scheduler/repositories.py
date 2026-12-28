@@ -52,11 +52,13 @@ _UNSPECIFIED_POOL_SCOPE = object()
 
 
 def _record_key(value: object) -> RecordKey:
+    """把主键值归一为 SDK 的 RecordKey：纯十进制文本转整数，其余保留文本。"""
     text = str(value)
     return RecordKey(int(text) if text.isdecimal() else text)
 
 
 def _strict_record_key_identity(value: object, *, field_name: str) -> int | str:
+    """严格校验主键身份：正整数直接返回，其余交给终态身份校验。"""
     if type(value) is int:
         if value <= 0:
             raise ValueError(f"{field_name} 无效")
@@ -65,6 +67,7 @@ def _strict_record_key_identity(value: object, *, field_name: str) -> int | str:
 
 
 def _strict_resource_pool_slug(value: object) -> str:
+    """校验资源池 slug：非空、无首尾空白、长度不超过 64 且只含字母数字下划线连字符。"""
     if (
         type(value) is not str
         or value != value.strip()
@@ -85,6 +88,7 @@ def _strict_resource_pool_slug(value: object) -> str:
 
 
 def _strict_node_uuid(value: object, *, field_name: str = "node_uuid") -> str:
+    """校验节点 UUID 文本：非空、无空白与控制符、字符数受限且可编码为 UTF-8。"""
     if (
         type(value) is not str
         or value != value.strip()
@@ -151,6 +155,7 @@ class GpuDeviceRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "GpuDeviceRecord":
+        """从 SDK 记录 DTO 构造设备快照；缺少并发版本时拒绝。"""
         if record.version is None:
             raise ValueError("GPU 设备缺少并发版本")
         fields = record.fields
@@ -286,6 +291,7 @@ def _strict_inventory_identity(
     field_name: str,
     max_characters: int,
 ) -> str:
+    """校验盘点身份文本：非空、不含空白字符，UTF-8 字节上限按字符数推算。"""
     return _strict_inventory_text(
         value,
         field_name=field_name,
@@ -302,6 +308,7 @@ def _strict_inventory_optional_text(
     field_name: str,
     max_characters: int,
 ) -> str:
+    """校验盘点可选文本：允许空串，其余规则与身份文本一致但不禁空白。"""
     return _strict_inventory_text(
         value,
         field_name=field_name,
@@ -312,6 +319,7 @@ def _strict_inventory_optional_text(
 
 
 def _strict_gpu_record_id(value: object, *, field_name: str) -> str:
+    """校验 GPU 记录主键是规范小写 UUID 文本。"""
     text = _strict_inventory_identity(
         value,
         field_name=field_name,
@@ -380,6 +388,7 @@ class GpuInventoryItem:
     mig_profile: str = ""
 
     def __post_init__(self) -> None:
+        """逐项严格校验盘点字段，并校验 MIG 父子关系与显存的自洽性。"""
         _strict_inventory_identity(
             self.node_uuid,
             field_name="node_uuid",
@@ -557,6 +566,7 @@ def _strict_inventory_device_record(
 
 
 def _inventory_record_values(record: GpuDeviceRecord) -> dict[str, object]:
+    """把设备快照投影为库存写入用的业务字段字典（不含版本与幂等键）。"""
     return {
         "node_uuid": record.node_uuid,
         "accelerator_id": record.accelerator_id,
@@ -588,7 +598,7 @@ class GpuInventorySyncResult:
 
 @dataclass(frozen=True)
 class JobAllocationGuardRecord:
-    """Per-job coordination row; no queue or allocation payload is stored here."""
+    """按任务维度的分配协调行；本行不承载队列或分配载荷。"""
 
     id: str
     job_id: str
@@ -600,6 +610,7 @@ class JobAllocationGuardRecord:
 
     @classmethod
     def from_dto(cls, record: object) -> "JobAllocationGuardRecord":
+        """严格校验协调行 DTO 的字段集合、版本一致性与时间顺序后构造记录。"""
         error_message = "JobAllocationGuard 记录无效"
         if type(record) is not RecordDTO:
             raise ValueError(error_message)
@@ -677,6 +688,7 @@ class QueueEntryRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "QueueEntryRecord":
+        """从 DTO 构造队列条目记录；缺少并发版本或提交时间时拒绝。"""
         if record.version is None:
             raise ValueError("队列条目缺少并发版本")
         fields = record.fields
@@ -706,6 +718,7 @@ _QUEUE_AGING_VERSION_MAX = 2**63 - 1
 
 
 def _strict_queue_aging_text(value: object, *, field_name: str) -> str:
+    """校验老化路径文本：非空、无首尾空白、不含空白与控制符且长度不超过 128。"""
     if (
         not isinstance(value, str)
         or not value
@@ -729,6 +742,7 @@ def _strict_queue_aging_int(
     minimum: int,
     maximum: int,
 ) -> int:
+    """校验老化路径整数：拒绝布尔，且必须落在给定闭区间内。"""
     if (
         isinstance(value, bool)
         or not isinstance(value, int)
@@ -739,6 +753,7 @@ def _strict_queue_aging_int(
 
 
 def _strict_queue_aging_datetime(value: object, *, field_name: str) -> datetime:
+    """解析老化路径时间：接受 datetime 或 ISO 文本，且必须带时区偏移。"""
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, str):
@@ -769,6 +784,7 @@ _TERMINAL_LAST_ERROR_MAX_BYTES = 3_000
 
 
 def _strict_terminal_identity(value: object, *, field_name: str) -> str:
+    """校验终态路径身份文本：非空、无空白与控制符、长度不超过 128 且可编码 UTF-8。"""
     if (
         type(value) is not str
         or not value
@@ -796,12 +812,14 @@ def _strict_terminal_int(
     minimum: int,
     maximum: int,
 ) -> int:
+    """校验终态路径整数：必须是 int 类型（不含布尔）且落在闭区间内。"""
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{field_name} 无效")
     return value
 
 
 def _strict_terminal_last_error(value: object, *, field_name: str = "last_error") -> str:
+    """校验终态错误文本：无控制符，字符数与 UTF-8 字节数分别受上限约束。"""
     if (
         type(value) is not str
         or len(value) > _TERMINAL_LAST_ERROR_MAX_CHARACTERS
@@ -818,6 +836,7 @@ def _strict_terminal_last_error(value: object, *, field_name: str = "last_error"
 
 
 def _strict_caller_last_error(value: object, *, field_name: str = "last_error") -> str:
+    """校验调用方提交的错误文本，并禁止其伪造内部取消 marker 前缀。"""
     text = _strict_terminal_last_error(value, field_name=field_name)
     if text.startswith(CANCEL_INTENT_MARKER_PREFIX):
         raise ValueError(f"{field_name} 使用了保留取消 marker")
@@ -825,6 +844,7 @@ def _strict_caller_last_error(value: object, *, field_name: str = "last_error") 
 
 
 def _strict_terminal_datetime(value: object, *, field_name: str) -> datetime:
+    """解析终态路径时间：接受 datetime 或 ISO 文本，且必须带时区偏移。"""
     if type(value) is datetime:
         parsed = value
     elif type(value) is str:
@@ -935,6 +955,7 @@ class SingleEntryDispatchCandidate:
     version: int
 
     def __post_init__(self) -> None:
+        """逐字段严格校验候选投影；state 只允许 waiting 或 allocating。"""
         _strict_terminal_identity(self.id, field_name="候选 entry_id")
         _strict_terminal_identity(self.job_id, field_name="候选 job_id")
         _strict_terminal_int(
@@ -986,6 +1007,7 @@ def _strict_single_entry_queue_record(
     allowed_states: frozenset[str],
     error_message: str,
 ) -> QueueEntryRecord:
+    """在调度候选路径严格解码队列 DTO：字段集合、版本一致性、状态与 gang 归属都必须合规。"""
     if type(record) is not RecordDTO:
         raise ValueError(error_message)
     try:
@@ -1032,6 +1054,7 @@ def _strict_single_entry_dispatch_candidate(
     *,
     allowed_states: frozenset[str] = frozenset({"waiting", "allocating"}),
 ) -> SingleEntryDispatchCandidate:
+    """把严格队列记录收敛为单条非 gang 调度候选投影。"""
     entry = _strict_single_entry_queue_record(
         record,
         allowed_states=allowed_states,
@@ -1051,6 +1074,7 @@ def _strict_single_entry_dispatch_candidate(
 
 
 def _validate_terminal_queue_entry(entry: object, *, error_message: str) -> QueueEntryRecord:
+    """复核内存中的队列记录是否仍满足终态路径的严格字段约束。"""
     if type(entry) is not QueueEntryRecord:
         raise ValueError(error_message)
     try:
@@ -1101,6 +1125,7 @@ def _strict_terminal_queue_update(
     expected_state_changed_at: datetime | None,
     error_message: str,
 ) -> QueueEntryRecord:
+    """校验更新后的记录确实是当前记录的一次合法推进（版本 +1 且非新建）。"""
     updated = _strict_terminal_queue_record(record, error_message=error_message)
     if (
         updated.id != current.id
@@ -1131,6 +1156,7 @@ class QueueEntryAgingCandidate:
     version: int
 
     def __post_init__(self) -> None:
+        """校验候选投影字段；state 必须恒为 waiting。"""
         _strict_queue_aging_text(self.id, field_name="entry_id")
         _strict_queue_aging_text(self.job_id, field_name="job_id")
         _strict_queue_aging_int(
@@ -1156,6 +1182,7 @@ class QueueEntryAgingCandidate:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "QueueEntryAgingCandidate":
+        """从 RecordDTO 严格构造老化候选投影。"""
         if not isinstance(record, RecordDTO):
             raise TypeError("优先级老化候选必须来自 RecordDTO")
         fields = record.fields
@@ -1194,6 +1221,7 @@ class QueueEntryAgingCurrent:
     version: int
 
     def __post_init__(self) -> None:
+        """校验事务内当前投影字段；state 必须落在合法队列状态集合内。"""
         _strict_queue_aging_text(self.id, field_name="entry_id")
         _strict_queue_aging_text(self.job_id, field_name="job_id")
         _strict_queue_aging_int(
@@ -1219,6 +1247,7 @@ class QueueEntryAgingCurrent:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "QueueEntryAgingCurrent":
+        """从 RecordDTO 严格构造事务内当前队列投影。"""
         if not isinstance(record, RecordDTO):
             raise TypeError("事务内队列记录必须来自 RecordDTO")
         fields = record.fields
@@ -1253,6 +1282,7 @@ class QueueEntryAgingBatch:
     malformed_count: int
 
     def __post_init__(self) -> None:
+        """校验候选元组类型、身份唯一性与单页总量上限。"""
         if not isinstance(self.candidates, tuple) or any(
             not isinstance(candidate, QueueEntryAgingCandidate)
             for candidate in self.candidates
@@ -1283,6 +1313,7 @@ class QueueEntryAgingResult:
     priority: int
 
     def __post_init__(self) -> None:
+        """校验老化结果状态字面量与优先级区间。"""
         _strict_queue_aging_text(self.entry_id, field_name="entry_id")
         _strict_queue_aging_text(self.job_id, field_name="job_id")
         if not isinstance(self.status, str) or self.status not in {"aged", "skipped", "capped"}:
@@ -1308,6 +1339,7 @@ class QueueOrphanCandidate:
     version: int
 
     def __post_init__(self) -> None:
+        """校验 orphan 候选的身份、状态与版本字段。"""
         _strict_terminal_identity(self.entry_id, field_name="entry_id")
         _strict_terminal_identity(self.job_id, field_name="job_id")
         if type(self.state) is not str or self.state not in _QUEUE_ORPHAN_CANDIDATE_STATES:
@@ -1321,6 +1353,7 @@ class QueueOrphanCandidate:
 
     @classmethod
     def from_dto(cls, record: object) -> "QueueOrphanCandidate":
+        """从严格队列记录中提取 orphan 扫描所需的最小投影。"""
         current = _strict_terminal_queue_record(
             record,
             error_message="queue orphan 候选记录无效",
@@ -1345,6 +1378,7 @@ class QueueOrphanRecoveryResult:
     status: str
 
     def __post_init__(self) -> None:
+        """校验恢复结果的前后状态与释放分配数；recovered 必须落到 done。"""
         error_message = "queue orphan 恢复结果无效"
         try:
             _strict_terminal_identity(self.entry_id, field_name="entry_id")
@@ -1398,6 +1432,7 @@ class QueueRequeueResult:
     released_allocations: int
 
     def __post_init__(self) -> None:
+        """校验重新入队结果：队列身份匹配、状态回到 waiting 且计数与错误已清零。"""
         error_message = "队列重新入队结果无效"
         try:
             job_id = _strict_terminal_identity(self.job_id, field_name="job_id")
@@ -1428,6 +1463,7 @@ class QueuePriorityAdjustmentResult:
     entry: QueueEntryRecord
 
     def __post_init__(self) -> None:
+        """校验优先级调整的前后取值都在允许区间内且队列未结束。"""
         error_message = "队列优先级调整结果无效"
         try:
             _strict_terminal_int(
@@ -1461,6 +1497,7 @@ class QueueCancellationResult:
     already_done: bool
 
     def __post_init__(self) -> None:
+        """校验取消结果的三种互斥形态：完成重放、等待 runner 清理、等待预算结算。"""
         error_message = "队列取消结果无效"
         try:
             job_id = _strict_terminal_identity(self.job_id, field_name="job_id")
@@ -1529,6 +1566,7 @@ class QueueCompletionResult:
     already_done: bool
 
     def __post_init__(self) -> None:
+        """校验完成结果：队列必须为 done，且结算意图与重放标志互斥。"""
         error_message = "队列完成结果无效"
         try:
             job_id = _strict_terminal_identity(self.job_id, field_name="job_id")
@@ -1564,6 +1602,7 @@ class AllocationLeakRecoveryResult:
     already_recovered: bool
 
     def __post_init__(self) -> None:
+        """校验泄漏恢复结果：队列身份与 done 状态、释放数量上限，以及重放判定的一致性。"""
         job_id = _strict_queue_aging_text(self.job_id, field_name="job_id")
         if self.entry is not None:
             if type(self.entry) is not QueueEntryRecord:
@@ -1669,6 +1708,7 @@ class GpuAllocationRecord:
     created: bool
 
     def __post_init__(self) -> None:
+        """校验分配记录字段，并要求 released 状态与释放时间严格一一对应。"""
         _strict_queue_aging_text(self.id, field_name="allocation_id")
         _strict_queue_aging_text(self.gpu_device_id, field_name="gpu_device_id")
         _strict_queue_aging_text(self.job_id, field_name="job_id")
@@ -1709,6 +1749,7 @@ class GpuAllocationRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "GpuAllocationRecord":
+        """从 DTO 构造分配记录；缺少并发版本时拒绝，释放时间按需严格解析。"""
         if type(record) is not RecordDTO or record.version is None:
             raise ValueError("GPU 分配缺少并发版本")
         fields = record.fields
@@ -1754,6 +1795,7 @@ def _strict_dispatch_allocation_record(
     expected_idempotency_key: str | None,
     error_message: str,
 ) -> GpuAllocationRecord:
+    """严格解码派发路径上的活跃分配 DTO，并核对期望的任务、设备、MIG 与幂等键。"""
     if type(record) is not RecordDTO:
         raise SchedulerDataContractViolation(error_message)
     try:
@@ -1819,6 +1861,7 @@ def _strict_released_dispatch_allocation_record(
     expected_idempotency_key: str,
     error_message: str,
 ) -> GpuAllocationRecord:
+    """严格解码已释放分配 DTO，确认它就是期望幂等键对应的那条释放记录。"""
     if type(record) is not RecordDTO:
         raise SchedulerDataContractViolation(error_message)
     try:
@@ -1868,6 +1911,7 @@ def _strict_replay_allocation_page_records(
     *,
     error_message: str,
 ) -> tuple[RecordDTO, ...]:
+    """校验回放查询返回的是恰好一页 500 条的完整结果，避免分页遗漏。"""
     if (
         type(page) is not PageDTO
         or type(page.records) is not tuple
@@ -1886,6 +1930,7 @@ def _strict_replay_allocation_page_records(
 def _strict_dispatch_ack_allocation_identities(
     value: object,
 ) -> tuple[tuple[str, str, str, str], ...]:
+    """校验派发 ACK 回报的分配身份集合：有界、四元组、无重复分配与设备切片。"""
     # CPU 任务派发零 GPU 分配，空 tuple 合法。
     if type(value) is not tuple or not 0 <= len(value) <= 500:
         raise ValueError("dispatch ack allocations 必须是有界 tuple")
@@ -1921,6 +1966,7 @@ def _strict_alert_text(
     max_length: int,
     allow_internal_ascii_space: bool = False,
 ) -> str:
+    """校验告警路径文本：非空无控制符且长度受限，可按需放行词间普通空格。"""
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"{field_name} 无效")
     if len(value) > max_length or any(ord(character) < 32 or ord(character) == 127 for character in value):
@@ -1938,6 +1984,7 @@ def _strict_alert_text(
 
 
 def _strict_alert_device(record: RecordDTO) -> GpuDeviceRecord:
+    """校验关联设备关系的字段与版本后构造设备快照。"""
     fields = record.fields
     _strict_alert_text(record.key.id, field_name="gpu_device_id", max_length=128)
     _strict_alert_text(fields.get("node_uuid"), field_name="node_uuid", max_length=64)
@@ -1979,6 +2026,7 @@ class GpuUtilizationAlertCandidate:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "GpuUtilizationAlertCandidate":
+        """从分配 DTO 构造告警候选；设备关系缺失或非法时降级为 device=None。"""
         if not isinstance(record, RecordDTO):
             raise TypeError("GPU 告警候选必须来自 RecordDTO")
         allocation_id = _strict_alert_text(
@@ -2023,6 +2071,7 @@ class GpuAllocationRequest:
     mig_slice_id: str = ""
 
     def __post_init__(self):
+        """归一设备与 MIG 切片标识并校验长度上限。"""
         device_id = str(self.gpu_device_id).strip()
         slice_id = str(self.mig_slice_id or "")
         if not device_id or len(device_id) > 128 or len(slice_id) > 128:
@@ -2040,6 +2089,7 @@ class GpuAllocationSelection:
     expected_device_version: int
 
     def __post_init__(self) -> None:
+        """校验设备标识、MIG 切片标识与期望设备版本的合法性。"""
         if (
             not isinstance(self.gpu_device_id, str)
             or not self.gpu_device_id
@@ -2072,6 +2122,7 @@ class GangMemberPlanSpec:
     runner_plugin_id: str
 
     def __post_init__(self) -> None:
+        """校验成员计划的 rank、节点、选择集合与 runner 归属，并禁止子类化。"""
         if type(self) is not GangMemberPlanSpec:
             raise TypeError("GangMemberPlanSpec 不允许子类")
         _strict_terminal_int(
@@ -2126,6 +2177,7 @@ class GangSetRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "GangSetRecord":
+        """从 DTO 构造 gang 协调状态；缺少并发版本时拒绝。"""
         if record.version is None:
             raise ValueError("GangSet 缺少并发版本")
         fields = record.fields
@@ -2226,6 +2278,7 @@ _RENDEZVOUS_PORT_LEASE_RESPONSE_FIELDS = frozenset({
 
 
 def _strict_terminal_uuid(value: object, *, field_name: str) -> str:
+    """校验值是规范小写 UUID 文本（字符串化后必须与原文完全一致）。"""
     text = _strict_terminal_identity(value, field_name=field_name)
     try:
         parsed = UUID(text)
@@ -2241,6 +2294,7 @@ def _strict_gang_member_gang_record(
     *,
     expected_gang_id: str,
 ) -> GangSetRecord:
+    """严格解码 GangSet 响应，校验计数、状态机自洽性与密钥已脱敏。"""
     error_message = "GangSet 成员状态响应无效"
     if type(record) is not RecordDTO:
         raise ValueError(error_message)
@@ -2367,6 +2421,7 @@ class GangMemberStateFactRecord:
         expected_phase: str,
         expected_idempotency_key: str,
     ) -> "GangMemberStateFactRecord":
+        """严格解码成员事实响应，核对 gang、成员、阶段与幂等键均与期望一致。"""
         if type(record) is not RecordDTO:
             raise ValueError("Gang member fact 响应无效")
         try:
@@ -2433,6 +2488,8 @@ class GangMemberStateFactRecord:
 
 @dataclass(frozen=True)
 class GangMemberStateResult:
+    """成员状态推进的已提交结论；applied 与 replayed 互斥。"""
+
     gang: GangSetRecord
     member_id: str
     phase: str
@@ -2442,7 +2499,7 @@ class GangMemberStateResult:
 
 @dataclass(frozen=True)
 class GangRendezvousSecretBindingRecord:
-    """One durable Host Secret claim identity, without token or plaintext."""
+    """单个持久化的 Host Secret 认领身份，不含 token 或任何明文。"""
 
     id: str
     gang_id: str
@@ -2467,6 +2524,7 @@ class GangRendezvousSecretBindingRecord:
         *,
         expected_created: bool | None,
     ) -> "GangRendezvousSecretBindingRecord":
+        """严格解码 Secret 绑定响应，校验引用路径、状态机与时间字段的自洽性。"""
         error_message = "Gang rendezvous Secret binding 响应无效"
         if type(record) is not RecordDTO:
             raise ValueError(error_message)
@@ -2611,12 +2669,15 @@ class GangRendezvousSecretBindingRecord:
 
 @dataclass(frozen=True)
 class GangRendezvousSecretBindingReleaseResult:
+    """Secret 绑定释放结论；released / replayed / stale 三者恰一为真。"""
+
     binding: GangRendezvousSecretBindingRecord | None
     released: bool
     replayed: bool
     stale: bool
 
     def __post_init__(self) -> None:
+        """校验三个结论标志互斥，且非 stale 结论必须带回记录。"""
         outcomes = (self.released, self.replayed, self.stale)
         if any(type(value) is not bool for value in outcomes) or sum(outcomes) != 1:
             raise ValueError("Gang rendezvous Secret binding 释放结果无效")
@@ -2626,12 +2687,15 @@ class GangRendezvousSecretBindingReleaseResult:
 
 @dataclass(frozen=True)
 class GangRendezvousSecretBindingInvalidationResult:
+    """Secret 绑定失效结论；invalidated / replayed / stale 三者恰一为真。"""
+
     binding: GangRendezvousSecretBindingRecord | None
     invalidated: bool
     replayed: bool
     stale: bool
 
     def __post_init__(self) -> None:
+        """校验三个结论标志互斥，且非 stale 结论必须带回记录。"""
         outcomes = (self.invalidated, self.replayed, self.stale)
         if any(type(value) is not bool for value in outcomes) or sum(outcomes) != 1:
             raise ValueError("Gang rendezvous Secret binding 失效结果无效")
@@ -2666,6 +2730,7 @@ class GangRendezvousPortLeaseRecord:
         *,
         expected_created: bool,
     ) -> "GangRendezvousPortLeaseRecord":
+        """严格解码端口租约响应，校验端口区间、状态与代次字段。"""
         error_message = "Gang rendezvous 端口租约响应无效"
         if type(record) is not RecordDTO:
             raise ValueError(error_message)
@@ -2789,6 +2854,8 @@ class GangRendezvousPortLeaseRecord:
 
 @dataclass(frozen=True)
 class GangRendezvousPortClaimResult:
+    """端口认领结论；replayed 表示重放自有租约，reclaimed 表示回收了他人过期槽位。"""
+
     lease: GangRendezvousPortLeaseRecord
     replayed: bool
     reclaimed: bool
@@ -2796,6 +2863,8 @@ class GangRendezvousPortClaimResult:
 
 @dataclass(frozen=True)
 class GangRendezvousPortReleaseResult:
+    """端口租约释放结论；released / replayed / stale 三者恰一为真。"""
+
     lease: GangRendezvousPortLeaseRecord | None
     released: bool
     replayed: bool
@@ -2831,6 +2900,7 @@ class GangMemberDispatchPlanRecord:
 
     @classmethod
     def from_dto(cls, record: object) -> "GangMemberDispatchPlanRecord":
+        """严格解码成员派发计划，并重算 dispatch_id 与幂等键确认未被篡改。"""
         error_message = "GangMemberDispatchPlan 响应无效"
         if type(record) is not RecordDTO:
             raise ValueError(error_message)
@@ -3004,6 +3074,8 @@ class QueueAllocationClaimResult:
 
 @dataclass(frozen=True)
 class QueueDispatchAcknowledgeResult:
+    """派发确认的已提交队列投影；replayed 表示本次为幂等重放。"""
+
     entry: QueueEntryRecord
     replayed: bool
 
@@ -3041,6 +3113,7 @@ class ResourcePoolRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "ResourcePoolRecord":
+        """从 DTO 构造资源池配置；缺少并发版本时拒绝。"""
         if record.version is None:
             raise ValueError("资源池缺少并发版本")
         return cls(
@@ -3068,6 +3141,8 @@ class ResourcePoolRecord:
 
 @dataclass(frozen=True)
 class ResourcePoolNodeMemberRecord:
+    """资源池的单个节点成员归属记录。"""
+
     id: int | str
     pool_id: str
     node_uuid: str
@@ -3077,6 +3152,8 @@ class ResourcePoolNodeMemberRecord:
 
 @dataclass(frozen=True)
 class ResourcePoolDeviceMemberRecord:
+    """资源池的单个加速器设备成员归属记录。"""
+
     id: int | str
     pool_id: str
     node_uuid: str
@@ -3177,6 +3254,8 @@ class GpuDeviceStateChangeBatch:
 
 @dataclass(frozen=True)
 class MaintenanceDrainDeviceSnapshot:
+    """排空窗口内单卡的恢复目标状态与排空时版本，供恢复时做 CAS 校验。"""
+
     gpu_device_id: str
     restore_state: str
     drain_version: int
@@ -3184,6 +3263,8 @@ class MaintenanceDrainDeviceSnapshot:
 
 @dataclass(frozen=True)
 class MaintenanceDrainLeaseRecord:
+    """维护排空租约记录：窗口、节点、设备快照与恢复进度计数。"""
+
     id: str
     window_id: str
     node_uuid: str
@@ -3196,6 +3277,7 @@ class MaintenanceDrainLeaseRecord:
 
     @classmethod
     def from_dto(cls, record: object) -> "MaintenanceDrainLeaseRecord":
+        """严格解码排空租约响应，校验字段集合、计数非负与设备快照无重复。"""
         if type(record) is not RecordDTO or type(record.key.id) is not str:
             raise ValueError("维护排空租约响应无效")
         fields = record.fields
@@ -3256,6 +3338,8 @@ class MaintenanceDrainLeaseRecord:
 
 @dataclass(frozen=True)
 class MaintenanceDrainResult:
+    """排空请求的已提交结论；存在活跃负载时不排空。"""
+
     drained: bool
     active_workloads: int
     changed_devices: int
@@ -3263,6 +3347,8 @@ class MaintenanceDrainResult:
 
 @dataclass(frozen=True)
 class MaintenanceRestoreResult:
+    """恢复请求的已提交计数：实际恢复数与因版本不符跳过的数量。"""
+
     restored: int
     skipped: int
 
@@ -3328,15 +3414,19 @@ class SchedulerDataRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data=None):
+        """绑定 SDK 数据客户端；缺省时取当前插件运行上下文的数据面。"""
         self.__data = get_context().data if data is None else data
 
     def _repository(self, name: str, transaction=None):
+        """取声明仓储句柄；给定事务时使用事务内句柄。"""
         return (transaction or self.__data).repository(name)
 
     def node_compute_usage(self) -> dict[str, ComputeResources]:
+        """汇总各节点的 CPU / 内存已用量。"""
         return compute_usage(self.__data)
 
     def reserved_compute_nodes(self, job_id: str) -> tuple[str, ...]:
+        """列出该任务已预留执行资源的节点 UUID。"""
         return tuple(
             str(row.fields["node_uuid"])
             for row in active_reservations(self.__data, DataFilter("job_id", "eq", job_id))
@@ -3354,7 +3444,7 @@ class SchedulerDataRepository:
         transaction,
         job_id: str,
     ) -> JobAllocationGuardRecord:
-        """Create-or-read then CAS the persistent job row to obtain the host row lock."""
+        """先建或读持久化任务协调行，再用 CAS 取得宿主行锁。"""
 
         job_text = _strict_terminal_identity(job_id, field_name="job_id")
         error_message = "JobAllocationGuard 获取结果无效"
@@ -3416,6 +3506,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _device_values(snapshot: Mapping[str, object]) -> dict[str, object]:
+        """校验设备快照字段完整并归一为可写入的取值字典。"""
         required = {
             "node_uuid", "accelerator_id", "vendor", "model", "accelerator_backend",
             "architecture", "generation", "sdk_family", "sdk_version", "compute_capability",
@@ -3434,6 +3525,7 @@ class SchedulerDataRepository:
         }
 
     def get_gpu_device(self, device_id: object) -> GpuDeviceRecord | None:
+        """按主键读取单个 GPU 设备；不存在时返回 None。"""
         record = self._repository("GpuDevice").get(key=_record_key(device_id))
         return GpuDeviceRecord.from_dto(record) if record is not None else None
 
@@ -3470,6 +3562,7 @@ class SchedulerDataRepository:
         node_uuid: str | None = None,
         limit: int = 5_000,
     ) -> tuple[GpuDeviceRecord, ...]:
+        """列出在线 GPU 设备，可按节点过滤并按稳定顺序返回。"""
         filters = [DataFilter("state", "eq", "online")]
         if node_uuid is not None:
             filters.append(DataFilter("node_uuid", "eq", str(node_uuid)))
@@ -3497,6 +3590,7 @@ class SchedulerDataRepository:
         return tuple(GpuDeviceRecord.from_dto(record) for record in records)
 
     def save_gpu_device(self, snapshot: Mapping[str, object]) -> GpuDeviceRecord:
+        """按自然键幂等落库设备：存在则 CAS 更新，不存在则带幂等键创建。"""
         values = self._device_values(snapshot)
         node_uuid = str(values["node_uuid"])
         accelerator_id = str(values["accelerator_id"])
@@ -3525,6 +3619,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _inventory_values(item: GpuInventoryItem, *, parent_id: str | None) -> dict[str, object]:
+        """把盘点条目投影为写入取值；父设备 ID 由调用方先行解析后传入。"""
         return {
             "node_uuid": item.node_uuid,
             "accelerator_id": item.accelerator_id,
@@ -3841,6 +3936,19 @@ class SchedulerDataRepository:
         )
 
     def mark_node_offline(self, node_uuid: str) -> int:
+        """把指定节点下所有在线设备在同一事务内逐条 CAS 置为离线。
+
+        单节点在线设备数超过 500 时直接拒绝，避免无界批量写。
+
+        Args:
+            node_uuid: 目标节点 UUID。
+
+        Returns:
+            实际置为离线的设备数量。
+
+        Raises:
+            ValueError: 节点标识非法、分页结果不自洽或设备数超限。
+        """
         node_text = _strict_inventory_identity(
             node_uuid,
             field_name="node_uuid",
@@ -3954,6 +4062,7 @@ class SchedulerDataRepository:
         return len(stale)
 
     def set_gpu_device_state(self, device_id: object, *, state: str) -> GpuDeviceRecord:
+        """按主键切换单个设备状态；状态已相同时幂等返回，不产生写入。"""
         state_text = str(state).strip()
         if state_text not in {"online", "offline", "drain"}:
             raise ValueError("GPU 设备状态不合法")
@@ -4149,6 +4258,7 @@ class SchedulerDataRepository:
         *,
         state: str,
     ) -> GpuDeviceRecord:
+        """校验维护排空的设备更新结果：除状态与版本外所有身份字段必须原样不变。"""
         updated = _strict_management_device_record(
             raw_updated,
             expected_created=False,
@@ -4181,6 +4291,18 @@ class SchedulerDataRepository:
         transaction,
         node_uuid: str,
     ) -> tuple[tuple[GpuDeviceRecord, ...], int]:
+        """在事务内读取节点全部设备及其上的 reserved/active 分配数量。
+
+        Args:
+            transaction: 当前数据事务。
+            node_uuid: 目标节点 UUID。
+
+        Returns:
+            (设备记录元组, 活跃分配数量)；节点无设备时返回空元组与 0。
+
+        Raises:
+            ValueError: 分页结果不自洽、设备身份重复或分配响应非法。
+        """
         devices = self._repository("GpuDevice", transaction)
         page = self._strict_single_page(
             devices.list(DataQuery(
@@ -4239,6 +4361,7 @@ class SchedulerDataRepository:
         return tuple(parsed), len(allocation_ids)
 
     def maintenance_precheck(self, *, node_uuid: str) -> int:
+        """排空前置检查：返回该节点上仍在占用设备的活跃工作负载数量。"""
         node_text = _strict_node_uuid(node_uuid)
         with self.__data.transaction() as transaction:
             _, active = self._maintenance_devices_and_active_count(transaction, node_text)
@@ -4250,6 +4373,18 @@ class SchedulerDataRepository:
         window_id: str,
         node_uuid: str,
     ) -> MaintenanceDrainResult:
+        """按维护窗口发起排空：把在线设备置为 drain 并记录恢复快照。
+
+        窗口已存在租约时只刷新活跃分配数与状态，不重复改动设备，
+        因此可安全重放；租约以 window_id 构造幂等键避免重复建单。
+
+        Args:
+            window_id: 维护窗口 ID，同时充当排空租约的幂等键来源。
+            node_uuid: 目标节点 UUID。
+
+        Returns:
+            排空结论；drained 为真表示该节点已无活跃负载。
+        """
         window_text = str(UUID(str(window_id))).lower()
         node_text = _strict_node_uuid(node_uuid)
         with self.__data.transaction() as transaction:
@@ -4344,6 +4479,21 @@ class SchedulerDataRepository:
         window_id: str,
         node_uuid: str,
     ) -> MaintenanceRestoreResult:
+        """按排空快照把设备恢复为 online，并以 drain 版本做 CAS 防止误恢复。
+
+        设备缺失、状态不是 drain 或版本与快照不符时计入 skipped 而不中断，
+        保证部分失败下其余设备仍能恢复；租约已 restored 时直接重放结论。
+
+        Args:
+            window_id: 维护窗口 ID。
+            node_uuid: 目标节点 UUID，必须与租约记录一致。
+
+        Returns:
+            实际恢复数与跳过数。
+
+        Raises:
+            LookupError: 窗口租约不存在或归属节点不匹配。
+        """
         window_text = str(UUID(str(window_id))).lower()
         node_text = _strict_node_uuid(node_uuid)
         with self.__data.transaction() as transaction:
@@ -4420,6 +4570,15 @@ class SchedulerDataRepository:
         window_id: str,
         node_uuid: str,
     ) -> MaintenanceDrainResult | None:
+        """查询排空进度并按最新活跃分配数刷新租约状态。
+
+        Args:
+            window_id: 维护窗口 ID。
+            node_uuid: 目标节点 UUID。
+
+        Returns:
+            排空结论；窗口不存在或节点不匹配时返回 None。
+        """
         window_text = str(UUID(str(window_id))).lower()
         node_text = _strict_node_uuid(node_uuid)
         with self.__data.transaction() as transaction:
@@ -4456,6 +4615,10 @@ class SchedulerDataRepository:
             )
 
     def enqueue_queue_entry(self, *, job_id: str, priority: int) -> QueueEntryRecord:
+        """为任务入队；已存在队列条目时直接返回既有条目，不重复建单。
+
+        入队前先取得任务分配协调行，使同任务的并发入队被串行化。
+        """
         job_text = str(job_id).strip()
         if not job_text:
             raise ValueError("任务 ID 不能为空")
@@ -4529,6 +4692,11 @@ class SchedulerDataRepository:
         return QueueEntryRecord.from_dto(updated)
 
     def record_capacity_wait(self, candidate: SingleEntryDispatchCandidate, reason: str) -> None:
+        """记录一次容量等待原因；仅在首次等待且未被他人推进时写入。
+
+        已重试过、已有非容量类错误或原因相同的情况直接跳过；CAS 冲突说明
+        队列已被其他路径推进，同样静默放弃。
+        """
         if candidate.state != "waiting" or candidate.attempts or candidate.last_error == reason:
             return
         if candidate.last_error and not candidate.last_error.startswith("capacity:"):
@@ -4542,6 +4710,7 @@ class SchedulerDataRepository:
             return
 
     def claim_queue_entry(self, entry_id: object) -> QueueEntryRecord:
+        """领取队列条目：置为 allocating 并递增尝试次数，仅接受 waiting 状态。"""
         with self.__data.transaction() as transaction:
             repository = self._repository("QueueEntry", transaction)
             record = repository.get(key=_record_key(entry_id))
@@ -5037,6 +5206,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _queue_entry_by_job(repository, job_id: str) -> QueueEntryRecord | None:
+        """按任务 ID 宽松读取队列条目，供只读查询路径使用。"""
         page = repository.list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),),
             page_size=1,
@@ -5045,6 +5215,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _terminal_queue_entry_by_job(repository, job_id: str) -> QueueEntryRecord | None:
+        """在事务内严格读取任务的队列条目，分页元数据必须完全自洽。"""
         error_message = "事务内队列记录无效"
         page = repository.list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),),
@@ -5092,6 +5263,7 @@ class SchedulerDataRepository:
         )
 
     def get_queue_entry_by_job(self, job_id: str) -> QueueEntryRecord | None:
+        """按任务 ID 查询队列条目；不存在时返回 None。"""
         job_text = str(job_id).strip()
         if not job_text:
             raise ValueError("任务 ID 不能为空")
@@ -5162,6 +5334,18 @@ class SchedulerDataRepository:
         states: tuple[str, ...],
         limit: int = 500,
     ) -> tuple[QueueEntryRecord, ...]:
+        """按状态集合读取队列条目，按优先级降序与提交时间稳定排序。
+
+        Args:
+            states: 非空且不重复的状态筛选集合。
+            limit: 返回条数上限。
+
+        Returns:
+            队列条目记录元组。
+
+        Raises:
+            ValueError: 状态集合为空、含重复或存在非法状态。
+        """
         state_values = tuple(str(state) for state in states)
         allowed_states = {"waiting", "allocating", "ready", "dispatched", "done"}
         if not state_values or len(state_values) != len(set(state_values)) or set(state_values) - allowed_states:
@@ -5226,6 +5410,7 @@ class SchedulerDataRepository:
         state: str,
         limit: int,
     ) -> tuple[SingleEntryDispatchCandidate, ...]:
+        """按单一状态读取有界候选页，并复核分页、身份唯一性与排序契约。"""
         if type(limit) is not int or not 1 <= limit <= 150:
             raise ValueError("调度候选 limit 必须在 1 到 150 之间")
         if state not in {"waiting", "allocating"}:
@@ -5557,6 +5742,10 @@ class SchedulerDataRepository:
         self, *, job_id: str, action: str, execution: QueueGuardExecution,
         apply: Callable[[DataTransaction], dict[str, object]],
     ) -> dict[str, object]:
+        """在单事务内以任务协调行串行化 Guard 队列动作，并复用已有执行结果。
+
+        已有同动作结果时直接返回，避免重复执行副作用；否则执行 apply 并落库结果。
+        """
         with self.__data.transaction() as transaction:
             self._acquire_job_allocation_guard(transaction, job_id)
             previous = read_queue_guard_result(transaction, execution, action=action, job_id=job_id)
@@ -5575,6 +5764,10 @@ class SchedulerDataRepository:
         priority: int,
         transaction: DataTransaction | None = None,
     ) -> QueuePriorityAdjustmentResult:
+        """调整任务队列优先级；可复用调用方事务以并入更大的写边界。
+
+        队列条目不存在时抛 LookupError，已 done 的条目拒绝调整。
+        """
         job_text = _strict_terminal_identity(job_id, field_name="job_id")
         priority_value = _strict_terminal_int(
             priority,
@@ -5787,6 +5980,7 @@ class SchedulerDataRepository:
         }
 
     def mark_queue_entry_dispatched(self, entry_id: object) -> QueueEntryRecord:
+        """把队列条目标记为 dispatched；仅接受 allocating/ready，已派发时幂等返回。"""
         with self.__data.transaction() as transaction:
             repository = self._repository("QueueEntry", transaction)
             record = repository.get(key=_record_key(entry_id))
@@ -5977,6 +6171,11 @@ class SchedulerDataRepository:
         return result
 
     def mark_queue_entry_done(self, *, job_id: str, last_error: str = "") -> QueueEntryRecord:
+        """把队列条目标记为 done 并释放算力预留；已 done 时幂等返回。
+
+        与 complete_terminal_queue_entry 的差别是本方法不回收 GPU 分配，
+        仅供调用方已自行处理分配的场景使用。
+        """
         job_text = str(job_id).strip()
         if not job_text:
             raise ValueError("任务 ID 不能为空")
@@ -6242,6 +6441,11 @@ class SchedulerDataRepository:
         *,
         error_message: str,
     ) -> QueueFailureResult:
+        """记录队列失败原因：快照复核后递增尝试次数，必要时回收 GPU 分配。
+
+        allocating / dispatched 状态失败会退回 waiting 并释放分配；已 done 的
+        条目直接返回而不重复回收。错误文本禁止伪造取消 marker 前缀。
+        """
         error_text = str(error_message).strip()
         if not error_text or len(error_text) > 1_000:
             raise ValueError("队列失败原因无效")
@@ -6295,35 +6499,43 @@ class SchedulerDataRepository:
         )
 
     def begin_dispatch_ledger(self, intent, request):
+        """开启派发台账：登记本次派发意图与请求，供后续 ACK / 补偿核销。"""
         from ..repositories.dispatch_ledger import begin
         return begin(self.__data,intent,request)
 
     def rebase_dispatch_commit(self, request):
+        """按新基线重放派发提交，保证同一意图重放不会二次生效。"""
         from ..repositories.dispatch_ledger import commit_request
         return commit_request(self.__data,request)
 
     def require_dispatch_reset_safe(self,job_id,dispatch_id):
+        """确认该派发可以安全重置；存在未决副作用时拒绝。"""
         from ..repositories.dispatch_ledger import require_reset_safe
         require_reset_safe(self.__data,job_id,dispatch_id)
 
     def begin_dispatch_compensation(self,handle,error_type):
+        """开启派发补偿：登记失败类型，后续按 handle 逐步回滚。"""
         from ..repositories.dispatch_ledger import begin_compensation
         begin_compensation(self.__data,handle,error_type)
 
     @staticmethod
     def complete_dispatch_compensation_in_transaction(transaction,handle):
+        """在调用方事务内完成一段补偿，与业务写入共用同一提交点。"""
         from ..repositories.dispatch_ledger import compensate_in_transaction
         compensate_in_transaction(transaction,handle)
 
     def finalize_terminal_dispatch_compensation(self,handle):
+        """终结补偿：把台账置为终态，不再接受新的补偿步骤。"""
         from ..repositories.dispatch_ledger import finish_terminal_compensation
         finish_terminal_compensation(self.__data,handle)
 
     def finish_dispatch_ledger(self, handle, phase):
+        """按阶段收束派发台账，标记该次派发已结束。"""
         from ..repositories.dispatch_ledger import finish
         finish(self.__data,handle,phase)
 
     def record_venv_dispatch_identity(self, *, entry_id, job_id, project_id, dispatch_id, node_uuid, queue_entry_version):
+        """落库 venv 派发身份，并复核队列条目仍是该任务的当前条目。"""
         with self.__data.transaction() as transaction:
             self._acquire_job_allocation_guard(transaction, job_id)
             entry = self._terminal_queue_entry_by_job(transaction.repository("QueueEntry"), job_id)
@@ -6334,14 +6546,15 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _guard_cancel_cleanup(transaction, entry, job_id=None):
+        """在释放资源前校验取消清理凭据齐备，避免早于回执释放。"""
         target = entry.job_id if entry is not None else job_id
         if target is None:
             return
         if entry is not None and entry.last_error == CANCEL_CLEANUP_PENDING_MARKER:
             if pending_fence(transaction, target) is None:
                 raise ValueError("取消清理标记缺少持久凭据")
-        # Even if an old/administrative queue projection has lost its marker,
-        # the durable Core fence still prevents a release before the receipt.
+        # 即使旧的管理式队列投影丢掉了 marker，Core 侧持久围栏仍会阻止
+        # 在回执之前释放资源。
         from ..repositories.dispatch_ledger import require_issue_resolved
         require_issue_resolved(transaction,target,allow_venv_cleanup=True)
         require_cleanup(transaction, target)
@@ -6476,6 +6689,7 @@ class SchedulerDataRepository:
         gpu_device_id: str,
         mig_slice_id: str,
     ) -> GpuAllocationRecord:
+        """预留单张 GPU 或 MIG slice，是批量预留接口的单项便捷封装。"""
         return self.reserve_gpu_allocations(
             job_id=job_id,
             requests=(GpuAllocationRequest(gpu_device_id=gpu_device_id, mig_slice_id=mig_slice_id),),
@@ -6565,6 +6779,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _list_active_job_gpu_allocations(repository, job_id: str) -> tuple[GpuAllocationRecord, ...]:
+        """分页读取任务的 reserved/active 分配，逐页校验元数据与 id 递增。"""
         error_message = "GPU 活跃分配查询结果无效"
         job_text = _strict_terminal_identity(job_id, field_name="job_id")
         allocations: list[GpuAllocationRecord] = []
@@ -6619,6 +6834,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _release_active_job_gpu_allocations(repository, allocations: tuple[GpuAllocationRecord, ...]) -> int:
+        """逐条 CAS 释放分配并校验结果；任一不符即抛错由事务回滚。"""
         released_at = datetime.now(timezone.utc)
         for allocation in allocations:
             updated = repository.update(
@@ -6644,6 +6860,7 @@ class SchedulerDataRepository:
         return len(allocations)
 
     def release_job_gpu_allocations(self, job_id: str) -> int:
+        """释放任务全部活跃 GPU 分配与算力预留，返回释放数量。"""
         job_text = str(job_id).strip()
         if not job_text:
             raise ValueError("任务 ID 不能为空")
@@ -6731,6 +6948,7 @@ class SchedulerDataRepository:
         return result
 
     def activate_job_gpu_allocations(self, job_id: str) -> int:
+        """把任务的 reserved 分配分批激活为 active，返回激活数量。"""
         job_text = str(job_id).strip()
         if not job_text:
             raise ValueError("任务 ID 不能为空")
@@ -6765,6 +6983,7 @@ class SchedulerDataRepository:
         *,
         limit: int = 5_000,
     ) -> tuple[GpuAllocationRecord, ...]:
+        """按任务 ID 读取其全部 GPU 分配记录（含已释放），供审计与展示使用。"""
         job_text = str(job_id).strip()
         if not job_text:
             raise ValueError("任务 ID 不能为空")
@@ -6861,6 +7080,10 @@ class SchedulerDataRepository:
         expected_members: int,
         rendezvous_master_port: int,
     ) -> GangSetRecord:
+        """创建 gang 协调状态；同一根任务已存在时直接返回既有记录。
+
+        以 root_job_id 构造幂等键，成员数至少 2，端口需在 1 到 65535 之间。
+        """
         root_job_text = str(root_job_id).strip()
         member_count = int(expected_members)
         port = int(rendezvous_master_port)
@@ -6896,6 +7119,23 @@ class SchedulerDataRepository:
         expected_members: int,
         rendezvous_master_port: int,
     ) -> GangDispatchPreparation:
+        """准备 gang 派发：建或复用 GangSet，并把根队列条目绑定到该 gang。
+
+        条目已带 gang_id 时按参数一致性与状态做重放校验后直接返回；
+        仍以 root_job_id 构造幂等键，避免重复建 GangSet。
+
+        Args:
+            entry_id: 根队列条目 ID。
+            expected_members: 期望成员数，至少 2。
+            rendezvous_master_port: rendezvous 主节点端口。
+
+        Returns:
+            GangSet 与其根队列条目的冻结投影。
+
+        Raises:
+            LookupError: 队列条目不存在。
+            ValueError: 参数非法、重放参数冲突或条目状态不可准备。
+        """
         member_count = int(expected_members)
         port = int(rendezvous_master_port)
         if member_count < 2 or not 1 <= port <= 65535:
@@ -7328,6 +7568,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _rendezvous_utc_datetime(value: object, *, field_name: str) -> datetime:
+        """要求入参是零偏移的精确 UTC 时间，并重建为规范 UTC 实例。"""
         if (
             type(value) is not datetime
             or value.tzinfo is None
@@ -7350,6 +7591,7 @@ class SchedulerDataRepository:
     def _strict_single_gang_secret_binding_page(
         page: object,
     ) -> GangRendezvousSecretBindingRecord | None:
+        """校验绑定分页恰为 0 或 1 条，并严格解码该条记录。"""
         if (
             type(page) is not PageDTO
             or type(page.total) is not int
@@ -7372,6 +7614,7 @@ class SchedulerDataRepository:
         self,
         gang_id: object,
     ) -> GangRendezvousSecretBindingRecord | None:
+        """按 gang 读取当前 Secret 绑定；不存在时返回 None。"""
         gang_identity = _strict_terminal_uuid(gang_id, field_name="gang_id")
         bindings = self._repository("GangRendezvousSecretBinding")
         binding = self._strict_single_gang_secret_binding_page(bindings.list(DataQuery(
@@ -7393,6 +7636,10 @@ class SchedulerDataRepository:
         claim_id: object,
         claim_generation: object,
     ) -> GangRendezvousSecretBindingRecord:
+        """绑定 gang 的 rendezvous Secret 认领身份，CAS 冲突时有界重试。
+
+        Secret 引用必须是该 gang 的固定引用路径；已存在且完全一致的绑定为幂等重放。
+        """
         gang_identity = _strict_terminal_uuid(gang_id, field_name="gang_id")
         root_job_identity = _strict_terminal_uuid(
             root_job_id,
@@ -7434,6 +7681,7 @@ class SchedulerDataRepository:
         claim_identity: str,
         generation: int,
     ) -> GangRendezvousSecretBindingRecord:
+        """单轮绑定尝试：命中同值绑定即重放返回，否则要求 gang 处于 forming 再建单。"""
         idempotency_key = f"gang-secret-binding:{gang_identity}"
         with self.__data.transaction() as transaction:
             bindings = self._repository("GangRendezvousSecretBinding", transaction)
@@ -7506,6 +7754,7 @@ class SchedulerDataRepository:
         claim_generation: object,
         released_at: datetime,
     ) -> GangRendezvousSecretBindingReleaseResult:
+        """按认领身份释放 Secret 绑定；认领不匹配或已失效时判为 stale。"""
         gang_identity = _strict_terminal_uuid(gang_id, field_name="gang_id")
         claim_identity = _strict_terminal_uuid(claim_id, field_name="claim_id")
         generation = _strict_terminal_int(
@@ -7539,6 +7788,7 @@ class SchedulerDataRepository:
         generation: int,
         release_time: datetime,
     ) -> GangRendezvousSecretBindingReleaseResult:
+        """单轮释放尝试：区分已释放重放、认领过期与真正释放三种结论。"""
         with self.__data.transaction() as transaction:
             bindings = self._repository("GangRendezvousSecretBinding", transaction)
             binding = self._strict_single_gang_secret_binding_page(bindings.list(DataQuery(
@@ -7621,6 +7871,7 @@ class SchedulerDataRepository:
         invalidated_at: datetime,
         reason: object,
     ) -> GangRendezvousSecretBindingInvalidationResult:
+        """按认领身份失效 Secret 绑定；已释放或认领不匹配时判为 stale。"""
         gang_identity = _strict_terminal_uuid(gang_id, field_name="gang_id")
         claim_identity = _strict_terminal_uuid(claim_id, field_name="claim_id")
         generation = _strict_terminal_int(
@@ -7658,6 +7909,7 @@ class SchedulerDataRepository:
         invalidation_time: datetime,
         reason: str,
     ) -> GangRendezvousSecretBindingInvalidationResult:
+        """单轮失效尝试：区分已失效重放、认领过期与真正失效三种结论。"""
         with self.__data.transaction() as transaction:
             bindings = self._repository("GangRendezvousSecretBinding", transaction)
             binding = self._strict_single_gang_secret_binding_page(bindings.list(DataQuery(
@@ -7732,6 +7984,7 @@ class SchedulerDataRepository:
         *,
         page_size: int,
     ) -> tuple[GangRendezvousPortLeaseRecord, ...]:
+        """校验端口租约分页元数据，并要求端口与主键唯一且按端口升序。"""
         if (
             type(page) is not PageDTO
             or type(page.total) is not int
@@ -7762,6 +8015,7 @@ class SchedulerDataRepository:
         cls,
         page: object,
     ) -> GangRendezvousPortLeaseRecord | None:
+        """校验单租约分页恰为 0 或 1 条，并严格解码该条租约。"""
         if (
             type(page) is not PageDTO
             or type(page.total) is not int
@@ -7823,6 +8077,10 @@ class SchedulerDataRepository:
         expires_at: datetime,
         start_offset: int,
     ) -> GangRendezvousPortClaimResult:
+        """单轮端口认领：优先重放自有租约，否则从哈希起点环形寻找空槽或过期槽。
+
+        槽位以端口号构造幂等键，回收他人过期租约时递增 generation 做代次栅栏。
+        """
         with self.__data.transaction() as transaction:
             leases = self._repository("GangRendezvousPortLease", transaction)
             records = self._strict_rendezvous_port_page(
@@ -7951,6 +8209,7 @@ class SchedulerDataRepository:
         gang_id: object,
         now: datetime,
     ) -> GangRendezvousPortLeaseRecord:
+        """把端口租约绑定到 GangSet，并要求租约代次、归属与 gang 参数一致。"""
         lease_identity = _strict_terminal_uuid(lease_id, field_name="lease_id")
         expected_generation = _strict_terminal_int(
             generation,
@@ -7981,6 +8240,7 @@ class SchedulerDataRepository:
         gang_identity: str,
         bind_time: datetime,
     ) -> GangRendezvousPortLeaseRecord:
+        """单轮绑定尝试：租约已绑定同一 gang 时幂等返回，否则校验后写入 gang_id。"""
         with self.__data.transaction() as transaction:
             leases = self._repository("GangRendezvousPortLease", transaction)
             gangs = self._repository("GangSet", transaction)
@@ -8048,6 +8308,7 @@ class SchedulerDataRepository:
         generation: object,
         released_at: datetime,
     ) -> GangRendezvousPortReleaseResult:
+        """释放端口租约；owner、lease_id 与代次任一不匹配即判为 stale。"""
         owner = _strict_terminal_uuid(owner_job_id, field_name="owner_job_id")
         lease_identity = _strict_terminal_uuid(lease_id, field_name="lease_id")
         expected_generation = _strict_terminal_int(
@@ -8081,6 +8342,7 @@ class SchedulerDataRepository:
         expected_generation: int,
         release_time: datetime,
     ) -> GangRendezvousPortReleaseResult:
+        """单轮释放尝试：区分已释放重放、身份过期与真正释放三种结论。"""
         with self.__data.transaction() as transaction:
             leases = self._repository("GangRendezvousPortLease", transaction)
             lease = self._strict_single_rendezvous_port_page(leases.list(DataQuery(
@@ -8153,10 +8415,20 @@ class SchedulerDataRepository:
         gang_id: object,
         released_at: datetime,
     ) -> GangRendezvousPortReleaseResult:
-        """Release the persisted port lease bound to a gang.
+        """释放绑定到指定 Gang 的持久化端口租约。
 
-        The lookup is only a recovery index. Ownership is still fenced by the
-        immutable lease id and generation in ``release_gang_rendezvous_port``.
+        这里的查询只是恢复用的索引；真正的归属仍由 ``release_gang_rendezvous_port``
+        按不可变的租约 ID 与 generation 做栅栏校验。
+
+        Args:
+            gang_id: Gang 身份，必须是合法 UUID。
+            released_at: 释放时间。
+
+        Returns:
+            释放结果；未找到租约时标记为 stale，未找到或身份不一致时不会误删他人租约。
+
+        Raises:
+            ValueError: gang_id 非法，或查到的租约绑定的 Gang 身份不一致。
         """
 
         gang_identity = _strict_terminal_uuid(gang_id, field_name="gang_id")
@@ -8188,6 +8460,7 @@ class SchedulerDataRepository:
         *,
         now: datetime,
     ) -> tuple[GangRendezvousPortLeaseRecord, ...]:
+        """回收所有已过期的活动端口租约，返回本轮实际释放的租约。"""
         current_time = self._rendezvous_utc_datetime(now, field_name="now")
         leases = self._repository("GangRendezvousPortLease")
         records = self._strict_rendezvous_port_page(
@@ -8220,6 +8493,7 @@ class SchedulerDataRepository:
         *,
         rendezvous_master_addr: str,
     ) -> GangSetRecord:
+        """把 gang 置为 dispatched 并记录 rendezvous 主地址；同地址重放幂等。"""
         address = str(rendezvous_master_addr).strip()
         if not address or len(address) > 255:
             raise ValueError("GangSet rendezvous 地址无效")
@@ -8250,6 +8524,10 @@ class SchedulerDataRepository:
         phase: str,
         outcome: str = "completed",
     ) -> GangMemberStateResult:
+        """记录成员阶段事实并推进 GangSet 计数，CAS 冲突时有界重试。
+
+        幂等键由阶段、gang 与成员 ID 摘要构成，保证同一成员同一阶段只计一次。
+        """
         if phase not in {"ready", "completed"} or outcome not in {"completed", "failed", "cancelled"}:
             raise ValueError("Gang 成员阶段不受支持")
         gang_id_text = _strict_terminal_uuid(gang_id, field_name="gang_id")
@@ -8281,6 +8559,10 @@ class SchedulerDataRepository:
         idempotency_key: str,
         outcome: str,
     ) -> GangMemberStateResult:
+        """单轮成员阶段记录：先落幂等事实，命中既有事实则按重放返回。
+
+        计数打满期望成员数时同步推进 GangSet 状态；aborted 的 gang 不再受理。
+        """
         counter = "members_ready" if phase == "ready" else "members_completed"
         terminal_state = phase
         allowed_states = {"dispatched"} if phase == "ready" else {"dispatched", "ready"}
@@ -8372,6 +8654,7 @@ class SchedulerDataRepository:
         gang_id: object,
         member_id: object,
     ) -> GangMemberStateResult:
+        """记录单个成员进入 ready 阶段。"""
         return self._record_gang_member_state(gang_id, member_id, phase="ready")
 
     def mark_gang_member_completed(
@@ -8381,9 +8664,11 @@ class SchedulerDataRepository:
         *,
         outcome: str = "completed",
     ) -> GangMemberStateResult:
+        """记录单个成员完成阶段，并附带 completed / failed / cancelled 结局。"""
         return self._record_gang_member_state(gang_id, member_id, phase="completed", outcome=outcome)
 
     def gang_terminal_outcome(self, gang_id: str) -> str:
+        """读取 gang 的终态结局：存在 failed 或 cancelled 成员事实时以其为准。"""
         facts = self._repository("GangMemberStateFact")
         for outcome in ("failed", "cancelled"):
             result = facts.list(DataQuery(
@@ -8494,6 +8779,7 @@ class SchedulerDataRepository:
         )
 
     def abort_gang(self, gang_id: object) -> GangSetRecord:
+        """把 gang 置为 aborted；已中止时幂等返回，不再重复写入。"""
         with self.__data.transaction() as transaction:
             repository = self._repository("GangSet", transaction)
             record = repository.get(key=_record_key(gang_id))
@@ -8525,6 +8811,7 @@ class SchedulerDataRepository:
         min_compute_capability: str,
         created_by_user_id: int | None,
     ) -> dict[str, object]:
+        """校验资源池写入取值：slug、名称、能力字段长度与创建人合法性。"""
         slug_text = _strict_resource_pool_slug(slug)
         name_text = str(name).strip()
         if (
@@ -8569,6 +8856,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _bounded_result_limit(value: int) -> int:
+        """把查询条数收敛到 1 到 5000 的有界区间。"""
         limit = int(value)
         if not 1 <= limit <= 5_000:
             raise ValueError("查询数量必须在 1 到 5000 之间")
@@ -8583,6 +8871,7 @@ class SchedulerDataRepository:
         ordering: tuple[DataSort, ...],
         limit: int,
     ) -> tuple[RecordDTO, ...]:
+        """按 500 条一页迭代读取直到取满 limit 或数据耗尽，并截断到 limit。"""
         records: list[RecordDTO] = []
         page_number = 1
         page_size = min(500, limit)
@@ -8616,6 +8905,7 @@ class SchedulerDataRepository:
         min_compute_capability: str = "",
         created_by_user_id: int | None = None,
     ) -> ResourcePoolRecord:
+        """按 slug 幂等落库资源池：存在则 CAS 更新，不存在则带幂等键创建。"""
         values = self._resource_pool_values(
             slug=slug,
             name=name,
@@ -8657,6 +8947,7 @@ class SchedulerDataRepository:
         node_members: tuple[tuple[str, str], ...],
         device_members: tuple[tuple[str, str, str], ...],
     ) -> None:
+        """校验节点与设备成员均非空、无重复，且节点标识可规范化。"""
         node_ids = [str(node_uuid).strip() for node_uuid, _note in node_members]
         canonical_node_ids = [cls._canonical_node_uuid(node_uuid) for node_uuid in node_ids]
         device_ids = [
@@ -8683,6 +8974,7 @@ class SchedulerDataRepository:
         expected_created: bool,
         error_message: str,
     ) -> ResourcePoolNodeMemberRecord | ResourcePoolDeviceMemberRecord:
+        """严格解码资源池成员记录，核对归属池、版本一致性与备注长度。"""
         if type(record) is not RecordDTO:
             raise ValueError(error_message)
         try:
@@ -8736,6 +9028,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _pool_member_id_sort_key(value: int | str) -> tuple[int, int | str]:
+        """构造成员主键排序键，让整数主键恒排在文本主键之前。"""
         return (0, value) if type(value) is int else (1, value)
 
     @classmethod
@@ -8746,6 +9039,7 @@ class SchedulerDataRepository:
         member_kind: str,
         error_message: str,
     ) -> None:
+        """校验成员批次类型一致、主键与自然键唯一，且顺序符合声明的排序契约。"""
         member_ids = tuple(member.id for member in members)
         if member_kind == "node":
             if any(type(member) is not ResourcePoolNodeMemberRecord for member in members):
@@ -8790,6 +9084,7 @@ class SchedulerDataRepository:
         member_kind: str,
         limit: int = 5_000,
     ) -> tuple[ResourcePoolNodeMemberRecord | ResourcePoolDeviceMemberRecord, ...]:
+        """按成员类别分页读取并严格校验归属与顺序，返回规范化成员序列。"""
         pool_text = _strict_terminal_identity(pool_id, field_name="resource_pool_id")
         maximum = self._bounded_result_limit(limit)
         if member_kind == "node":
@@ -8859,6 +9154,7 @@ class SchedulerDataRepository:
         pool_id: object,
         member_kind: str,
     ) -> None:
+        """读取指定类别的全部成员并逐条按版本删除。"""
         members = self._strict_pool_member_records(
             repository,
             pool_id=pool_id,
@@ -8875,6 +9171,11 @@ class SchedulerDataRepository:
         device_members: tuple[tuple[str, str, str], ...],
         idempotency_key: str,
     ) -> None:
+        """在单事务内整体替换资源池的节点与设备成员。
+
+        先锁定父资源池版本并校验成员互斥，再清空重建；成员以幂等键前缀区分
+        node / device，重放时不会产生重复行。
+        """
         key = str(idempotency_key).strip()
         if not key:
             raise ValueError("资源池成员替换缺少幂等键")
@@ -8902,8 +9203,8 @@ class SchedulerDataRepository:
                 device_members=normalized_devices,
                 transaction=transaction,
             )
-            # The legacy replace method changes members without updating pool
-            # metadata; claim the freshly read parent version as well.
+            # 历史 replace 方法只改成员不改池元数据；这里一并占用刚读到的
+            # 父版本号，确保成员替换与池元数据变更串行。
             updated = _strict_management_pool_record(
                 self._repository("GpuResourcePool", transaction).update(
                     _record_key(current.id),
@@ -8936,6 +9237,7 @@ class SchedulerDataRepository:
                 )
 
     def get_resource_pool_by_slug(self, slug: str) -> ResourcePoolRecord | None:
+        """按 slug 读取资源池；不存在时返回 None，命中时复核 slug 一致。"""
         slug_text = _strict_resource_pool_slug(slug)
         page = self._strict_single_page(
             self._repository("GpuResourcePool").list(DataQuery(
@@ -8965,6 +9267,7 @@ class SchedulerDataRepository:
         include_disabled: bool = False,
         limit: int = 500,
     ) -> tuple[ResourcePoolRecord, ...]:
+        """按 slug 升序列出资源池；默认只返回启用中的池。"""
         filters = () if include_disabled else (DataFilter("enabled", "eq", True),)
         records = self._list_records(
             self._repository("GpuResourcePool"),
@@ -8975,6 +9278,7 @@ class SchedulerDataRepository:
         return tuple(ResourcePoolRecord.from_dto(record) for record in records)
 
     def list_resource_pool_nodes(self, pool_id: object, *, limit: int = 5_000) -> tuple[tuple[str, str], ...]:
+        """列出资源池的节点成员，返回 (节点 UUID, 备注) 序列。"""
         records = self._strict_pool_member_records(
             self._repository("GpuResourcePoolNode"),
             pool_id=pool_id,
@@ -8992,6 +9296,7 @@ class SchedulerDataRepository:
         *,
         limit: int = 5_000,
     ) -> tuple[tuple[str, str, str], ...]:
+        """列出资源池的设备成员，返回 (节点 UUID, 加速器 ID, 备注) 序列。"""
         records = self._strict_pool_member_records(
             self._repository("GpuResourcePoolDevice"),
             pool_id=pool_id,
@@ -9010,6 +9315,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _canonical_node_uuid(value: str) -> str:
+        """归一节点标识用于比较：去连字符并转小写，抹平大小写与格式差异。"""
         return str(value).strip().replace("-", "").lower()
 
     @staticmethod
@@ -9020,6 +9326,20 @@ class SchedulerDataRepository:
         maximum_total: int,
         error_message: str,
     ) -> PageDTO:
+        """校验单页查询结果形状：必须是第 1 页、页大小与请求一致、总数在给定上限内。
+
+        Args:
+            page: 声明式仓储返回的分页对象。
+            page_size: 本次请求期望的页大小。
+            maximum_total: 允许出现的最大记录总数。
+            error_message: 校验失败时抛出的错误说明。
+
+        Returns:
+            通过校验的分页对象。
+
+        Raises:
+            ValueError: 分页形状与请求不符。
+        """
         if (
             type(page) is not PageDTO
             or type(page.page) is not int
@@ -9039,6 +9359,18 @@ class SchedulerDataRepository:
         *,
         error_message: str,
     ) -> PageDTO:
+        """校验关联查询的单页结果形状：固定第 1 页、页大小 500、记录数等于总数。
+
+        Args:
+            relation: 声明式仓储返回的关联分页对象。
+            error_message: 校验失败时抛出的错误说明。
+
+        Returns:
+            通过校验的分页对象。
+
+        Raises:
+            ValueError: 关联分页形状不符。
+        """
         if (
             type(relation) is not PageDTO
             or type(relation.page) is not int
@@ -9058,6 +9390,15 @@ class SchedulerDataRepository:
         node_members: tuple[tuple[str, str], ...],
         device_members: tuple[tuple[str, str, str], ...],
     ):
+        """构造设备归属判定闭包：命中整节点成员或精确设备成员之一即视为属于资源池。
+
+        Args:
+            node_members: 节点成员序列，元素为 (节点 UUID, 备注)。
+            device_members: 设备成员序列，元素为 (节点 UUID, 加速器 ID, 备注)。
+
+        Returns:
+            接收 GPU 设备记录、返回其是否归属资源池的判定函数。
+        """
         nodes = {
             cls._canonical_node_uuid(node_uuid)
             for node_uuid, _note in node_members
@@ -9068,6 +9409,7 @@ class SchedulerDataRepository:
         }
 
         def matches(device: GpuDeviceRecord) -> bool:
+            """判断设备是否被整节点授权或按设备精确授权覆盖。"""
             node_id = cls._canonical_node_uuid(device.node_uuid)
             return node_id in nodes or (node_id, device.accelerator_id) in devices
 
@@ -9075,6 +9417,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _version_sort_key(value: str) -> tuple[int, ...]:
+        """把版本字符串拆成整数元组用于自然序比较；无法解析时归为 (0,)。"""
         parts = tuple(int(part) for part in str(value).replace("-", ".").split(".") if part.isdecimal())
         return parts or (0,)
 
@@ -9082,6 +9425,17 @@ class SchedulerDataRepository:
         self,
         transaction=None,
     ) -> tuple[tuple[GpuDeviceRecord, ...], set[str]]:
+        """读取资源池管理所需的两类快照：在线 GPU 设备全集，以及仍被占用的设备 ID。
+
+        Args:
+            transaction: 可选的声明式数据事务，用于把读取纳入同一事务边界。
+
+        Returns:
+            (在线设备记录序列, 处于 reserved/active 状态分配所引用的设备 ID 集合)。
+
+        Raises:
+            ValueError: 设备或分配分页形状不合法。
+        """
         devices_repository = self._repository("GpuDevice", transaction)
         device_page = self._strict_single_page(
             devices_repository.list(DataQuery(
@@ -9126,6 +9480,21 @@ class SchedulerDataRepository:
         devices: tuple[GpuDeviceRecord, ...],
         busy_device_ids: set[str],
     ) -> ResourcePoolManagementSnapshot:
+        """汇总资源池管理视图：可用设备、空闲/总容量、SDK 与算力版本候选集。
+
+        统计口径说明：MIG 已开启但尚未落地的父卡不计入成员；被 reserved/active
+        分配占用的设备不计入空闲容量；单节点空闲容量取各节点空闲数的最大值。
+
+        Args:
+            pool: 资源池主记录。
+            node_members: 节点成员序列，元素为 (节点 UUID, 备注)。
+            device_members: 设备成员序列，元素为 (节点 UUID, 加速器 ID, 备注)。
+            devices: 在线 GPU 设备全集。
+            busy_device_ids: 仍被分配占用的设备 ID 集合。
+
+        Returns:
+            组装完成的资源池管理快照。
+        """
         matches = self._pool_device_matcher(node_members, device_members)
         members = tuple(
             device
@@ -9158,6 +9527,18 @@ class SchedulerDataRepository:
         )
 
     def _expanded_pool_members(self, record: RecordDTO, pool: ResourcePoolRecord):
+        """从预载入的成员关系分页解出节点与设备成员，并逐条校验归属与去重。
+
+        Args:
+            record: 已预载入 node_members / device_members 关系的资源池记录。
+            pool: 对应的资源池主记录，用于校验成员归属。
+
+        Returns:
+            (节点成员序列, 设备成员序列)，元素形状与成员记录解码结果一致。
+
+        Raises:
+            ValueError: 关系分页缺失、成员归属不符或类型不匹配。
+        """
         try:
             node_page = self._strict_relation_page(
                 record.relations["node_members"],
@@ -9257,16 +9638,39 @@ class SchedulerDataRepository:
 
     @classmethod
     def _pool_guard_node_id(cls, value: str) -> str:
+        """把节点标识归一为行锁用的稳定身份：优先还原成标准 UUID 字符串，否则用归一值。
+
+        Args:
+            value: 原始节点标识文本。
+
+        Returns:
+            可用于节点行锁的规范身份字符串。
+
+        Raises:
+            ValueError: 归一后为空串或超过 64 字符。
+        """
         canonical = cls._canonical_node_uuid(str(value).strip())
         if not canonical or len(canonical) > 64:
             raise ValueError("资源池节点身份无效")
         try:
-            # The host catalog and compute reservations use str(UUID).
+            # 宿主节点目录与算力预留都用 str(UUID) 形式存节点身份，这里对齐同一形状。
             return str(UUID(canonical))
         except ValueError:
             return canonical
 
     def _pool_edit_state(self, slug_text: str, transaction):
+        """读取资源池的编辑态快照：主记录加节点与设备成员，供并发冲突检测比对。
+
+        Args:
+            slug_text: 资源池 slug。
+            transaction: 声明式数据事务，保证读取处于同一事务边界。
+
+        Returns:
+            (主记录或 None, 节点成员序列, 设备成员序列)；slug 不存在时主记录为 None。
+
+        Raises:
+            ValueError: 分页形状非法或返回记录 slug 与请求不一致。
+        """
         pools = self._repository("GpuResourcePool", transaction)
         page = self._strict_single_page(
             pools.list(DataQuery(
@@ -9306,7 +9710,21 @@ class SchedulerDataRepository:
         device_members: tuple[tuple[str, str, str], ...] = (),
         expected_pool: object = _UNSPECIFIED_POOL_SCOPE,
     ) -> ResourcePoolRecord | None:
-        """Serialize overlapping member edits by the same node guard as compute."""
+        """按与算力预留相同的节点锁顺序串行化重叠的成员编辑，避免并发交叉加锁。
+
+        Args:
+            slug_text: 目标资源池 slug。
+            transaction: 声明式数据事务，节点行锁在此事务上获取。
+            node_members: 本次请求新增的节点成员。
+            device_members: 本次请求新增的设备成员。
+            expected_pool: 期望的 (资源池 ID, 版本) 乐观校验值，未指定时跳过比对。
+
+        Returns:
+            当前资源池主记录；slug 尚未创建时返回 None。
+
+        Raises:
+            PluginConflictError: 加锁期间成员发生变更，或与期望的资源池版本不符。
+        """
         initial = self._pool_edit_state(slug_text, transaction)
         _, old_nodes, old_devices = initial
         identities = {
@@ -9326,8 +9744,7 @@ class SchedulerDataRepository:
         if current != initial or (
             expected_pool is not _UNSPECIFIED_POOL_SCOPE and identity != expected_pool
         ):
-            # A stale authorization/scope cannot acquire new out-of-order
-            # locks or overwrite memberships it did not authorize.
+            # 陈旧的授权或资源池作用域不得继续获取乱序节点锁，也不得覆盖它未授权的成员关系。
             raise PluginConflictError("资源池成员发生并发变更，请刷新后重试")
         return pool
 
@@ -9622,6 +10039,17 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _allocation_projection(record: RecordDTO) -> GpuAllocationProjection:
+        """把分配记录与其预载入的设备关系拼成管理视图投影，并严格校验时区与归属。
+
+        Args:
+            record: 已预载入 device 关系的 GPU 分配记录。
+
+        Returns:
+            含分配、设备与预留时间的投影对象。
+
+        Raises:
+            ValueError: 设备关系缺失、设备 ID 与分配不一致，或预留时间不是带时区的时间值。
+        """
         error_message = "GPU 分配管理投影无效"
         try:
             allocation = GpuAllocationRecord.from_dto(record)
@@ -9654,6 +10082,14 @@ class SchedulerDataRepository:
         return GpuAllocationProjection(allocation=allocation, device=device, reserved_at=reserved_at)
 
     def _active_gpu_allocation_projections(self) -> tuple[GpuAllocationProjection, ...]:
+        """按预留时间升序读取全部 reserved/active 分配及其设备关系投影。
+
+        Returns:
+            活跃分配投影序列。
+
+        Raises:
+            ValueError: 分页形状非法或任一投影校验失败。
+        """
         page = self._strict_single_page(
             self._repository("GpuAllocation").list(DataQuery(
                 filters=(DataFilter("state", "in", ("reserved", "active")),),
@@ -9825,6 +10261,18 @@ class SchedulerDataRepository:
         )
 
     def _capacity_pools(self, slug: str | None, include_disabled: bool):
+        """为容量投影准备待统计的资源池，并尽量复用已预载入的成员关系记录。
+
+        Args:
+            slug: 指定资源池 slug；None 表示遍历全部。
+            include_disabled: 未指定 slug 时是否包含已停用的池。
+
+        Returns:
+            (资源池记录, 预载入的关系记录或 None) 序列；第二项为 None 时需另行查询成员。
+
+        Raises:
+            ValueError: slug 文本非法。
+        """
         if slug is not None:
             pool = self.get_resource_pool_by_slug(_strict_resource_pool_slug(slug))
             return ((pool, None),) if pool is not None else ()
@@ -9893,6 +10341,19 @@ class SchedulerDataRepository:
         return tuple(results)
 
     def delete_resource_pool_by_slug(self, slug: str, *, expected_pool: object = _UNSPECIFIED_POOL_SCOPE) -> bool:
+        """在单事务内删除资源池：先加节点锁串行化并发编辑，再清理成员与主记录。
+
+        Args:
+            slug: 目标资源池 slug。
+            expected_pool: 期望的 (资源池 ID, 版本)；不符时按并发冲突拒绝。
+
+        Returns:
+            True 表示已删除；False 表示该 slug 不存在。
+
+        Raises:
+            ValueError: slug 文本非法。
+            PluginConflictError: 成员或资源池版本发生并发变更。
+        """
         slug_text = _strict_resource_pool_slug(slug)
         with self.__data.transaction() as transaction:
             pools = self._repository("GpuResourcePool", transaction)

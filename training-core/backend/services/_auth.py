@@ -53,6 +53,7 @@ def auth_required(view_func: Callable) -> Callable:
     """
     @functools.wraps(view_func)
     def wrapper(request: HttpRequest, *args, **kwargs):
+        """先完成 actor 认证再执行视图，并把认证异常统一转成错误响应。"""
         from ..api._helpers import require_actor, from_exception
         try:
             request._actor = require_actor(request)
@@ -210,6 +211,7 @@ def _is_authorized_service_actor(actor: ActorContext, *, allow_observer: bool = 
 
 
 def _current_caller_plugin_id() -> str:
+    """返回宿主 invocation 上下文中的可信调用方插件 ID，无上下文时为空串。"""
     return get_caller_plugin_id()
 
 
@@ -251,8 +253,17 @@ def actor_required(
     通过 ``actor._is_service`` 判断是否为 service actor。
     """
     def decorator(func: Callable) -> Callable:
+        """构造认证包装：把 actor 归一与身份校验绑定到目标函数上。
+
+        Args:
+            func: 待装饰的 plugin_api 函数。
+
+        Returns:
+            带认证元数据标记的包装函数。
+        """
         @functools.wraps(func)
         def wrapper(actor_context, *args, **kwargs):
+            """归一 actor、校验身份并把 service 标记写回 actor 后透传调用。"""
             import dataclasses
             actor = _coerce_actor(actor_context, allow_anonymous=allow_anonymous)
             if allow_anonymous:
@@ -283,8 +294,17 @@ def caller_required(*allowed_callers: str) -> Callable:
     上下文）：第一参数 actor 携带的受信内部身份在允许列表内时同样放行。
     """
     def decorator(func: Callable) -> Callable:
+        """构造调用方校验包装：仅放行受信调用上下文或受信内部身份的调用。
+
+        Args:
+            func: 待装饰的 plugin_api 函数。
+
+        Returns:
+            带调用方校验元数据标记的包装函数。
+        """
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
+            """按调用上下文与 actor 携带的内部身份双重判定，不通过则抛跨插件授权错误。"""
             trusted_caller = _current_caller_plugin_id()
             if trusted_caller in allowed_callers:
                 return func(*args, **kwargs)

@@ -1,4 +1,4 @@
-"""End-to-end local orchestration for one SDK V3 single-entry scheduler cycle."""
+"""SDK V3 单条目调度器一轮周期的端到端本地编排。"""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -27,11 +27,14 @@ from .scheduler_tick_v3 import AuthoritativeSingleNodeJob, RunnerSelection, Sing
 
 @dataclass(frozen=True)
 class SchedulerCycleResult:
+    """一轮调度周期的三段式结果：规划、准备与投递。"""
+
     planning: SchedulerPlanningResult
     preparation: SchedulerPreparationBatch
     delivery: SchedulerDeliveryBatch
 
     def __post_init__(self) -> None:
+        """校验三段结果的类型，并要求投递总数与准备条目数一致。"""
         if type(self.planning) is not SchedulerPlanningResult:
             raise TypeError("planning 结果类型无效")
         if type(self.preparation) is not SchedulerPreparationBatch:
@@ -56,7 +59,27 @@ def run_single_entry_scheduler_cycle(
     deliver_runner: Callable[[str, str, str, dict[str, object]], object],
     durable_dispatch: bool = False,
 ) -> SchedulerCycleResult:
-    """Run one bounded cycle while keeping every external effect behind callbacks."""
+    """执行一轮有界调度周期，所有外部副作用都通过回调注入。
+
+    Args:
+        repository: 调度器声明式数据仓储，必须是精确的 SchedulerDataRepository。
+        now: 本轮周期的权威时间基准。
+        config: 调度规划配置（候选上限、超时阈值等）。
+        resolve_fair_share_job_identity: 按任务 ID 解析公平份额身份。
+        resolve_candidate_identity: 按任务 ID 解析候选公平份额身份。
+        resolve_job: 解析权威的单机训练任务。
+        resolve_runner: 为任务选定 runner 及其资源。
+        build_envelope: 由派发意图构造 runner 派发信封。
+        deliver_core: 向 Core 侧投递事件的回调。
+        deliver_runner: 向 runner 投递派发指令的回调。
+        durable_dispatch: 是否走持久化派发路径。
+
+    Returns:
+        含规划、准备与投递三段结果的 SchedulerCycleResult。
+
+    Raises:
+        TypeError: repository 类型不符，或任一回调不可调用。
+    """
     if type(repository) is not SchedulerDataRepository:
         raise TypeError("repository 必须是精确 SchedulerDataRepository")
     callbacks = (

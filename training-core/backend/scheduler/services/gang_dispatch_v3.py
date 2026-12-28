@@ -1,4 +1,4 @@
-"""Pure SDK V3 gang scheduling preparation."""
+"""纯 SDK V3 的 gang（多节点分布式）调度准备用例。"""
 from __future__ import annotations
 
 from .pool_scope import PoolScope
@@ -19,6 +19,7 @@ from .allocation_v3 import is_gpu_allocatable_backend
 
 
 def _identity(value: object, *, field_name: str, maximum: int = 128) -> str:
+    """严格校验标识文本：非空、无空白与控制字符、长度受限且可 UTF-8 编码。"""
     if (
         type(value) is not str
         or value != value.strip()
@@ -36,6 +37,8 @@ def _identity(value: object, *, field_name: str, maximum: int = 128) -> str:
 
 @dataclass(frozen=True)
 class GangDispatchRequest:
+    """gang 派发请求：成员数、每节点 GPU 规格、资源池与算力约束。"""
+
     entry_id: str
     job_id: str
     expected_members: int
@@ -52,6 +55,7 @@ class GangDispatchRequest:
     scope: PoolScope | None = None
 
     def __post_init__(self) -> None:
+        """校验成员数、GPU 规格、节点集合的包含与排序关系，并限制 GPU 总数上限。"""
         _identity(self.entry_id, field_name="entry_id")
         _identity(self.job_id, field_name="job_id")
         if type(self.expected_members) is not int or not 2 <= self.expected_members <= 500:
@@ -97,11 +101,14 @@ class GangDispatchRequest:
 
 @dataclass(frozen=True)
 class GangDispatchOutcome:
+    """gang 派发准备结果：状态、准备快照与目标 runner 插件 ID。"""
+
     status: str
     preparation: GangQueueAllocationPreparation | None
     runner_plugin_id: str
 
     def __post_init__(self) -> None:
+        """校验状态取值合法，并要求准备成功时携带 preparation、失败时不携带。"""
         if self.status not in {"prepared", "replayed", "no_capacity", "no_runner"}:
             raise ValueError("gang dispatch status 无效")
         if self.status in {"prepared", "replayed"}:
@@ -120,7 +127,22 @@ def prepare_gang_dispatch(
     request: GangDispatchRequest,
     resolve_runner: Callable[[str], str | None],
 ) -> GangDispatchOutcome:
-    """Select stable whole GPUs and commit the complete local gang projection."""
+    """挑选稳定的整卡 GPU 并提交完整的本地 gang 投影。
+
+    Args:
+        repository: 调度器声明式数据仓储，必须是精确的 SchedulerDataRepository。
+        request: 已通过严格校验的 gang 派发请求。
+        resolve_runner: 按 runner 类型解析 runner 插件 ID 的回调，返回 None 表示无可用 runner。
+
+    Returns:
+        派发准备结果：prepared 表示新准备，replayed 表示命中已有准备，
+        no_capacity/no_runner 表示容量或 runner 不可用。
+
+    Raises:
+        TypeError: repository、request 或 resolve_runner 类型不符。
+        LookupError: gang 队列条目不存在或身份不匹配。
+        ValueError: 重放路径的节点、卡数、runner、设备或资源池与持久化计划不匹配。
+    """
     if type(repository) is not SchedulerDataRepository:
         raise TypeError("repository 必须是精确 SchedulerDataRepository")
     if type(request) is not GangDispatchRequest:

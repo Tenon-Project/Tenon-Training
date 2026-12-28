@@ -1,4 +1,4 @@
-"""SDK V3 experiment archive packer with durable worker ownership."""
+"""基于 SDK V3 的实验归档打包器，具备持久化 worker 认领语义。"""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ ARCHIVE_TASK_TYPE = "training_core.archive_job"
 
 
 def _json_default(value: object) -> str:
+    """JSON 序列化兜底：时间转 ISO 文本，Decimal 转字符串保留精度。"""
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, Decimal):
@@ -35,6 +36,7 @@ def _json_default(value: object) -> str:
 
 
 def _summary(job: ArchiveJobSnapshot) -> dict[str, object]:
+    """从任务快照提取归档摘要字段（身份、状态、GPU 时与启动命令等）。"""
     fields = job.fields
     return {
         "job_id": job.id, "experiment_id": str(fields["experiment_id"]),
@@ -50,6 +52,7 @@ def _summary(job: ArchiveJobSnapshot) -> dict[str, object]:
 
 
 def _metrics(metrics: tuple[ArchiveMetric, ...]) -> bytes:
+    """把训练指标序列化为 JSON Lines 字节流（键排序以保证可复现）。"""
     buffer = io.BytesIO()
     for metric in metrics:
         payload = {
@@ -62,6 +65,21 @@ def _metrics(metrics: tuple[ArchiveMetric, ...]) -> bytes:
 
 def _bundle(job: ArchiveJobSnapshot, metrics: bytes, stdout: bytes, stderr: bytes,
             summary: dict[str, object], late_files=()) -> tuple[bytes, str]:
+    """把复现包、指标、日志与摘要打包为确定性 tar.gz，并返回内容与 SHA-256。
+
+    所有成员的 mtime、uid/gid 与名称字段清零，保证同一输入产出同一摘要。
+
+    Args:
+        job: 任务快照，提供复现包与任务字段。
+        metrics: 指标 JSON Lines 字节流。
+        stdout: 标准输出日志字节流。
+        stderr: 标准错误日志字节流。
+        summary: 归档摘要字典。
+        late_files: 迟写日志的额外成员 (成员名, 内容) 序列。
+
+    Returns:
+        (tar.gz 字节内容, SHA-256 十六进制摘要) 二元组。
+    """
     raw = io.BytesIO()
     with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w") as archive:
@@ -88,12 +106,15 @@ def _bundle(job: ArchiveJobSnapshot, metrics: bytes, stdout: bytes, stderr: byte
 
 
 def _safe_error(value: object) -> str:
+    """把异常文本截断为可入库的安全错误摘要。"""
     text = str(value or "")
     return text[:500]
 
 
 @dataclass(frozen=True, slots=True)
 class ArchivalDependencies:
+    """归档服务依赖的对象存储与保留期能力集合。"""
+
     upload: object
     read: object
     delete: object
@@ -102,6 +123,7 @@ class ArchivalDependencies:
     immutable_read: object | None = None
 
     def __post_init__(self) -> None:
+        """校验核心依赖必须可调用，保护存储依赖若非空也必须可调用。"""
         if not all(callable(value) for value in (
             self.upload, self.read, self.delete, self.retention_days,
         )):
@@ -111,9 +133,20 @@ class ArchivalDependencies:
 
 
 class ArchivalV3Service:
+    """任务归档物化服务：认领、打包、上传与提交一体收敛。"""
+
     __slots__ = ("__dependencies", "__repository")
 
     def __init__(self, data: DataClient, dependencies: ArchivalDependencies) -> None:
+        """绑定声明式仓储与存储依赖。
+
+        Args:
+            data: SDK 数据客户端。
+            dependencies: 归档所需的存储与保留期依赖。
+
+        Raises:
+            TypeError: data 或 dependencies 类型不符。
+        """
         if type(data) is not DataClient or type(dependencies) is not ArchivalDependencies:
             raise TypeError("ArchivalV3Service 依赖无效")
         self.__repository = ArchiveMaterializationRepository(data)
@@ -123,6 +156,20 @@ class ArchivalV3Service:
         self, payload: Mapping[str, object], *, now: datetime,
         claim_timeout: timedelta = timedelta(minutes=10),
     ) -> dict[str, object]:
+        """归档单个任务的日志、指标、复现包与摘要。
+
+        先按 job_id 认领归档权（已完成直接幂等跳过，被他人持有返回可重试），
+        再读取日志分块打包上传；可靠（guarded）路径改走保护写入意图 +
+        逐条写后读校验，失败时放弃意图或删除已上传对象并落库失败原因。
+
+        Args:
+            payload: 任务载荷，仅允许 job_id / experiment_id / project_id。
+            now: 当前时间基准。
+            claim_timeout: 认领租约时长，超时后可被其他 worker 接管。
+
+        Returns:
+            含 archived 标志与原因、对象键、大小、摘要等字段的结论字典。
+        """
         if type(payload) is not dict or set(payload) - {"job_id", "experiment_id", "project_id"}:
             return {"archived": False, "reason": "invalid_payload"}
         job_id = str(payload.get("job_id") or "").strip()
@@ -217,7 +264,7 @@ class ArchivalV3Service:
                 try:
                     self.__repository.abandon_guarded_write(claim,intent)
                 except Exception:
-                    pass  # durable intent retained for owned purge, no generic fallback
+                    pass  # 保留持久化的意图记录交由归属方清理，这里不做通用兜底删除
             elif uploaded:
                 try:
                     self.__dependencies.delete(object_key)
@@ -233,13 +280,24 @@ class ArchivalV3Service:
             }
 
     def _cleanup_logs(self, chunks) -> int:
+        """按保留策略清理已归档的普通日志分块，返回实际删除数量。
+
+        保留期为正数表示需要保留日志，直接返回 0；保护（guarded）日志的
+        保留由回执 / Node ACK + 墓碑协议负责，这里跳过。
+
+        Args:
+            chunks: 本次归档读取过的日志分块序列。
+
+        Returns:
+            成功删除并落库删除记录的日志分块数量。
+        """
         retention = self.__dependencies.retention_days()
         if retention is None or int(retention) > 0:
             return 0
         deleted = []
         for chunk in chunks:
             if is_guarded_key(chunk.object_key):
-                continue  # exact receipt/Node ACK + tombstone protocol owns guarded retention
+                continue  # 保护对象的保留由精确回执 / Node ACK + 墓碑协议负责，这里不删
             try:
                 self.__dependencies.delete(chunk.object_key)
             except Exception:
@@ -251,6 +309,12 @@ class ArchivalV3Service:
 
 
 def enqueue_archive_on_settled(event_data: object, enqueue) -> None:
+    """任务结算后按幂等键入队归档任务；载荷非法时静默跳过。
+
+    Args:
+        event_data: 结算事件载荷，应为含 job_id 的字典。
+        enqueue: 宿主任务入队回调。
+    """
     payload = event_data if type(event_data) is dict else None
     if payload is None or not callable(enqueue):
         return

@@ -1,11 +1,10 @@
-"""Approval gate for delete operations.
+"""删除类操作的审批门控。
 
-Wraps the host approval service with a circuit breaker:
-when the approval service is unavailable or raises, the gate returns a
-DecisionResult with status='unavailable' so callers can persist a
-pending_approval_unavailable state instead of crashing the request.
+以熔断方式包装宿主审批服务：审批服务不可用或抛错时，门控返回
+status='unavailable' 的 DecisionResult，让调用方落库 pending_approval_unavailable
+状态，而不是让整个请求崩溃。
 
-Uses the Guard-backed ``business_approval`` SDK bridge.
+底层使用 Guard 支撑的 ``business_approval`` SDK 桥。
 """
 from __future__ import annotations
 
@@ -58,12 +57,15 @@ def _kind_for_operation(operation: str) -> str:
 
 
 def _log():
+    """惰性取用插件 SDK 日志器，避免模块导入期依赖运行时上下文。"""
     from src.plugin_sdk.logger import Log
     return Log
 
 
 @dataclass(frozen=True)
 class DecisionResult:
+    """审批门控返回的决策结论。"""
+
     status: str
     approval_id: str
     reason: str = ''
@@ -71,22 +73,34 @@ class DecisionResult:
 
     @property
     def approved(self) -> bool:
+        """是否已批准。"""
         return self.status == STATUS_APPROVED
 
     @property
     def denied(self) -> bool:
+        """是否已拒绝。"""
         return self.status == STATUS_DENIED
 
     @property
     def pending(self) -> bool:
+        """是否仍在等待审批。"""
         return self.status == STATUS_PENDING
 
     @property
     def unavailable(self) -> bool:
+        """审批服务是否不可用（熔断）。"""
         return self.status == STATUS_UNAVAILABLE
 
 
 def _normalize_status(value: str) -> str:
+    """把审批服务返回的多种状态字面量归一为门控内部状态。
+
+    Args:
+        value: 原始状态字符串。
+
+    Returns:
+        归一后的状态；无法识别时按 pending 处理。
+    """
     if not value:
         return STATUS_PENDING
     v = str(value).lower()
@@ -121,7 +135,28 @@ def request_approval(
     idempotency_token: str = '',
     pending_context: Optional[dict] = None,
 ) -> DecisionResult:
-    """通过 Guard 业务审批桥请求决定，并保留不可用熔断。"""
+    """通过 Guard 业务审批桥请求决定，并保留不可用熔断。
+
+    审批桥抛错时返回 unavailable；拿到非终态结论后在 timeout_seconds 内
+    轮询，轮询期间的不可用只跳过本轮不中断等待，超时仍返回 pending。
+
+    Args:
+        operation: 业务操作全名，用于映射 Guard kind。
+        resource_id: 受影响资源 ID。
+        requester_user_id: 发起人用户 ID。
+        reason: 审批理由，缺省用操作名。
+        urgency: 历史紧急度参数，映射为 Guard 风险等级。
+        timeout_seconds: 轮询等待上限，非正数表示不等待。
+        poll_interval_seconds: 轮询间隔，下限 0.05 秒。
+        idempotency_token: 幂等键，避免重复建单。
+        pending_context: 待审批上下文，供审批人查看影响范围。
+
+    Returns:
+        审批决策结论；审批服务异常时为 unavailable。
+
+    Raises:
+        ValueError: operation 未声明对应的 Guard 类型。
+    """
     Log = _log()
     try:
         from src.plugin_sdk.services.business_approval import (
@@ -177,7 +212,14 @@ def request_approval(
 
 
 def get_decision(approval_id: str) -> DecisionResult:
-    """查询 Guard 业务审批状态。"""
+    """查询 Guard 业务审批状态。
+
+    Args:
+        approval_id: 审批单 ID。
+
+    Returns:
+        当前审批决策结论；ID 缺失或审批服务异常时为 unavailable。
+    """
     if not approval_id:
         return DecisionResult(status=STATUS_UNAVAILABLE, approval_id='', reason='approval_id required')
     try:

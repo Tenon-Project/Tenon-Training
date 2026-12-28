@@ -14,6 +14,7 @@ from .reconciliation_v3 import JOB_STATES, TERMINAL_JOB_STATES
 
 
 def _strict_identity(value: object, *, field_name: str) -> str:
+    """严格校验标识字符串：非空、无空白与控制字符、长度受限且可 UTF-8 编码。"""
     if (
         type(value) is not str
         or not value
@@ -42,12 +43,14 @@ class QueueOrphanJobState:
     state: str
 
     def __post_init__(self) -> None:
+        """校验任务 ID 与状态取值是否合法。"""
         _strict_identity(self.job_id, field_name="job_id")
         if type(self.state) is not str or self.state not in JOB_STATES:
             raise ValueError("训练任务状态无效")
 
 
 def _strict_count(value: object, *, field_name: str, maximum: int = 500) -> int:
+    """严格校验计数为区间内的整数。"""
     if type(value) is not int or not 0 <= value <= maximum:
         raise ValueError(f"{field_name} 无效")
     return value
@@ -64,6 +67,7 @@ class QueueOrphanRecoveryIntent:
     released_allocations: int
 
     def __post_init__(self) -> None:
+        """校验条目与任务身份、前置状态、恢复原因格式及释放分配数上限。"""
         _strict_identity(self.entry_id, field_name="entry_id")
         _strict_identity(self.job_id, field_name="job_id")
         if type(self.previous_state) is not str or self.previous_state not in {
@@ -90,6 +94,8 @@ class QueueOrphanRecoveryIntent:
 
 @dataclass(frozen=True)
 class QueueOrphanReconciliationResult:
+    """队列孤儿恢复的汇总计数、干跑标记与逐条目恢复意图集合。"""
+
     scanned: int
     orphaned: int
     cleaned: int
@@ -98,6 +104,7 @@ class QueueOrphanReconciliationResult:
     recovery_intents: tuple[QueueOrphanRecoveryIntent, ...]
 
     def __post_init__(self) -> None:
+        """校验计数偏序关系、干跑约束，并重建意图集合验证内容与身份唯一性。"""
         scanned = _strict_count(self.scanned, field_name="scanned")
         orphaned = _strict_count(self.orphaned, field_name="orphaned")
         cleaned = _strict_count(self.cleaned, field_name="cleaned")
@@ -142,8 +149,20 @@ def reconcile_queue_orphans(
     limit: int = 200,
     dry_run: bool = False,
 ) -> QueueOrphanReconciliationResult:
-    """检测 missing/terminal job，并返回成功恢复后的冻结事件意图。"""
+    """检测 missing/terminal job，并返回成功恢复后的冻结事件意图。
 
+    Args:
+        repository: 调度器声明式数据仓储。
+        resolve_job_state: 按任务 ID 解析任务状态的回调，返回 None 表示任务已消失。
+        limit: 单轮扫描的候选上限，取值 1..500。
+        dry_run: 为 True 时只统计孤儿计数，不执行恢复也不产生意图。
+
+    Returns:
+        队列孤儿恢复汇总结果；单条目解析或恢复失败按 errors 计入而不中断整批。
+
+    Raises:
+        ValueError: limit 或 dry_run 非法，或候选批次校验失败。
+    """
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError("queue orphan 扫描 limit 必须在 1 到 500 之间")
     if type(dry_run) is not bool:
@@ -217,6 +236,7 @@ def reconcile_queue_orphans(
 
 
 def _validated_candidates(value: object, *, limit: int) -> tuple[QueueOrphanCandidate, ...]:
+    """校验候选批次：类型与上限、内容可重建、身份唯一且按 (job_id, entry_id) 有序。"""
     if type(value) is not tuple or len(value) > limit:
         raise ValueError("queue orphan 候选批次无效")
     if any(type(candidate) is not QueueOrphanCandidate for candidate in value):

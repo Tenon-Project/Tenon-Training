@@ -20,6 +20,11 @@ class SubmittedTrainingJob:
     state: str = "queued"
 
     def __post_init__(self) -> None:
+        """严格校验任务 ID、优先级与状态：拒空串、拒未去空白、拒隐式类型转换。
+
+        Raises:
+            ValueError: 任一字段不满足约束。
+        """
         if (
             not isinstance(self.job_id, str)
             or not self.job_id

@@ -40,6 +40,21 @@ def _strict_text(
     allow_empty: bool = False,
     identity: bool = False,
 ) -> str:
+    """严格校验文本：禁首尾空白、限长、可 UTF-8 编码，且拒绝控制字符。
+
+    Args:
+        value: 待校验的原始值。
+        field_name: 字段名，用于生成错误文案。
+        max_characters: 最大字符数。
+        allow_empty: 是否允许空串。
+        identity: 为 True 时额外禁止任何空白字符（标识类字段）。
+
+    Returns:
+        原样返回的校验通过文本。
+
+    Raises:
+        ValueError: 类型不符、限长、含控制字符或标识字段含空白。
+    """
     if type(value) is not str or value != value.strip():
         raise ValueError(f"{field_name} 无效")
     if not allow_empty and not value:
@@ -63,6 +78,7 @@ def _strict_text(
 
 
 def _strict_identity(value: object, *, field_name: str, max_characters: int = 128) -> str:
+    """以标识字段规则校验文本：禁止空值与任何空白字符。"""
     return _strict_text(
         value,
         field_name=field_name,
@@ -78,12 +94,14 @@ def _strict_exact_int(
     minimum: int,
     maximum: int,
 ) -> int:
+    """严格校验整数值在闭区间内。"""
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{field_name} 无效")
     return value
 
 
 def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为精确 UTC datetime，并重建为规范 UTC 实例保留 fold 语义。"""
     if (
         type(value) is not datetime
         or value.tzinfo is None
@@ -104,6 +122,20 @@ def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
 
 
 def _strict_nodes(value: object, *, field_name: str, allow_empty: bool) -> tuple[str, ...]:
+    """校验节点 UUID 元组的类型、逐项身份与唯一性。
+
+    Args:
+        value: 待校验的节点 UUID 序列。
+        field_name: 字段名，用于生成错误文案。
+        allow_empty: 是否允许空元组。
+
+    Returns:
+        逐项校验后的节点 UUID 元组。
+
+    Raises:
+        TypeError: 不是 tuple，或在不允许为空时传入了空元组。
+        ValueError: 某项身份非法，或存在重复节点。
+    """
     if type(value) is not tuple or (not allow_empty and not value):
         raise TypeError(f"{field_name} 必须是非空 tuple" if not allow_empty else f"{field_name} 必须是 tuple")
     nodes = tuple(
@@ -137,6 +169,11 @@ class AuthoritativeSingleNodeJob:
     scope: PoolScope | None = None
 
     def __post_init__(self) -> None:
+        """严格校验调度候选字段：身份、版本号、状态、runner 类型与 GPU 数量必须自洽。
+
+        Raises:
+            ValueError: 任一字段类型、范围或组合不合法。
+        """
         _strict_identity(self.job_id, field_name="任务 job_id", max_characters=64)
         _strict_identity(
             self.project_id,
@@ -214,6 +251,11 @@ class AuthoritativeSingleNodeJob:
         return 0 if self.gpu_request_kind == "cpu" else self.gpu_count
 
     def allocation_request(self) -> SingleNodeGpuAllocationRequest:
+        """把权威任务快照投影为单节点 GPU 分配请求。
+
+        Returns:
+            携带任务 GPU 型号、显存、MIG 档位与节点范围的分配请求。
+        """
         return SingleNodeGpuAllocationRequest(
             job_id=self.job_id,
             count=self.gpu_count,
@@ -231,11 +273,14 @@ class AuthoritativeSingleNodeJob:
 
 @dataclass(frozen=True)
 class RunnerSelection:
+    """已为某条队列条目选定的 runner 执行方案。"""
+
     job_id: str
     runner_kind: str
     runner_plugin_id: str
 
     def __post_init__(self) -> None:
+        """校验任务 ID、runner 类型与 runner 插件 ID 的格式合法性。"""
         _strict_identity(self.job_id, field_name="runner job_id", max_characters=64)
         if type(self.runner_kind) is not str or self.runner_kind not in ALLOWED_RUNNER_KINDS:
             raise ValueError("runner 类型无效")
@@ -250,12 +295,15 @@ class RunnerSelection:
 
 @dataclass(frozen=True)
 class DispatchAllocation:
+    """派发意图中占用的一块 GPU（或 MIG 切片）凭据。"""
+
     allocation_id: str
     gpu_device_id: str
     mig_slice_id: str
     state: str
 
     def __post_init__(self) -> None:
+        """校验分配 ID、GPU 设备 ID、MIG 切片标识与分配状态。"""
         _strict_identity(self.allocation_id, field_name="allocation_id")
         _strict_identity(self.gpu_device_id, field_name="gpu_device_id")
         _strict_text(
@@ -271,6 +319,8 @@ class DispatchAllocation:
 
 @dataclass(frozen=True)
 class SingleEntryDispatchIntent:
+    """一次成功派发所需的完整意图：条目版本、runner、节点与 GPU 占用。"""
+
     entry_id: str
     job_id: str
     project_id: str
@@ -283,6 +333,7 @@ class SingleEntryDispatchIntent:
     allocations: tuple[DispatchAllocation, ...]
 
     def __post_init__(self) -> None:
+        """校验意图各字段身份与版本，并拒绝重复的分配 ID 或 GPU/MIG 组合。"""
         _strict_identity(self.entry_id, field_name="intent entry_id")
         _strict_identity(self.job_id, field_name="intent job_id", max_characters=64)
         _strict_identity(
@@ -324,12 +375,15 @@ class SingleEntryDispatchIntent:
 
 @dataclass(frozen=True)
 class BlockedNoRunnerIntent:
+    """任务声明的 runner 无法解析时的阻塞意图，用于保留资源预留。"""
+
     entry_id: str
     job_id: str
     entry_version: int
     runner_kind: str
 
     def __post_init__(self) -> None:
+        """校验条目身份、条目版本下界与 runner 类型合法性。"""
         _strict_identity(self.entry_id, field_name="blocked entry_id")
         _strict_identity(self.job_id, field_name="blocked job_id", max_characters=64)
         _strict_exact_int(
@@ -344,6 +398,8 @@ class BlockedNoRunnerIntent:
 
 @dataclass(frozen=True)
 class SingleEntryDispatchOutcome:
+    """单条派发尝试的最终结论，含状态、意图与资源预留留存标志。"""
+
     entry_id: str
     job_id: str
     status: str
@@ -352,6 +408,7 @@ class SingleEntryDispatchOutcome:
     blocked_no_runner_intent: BlockedNoRunnerIntent | None = None
 
     def __post_init__(self) -> None:
+        """校验状态枚举，以及状态与意图、预留标志之间的组合自洽性。"""
         _strict_identity(self.entry_id, field_name="outcome entry_id")
         _strict_identity(self.job_id, field_name="outcome job_id", max_characters=64)
         if type(self.status) is not str or self.status not in {
@@ -390,6 +447,8 @@ class SingleEntryDispatchOutcome:
 
 @dataclass(frozen=True)
 class DispatchAcknowledgement:
+    """派发 ACK 的落库结论：条目已进入 dispatched 状态及其版本。"""
+
     entry_id: str
     job_id: str
     state: str
@@ -397,6 +456,7 @@ class DispatchAcknowledgement:
     replayed: bool
 
     def __post_init__(self) -> None:
+        """校验条目身份、状态必须为 dispatched、版本下界与重放标志类型。"""
         _strict_identity(self.entry_id, field_name="ack entry_id")
         _strict_identity(self.job_id, field_name="ack job_id", max_characters=64)
         if type(self.state) is not str or self.state != "dispatched":
@@ -412,6 +472,17 @@ class DispatchAcknowledgement:
 
 
 def _validated_candidate(candidate: object) -> SingleEntryDispatchCandidate:
+    """按字段重建队列候选，阻断外部传入的可变对象。
+
+    Args:
+        candidate: 待校验的队列派发候选。
+
+    Returns:
+        字段完全一致的精确候选副本。
+
+    Raises:
+        TypeError: 候选不是精确的 SingleEntryDispatchCandidate。
+    """
     if type(candidate) is not SingleEntryDispatchCandidate:
         raise TypeError("candidate 必须是 SingleEntryDispatchCandidate")
     return SingleEntryDispatchCandidate(
@@ -428,6 +499,18 @@ def _validated_candidate(candidate: object) -> SingleEntryDispatchCandidate:
 
 
 def _validated_job(job: object, *, expected_job_id: str) -> AuthoritativeSingleNodeJob:
+    """重建权威任务快照并确认其 job_id 与队列条目一致。
+
+    Args:
+        job: resolver 返回的任务快照。
+        expected_job_id: 期望的任务 ID，用于防止 resolver 串号。
+
+    Returns:
+        校验通过的权威任务快照。
+
+    Raises:
+        ValueError: 快照类型不符，或 job_id 与期望值不一致。
+    """
     if type(job) is not AuthoritativeSingleNodeJob:
         raise ValueError("authoritative job resolver 结果无效")
     validated = AuthoritativeSingleNodeJob(
@@ -457,6 +540,18 @@ def _validated_runner(
     *,
     job: AuthoritativeSingleNodeJob,
 ) -> RunnerSelection:
+    """重建 runner 选择结果，并确认其归属任务与 runner 类型未被子调篡改。
+
+    Args:
+        runner: resolver 返回的 runner 选择结果。
+        job: 对应的权威任务快照。
+
+    Returns:
+        校验通过的 RunnerSelection。
+
+    Raises:
+        ValueError: 结果类型不符，或 job_id / runner 类型与任务快照不一致。
+    """
     if type(runner) is not RunnerSelection:
         raise ValueError("runner resolver 结果无效")
     validated = RunnerSelection(
@@ -476,6 +571,24 @@ def _validated_preparation(
     job: AuthoritativeSingleNodeJob,
     runner: RunnerSelection,
 ) -> SingleEntryDispatchIntent:
+    """把分配仓储结果逐项核对后折叠为不可变派发意图。
+
+    校验覆盖队列条目身份与版本推进、attempts 递增、allocating 重放的
+    状态时间不变性、节点在任务允许范围内、分配数量与任务 GPU 需求一致，
+    以及每条 GPU 分配归属正确任务且未被释放。
+
+    Args:
+        result: 单节点队列分配结果。
+        candidate: 派发前的队列候选。
+        job: 权威任务快照。
+        runner: 已选定的 runner 方案。
+
+    Returns:
+        可提交给外部派发的 SingleEntryDispatchIntent。
+
+    Raises:
+        ValueError: 结果类型不符，或任一项与候选、任务、runner 不一致。
+    """
     if type(result) is not SingleNodeQueueAllocationResult:
         raise ValueError("单条 dispatch 准备结果无效")
     entry = result.entry
@@ -551,8 +664,25 @@ def prepare_single_entry_dispatch(
     resolve_job: Callable[[str], AuthoritativeSingleNodeJob | None],
     resolve_runner: Callable[[AuthoritativeSingleNodeJob], RunnerSelection | None],
 ) -> SingleEntryDispatchOutcome:
-    """准备或重放一条本地分配；只返回提交后外部派发意图。"""
+    """准备或重放一条本地分配；只返回提交后外部派发意图。
 
+    resolver 抛出的可重试错误降级为 retryable 结论且不动队列；
+    runner 缺失时把 waiting 条目标记为 blocked_no_runner 并保留证据，
+    GPU 容量不足时记录等待原因并返回 no_capacity。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        candidate: 待派发的队列候选。
+        resolve_job: 按任务 ID 解析权威任务快照的回调。
+        resolve_runner: 按任务快照解析 runner 方案的回调。
+
+    Returns:
+        prepared、replayed、no_capacity、blocked_no_runner 或 retryable 结论。
+
+    Raises:
+        LookupError: 权威任务快照不存在。
+        ValueError: 快照、runner 或分配准备结果与候选不一致。
+    """
     current = _validated_candidate(candidate)
     try:
         raw_job = resolve_job(current.job_id)
@@ -671,8 +801,19 @@ def acknowledge_single_entry_dispatch(
     *,
     intent: SingleEntryDispatchIntent,
 ) -> DispatchAcknowledgement:
-    """外部派发成功后严格确认本地队列；不执行任何外部副作用。"""
+    """外部派发成功后严格确认本地队列；不执行任何外部副作用。
 
+    Args:
+        repository: 调度器声明式数据仓储。
+        intent: 已成功派发的派发意图。
+
+    Returns:
+        条目进入 dispatched 状态后的确认结论，含重放标志。
+
+    Raises:
+        TypeError: 意图或分配元组类型不符。
+        ValueError: 仓储返回结果与意图的条目身份、版本或分配集不一致。
+    """
     if type(intent) is not SingleEntryDispatchIntent:
         raise TypeError("intent 必须是 SingleEntryDispatchIntent")
     if (

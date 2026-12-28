@@ -1,3 +1,5 @@
+"""训练产物交付服务：Runner 上报产物、保护传输、终态冻结与回收审批。"""
+
 from __future__ import annotations
 
 import hashlib
@@ -33,12 +35,27 @@ _TERMINAL = frozenset({'completed', 'failed', 'cancelled', 'preempted', 'killed'
 
 
 def _data():
+    """取回已加载 training-core 插件的数据客户端。"""
     from .. import _get_plugin
 
     return _get_plugin().ctx.data
 
 
 def _runner_job(job_id: str, exec_handle_id: str, node_uuid: str) -> TrainingJobDTO:
+    """校验调用方是对应 Runner 插件、且句柄与节点匹配当前任务执行。
+
+    Args:
+        job_id: 训练任务 ID。
+        exec_handle_id: Runner 执行句柄。
+        node_uuid: 上报节点 UUID。
+
+    Returns:
+        匹配的 TrainingJobDTO。
+
+    Raises:
+        NotFound: 任务不存在。
+        Forbidden: 调用方插件身份、执行句柄或节点与任务执行不匹配。
+    """
     job = JobQueryRepository(_data()).get(job_id)
     if job is None:
         raise NotFound('训练任务不存在')
@@ -51,6 +68,7 @@ def _runner_job(job_id: str, exec_handle_id: str, node_uuid: str) -> TrainingJob
 
 
 def _attempt(data, job: TrainingJobDTO):
+    """取回任务当前执行对应的最新 attempt 记录；无匹配时返回 None。"""
     return next(iter(data.repository('TrainingJobAttempt').list(DataQuery(
         filters=(DataFilter('job_id', 'eq', str(job.id)),
                  DataFilter('project_id', 'eq', str(job.project_id)),
@@ -61,10 +79,22 @@ def _attempt(data, job: TrainingJobDTO):
 
 
 def _expired(job: TrainingJobDTO, now=None) -> bool:
+    """判断任务是否已超过终态后的产物交付窗口。"""
     return bool(job.finished_at and (now or system_now()) >= job.finished_at + timedelta(seconds=EXPIRY_SECONDS))
 
 
 def output_results(job: TrainingJobDTO) -> list[dict[str, object]]:
+    """汇总任务声明的产物输出及其当前交付状态。
+
+    状态优先级为：已记录的单产物结论 > 暂停提示 > 按任务状态与交付窗口
+    推导的默认状态（skipped / failed / uploading / pending）。
+
+    Args:
+        job: 训练任务 DTO。
+
+    Returns:
+        产物输出 payload 与状态合并后的列表；无声明输出时为空列表。
+    """
     outputs = parse_artifact_outputs(job.repro_bundle.get('artifact_outputs', []))
     if not outputs:
         return []
@@ -86,7 +116,24 @@ def output_results(job: TrainingJobDTO) -> list[dict[str, object]]:
 
 
 def api_retry_artifact_collection(actor: ActorContext, job_id: str) -> dict:
-    """Resume only a paused, current, unreclaimed Venv delivery."""
+    """仅恢复已暂停、仍属当前执行且未回收的 Venv 产物交付。
+
+    在同事务内以 membership_version 乐观锁复核权限，校验 runner 类型、
+    任务非终态、cleanup 待处理、进程终态已冻结、暂停中且尚无结论，
+    随后解除暂停并推进 publication_epoch。
+
+    Args:
+        actor: 调用者上下文。
+        job_id: 训练任务 ID。
+
+    Returns:
+        含 accepted 与新 publication_epoch 的字典。
+
+    Raises:
+        Forbidden: 匿名、服务身份或发起人不具备代码编辑权限。
+        NotFound: 任务不存在。
+        Conflict: 不存在可恢复的暂停上传。
+    """
     from .job_query import get_job
     from ..repositories.project_access import ProjectAccessRepository
     data = _data()
@@ -121,6 +168,14 @@ def api_retry_artifact_collection(actor: ActorContext, job_id: str) -> dict:
 
 
 def publication_pause_status(job: TrainingJobDTO) -> dict:
+    """报告产物回收是否处于暂停态，以及本次暂停是否可被用户恢复。
+
+    Args:
+        job: 训练任务 DTO。
+
+    Returns:
+        含 paused 标志与可恢复标志的字典。
+    """
     attempt = _attempt(_data(), job) if job.runner_exec_handle else None
     collection = dict(attempt.fields['artifact_delivery_json'] or {}) if attempt else {}
     paused = bool(collection.get('publication_pause') and attempt and attempt.fields['artifact_cleanup_pending'])
@@ -134,6 +189,7 @@ DISCARD_OPERATION = 'training.artifacts.discard_unpublished'
 
 
 def _discard_scope(job, attempt, collection):
+    """构造产物放弃审批的精确范围快照（任务、执行、节点、世代与传输 ID）。"""
     return {
         'job_id': str(job.id), 'project_id': str(job.project_id),
         'attempt_id': str(attempt.key.id), 'exec_handle_id': job.runner_exec_handle,
@@ -145,11 +201,27 @@ def _discard_scope(job, attempt, collection):
 
 
 def _discard_resource(scope):
+    """把放弃范围快照规范化序列化后取 SHA-256，作为审批资源标识。"""
     import json
     return hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def request_publication_discard(actor, job_id, *, request_token):
+    """为「永久放弃本次未完成上传的产物」发起 Guard 审批。
+
+    Args:
+        actor: 调用者上下文。
+        job_id: 训练任务 ID。
+        request_token: 前端确认标识，参与幂等键派生。
+
+    Returns:
+        含审批状态与 approval_id 的字典。
+
+    Raises:
+        ValidationError: 确认标识格式非法。
+        Forbidden: 发起人不具备项目权限。
+        Conflict: 没有可明确放弃的暂停产物。
+    """
     from .job_deletion import _authorize
     from .job_query import get_job
     from .approval_gate import request_approval
@@ -175,6 +247,25 @@ def request_publication_discard(actor, job_id, *, request_token):
 
 
 def execute_publication_discard(actor, *, scope, resource, approval_id):
+    """执行已通过审批的产物放弃：落库放弃意图并推进发布世代。
+
+    范围摘要必须与审批资源一致，且放弃范围与当前交付状态完全吻合，
+    否则视为旧审批失效。已有相同资源与审批单的放弃记录时幂等重放。
+
+    Args:
+        actor: 执行者上下文（Guard 审批通过后的执行身份）。
+        scope: 审批时冻结的放弃范围快照。
+        resource: 范围快照的 SHA-256 资源标识。
+        approval_id: 审批单 ID。
+
+    Returns:
+        含 accepted 与 replayed 标志的字典。
+
+    Raises:
+        Forbidden: 范围不匹配或执行者不具备项目管理员权限。
+        NotFound: 任务不存在。
+        Conflict: 执行尝试不存在，或发布世代已变化导致旧审批无效。
+    """
     from .job_deletion import _authorize
     from .job_query import get_job
     from ..repositories.project_authorization import ProjectAuthorizationRepository
@@ -209,12 +300,13 @@ def execute_publication_discard(actor, *, scope, resource, approval_id):
         collection['publication_epoch'] = scope['publication_epoch'] + 1
         collection['publication_discard'] = {'resource':resource,'approval_id':approval_id,'preserve_result':preserve_result}
         tx.repository('TrainingJobAttempt').update(attempt.key, UpdateRecord({'artifact_delivery_json':collection}), expected_version=attempt.version)
-    # The approved durable intent, not the requester's cached permission or a
-    # direct cleanup call, enables the normal exact runner recovery workflow.
+    # 使能正常精确 Runner 回收流程的是已批准的持久意图，而不是请求者的
+    # 缓存权限或直接调用清理接口。
     return {'accepted':True,'replayed':False}
 
 
 def _deadline_expired(timestamp: object, seconds: int, now=None) -> bool:
+    """判断带 ISO 时间戳的租约是否已过期；时间戳缺失、非法或来自未来均视为过期。"""
     from datetime import datetime
 
     try:
@@ -226,8 +318,18 @@ def _deadline_expired(timestamp: object, seconds: int, now=None) -> bool:
 
 
 def _collection_expired(job: TrainingJobDTO, current: dict, now=None) -> bool:
-    # Existing transfers without a start timestamp retain their original
-    # deadline. Only a newly committed guarded transfer starts a new lease.
+    """判断当前产物交付集合是否已超出租约窗口。
+
+    Args:
+        job: 训练任务 DTO。
+        current: 当前交付集合状态。
+        now: 当前时间基准，缺省取系统时间。
+
+    Returns:
+        是否已过期。
+    """
+    # 没有起始时间戳的既有传输沿用原到期时间。只有新提交的保护传输
+    # 才启动新的租约。
     if job.runner_kind == "venv" and current.get("publication_progress_at"):
         return _deadline_expired(current["publication_progress_at"],
             EXPIRY_SECONDS if current.get("transfer_id") else ARTIFACT_QUEUE_RETENTION_SECONDS, now)
@@ -245,6 +347,16 @@ def _collection_expired(job: TrainingJobDTO, current: dict, now=None) -> bool:
 
 
 def _log_collection_result(job: TrainingJobDTO, event_id: str, outputs, results: dict) -> None:
+    """把产物收集失败结论写入任务日志流，供用户在时间线上看到原因。
+
+    只输出安全白名单内的详情文案，并按 64 行分批写入避免单次过大。
+
+    Args:
+        job: 训练任务 DTO。
+        event_id: 本次收集的事件标识，用于日志幂等。
+        outputs: 任务声明的产物输出集合。
+        results: 各产物的收集结论。
+    """
     from .log_ingest import _plugin
     from .workers_live_v3 import log_ingest_service_v3
     labels = {'missing': '文件不存在', 'failed': '失败'}
@@ -274,7 +386,7 @@ def _log_collection_result(job: TrainingJobDTO, event_id: str, outputs, results:
 
 
 def _settle_capture_failure(event: dict) -> dict:
-    """Preserve successful process outputs without reporting damaged capture as success."""
+    """保留成功的进程输出，但不把受损的日志捕获当作成功上报。"""
     if (event.get("runner_kind") == "venv" and event.get("exit_code") == 0
             and event.get("logs_incomplete") is True
             and event.get("failure_type") == "logs_incomplete"):
@@ -284,11 +396,24 @@ def _settle_capture_failure(event: dict) -> dict:
 
 
 def stage_process_terminal(job: TrainingJobDTO, event: dict, *, data, gang_root: bool = False) -> dict | None:
-    """Persist verified successful process exit and defer final task settlement.
+    """冻结已核验成功的进程退出事实，并推迟任务最终结算。
 
-    Invoked by the internal scheduler only after checking the runner's identity.
-    The original process timestamps/exit code are immutable across retries.
-    None is a durable deferral; a dict is the terminal event to settle.
+    仅由内部调度器在核对 Runner 身份后调用。原始进程时间戳与退出码在
+    重试之间不可改写。返回 None 表示持久延迟等待，返回 dict 表示可以
+    结算的终态事件。
+
+    Args:
+        job: 训练任务 DTO。
+        event: Runner 终态事件数据。
+        data: 数据客户端。
+        gang_root: 是否为 gang 根任务（无唯一输出归属）。
+
+    Returns:
+        可结算的终态事件字典，或表示延迟等待的 None。
+
+    Raises:
+        Forbidden: 产物收集与任务执行不匹配。
+        Conflict: 任务执行记录尚未就绪。
     """
     from .reliable_exit import current_exit, delivery_complete
     reliable_exit = current_exit(data, job)
@@ -311,7 +436,7 @@ def stage_process_terminal(job: TrainingJobDTO, event: dict, *, data, gang_root:
     if terminal is None:
         if job.state in _TERMINAL:
             return event
-        # Do not persist raw stdout/stderr tails or arbitrary remote error details.
+        # 不持久化原始 stdout/stderr 尾部或任意远端错误详情。
         source = {k: event[k] for k in ('job_id', 'node_uuid', 'runner_kind', 'started_at', 'finished_at', 'exit_code', 'ts', 'logs_incomplete') if k in event}
         source.update(handle_id=handle, state='completed')
         if (event.get("runner_kind") == "venv" and event.get("exit_code") == 0
@@ -319,9 +444,9 @@ def stage_process_terminal(job: TrainingJobDTO, event: dict, *, data, gang_root:
                 and event.get("failure_type") == "logs_incomplete"):
             source["failure_type"] = "logs_incomplete"
         terminal = {'event': source, 'staged_at': system_now().isoformat(), 'event_id': uuid4().hex}
-        # The existing collector binds exactly one execution and node. A gang
-        # root has no unambiguous output owner, so never report its artifacts
-        # successful or wait indefinitely for an impossible collection.
+        # 现有收集器只绑定唯一一次执行与单个节点。gang 根任务没有明确
+        # 的输出归属，因此绝不把它的产物报成成功，也不无限等待一个
+        # 不可能完成的收集。
         if len(job.assigned_node_uuids) != 1 or gang_root:
             results = {o.name: {'status': 'failed', 'detail': '多节点产物收集尚不支持'} for o in outputs}
             current = {**current, 'process_terminal': terminal, 'results': results}
@@ -355,6 +480,18 @@ def stage_process_terminal(job: TrainingJobDTO, event: dict, *, data, gang_root:
 
 
 def _finalize_staged(job: TrainingJobDTO, current: dict) -> bool:
+    """把已冻结的进程终态事件交给调度器结算，返回是否已完成终态。
+
+    Args:
+        job: 训练任务 DTO。
+        current: 当前交付集合状态。
+
+    Returns:
+        终态是否已完成。
+
+    Raises:
+        Conflict: 任务产物终态尚未完成。
+    """
     terminal = current.get('process_terminal')
     if not terminal or not current.get('results'):
         return True
@@ -366,8 +503,8 @@ def _finalize_staged(job: TrainingJobDTO, current: dict) -> bool:
     _log_collection_result(job, terminal['event_id'], outputs, current['results'])
     from .. import _get_plugin
     from ..scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
-    # Scheduler applies the deferred event exactly once, using process exit
-    # timestamp rather than upload completion to settle GPU accounting.
+    # 调度器只应用延迟事件一次，并用进程退出时间戳（而非上传完成时间）
+    # 结算 GPU 账务。
     result = handle_runner_exec_state_changed_v3(_get_plugin(), dict(terminal['event']))
     if not result.get('terminal'):
         raise Conflict('任务产物终态尚未完成')
@@ -375,15 +512,36 @@ def _finalize_staged(job: TrainingJobDTO, current: dict) -> bool:
 
 
 def _prefix(job: TrainingJobDTO, attempt_id: str) -> str:
+    """构造本次执行产物的对象存储键前缀。"""
     return f'artifacts/{job.project_id}/{job.id}/{attempt_id}'
 
 
 def _transfer_key(prefix: str, transfer_id: str, name: str) -> str:
+    """构造单次传输中某个产物名的接收对象键（名称以摘要形式参与）。"""
     return f'{prefix}/incoming/{transfer_id}/{hashlib.sha256(name.encode()).hexdigest()}'
 
 
 @caller_required(*RUNNERS)
 def api_runner_artifact_inputs(*, job_id: str, exec_handle_id: str, node_uuid: str) -> dict:
+    """向 Runner 下发本次执行的输入产物清单与下载地址。
+
+    保护（guarded/）输入走分块协议并附带清单校验，普通输入签发预签名
+    URL；venv 任务额外下发代码归档快照地址。
+
+    Args:
+        job_id: 训练任务 ID。
+        exec_handle_id: Runner 执行句柄。
+        node_uuid: 上报节点 UUID。
+
+    Returns:
+        含输入文件清单，必要时含 project_id、代码归档引用与协议标识的字典。
+
+    Raises:
+        Conflict: 任务已结束，不允许再下载输入产物。
+        NotFound: 输入产物已删除或跨项目不可访问。
+        ValidationError: 输入产物未校验或超过大小上限。
+        Forbidden: 调用方身份或执行绑定与任务不匹配。
+    """
     job = _runner_job(job_id, exec_handle_id, node_uuid)
     if job.state not in {'allocating', 'dispatching', 'running'}:
         raise Conflict('已结束的执行不能下载输入产物')
@@ -434,6 +592,24 @@ def api_runner_artifact_inputs(*, job_id: str, exec_handle_id: str, node_uuid: s
 
 @caller_required(*RUNNERS)
 def api_read_runner_artifact_chunk(*,job_id:str,exec_handle_id:str,node_uuid:str,artifact_id:str,path:str,offset:int)->dict:
+    """按偏移向 Runner 提供单个输入产物的已校验分块内容。
+
+    Args:
+        job_id: 训练任务 ID。
+        exec_handle_id: Runner 执行句柄。
+        node_uuid: 上报节点 UUID。
+        artifact_id: 输入产物 ID。
+        path: 任务内的产物路径。
+        offset: 起始字节偏移。
+
+    Returns:
+        含任务绑定信息与分块内容的字典。
+
+    Raises:
+        Conflict: 任务已结束，不允许再下载输入产物。
+        Forbidden: 该产物未绑定到此任务路径。
+        NotFound: 输入产物已删除或跨项目不可访问。
+    """
     job=_runner_job(job_id,exec_handle_id,node_uuid)
     if job.state not in {'allocating','dispatching','running'}:
         raise Conflict('已结束的执行不能下载输入产物')
@@ -450,6 +626,24 @@ def api_read_runner_artifact_chunk(*,job_id:str,exec_handle_id:str,node_uuid:str
 
 @caller_required(*RUNNERS)
 def api_prepare_runner_artifacts(*, job_id: str, exec_handle_id: str, node_uuid: str) -> dict:
+    """为 Runner 准备本次执行的输出产物上传会话。
+
+    按当前交付状态分派：暂停、已过期、已冻结待结算、legacy 未决、
+    无需上传等情形直接返回对应标志；否则提交新的保护传输并返回逐文件
+    的续传游标与协议参数。
+
+    Args:
+        job_id: 训练任务 ID。
+        exec_handle_id: Runner 执行句柄。
+        node_uuid: 上报节点 UUID。
+
+    Returns:
+        含 files 清单与协议、transfer_id、续传偏移等字段的字典。
+
+    Raises:
+        Forbidden: 保护产物收集要求精确单节点执行，或调用方身份不匹配。
+        Conflict: 保护传输的派发世代无法验证。
+    """
     job = _runner_job(job_id, exec_handle_id, node_uuid)
     outputs = parse_artifact_outputs(job.repro_bundle.get('artifact_outputs', []))
     if not outputs or job.state in {'cancelled', 'preempted', 'killed'}:
@@ -472,7 +666,7 @@ def api_prepare_runner_artifacts(*, job_id: str, exec_handle_id: str, node_uuid:
     if (_guarded_expired(job,current) if current.get('guarded_protocol')==guarded.PROTOCOL else _collection_expired(job,current)):
         return {'files': [], 'expired': True, **({'publication_epoch':current['publication_epoch']} if current.get('publication_epoch') else {}), **({'finalization_expired':True} if 'guarded_finalizing' in current else {})}
     if current.get("transfer_id") and current.get("guarded_protocol") != guarded.PROTOCOL:
-        # Historical direct grant cannot be converted to safe immutable state.
+        # 历史的直接授权传输无法安全转换为不可变保护状态。
         return {"pending": True, "files": [], "legacy_unresolved": True}
     if current.get("process_terminal") and not attempt.fields["artifact_cleanup_pending"]:
         return {"files": []}
@@ -505,6 +699,7 @@ def api_prepare_runner_artifacts(*, job_id: str, exec_handle_id: str, node_uuid:
 
 
 def _guarded_expired(job,current):
+    """判断保护协议的交付或终态冻结租约是否已过期。"""
     if "guarded_finalizing" not in current:
         return _collection_expired(job,current)
     from datetime import datetime
@@ -516,6 +711,11 @@ def _guarded_expired(job,current):
 
 
 def _guarded_dispatch_generation(data,job,node_uuid):
+    """从派发身份持久事件解析 venv 保护产物的派发世代（队列条目版本）。
+
+    Raises:
+        Conflict: 派发身份凭据缺失，或与任务、句柄、节点、runner 类型不匹配。
+    """
     if job.runner_kind!="venv":
         return None
     from ..repositories.cancellation_fence import _row,_payload,_DISPATCH_EVENT
@@ -531,6 +731,11 @@ def _guarded_dispatch_generation(data,job,node_uuid):
 
 
 def _guarded_cursor(current,index):
+    """读取并校验指定文件的持久续传游标（next_offset 与 last_size 必须同生同灭）。
+
+    Raises:
+        Conflict: 游标 shape 非法、超出上限或两字段不自洽。
+    """
     value=(current.get("guarded_offsets") or {}).get(str(index),{"next_offset":0,"last_size":0})
     if type(value) is not dict or set(value)!={"next_offset","last_size"}:
         raise Conflict("invalid guarded artifact durable offset")
@@ -541,6 +746,11 @@ def _guarded_cursor(current,index):
 
 
 def _guarded_committed_offsets(job, attempt, transfer):
+    """汇总本次传输各文件已提交的续传偏移；传输 scope 变化时拒绝。
+
+    Raises:
+        Conflict: 交付集合中的 transfer_id 与请求的传输不一致。
+    """
     current=attempt.fields["artifact_delivery_json"] or {}
     if current.get("transfer_id") not in (None,transfer):
         raise Conflict("artifact transfer offset scope changed")
@@ -548,14 +758,31 @@ def _guarded_committed_offsets(job, attempt, transfer):
 
 
 def _guarded_base(job,attempt,node_uuid,transfer,index):
+    """构造保护分块归属基址（任务、执行、节点、传输与文件索引）。"""
     return {"job_id":str(job.id),"project_id":str(job.project_id),"experiment_id":str(job.experiment_id),
             "attempt_id":str(attempt.key.id),"exec_handle_id":job.runner_exec_handle,"node_uuid":str(node_uuid),
             "transfer_id":transfer,"index":index}
 
 
 def _guarded_active(transaction,job,node_uuid,transfer,index):
-    # Same job-version CAS used by owned deletion. No new claim or committed
-    # metadata can cross the transition to deleted or completed collection.
+    """确认任务与交付集合当前仍接受该文件 index 的保护分块写入，并施加 CAS。
+
+    Args:
+        transaction: 当前数据事务。
+        job: 训练任务 DTO。
+        node_uuid: 上报节点 UUID，必须是唯一节点。
+        transfer: 传输 ID。
+        index: 文件索引。
+
+    Returns:
+        分块归属基址字典。
+
+    Raises:
+        Conflict: 派发世代不可验证、任务已不再接受写入、执行记录缺失，
+            或交付集合已关闭（索引越界、暂停、缺终态、已过期或已出结论）。
+    """
+    # 与自有删除路径相同的 job 版本 CAS：任何新的认领或已提交元数据
+    # 都不能跨过转向 deleted 或已完成收集的状态迁移。
     _guarded_dispatch_generation(transaction,job,node_uuid)
     repo=transaction.repository("TrainingJob")
     current_job=repo.get(key=RecordKey(str(job.id)),select=("project_id","experiment_id","state","runner_exec_handle","runner_kind","assigned_node_uuids_json"))
@@ -580,8 +807,8 @@ def _guarded_active(transaction,job,node_uuid,transfer,index):
         raise Conflict("guarded artifact collection closed")
     repo.update(current_job.key,UpdateRecord({"state":current_job.fields["state"]}),
                 expected_version=current_job.version,select=("state",))
-    # Job CAS serializes all declared output indexes. Attempt row also
-    # serializes prepare/finish/recovery transitions that do not touch Job.
+    # Job CAS 串行化所有已声明的输出索引。attempt 行同时串行化
+    # 不触碰 Job 的 prepare/finish/recovery 状态迁移。
     transaction.repository("TrainingJobAttempt").update(attempt.key,
         UpdateRecord({"artifact_delivery_json":current}),expected_version=attempt.version,select=("artifact_delivery_json",))
     return _guarded_base(job,attempt,node_uuid,transfer,index)
@@ -589,7 +816,22 @@ def _guarded_active(transaction,job,node_uuid,transfer,index):
 
 @caller_required(*RUNNERS)
 def api_accept_runner_artifact_manifest(*, job_id, exec_handle_id, node_uuid, transfer_id, files):
-    """Freeze the validated signed-node expansion before admitting any chunk."""
+    """在接纳任何分块之前，先冻结已经过校验的受签名节点展开清单。
+
+    Args:
+        job_id: 训练任务 ID。
+        exec_handle_id: Runner 执行句柄。
+        node_uuid: 上报节点 UUID。
+        transfer_id: 传输 ID。
+        files: Runner 上报的展开文件清单。
+
+    Returns:
+        含 accepted、展开协议标识与各文件续传偏移的字典。
+
+    Raises:
+        ValidationError: 任务未声明匹配产物，或展开清单校验失败。
+        Conflict: 展开清单已冻结、与既有清单不一致，或未在分块前登记。
+    """
     job = _runner_job(job_id, exec_handle_id, node_uuid)
     outputs = parse_artifact_outputs(job.repro_bundle.get("artifact_outputs", []))
     if not expanded_outputs(outputs):
@@ -614,6 +856,7 @@ def api_accept_runner_artifact_manifest(*, job_id, exec_handle_id, node_uuid, tr
 
 
 def _intent_from_base(base,key,digest,size,kind,offset=None):
+    """由归属基址与分块元数据构造保护写入意图 payload。"""
     return guarded.intent_payload(job=base["job_id"],project=base["project_id"],experiment=base["experiment_id"],
         attempt=base["attempt_id"],handle=base["exec_handle_id"],node=base["node_uuid"],
         transfer=base["transfer_id"],index=base["index"],key=key,digest=digest,size=size,kind=kind,offset=offset)
@@ -621,6 +864,28 @@ def _intent_from_base(base,key,digest,size,kind,offset=None):
 
 @caller_required(*RUNNERS)
 def api_push_runner_artifact_chunk(*,job_id,exec_handle_id,node_uuid,transfer_id,index,offset,chunk_sha256,body_b64):
+    """接收并持久化一个保护分块：先登记意图并预留游标，再写存储后提交。
+
+    分块内容不入库、不进 outbox；崩溃或迟到删除只会留下精确的 pending
+    回执，仍可在保护桶内按同键墓碑化。
+
+    Args:
+        job_id: 训练任务 ID。
+        exec_handle_id: Runner 执行句柄。
+        node_uuid: 上报节点 UUID。
+        transfer_id: 传输 ID。
+        index: 文件索引。
+        offset: 分块起始偏移。
+        chunk_sha256: 分块摘要。
+        body_b64: Base64 编码的分块内容。
+
+    Returns:
+        含 accepted、下一偏移与分块摘要的字典。
+
+    Raises:
+        Conflict: 交付集合已关闭、超出冻结展开清单、已进入终态冻结、
+            提交偏移冲突或缺少重放偏移回执。
+    """
     job=_runner_job(job_id,exec_handle_id,node_uuid)
     raw=guarded.decode_chunk(body_b64,chunk_sha256)
     with _data().transaction() as tx:
@@ -636,8 +901,8 @@ def api_push_runner_artifact_chunk(*,job_id,exec_handle_id,node_uuid,transfer_id
         p=_intent_from_base(base,key,chunk_sha256,len(raw),"chunk",offset)
         guarded.reserve(tx,p,cursor=_guarded_cursor(_attempt(tx,job).fields["artifact_delivery_json"],index))
     guarded.write_verified(_artifact_storage(),p,raw)
-    # No content in DB or outbox. A crash or late deletion leaves the exact
-    # pending receipt, which is still tombstone-able in the guarded bucket.
+    # 数据库与 outbox 中都不保存内容。崩溃或迟到删除只会留下精确的
+    # pending 回执，它仍然可以在保护桶内被墓碑化。
     with _data().transaction() as tx:
         _guarded_active(tx,job,node_uuid,transfer_id,index)
         if "guarded_finalizing" in _attempt(tx,job).fields["artifact_delivery_json"]:
@@ -658,6 +923,24 @@ def api_push_runner_artifact_chunk(*,job_id,exec_handle_id,node_uuid,transfer_id
 
 
 def _finish_guarded(job,attempt,current,outputs,receipts,node_uuid):
+    """校验全部产物回执、冻结终态声明，再登记产物并返回收集结论。
+
+    Args:
+        job: 训练任务 DTO。
+        attempt: 当前执行尝试记录。
+        current: 当前交付集合状态。
+        outputs: 任务声明的产物输出集合。
+        receipts: Runner 上报的逐文件回执。
+        node_uuid: 上报节点 UUID。
+
+    Returns:
+        产物收集结论字典。
+
+    Raises:
+        ValidationError: 回执数量、顺序、shape 或摘要非法。
+        Conflict: 展开清单未登记、与冻结清单不匹配、分块尚未完整，
+            或终态回执冲突。
+    """
     expansion = current.get("guarded_expansion")
     is_expanded = expanded_outputs(outputs)
     if is_expanded and not isinstance(expansion, list):
@@ -665,9 +948,9 @@ def _finish_guarded(job,attempt,current,outputs,receipts,node_uuid):
     count = len(expansion) if is_expanded else len(outputs)
     if type(receipts) is not list or len(receipts)!=count:
         raise ValidationError("产物回执数量不匹配")
-    # Freeze exact finalization declaration before reading any guarded parts.
-    # A retry may replay identical metadata but cannot append a late chunk or
-    # substitute another full size/digest after verification.
+    # 在读取任何保护分块之前先冻结精确的终态声明。重试可以重放相同
+    # 元数据，但不能追加迟到的分块，也不能在校验后替换成另一份
+    # 大小与摘要。
     for index,receipt in enumerate(receipts):
         if type(receipt) is not dict or type(receipt.get("index")) is not int or receipt["index"]!=index:
             raise ValidationError("产物回执顺序无效")
@@ -694,9 +977,8 @@ def _finish_guarded(job,attempt,current,outputs,receipts,node_uuid):
         if declared is not None and declared!=receipts:
             raise Conflict("guarded artifact finalization receipt conflict")
         if declared is None:
-            # Ready output cannot freeze until every claimed part is committed
-            # and exact total is reached. Failed outputs retain pending facts
-            # for same-key tombstone recovery.
+            # 成功的输出必须等到所有已认领分块都提交且总量精确一致
+            # 才能冻结。失败的输出保留 pending 事实，供同键墓碑恢复。
             for index,receipt in enumerate(receipts):
                 if receipt["status"]!="ready":continue
                 base=_guarded_base(job,frozen,node_uuid,transfer,index)
@@ -793,6 +1075,15 @@ def _finish_guarded(job,attempt,current,outputs,receipts,node_uuid):
 
 
 def _finish_result(outputs, results: dict) -> dict:
+    """汇总产物收集结论，列出仍未 ready 的必需产物。
+
+    Args:
+        outputs: 任务声明的产物输出集合。
+        results: 各产物的收集结论。
+
+    Returns:
+        含 finished 与失败必需产物名单（及路径）的字典。
+    """
     failed = [output.name for output in outputs
               if output.required and results.get(output.name, {}).get('status') != 'ready']
     response = {'finished': True, 'failed_required': failed}
@@ -805,6 +1096,26 @@ def _finish_result(outputs, results: dict) -> dict:
 def api_finish_runner_artifacts(
     *, job_id: str, exec_handle_id: str, node_uuid: str, transfer_id: str, receipts: list,
 ) -> dict:
+    """接收 Runner 的产物上传完成回执，校验对象后登记产物并落库结论。
+
+    保护协议交给 ``_finish_guarded`` 走分块清单校验；普通协议把 incoming
+    对象合并为 verified 键并逐项核对大小与摘要，不一致即删除并报失败。
+
+    Args:
+        job_id: 训练任务 ID。
+        exec_handle_id: Runner 执行句柄。
+        node_uuid: 上报节点 UUID。
+        transfer_id: 传输 ID。
+        receipts: 逐产物上传回执。
+
+    Returns:
+        收集结论字典；终态尚未完成时附带 delivery_pending。
+
+    Raises:
+        Conflict: 产物交付已结束、匹配产物要求受控分块上传。
+        Forbidden: 上传凭据与执行不匹配。
+        ValidationError: 回执数量、顺序、shape 或对象大小/摘要不符。
+    """
     job = _runner_job(job_id, exec_handle_id, node_uuid)
     attempt = _attempt(_data(), job)
     current = attempt.fields['artifact_delivery_json'] if attempt is not None else {}
@@ -889,19 +1200,27 @@ def api_finish_runner_artifacts(
             UpdateRecord({'artifact_delivery_json': {**current, 'transfer_id': transfer_id, 'results': results}}),
             expected_version=attempt.version,
         )
-    # Historical direct upload rights cannot be proven drained by a successful receipt.
-    # Preserve incoming objects; scoped legacy cleanup remains pending.
+    # 成功回执无法证明历史直接上传权限已被排空。
+    # 保留 incoming 对象；限定范围的 legacy 清理仍处于待处理状态。
     finalized = True
     if current.get('process_terminal'):
         finalized = _finalize_staged(job, {**current, 'results': results})
     else:
-        # A historical already-terminal job is not reclassified.
+        # 历史上已处于终态的任务不会被重新分类。
         _log_collection_result(job, transfer_id, outputs, results)
     return {**_finish_result(outputs, results), **({"delivery_pending": True} if not finalized else {})}
 
 
 @caller_required(*RUNNERS)
 def api_runner_artifact_recovery() -> dict:
+    """向调用方 Runner 插件返回仍待回收产物的执行清单。
+
+    只返回绑定完整（终态或已冻结进程终态、句柄与节点一致、单节点）且
+    未处于发布暂停的执行，跳过无法验证派发世代的历史直接授权尝试。
+
+    Returns:
+        含待回收执行条目列表的字典。
+    """
     caller = _current_caller_plugin_id()
     runner_kind = caller.removeprefix('training-runner-')
     data = _data()
@@ -936,8 +1255,8 @@ def api_runner_artifact_recovery() -> dict:
         try:
             generation=_guarded_dispatch_generation(data,job,nodes[0])
         except Conflict:
-            # Historical direct-grant attempt cannot be reconstituted as a
-            # trusted new guarded transfer. Keep remediation pending.
+            # 历史的直接授权尝试无法重建为可信的新保护传输。
+            # 保持待处理状态。
             continue
         items.append({
             'job_id': str(job.id), 'project_id': str(job.project_id),
@@ -954,6 +1273,27 @@ def api_runner_artifact_recovery() -> dict:
 def api_runner_artifact_cleanup_done(
     *, job_id: str, exec_handle_id: str, node_uuid: str, reason: str = '', finalize_only: bool = False, publication_epoch: int = 0,
 ) -> dict:
+    """确认节点侧产物清理完成：必要时冻结收集结论并解除 cleanup 待处理标志。
+
+    venv 任务在产物未全部核验且未走放弃审批时会先置为发布暂停并返回，
+    等待用户恢复或明确放弃。
+
+    Args:
+        job_id: 训练任务 ID。
+        exec_handle_id: Runner 执行句柄。
+        node_uuid: 上报节点 UUID。
+        reason: 节点侧收集失败原因，限 500 字符。
+        finalize_only: 是否只冻结终态而不解除清理待处理标志。
+        publication_epoch: 调用方持有的发布世代，必须与当前一致。
+
+    Returns:
+        含 cleaned、finalized，必要时含 publication_paused / delivery_pending
+        的字典。
+
+    Raises:
+        ValidationError: 失败原因或 finalize_only 类型非法。
+        Conflict: 缺少执行记录、发布世代已更新或任务尚未结束。
+    """
     job = _runner_job(job_id, exec_handle_id, node_uuid)
     if type(reason) is not str or len(reason) > 500 or type(finalize_only) is not bool:
         raise ValidationError('产物收集失败原因无效')
@@ -1001,9 +1341,9 @@ def api_runner_artifact_cleanup_done(
             _log_collection_result(job, transfer_id, outputs, collection['results'])
         if finalize_only:
             return {'cleaned': False, 'finalized': True}
-        # Guarded intents persist for exact tombstone recovery. Historical direct
-        # incoming objects are not safely deletable from URL expiry alone.
-        # Re-read after terminal settlement, which also updates the attempt version.
+        # 保护意图持久保留，用于精确的墓碑恢复。历史直接上传的
+        # incoming 对象不能仅凭 URL 过期就安全删除。
+        # 终态结算后重新读取，结算同时会推进 attempt 版本。
         latest = _attempt(_data(), job)
         if latest is not None and latest.fields['artifact_cleanup_pending']:
             _data().repository('TrainingJobAttempt').update(RecordKey(latest.key.id),

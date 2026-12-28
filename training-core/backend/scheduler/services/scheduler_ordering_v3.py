@@ -12,6 +12,7 @@ from .fair_share_v3 import FairShareResult
 
 
 def _strict_identity(value: object, *, field_name: str) -> str:
+    """严格校验标识字符串：非空、无空白与控制字符、长度受限且可 UTF-8 编码。"""
     if type(value) is not str or not value or value != value.strip() or len(value) > 128:
         raise ValueError(f"{field_name} 无效")
     try:
@@ -31,18 +32,21 @@ def _strict_identity(value: object, *, field_name: str) -> str:
 
 
 def _strict_limit(value: object, *, field_name: str) -> int:
+    """严格校验批次上限为 1 到 150 之间的整数。"""
     if type(value) is not int or not 1 <= value <= 150:
         raise ValueError(f"{field_name} 必须在 1 到 150 之间")
     return value
 
 
 def _strict_penalty(value: object, *, field_name: str) -> int:
+    """严格校验罚分为 0 到 1000 之间的整数。"""
     if type(value) is not int or not 0 <= value <= 1_000:
         raise ValueError(f"{field_name} 无效")
     return value
 
 
 def _strict_aware_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为带时区的精确 datetime 实例，拒绝 naive 时间。"""
     if type(value) is not datetime:
         raise ValueError(f"{field_name} 必须是 exact datetime")
     try:
@@ -60,11 +64,14 @@ class RetryableCandidateIdentityResolutionError(RuntimeError):
 
 @dataclass(frozen=True)
 class CandidateFairShareIdentity:
+    """候选任务的公平份额归属：任务 ID、提交用户与所属项目。"""
+
     job_id: str
     submitted_by_user_id: int
     project_id: str
 
     def __post_init__(self) -> None:
+        """严格校验任务 ID、提交用户 ID 与项目 ID。"""
         _strict_identity(self.job_id, field_name="候选任务 ID")
         if type(self.submitted_by_user_id) is not int or self.submitted_by_user_id <= 0:
             raise ValueError("候选提交用户 ID 无效")
@@ -76,6 +83,19 @@ def _validated_candidate(
     *,
     expected_state: str,
 ) -> SingleEntryDispatchCandidate:
+    """按字段重建候选对象以验证未被篡改，并核对状态与读取边界一致。
+
+    Args:
+        candidate: 待校验的原始候选对象。
+        expected_state: 期望的状态取值。
+
+    Returns:
+        重建后的 SingleEntryDispatchCandidate。
+
+    Raises:
+        TypeError: candidate 不是精确的 SingleEntryDispatchCandidate。
+        ValueError: 时间字段不带时区，或状态与期望不符。
+    """
     if type(candidate) is not SingleEntryDispatchCandidate:
         raise TypeError("调度候选必须是精确 SingleEntryDispatchCandidate")
     _strict_aware_datetime(candidate.submitted_at, field_name="候选 submitted_at")
@@ -106,6 +126,7 @@ def _validated_candidate_batch(
     expected_state: str,
     limit: int,
 ) -> tuple[SingleEntryDispatchCandidate, ...]:
+    """校验候选批次：类型、上限、逐项合法性、身份唯一性与排序正确性。"""
     if type(value) is not tuple:
         raise TypeError("调度候选批次必须是精确 tuple")
     if len(value) > limit:
@@ -128,6 +149,8 @@ def _validated_candidate_batch(
 
 @dataclass(frozen=True)
 class RankedWaitingCandidate:
+    """waiting 候选的排名结果：用户/项目罚分、实际罚分与有效优先级。"""
+
     candidate: SingleEntryDispatchCandidate
     user_penalty: int
     project_penalty: int
@@ -135,6 +158,7 @@ class RankedWaitingCandidate:
     effective_priority: int
 
     def __post_init__(self) -> None:
+        """校验候选状态为 waiting、罚分区间合法，且有效优先级等于优先级减罚分。"""
         candidate = _validated_candidate(self.candidate, expected_state="waiting")
         user_penalty = _strict_penalty(self.user_penalty, field_name="用户罚分")
         project_penalty = _strict_penalty(self.project_penalty, field_name="项目罚分")
@@ -149,11 +173,14 @@ class RankedWaitingCandidate:
 
 @dataclass(frozen=True)
 class SchedulerOrderingBatch:
+    """调度排序批次：派发候选、waiting 排名与未解析任务 ID。"""
+
     dispatch_candidates: tuple[SingleEntryDispatchCandidate, ...]
     ranked_waiting_candidates: tuple[RankedWaitingCandidate, ...]
     unresolved_job_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        """校验批次上限、重放优先于 waiting、排名顺序与身份唯一性及前缀一致性。"""
         if type(self.dispatch_candidates) is not tuple:
             raise TypeError("派发候选必须是精确 tuple")
         if type(self.ranked_waiting_candidates) is not tuple:
@@ -242,6 +269,7 @@ class SchedulerOrderingBatch:
 
 
 def _validated_fair_share(value: object) -> FairShareResult:
+    """按字段重建公平份额结果以验证类型与内容未被篡改。"""
     if type(value) is not FairShareResult:
         raise TypeError("fair_share 必须是精确 FairShareResult")
     return FairShareResult(
@@ -260,8 +288,22 @@ def rank_scheduler_candidates(
     resolve_candidate_identity: Callable[[str], CandidateFairShareIdentity | None],
     dispatch_limit: int,
 ) -> SchedulerOrderingBatch:
-    """对已读取的 replay 与 waiting 候选执行纯排序，不访问仓储。"""
+    """对已读取的 replay 与 waiting 候选执行纯排序，不访问仓储。
 
+    Args:
+        replay_candidates: 处于 allocating 的重放候选，必须优先占用派发容量。
+        waiting_candidates: 处于 waiting 的候选批次。
+        fair_share: 公平份额罚分结果，决定 waiting 候选的有效优先级。
+        resolve_candidate_identity: 按任务 ID 解析候选归属的回调；仅在存在罚分时调用。
+        dispatch_limit: 本轮派发总容量，取值 1..150。
+
+    Returns:
+        排序批次：重放候选在前，waiting 候选按有效优先级取前缀补足剩余容量。
+
+    Raises:
+        ValueError: 上限非法、两类候选身份重叠、归属解析结果与请求不匹配。
+        TypeError: 候选类型或归属解析结果类型不符。
+    """
     dispatch_capacity = _strict_limit(dispatch_limit, field_name="dispatch_limit")
     current_fair_share = _validated_fair_share(fair_share)
     current_replays = _validated_candidate_batch(
@@ -361,8 +403,18 @@ def build_scheduler_ordering_batch(
     dispatch_limit: int,
     waiting_scan_limit: int = 150,
 ) -> SchedulerOrderingBatch:
-    """构建 replay 优先、waiting 按公平份额重排的声明式候选批次。"""
+    """构建 replay 优先、waiting 按公平份额重排的声明式候选批次。
 
+    Args:
+        repository: 调度器声明式数据仓储，提供候选读取。
+        fair_share: 公平份额罚分结果。
+        resolve_candidate_identity: 按任务 ID 解析候选归属的回调。
+        dispatch_limit: 本轮派发总容量，取值 1..150。
+        waiting_scan_limit: waiting 候选扫描上限，取值 1..150。
+
+    Returns:
+        排序批次；重放候选已占满派发容量时跳过 waiting 扫描。
+    """
     dispatch_capacity = _strict_limit(dispatch_limit, field_name="dispatch_limit")
     waiting_capacity = _strict_limit(waiting_scan_limit, field_name="waiting_scan_limit")
     current_fair_share = _validated_fair_share(fair_share)

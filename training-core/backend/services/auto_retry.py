@@ -1,4 +1,4 @@
-"""Automatic retry policy backed exclusively by declared SDK V3 data access."""
+"""完全基于声明式 SDK V3 数据访问实现的自动重试策略。"""
 
 from __future__ import annotations
 
@@ -64,6 +64,8 @@ _RetrySubmitter = Callable[..., SubmissionResult]
 
 @dataclass(frozen=True)
 class AutoRetryDecision:
+    """单个任务的自动重试决策结论。"""
+
     action: str
     job_id: str
     retry_job_id: str = ""
@@ -76,6 +78,20 @@ class AutoRetryDecision:
 def classify_failure(
     *, state: str, failure_type: str = "", failure_reason: str = "", exit_code=None,
 ) -> str:
+    """把失败信息归类为基础设施、用户代码或未知三类。
+
+    判定顺序为：显式 failure_type 别名、任务状态、失败原因 marker，
+    最后回落到退出码；无法判定时返回 unknown。
+
+    Args:
+        state: 任务终态。
+        failure_type: 任务记录的失败类型。
+        failure_reason: 失败原因文本。
+        exit_code: 进程退出码。
+
+    Returns:
+        FAILURE_INFRASTRUCTURE、FAILURE_USER_CODE 或 FAILURE_UNKNOWN。
+    """
     raw_type = str(failure_type or "").strip().lower()
     if raw_type in _INFRA_FAILURE_ALIASES:
         return FAILURE_INFRASTRUCTURE
@@ -94,6 +110,7 @@ def classify_failure(
 
 
 def _retry_due_at(job: AutoRetryJob) -> datetime:
+    """按已重试次数计算指数退避后的下次可重试时间（上限 24 小时）。"""
     exponent = min(job.retry_attempt, 10)
     wait_seconds = min(job.backoff_seconds * (2 ** exponent), 24 * 3600)
     anchor = job.state_changed_at or job.finished_at or job.submitted_at or system_now()
@@ -111,6 +128,21 @@ def _skip(
     next_attempt: int = 0,
     due_at: datetime | None = None,
 ) -> AutoRetryDecision:
+    """构造跳过结论，并按需把任务标记为已处理以免反复扫描。
+
+    Args:
+        repository: 自动重试声明式仓储。
+        job: 待跳过的任务记录。
+        now: 当前时间基准。
+        reason: 跳过原因。
+        mark_handled: 是否同时标记已处理。
+        failure_type: 已判定的失败类型。
+        next_attempt: 下一次尝试序号。
+        due_at: 退避到期时间。
+
+    Returns:
+        action 为 skipped 的决策结论。
+    """
     if mark_handled:
         repository.mark_handled(job, now=now)
     return AutoRetryDecision(
@@ -130,6 +162,25 @@ def attempt_auto_retry(
     now: datetime | None = None,
     retry_submitter: _RetrySubmitter = retry_job,
 ) -> AutoRetryDecision:
+    """对单个失败任务尝试一次自动重试，并落库重试账目。
+
+    依次核对任务存在性、已处理标记、可重试状态、开关、结算完成、
+    次数耗尽、失败类型白名单与退避到期；已存在同次重试时直接复用，
+    否则以幂等键提交新任务。
+
+    Args:
+        data: SDK 数据客户端。
+        job_id: 失败任务 ID。
+        now: 当前时间基准，缺省取系统时间。
+        retry_submitter: 提交重试任务的回调，默认 retry_job。
+
+    Returns:
+        retried、exhausted 或 skipped 决策结论。
+
+    Raises:
+        TypeError: data 不是精确 DataClient，或 retry_submitter 不可调用。
+        ValueError: now 不是带时区时间。
+    """
     if type(data) is not DataClient:
         raise TypeError("data 必须是精确 DataClient")
     if not callable(retry_submitter):
@@ -233,6 +284,22 @@ def scan_auto_retries(
     now: datetime | None = None,
     retry_submitter: _RetrySubmitter = retry_job,
 ) -> dict[str, int]:
+    """扫描待自动重试的候选任务并逐个尝试，返回分类计数。
+
+    单条任务异常只计入 errors，不中断整轮扫描。
+
+    Args:
+        data: SDK 数据客户端。
+        limit: 单轮扫描上限，取值 1 到 500。
+        now: 当前时间基准，缺省取系统时间。
+        retry_submitter: 提交重试任务的回调。
+
+    Returns:
+        含 scanned、retried、skipped、exhausted、errors 的计数字典。
+
+    Raises:
+        ValueError: limit 不是 1 到 500 的整数。
+    """
     if type(limit) is not int or isinstance(limit, bool) or not 1 <= limit <= 500:
         raise ValueError("limit 必须在 1 到 500 之间")
     current_time = now or system_now()
@@ -259,6 +326,17 @@ def scan_auto_retries(
 
 
 def scan_auto_retries_handler(payload: object = None) -> dict[str, int]:
+    """调度任务入口：解析 payload 中的扫描上限并执行一轮自动重试扫描。
+
+    Args:
+        payload: 任务载荷，允许为空对象或仅含 limit 字段。
+
+    Returns:
+        扫描分类计数字典。
+
+    Raises:
+        ValueError: payload 不是对象、含未知字段，或 limit 非 1 到 500 的整数。
+    """
     if payload is None:
         body: Mapping[str, object] = {}
     elif type(payload) is dict:

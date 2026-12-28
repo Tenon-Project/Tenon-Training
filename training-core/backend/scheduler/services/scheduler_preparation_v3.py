@@ -43,6 +43,7 @@ class JobNotDispatchableError(ValueError):
 
 
 def _copy_exact_utc_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为精确 UTC datetime，并重建为规范 UTC 实例保留 fold 语义。"""
     if (
         type(value) is not datetime
         or value.tzinfo is None
@@ -63,6 +64,7 @@ def _copy_exact_utc_datetime(value: object, *, field_name: str) -> datetime:
 
 
 def _rebuild_candidate(value: object) -> SingleEntryDispatchCandidate:
+    """按字段深重建规划候选，确保下游拿到的是未被篡改的副本。"""
     if type(value) is not SingleEntryDispatchCandidate:
         raise TypeError("candidate 必须是精确 SingleEntryDispatchCandidate")
     return SingleEntryDispatchCandidate(
@@ -79,6 +81,12 @@ def _rebuild_candidate(value: object) -> SingleEntryDispatchCandidate:
 
 
 def _rebuild_waiting_entry(value: object) -> QueueEntryRecord:
+    """重建失败恢复后的 waiting 队列投影，要求无 gang 且非新建。
+
+    Raises:
+        TypeError: 输入不是精确的 QueueEntryRecord。
+        ValueError: 队列投影带 gang 或标记为新建。
+    """
     if type(value) is not QueueEntryRecord:
         raise TypeError("failure entry 必须是精确 QueueEntryRecord")
     candidate = SingleEntryDispatchCandidate(
@@ -114,6 +122,19 @@ def _rebuild_outcome(
     *,
     candidate: SingleEntryDispatchCandidate,
 ) -> SingleEntryDispatchOutcome:
+    """深重建准备结果，并核对身份、状态、intent 版本与 retryable 语义自洽。
+
+    Args:
+        value: 待重建的准备结果对象。
+        candidate: 产生该结果的规划候选，作为一致性基准。
+
+    Returns:
+        重建后的 SingleEntryDispatchOutcome。
+
+    Raises:
+        TypeError: 结果、intent 或 allocation 类型不符。
+        ValueError: 身份、状态、版本或 retryable 与规划候选不匹配。
+    """
     if type(value) is not SingleEntryDispatchOutcome:
         raise TypeError("准备结果必须是精确 SingleEntryDispatchOutcome")
     if value.intent is None:
@@ -209,8 +230,21 @@ class SchedulerPreparationFailure(tuple):
         entry: QueueEntryRecord,
         released_allocations: int,
     ) -> SchedulerPreparationFailure:
-        """创建不保留异常对象的精确失败结果。"""
+        """创建不保留异常对象的精确失败结果。
 
+        Args:
+            candidate: 触发失败的规划候选。
+            error_code: 固定的非敏感错误码，须在允许集合内。
+            entry: 失败恢复提交后的队列投影。
+            released_allocations: 同事务释放的 GPU 分配数量。
+
+        Returns:
+            不持有原始异常对象的冻结失败结果。
+
+        Raises:
+            TypeError: 尝试子类化。
+            ValueError: 错误码非法、释放数越界，或队列投影不符合三种合法失败形态。
+        """
         if cls is not SchedulerPreparationFailure:
             raise TypeError("SchedulerPreparationFailure 不允许子类")
         rebuilt_candidate = _rebuild_candidate(candidate)
@@ -310,8 +344,24 @@ class SchedulerPreparationCounts(tuple):
         retryable: int,
         failed: int,
     ) -> SchedulerPreparationCounts:
-        """验证 exact 计数及总数不变量并创建冻结值。"""
+        """验证 exact 计数及总数不变量并创建冻结值。
 
+        Args:
+            scanned: 扫描的规划候选总数。
+            prepared: 新准备成功数。
+            replayed: 重放成功数。
+            no_capacity: 容量不足数。
+            blocked_no_runner: 缺少 runner 的阻断数。
+            retryable: 显式可重试数。
+            failed: 本地恢复失败数。
+
+        Returns:
+            各状态计数均落在 0..150 且总和等于 scanned 的冻结计数。
+
+        Raises:
+            TypeError: 尝试子类化。
+            ValueError: 计数非精确整数、越界或与 scanned 不一致。
+        """
         if cls is not SchedulerPreparationCounts:
             raise TypeError("SchedulerPreparationCounts 不允许子类")
         values = (
@@ -373,6 +423,7 @@ class SchedulerPreparationCounts(tuple):
 
 
 def _rebuild_counts(value: object) -> SchedulerPreparationCounts:
+    """重建计数对象，并核对底层 tuple 值与暴露字段完全一致。"""
     if type(value) is not SchedulerPreparationCounts:
         raise TypeError("counts 必须是精确 SchedulerPreparationCounts")
     raw_values = tuple(value)
@@ -414,8 +465,20 @@ class SchedulerPreparationBatch(tuple):
         items: tuple[SingleEntryDispatchOutcome | SchedulerPreparationFailure, ...],
         counts: SchedulerPreparationCounts,
     ) -> SchedulerPreparationBatch:
-        """按规划候选重建、绑定并创建精确批次。"""
+        """按规划候选重建、绑定并创建精确批次。
 
+        Args:
+            planned_candidates: 保持原规划顺序的候选证明。
+            items: 与候选一一对应的准备结果或失败结果。
+            counts: 各状态计数，必须与 items 实际状态分布一致。
+
+        Returns:
+            不可变的准备批次。
+
+        Raises:
+            TypeError: 尝试子类化、容器非精确 tuple 或 item 类型非法。
+            ValueError: 候选身份不完整或重复、失败与候选不匹配、计数与 item 状态不一致。
+        """
         if cls is not SchedulerPreparationBatch:
             raise TypeError("SchedulerPreparationBatch 不允许子类")
         if type(planned_candidates) is not tuple or type(items) is not tuple:
@@ -530,8 +593,20 @@ def prepare_planned_single_entries(
     resolve_job: Callable[[str], AuthoritativeSingleNodeJob | None],
     resolve_runner: Callable[[AuthoritativeSingleNodeJob], RunnerSelection | None],
 ) -> SchedulerPreparationBatch:
-    """按本地规划顺序逐一准备非 gang 队列候选。"""
+    """按本地规划顺序逐一准备非 gang 队列候选。
 
+    Args:
+        planning: 本轮调度规划结果，提供有序派发候选。
+        repository: 调度器声明式数据仓储。
+        resolve_job: 按任务 ID 解析权威单节点任务的回调。
+        resolve_runner: 为任务选定 runner 的回调。
+
+    Returns:
+        准备批次，逐项含正常结果或已安全恢复的失败结果及状态计数。
+
+    Raises:
+        TypeError: planning 或 repository 类型不符，或队列失败写入返回类型非法。
+    """
     if type(planning) is not SchedulerPlanningResult:
         raise TypeError("planning 必须是精确 SchedulerPlanningResult")
     if type(repository) is not SchedulerDataRepository:

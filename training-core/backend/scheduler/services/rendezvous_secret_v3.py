@@ -1,4 +1,4 @@
-"""Host-encrypted, restart-safe rendezvous secrets for declaration-only gangs."""
+"""面向纯声明式 gang 的宿主加密、重启安全的 rendezvous 密钥。"""
 
 from __future__ import annotations
 
@@ -20,10 +20,12 @@ _HEX_SECRET_PATTERN = r"[0-9a-f]{64}"
 
 
 class _GangSecretIdentityMismatchError(ValueError):
-    """Host material is well-formed but no longer owns the persisted claim."""
+    """宿主密钥材料格式合法，但已不再持有持久化的认领凭据。"""
 
 
 class GangSecretHost(Protocol):
+    """宿主密钥认领/解析/删除能力的最小协议，供用例注入。"""
+
     def host_claim_secret(
         self,
         namespace: str,
@@ -31,9 +33,13 @@ class GangSecretHost(Protocol):
         value: str,
         claim_token: str,
         **kwargs,
-    ) -> object: ...
+    ) -> object:
+        """认领并写入一条宿主密钥；已存在时由宿主判定冲突或重放。"""
+        ...
 
-    def host_resolve_secret(self, namespace: str, key: str) -> object: ...
+    def host_resolve_secret(self, namespace: str, key: str) -> object:
+        """读取并解密已认领的宿主密钥明文。"""
+        ...
 
     def host_delete_claimed_secret(
         self,
@@ -42,11 +48,15 @@ class GangSecretHost(Protocol):
         claim_token: str,
         claim_id: str,
         claim_generation: int,
-    ) -> object: ...
+    ) -> object:
+        """按 claim 身份比较删除宿主密钥，返回删除/重放/过期三态。"""
+        ...
 
 
 @dataclass(frozen=True)
 class GangRendezvousSecret:
+    """gang rendezvous 密钥及其 fencing 认领凭据快照。"""
+
     gang_id: str
     secret_ref: str
     claim_token: str = field(repr=False)
@@ -56,6 +66,7 @@ class GangRendezvousSecret:
     created: bool = False
 
     def __post_init__(self) -> None:
+        """校验 gang ID、引用与 token 的派生一致性，以及 claim 凭据与明文格式。"""
         _canonical_uuid(self.gang_id, field_name="gang_id")
         if self.secret_ref != _secret_ref(self.gang_id):
             raise ValueError("gang secret_ref 无效")
@@ -72,11 +83,14 @@ class GangRendezvousSecret:
 
 @dataclass(frozen=True)
 class GangSecretDeleteResult:
+    """密钥比较删除的结果三态：deleted、replayed、stale 必须恰好命中一个。"""
+
     deleted: bool
     replayed: bool
     stale: bool
 
     def __post_init__(self) -> None:
+        """校验三态均为 bool 且互斥（恰好一个为真）。"""
         outcomes = (self.deleted, self.replayed, self.stale)
         if any(type(value) is not bool for value in outcomes):
             raise TypeError("gang secret 删除结果必须是 bool")
@@ -85,6 +99,7 @@ class GangSecretDeleteResult:
 
 
 def _canonical_uuid(value: object, *, field_name: str) -> str:
+    """校验字符串为规范小写 UUID 形式，非规范写法一律拒绝。"""
     if type(value) is not str or value != value.strip():
         raise ValueError(f"{field_name} 无效")
     try:
@@ -98,6 +113,7 @@ def _canonical_uuid(value: object, *, field_name: str) -> str:
 
 
 def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为精确的 UTC datetime，并重建为规范 UTC 实例保留 fold 语义。"""
     if (
         type(value) is not datetime
         or value.tzinfo is None
@@ -118,16 +134,19 @@ def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
 
 
 def _claim_token(gang_id: str) -> str:
+    """由插件 ID 与 gang ID 派生确定性的 fencing 认领 token。"""
     return sha256(
         f"{_PLUGIN_ID}:gang-rendezvous:{gang_id}".encode("ascii")
     ).hexdigest()
 
 
 def _secret_ref(gang_id: str) -> str:
+    """构造宿主密钥的规范引用路径。"""
     return f"plugin-secret://{_PLUGIN_ID}/{_NAMESPACE}/{gang_id}"
 
 
 def _metadata(gang_id: str, root_job_id: str) -> dict[str, str]:
+    """构造宿主密钥的元数据，标注归属 gang、根任务与用途。"""
     return {
         "gang_id": gang_id,
         "root_job_id": root_job_id,
@@ -144,6 +163,22 @@ def _validate_claim_payload(
     expires_at: datetime,
     candidate: str,
 ) -> bool:
+    """校验宿主 claim 响应的结构与事实，并返回是否为新创建。
+
+    Args:
+        payload: 宿主 claim 响应载荷。
+        gang_id: 期望的 gang ID。
+        root_job_id: 期望的根任务 ID。
+        claim_token: 期望的 fencing 认领 token。
+        expires_at: 期望的过期时间。
+        candidate: 本次尝试写入的候选明文，用于确认宿主未回显明文。
+
+    Returns:
+        True 表示本次为新建，False 表示命中已有密钥。
+
+    Raises:
+        ValueError: 响应字段集合、身份、版本、元数据、过期时间或认领凭据不符。
+    """
     if type(payload) is not dict or set(payload) != {
         "plugin_id",
         "namespace",
@@ -199,6 +234,21 @@ def _validate_resolved(
     claim_token: str,
     created: bool,
 ) -> GangRendezvousSecret:
+    """校验宿主 resolve 响应的结构与事实，并重建密钥快照。
+
+    Args:
+        resolved: 宿主 resolve 响应对象。
+        gang_id: 期望的 gang ID。
+        claim_token: 期望的 fencing 认领 token。
+        created: 是否标记为新建。
+
+    Returns:
+        校验通过的 GangRendezvousSecret。
+
+    Raises:
+        ValueError: 响应缺属性、身份或版本不符，或字段结构非法。
+        _GangSecretIdentityMismatchError: 认领 token 不匹配，表示 fencing 身份已失效。
+    """
     try:
         plugin_id = resolved.plugin_id
         namespace = resolved.namespace
@@ -252,8 +302,22 @@ def ensure_gang_rendezvous_secret(
     expires_at: datetime,
     now: datetime,
 ) -> GangRendezvousSecret:
-    """Create once or resolve the winner after a concurrent/crash replay."""
+    """创建一次密钥，或在并发/崩溃重放后解析出既有胜者的密钥。
 
+    Args:
+        host: 宿主密钥能力协议实现。
+        gang_id: gang ID，须为规范 UUID。
+        root_job_id: 根任务 ID，须为规范 UUID。
+        expires_at: 密钥过期时间，须为精确 UTC datetime。
+        now: 当前时间基准，须为精确 UTC datetime。
+
+    Returns:
+        密钥快照；claim 冲突时转为解析既有密钥。
+
+    Raises:
+        ValueError: 身份、时间或期限区间（不得超过 7 天）校验失败。
+        RuntimeError: 系统随机数生成器返回非法值。
+    """
     gang_id = _canonical_uuid(gang_id, field_name="gang_id")
     root_job_id = _canonical_uuid(root_job_id, field_name="root_job_id")
     current_time = _strict_utc_datetime(now, field_name="now")
@@ -299,6 +363,18 @@ def resolve_gang_rendezvous_secret(
     *,
     gang_id: str,
 ) -> GangRendezvousSecret:
+    """解析并解密既有的 gang rendezvous 密钥，供重放路径复用。
+
+    Args:
+        host: 宿主密钥能力协议实现。
+        gang_id: gang ID，须为规范 UUID。
+
+    Returns:
+        校验通过的密钥快照，created 标记为 False。
+
+    Raises:
+        ValueError: gang_id 非规范 UUID，或 resolve 响应身份与 fencing token 不符。
+    """
     gang_id = _canonical_uuid(gang_id, field_name="gang_id")
     claim_token = _claim_token(gang_id)
     resolved = host.host_resolve_secret(_NAMESPACE, gang_id)
@@ -317,6 +393,20 @@ def delete_gang_rendezvous_secret(
     claim_id: str,
     claim_generation: int,
 ) -> GangSecretDeleteResult:
+    """按 claim 身份比较删除 gang rendezvous 密钥，防止误删更新的认领。
+
+    Args:
+        host: 宿主密钥能力协议实现。
+        gang_id: gang ID，须为规范 UUID。
+        claim_id: 期望删除的认领 ID，须为规范 UUID。
+        claim_generation: 期望的认领代号，须为正整数。
+
+    Returns:
+        删除结果三态字典封装。
+
+    Raises:
+        ValueError: 身份、代号非法，或宿主比较删除响应结构不符。
+    """
     gang_id = _canonical_uuid(gang_id, field_name="gang_id")
     claim_id = _canonical_uuid(claim_id, field_name="claim_id")
     if type(claim_generation) is not int or not 1 <= claim_generation <= 2**63 - 1:

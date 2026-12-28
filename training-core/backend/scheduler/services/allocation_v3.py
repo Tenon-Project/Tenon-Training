@@ -25,6 +25,12 @@ class GpuCapacityUnavailable(RuntimeError):
     """当前声明式设备目录没有满足请求的同节点 GPU 组合。"""
 
     def __init__(self, message: str = "", *, waiting_reason: str = "资源预留冲突，等待重新调度"):
+        """记录异常文案，并额外携带供队列等待原因展示的说明。
+
+        Args:
+            message: 异常文案，作为 RuntimeError 的参数。
+            waiting_reason: 任务在队列中等待时向用户展示的等待原因。
+        """
         super().__init__(message)
         self.waiting_reason = waiting_reason
 
@@ -51,6 +57,8 @@ def is_gpu_allocatable_backend(accelerator_backend: object) -> bool:
 
 @dataclass(frozen=True)
 class SingleNodeGpuAllocationRequest:
+    """单节点 GPU/CPU 资源分配请求，构造时即完成严格校验。"""
+
     job_id: str
     count: int
     vendor: str
@@ -65,6 +73,7 @@ class SingleNodeGpuAllocationRequest:
     scope: PoolScope | None = None
 
     def __post_init__(self) -> None:
+        """校验资源种类及各项参数；CPU 任务额外禁止申请设备、显存、MIG 与型号。"""
         if self.kind not in ("gpu", "cpu"):
             raise ValueError("资源请求 kind 只支持 gpu 或 cpu")
         if self.kind == "cpu":
@@ -128,12 +137,16 @@ class SingleNodeGpuAllocationRequest:
 
 @dataclass(frozen=True)
 class SingleNodeGpuAllocationResult:
+    """单节点 GPU 预留结果：目标节点与其上的分配记录。"""
+
     node_uuid: str
     allocations: tuple[GpuAllocationRecord, ...]
 
 
 @dataclass(frozen=True)
 class SingleNodeQueueAllocationResult:
+    """队列领取与资源预留的联合结果，含候选是否已被领取的标记。"""
+
     entry: QueueEntryRecord
     node_uuid: str
     allocations: tuple[GpuAllocationRecord, ...]
@@ -142,10 +155,13 @@ class SingleNodeQueueAllocationResult:
 
 @dataclass(frozen=True)
 class GangGpuAllocationRequest:
+    """Gang GPU 分配请求：单节点请求加上期望成员数。"""
+
     allocation: SingleNodeGpuAllocationRequest
     expected_members: int
 
     def __post_init__(self) -> None:
+        """校验内层请求类型与成员数区间（2 到 500）。"""
         if not isinstance(self.allocation, SingleNodeGpuAllocationRequest):
             raise TypeError("allocation 必须是 SingleNodeGpuAllocationRequest")
         if (
@@ -158,17 +174,23 @@ class GangGpuAllocationRequest:
 
 @dataclass(frozen=True)
 class GangNodeGpuAllocation:
+    """单个 gang 成员的节点级 GPU 分配。"""
+
     node_uuid: str
     allocations: tuple[GpuAllocationRecord, ...]
 
 
 @dataclass(frozen=True)
 class GangGpuAllocationResult:
+    """Gang GPU 预留结果：各成员节点及其分配记录。"""
+
     nodes: tuple[GangNodeGpuAllocation, ...]
 
 
 @dataclass(frozen=True)
 class GangQueueAllocationResult:
+    """Gang 派发准备结果：GangSet、队列条目、成员分配与派发计划。"""
+
     gang: GangSetRecord
     entry: QueueEntryRecord
     nodes: tuple[GangNodeGpuAllocation, ...]
@@ -178,6 +200,8 @@ class GangQueueAllocationResult:
 
 @dataclass(frozen=True)
 class _GpuCandidates:
+    """候选设备快照：各节点的空闲可选集合、在线设备总数与单节点最大匹配数。"""
+
     idle: dict[str, list[GpuAllocationSelection]]
     online: int
     max_matching_per_node: int
@@ -188,6 +212,15 @@ def _gpu_candidates(
     *,
     request: SingleNodeGpuAllocationRequest,
 ) -> _GpuCandidates:
+    """按资源池、节点约束、厂商、型号、显存与 MIG 条件筛选候选 GPU 设备。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        request: 单节点资源分配请求。
+
+    Returns:
+        候选快照：各节点的空闲可选集合、在线设备总数与单节点最大匹配数。
+    """
     busy_ids = frozenset(
         slot.id
         for slot in repository.list_online_gpu_capacity_slots()
@@ -246,6 +279,19 @@ def _select_single_node_gpu_allocations(
     *,
     request: SingleNodeGpuAllocationRequest,
 ) -> tuple[str, tuple[GpuAllocationSelection, ...]]:
+    """在候选节点中选定一个并取出所需数量的空闲 GPU。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        request: 单节点资源分配请求。
+
+    Returns:
+        (目标节点 UUID, 选中的分配选项) 二元组。
+
+    Raises:
+        GpuCapacityUnavailable: 无在线设备、空闲卡不足、CPU/内存不足或无匹配节点，
+            并按具体原因给出可展示的等待原因。
+    """
     candidates = _gpu_candidates(repository, request=request)
     nodes = sorted(node for node, cards in candidates.idle.items() if len(cards) >= request.count)
     if nodes and request.compute is not None:
@@ -276,7 +322,19 @@ def reserve_gang_gpu_allocation(
     *,
     request: GangGpuAllocationRequest,
 ) -> GangGpuAllocationResult:
-    """在多个不同在线节点选择 GPU，并一次性原子预留所有 gang 成员。"""
+    """在多个不同在线节点选择 GPU，并一次性原子预留所有 gang 成员。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        request: Gang GPU 分配请求。
+
+    Returns:
+        各成员节点及其 GPU 分配记录；已存在完整预留时直接重放。
+
+    Raises:
+        TypeError: request 不是 GangGpuAllocationRequest。
+        GpuCapacityUnavailable: 无满足请求的多节点 GPU 容量或预留冲突。
+    """
     if not isinstance(request, GangGpuAllocationRequest):
         raise TypeError("request 必须是 GangGpuAllocationRequest")
     replay = _replayed_gang_gpu_allocation(repository, request=request)
@@ -295,6 +353,11 @@ def _select_gang_gpu_allocations(
     *,
     request: GangGpuAllocationRequest,
 ) -> tuple[tuple[str, tuple[GpuAllocationSelection, ...]], ...]:
+    """按节点序挑选足够的空闲卡，凑齐期望成员数即停止。
+
+    Raises:
+        GpuCapacityUnavailable: 可用节点数不足期望成员数。
+    """
     eligible_by_node = _gpu_candidates(repository, request=request.allocation).idle
     selected_by_node: list[tuple[str, tuple[GpuAllocationSelection, ...]]] = []
     for node_uuid in sorted(eligible_by_node):
@@ -315,6 +378,19 @@ def _reserve_selected_gang_gpu_allocations(
     request: GangGpuAllocationRequest,
     selected_by_node: tuple[tuple[str, tuple[GpuAllocationSelection, ...]], ...],
 ) -> GangGpuAllocationResult:
+    """把已选定的各节点 GPU 选项一次性提交为原子预留。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        request: Gang GPU 分配请求。
+        selected_by_node: 各节点已选定的分配选项。
+
+    Returns:
+        按节点归组的 GPU 分配结果。
+
+    Raises:
+        GpuCapacityUnavailable: 仓储预留冲突（设备已被他人占用）。
+    """
     selections = tuple(
         selection
         for _node_uuid, node_selections in selected_by_node
@@ -358,6 +434,20 @@ def _replayed_gang_gpu_selections(
     runner_kind: str,
     runner_plugin_id: str,
 ) -> tuple[tuple[str, tuple[GpuAllocationSelection, ...]], ...] | None:
+    """把已有的 gang GPU 预留还原为成员分配计划；无完整预留时返回 None。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        request: Gang GPU 分配请求。
+        runner_kind: 目标 runner 类型，须与持久计划一致。
+        runner_plugin_id: 目标 runner 插件 ID，须与持久计划一致。
+
+    Returns:
+        各节点的分配选项；不存在可重放的完整预留时返回 None。
+
+    Raises:
+        GpuCapacityUnavailable: 预留缺少队列计划、成员计划数不一致或与 runner 不匹配。
+    """
     replay = _replayed_gang_gpu_allocation(repository, request=request)
     if replay is None:
         return None
@@ -420,7 +510,24 @@ def prepare_gang_gpu_dispatch(
     runner_kind: str,
     runner_plugin_id: str,
 ) -> GangQueueAllocationResult:
-    """原子准备 GangSet、队列和 GPU；rendezvous 缓存写入由提交后消费者执行。"""
+    """原子准备 GangSet、队列和 GPU；rendezvous 缓存写入由提交后消费者执行。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        entry_id: 队列条目 ID。
+        rendezvous_master_port: rendezvous 主节点端口。
+        request: Gang GPU 分配请求。
+        runner_kind: 目标 runner 类型。
+        runner_plugin_id: 目标 runner 插件 ID。
+
+    Returns:
+        Gang 派发准备结果，含 GangSet、队列条目、成员分配与派发计划。
+
+    Raises:
+        TypeError: request 不是 GangGpuAllocationRequest。
+        ValueError: entry_id 非法。
+        GpuCapacityUnavailable: 预留冲突或无满足请求的多节点容量。
+    """
     if not isinstance(request, GangGpuAllocationRequest):
         raise TypeError("request 必须是 GangGpuAllocationRequest")
     if not isinstance(entry_id, str) or not entry_id or entry_id != entry_id.strip():
@@ -480,6 +587,18 @@ def _replayed_gang_gpu_allocation(
     *,
     request: GangGpuAllocationRequest,
 ) -> GangGpuAllocationResult | None:
+    """核对任务已有的 GPU 预留是否仍完整满足请求条件。
+
+    只有分配数量、设备在线状态、节点归属、资源池、厂商、型号、显存与 MIG 语义
+    全部匹配，且恰好分布在期望成员数的节点上时才算可重放。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        request: Gang GPU 分配请求。
+
+    Returns:
+        可重放的分配结果；任一条件不满足时返回 None（表示需要重新选择）。
+    """
     allocation_request = request.allocation
     allocations = tuple(
         allocation
@@ -567,7 +686,16 @@ def _replayed_single_node_cpu_claim(
     entry_id: str,
     request: SingleNodeGpuAllocationRequest,
 ) -> str | None:
-    """重放处于 allocating 的 CPU 任务领取：零 GPU 分配是唯一合法形态。"""
+    """重放处于 allocating 的 CPU 任务领取：零 GPU 分配是唯一合法形态。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        entry_id: 队列条目 ID。
+        request: 单节点资源分配请求，kind 必须为 cpu。
+
+    Returns:
+        可重放的节点 UUID；条目不在 allocating 或存在 GPU 分配时返回 None。
+    """
     entry = repository.get_queue_entry_by_job(request.job_id)
     if entry is None or entry.id != entry_id or entry.state != "allocating":
         return None
@@ -592,7 +720,22 @@ def _claim_and_reserve_single_node_cpu_slot(
     expected_entry_state: str | None,
     expected_entry_version: int | None,
 ) -> SingleNodeQueueAllocationResult:
-    """CPU 任务领取：等待项原子推进为 allocating，且不创建任何 GPU 分配。"""
+    """CPU 任务领取：等待项原子推进为 allocating，且不创建任何 GPU 分配。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        entry_id: 队列条目 ID。
+        request: 单节点资源分配请求，kind 必须为 cpu。
+        expected_entry_state: 期望的候选状态，用于乐观并发校验。
+        expected_entry_version: 期望的候选版本号。
+
+    Returns:
+        队列领取结果，allocations 恒为空。
+
+    Raises:
+        StaleSingleEntryDispatchCandidate: allocating 重放时 CPU 领取已发生变化。
+        GpuCapacityUnavailable: 无可调度节点、算力不足或队列领取冲突。
+    """
     replay_allocations: tuple[GpuAllocationRecord, ...] | None = None
     if expected_entry_state == "allocating":
         node_uuid = _replayed_single_node_cpu_claim(
@@ -648,7 +791,19 @@ def reserve_single_node_gpu_allocation(
     *,
     request: SingleNodeGpuAllocationRequest,
 ) -> SingleNodeGpuAllocationResult:
-    """选择同一在线节点的空闲 GPU，并由仓储在一个数据事务内创建预留。"""
+    """选择同一在线节点的空闲 GPU，并由仓储在一个数据事务内创建预留。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        request: 单节点资源分配请求。
+
+    Returns:
+        目标节点与其上的 GPU 分配记录。
+
+    Raises:
+        TypeError: request 不是 SingleNodeGpuAllocationRequest。
+        GpuCapacityUnavailable: 容量不足或预留冲突。
+    """
     if not isinstance(request, SingleNodeGpuAllocationRequest):
         raise TypeError("request 必须是 SingleNodeGpuAllocationRequest")
     node_uuid, selections = _select_single_node_gpu_allocations(repository, request=request)
@@ -678,6 +833,19 @@ def _replayed_single_node_queue_selection(
     tuple[GpuAllocationSelection, ...],
     tuple[GpuAllocationRecord, ...],
 ] | None:
+    """核对任务已有的单节点 GPU 预留能否还原为一致的分配选项。
+
+    要求分配数量恰为请求数量、全部设备在线且落在同一节点，并满足资源池、厂商、
+    型号、显存与 MIG 语义。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        entry_id: 队列条目 ID。
+        request: 单节点资源分配请求。
+
+    Returns:
+        (节点 UUID, 分配选项, 既有分配记录) 三元组；不可重放时返回 None。
+    """
     entry = repository.get_queue_entry_by_job(request.job_id)
     if entry is None or entry.id != entry_id or entry.state != "allocating":
         return None
@@ -745,7 +913,24 @@ def claim_and_reserve_single_node_gpu_allocation(
     expected_entry_state: str | None = None,
     expected_entry_version: int | None = None,
 ) -> SingleNodeQueueAllocationResult:
-    """在同一数据事务内领取等待队列项并预留经版本校验的 GPU。"""
+    """在同一数据事务内领取等待队列项并预留经版本校验的 GPU。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        entry_id: 队列条目 ID。
+        request: 单节点资源分配请求；kind 为 cpu 时走零分配路径。
+        expected_entry_state: 期望的候选状态，只允许 waiting 或 allocating。
+        expected_entry_version: 期望的候选版本号，须与 state 同时提供。
+
+    Returns:
+        队列领取与资源预留的联合结果。
+
+    Raises:
+        TypeError: request 不是 SingleNodeGpuAllocationRequest。
+        ValueError: entry_id 非法，或 state/version 未成对提供或取值非法。
+        StaleSingleEntryDispatchCandidate: 重放路径的候选已过期。
+        GpuCapacityUnavailable: 容量不足、算力不足或预留冲突。
+    """
     if not isinstance(request, SingleNodeGpuAllocationRequest):
         raise TypeError("request 必须是 SingleNodeGpuAllocationRequest")
     if not isinstance(entry_id, str) or not entry_id or entry_id != entry_id.strip():

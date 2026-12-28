@@ -212,6 +212,11 @@ def _schedule_compensated_retry(
     permanent = _PERMANENT_LAUNCH_FAILURES.get(error_type)
     try:
         def _reset_job_execution(active_transaction: DataTransaction) -> None:
+            """在给定事务内清空任务的执行绑定，把任务退回 queued 等待重新派发。
+
+            Args:
+                active_transaction: 当前调度事务，补偿写入必须与之同事务提交。
+            """
             # 补偿重试必须是完整 requeue：条目重新领取会推进派发 epoch
             # （新 dispatch_id/执行句柄/时间戳），任务行若保留旧执行绑定，
             # 下一轮 ensure 与 Runner prepare 的句柄比对必然冲突，任务会
@@ -328,6 +333,19 @@ def _strict_identity(
     field_name: str,
     maximum: int = 128,
 ) -> str:
+    """严格校验标识文本：非空、无首尾空白、可 UTF-8 编码且不含控制与不安全字符。
+
+    Args:
+        value: 待校验的原始值。
+        field_name: 字段名，用于生成错误文案。
+        maximum: 最大字符数，默认 128。
+
+    Returns:
+        原样返回的校验通过标识。
+
+    Raises:
+        ValueError: 为空、含首尾空白、超长、非法 UTF-8 或含不安全字符。
+    """
     if type(value) is not str or not value or value != value.strip():
         raise ValueError(f"{field_name} 无效")
     if len(value) > maximum:
@@ -354,12 +372,14 @@ def _strict_exact_int(
     minimum: int,
     maximum: int,
 ) -> int:
+    """校验整数值为精确 int 且落在闭区间内。"""
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{field_name} 无效")
     return value
 
 
 def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为精确 UTC datetime，并重建为规范 UTC 实例保留 fold 语义。"""
     if (
         type(value) is not datetime
         or value.tzinfo is None
@@ -380,6 +400,17 @@ def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
 
 
 def _exact_tree_equal(left: object, right: object) -> bool:
+    """递归比较两棵数据树，要求类型、键序与元素完全一致。
+
+    用于确认 Core 返回的任务快照与请求预期逐项相同，而不是仅值相等。
+
+    Args:
+        left: 左侧数据树。
+        right: 右侧数据树。
+
+    Returns:
+        两者是否在所有层级上精确相等。
+    """
     if type(left) is not type(right):
         return False
     if type(left) is dict:
@@ -394,6 +425,18 @@ def _exact_tree_equal(left: object, right: object) -> bool:
 
 
 def _rebuild_intent(value: object) -> SingleEntryDispatchIntent:
+    """按字段重建派发意图及其分配项，并复验重建结果与原值相等。
+
+    Args:
+        value: 待重建的派发意图。
+
+    Returns:
+        与原值完全一致的新派发意图实例。
+
+    Raises:
+        TypeError: 意图或分配项类型不符。
+        ValueError: transitioned_at 非精确 UTC，或重建结果不一致。
+    """
     if type(value) is not SingleEntryDispatchIntent:
         raise TypeError("delivery intent 必须是精确 SingleEntryDispatchIntent")
     if type(value.allocations) is not tuple:
@@ -431,6 +474,18 @@ def _rebuild_intent(value: object) -> SingleEntryDispatchIntent:
 def _rebuild_preparation_batch(
     value: object,
 ) -> tuple[SingleEntryDispatchOutcome | SchedulerPreparationFailure, ...]:
+    """复验准备批次的底层 tuple 与属性访问一致，并取出其中的结果项。
+
+    Args:
+        value: 准备批次对象。
+
+    Returns:
+        批次内的派发结论与失败记录元组。
+
+    Raises:
+        TypeError: 批次类型或内部容器类型不符。
+        ValueError: tuple 长度不符，或重建结果与底层 tuple 不一致。
+    """
     if type(value) is not SchedulerPreparationBatch:
         raise TypeError("preparation batch 必须是精确 SchedulerPreparationBatch")
     raw = tuple(value)
@@ -453,6 +508,18 @@ def _rebuild_preparation_batch(
 
 
 def _rebuild_receipt(value: object) -> RunnerDispatchReceipt:
+    """重建 Runner 派发回执并复验重建结果与原值相等。
+
+    Args:
+        value: 待重建的派发回执。
+
+    Returns:
+        与原值完全一致的回执实例。
+
+    Raises:
+        TypeError: 回执类型不符。
+        ValueError: 重建结果不一致。
+    """
     if type(value) is not RunnerDispatchReceipt:
         raise TypeError("delivery receipt 必须是精确 RunnerDispatchReceipt")
     rebuilt = RunnerDispatchReceipt(
@@ -470,6 +537,18 @@ def _rebuild_receipt(value: object) -> RunnerDispatchReceipt:
 
 
 def _rebuild_acknowledgement(value: object) -> DispatchAcknowledgement:
+    """重建本地派发 ACK 结论并复验重建结果与原值相等。
+
+    Args:
+        value: 待重建的 ACK 结论。
+
+    Returns:
+        与原值完全一致的 ACK 结论实例。
+
+    Raises:
+        TypeError: ACK 结论类型不符。
+        ValueError: 重建结果不一致。
+    """
     if type(value) is not DispatchAcknowledgement:
         raise TypeError("delivery acknowledgement 必须是精确 DispatchAcknowledgement")
     rebuilt = DispatchAcknowledgement(
@@ -498,6 +577,24 @@ class SchedulerDeliveryItem(tuple):
         receipt: RunnerDispatchReceipt | None,
         acknowledgement: DispatchAcknowledgement | None,
     ) -> SchedulerDeliveryItem:
+        """校验准备状态与交付状态的组合，并绑定回执与 ACK 后创建冻结值。
+
+        Args:
+            cls: 被实例化的类，必须是精确 SchedulerDeliveryItem。
+            entry_id: 队列条目 ID。
+            job_id: 训练任务 ID。
+            preparation_status: 准备阶段结论。
+            status: 交付阶段结论。
+            receipt: Runner 派发回执，仅在需要回执的状态下允许存在。
+            acknowledgement: 本地 ACK 结论，仅在已 ACK 的状态下允许存在。
+
+        Returns:
+            冻结后的交付条目 tuple。
+
+        Raises:
+            TypeError: 尝试子类化，或回执/ACK 类型不符。
+            ValueError: 状态枚举非法、状态与回执/ACK 组合矛盾或身份不匹配。
+        """
         if cls is not SchedulerDeliveryItem:
             raise TypeError("SchedulerDeliveryItem 不允许子类")
         entry = _strict_identity(entry_id, field_name="delivery entry_id")
@@ -558,30 +655,48 @@ class SchedulerDeliveryItem(tuple):
 
     @property
     def entry_id(self) -> str:
+        """返回队列条目 ID。"""
         return self[0]
 
     @property
     def job_id(self) -> str:
+        """返回训练任务 ID。"""
         return self[1]
 
     @property
     def preparation_status(self) -> str:
+        """返回准备阶段结论。"""
         return self[2]
 
     @property
     def status(self) -> str:
+        """返回交付阶段结论。"""
         return self[3]
 
     @property
     def receipt(self) -> RunnerDispatchReceipt | None:
+        """返回 Runner 派发回执；无回执状态为 None。"""
         return self[4]
 
     @property
     def acknowledgement(self) -> DispatchAcknowledgement | None:
+        """返回本地 ACK 结论；未 ACK 状态为 None。"""
         return self[5]
 
 
 def _rebuild_delivery_item(value: object) -> SchedulerDeliveryItem:
+    """复验交付条目的属性访问与底层 tuple 一致后重建。
+
+    Args:
+        value: 待重建的交付条目。
+
+    Returns:
+        与原值完全一致的新交付条目实例。
+
+    Raises:
+        TypeError: 条目类型不符。
+        ValueError: tuple 长度不符、字段与底层不一致或重建结果不一致。
+    """
     if type(value) is not SchedulerDeliveryItem:
         raise TypeError("delivery item 必须是精确 SchedulerDeliveryItem")
     raw = tuple(value)
@@ -622,6 +737,29 @@ class SchedulerDeliveryCounts(tuple):
         acknowledged: int,
         ack_replayed: int,
     ) -> SchedulerDeliveryCounts:
+        """校验各状态计数为有界精确整数，且分项之和等于 total。
+
+        Args:
+            cls: 被实例化的类，必须是精确 SchedulerDeliveryCounts。
+            total: 批次总条目数。
+            skipped: 跳过数。
+            build_failed: 信封构建失败数。
+            core_ensure_retryable: Core ensure 可重试数。
+            in_progress: 进行中数。
+            compensated: 已补偿数。
+            uncertain: 状态不确定数。
+            core_commit_retryable: Core commit 可重试数。
+            ack_retryable: ACK 可重试数。
+            acknowledged: 首次 ACK 成功数。
+            ack_replayed: 重放 ACK 数。
+
+        Returns:
+            冻结后的计数 tuple。
+
+        Raises:
+            TypeError: 尝试子类化。
+            ValueError: 计数非精确整数、超出 0 到 150，或与 total 不一致。
+        """
         if cls is not SchedulerDeliveryCounts:
             raise TypeError("SchedulerDeliveryCounts 不允许子类")
         values = (
@@ -645,50 +783,73 @@ class SchedulerDeliveryCounts(tuple):
 
     @property
     def total(self) -> int:
+        """返回批次总条目数。"""
         return self[0]
 
     @property
     def skipped(self) -> int:
+        """返回跳过数。"""
         return self[1]
 
     @property
     def build_failed(self) -> int:
+        """返回信封构建失败数。"""
         return self[2]
 
     @property
     def in_progress(self) -> int:
+        """返回进行中数。"""
         return self[4]
 
     @property
     def core_ensure_retryable(self) -> int:
+        """返回 Core ensure 可重试数。"""
         return self[3]
 
     @property
     def compensated(self) -> int:
+        """返回已补偿数。"""
         return self[5]
 
     @property
     def uncertain(self) -> int:
+        """返回状态不确定数。"""
         return self[6]
 
     @property
     def core_commit_retryable(self) -> int:
+        """返回 Core commit 可重试数。"""
         return self[7]
 
     @property
     def ack_retryable(self) -> int:
+        """返回 ACK 可重试数。"""
         return self[8]
 
     @property
     def acknowledged(self) -> int:
+        """返回首次 ACK 成功数。"""
         return self[9]
 
     @property
     def ack_replayed(self) -> int:
+        """返回重放 ACK 数。"""
         return self[10]
 
 
 def _rebuild_delivery_counts(value: object) -> SchedulerDeliveryCounts:
+    """复验计数的属性访问与底层 tuple 一致后重建。
+
+    Args:
+        value: 待重建的计数对象。
+
+    Returns:
+        与原值完全一致的计数实例。
+
+    Raises:
+        TypeError: 计数类型不符。
+        ValueError: tuple 长度不符、字段与底层不一致或重建结果不一致。
+    """
     if type(value) is not SchedulerDeliveryCounts:
         raise TypeError("delivery counts 必须是精确 SchedulerDeliveryCounts")
     raw = tuple(value)
@@ -725,6 +886,20 @@ class SchedulerDeliveryBatch(tuple):
         items: tuple[SchedulerDeliveryItem, ...],
         counts: SchedulerDeliveryCounts,
     ) -> SchedulerDeliveryBatch:
+        """逐项重建交付条目，并按实际状态重算计数后校验一致。
+
+        Args:
+            cls: 被实例化的类，必须是精确 SchedulerDeliveryBatch。
+            items: 按准备顺序排列的交付条目。
+            counts: 声称的状态计数。
+
+        Returns:
+            冻结后的交付批次 tuple。
+
+        Raises:
+            TypeError: 尝试子类化，或条目容器类型不符。
+            ValueError: 条目身份重复、计数与条目实际状态不一致。
+        """
         if cls is not SchedulerDeliveryBatch:
             raise TypeError("SchedulerDeliveryBatch 不允许子类")
         if type(items) is not tuple:
@@ -760,10 +935,12 @@ class SchedulerDeliveryBatch(tuple):
 
     @property
     def items(self) -> tuple[SchedulerDeliveryItem, ...]:
+        """返回按准备顺序排列的交付条目。"""
         return self[0]
 
     @property
     def counts(self) -> SchedulerDeliveryCounts:
+        """返回与条目实际状态一致的状态计数。"""
         return self[1]
 
 
@@ -772,6 +949,22 @@ def _envelope_payload(
     *,
     intent: SingleEntryDispatchIntent,
 ) -> tuple[RunnerDispatchEnvelope, dict[str, object]]:
+    """复验 Runner 信封与派发意图完全一致，并取出可发布的公开载荷。
+
+    校验覆盖信封底层 tuple shape、内嵌意图、authoritative job 事实、
+    payload 各身份字段、project 归属与 GPU 分配结构。
+
+    Args:
+        envelope: 信封构建器返回的信封对象。
+        intent: 对应的派发意图。
+
+    Returns:
+        (信封对象, 公开载荷 dict) 二元组。
+
+    Raises:
+        TypeError: 信封或载荷容器类型不符。
+        ValueError: 信封与意图在任一身份或事实字段上不匹配。
+    """
     if type(envelope) is not RunnerDispatchEnvelope:
         raise TypeError("envelope builder 必须返回精确 RunnerDispatchEnvelope")
     raw = tuple(envelope)
@@ -817,6 +1010,20 @@ def _receipt_from_runner_result(
     envelope: RunnerDispatchEnvelope,
     intent: SingleEntryDispatchIntent,
 ) -> RunnerDispatchReceipt:
+    """把 Runner 派发结果重建为回执 DTO，并核对与信封、意图完全一致。
+
+    Args:
+        value: Runner 返回的派发结果 dict。
+        envelope: 本次派发使用的信封。
+        intent: 对应的派发意图。
+
+    Returns:
+        校验通过的回执对象。
+
+    Raises:
+        TypeError: 结果字段集合不精确。
+        ValueError: 回执与信封或意图在任一身份字段上不匹配。
+    """
     if type(value) is not dict or frozenset(value) != _RECEIPT_FIELDS:
         raise TypeError("Runner delivery result 字段集合无效")
     receipt = RunnerDispatchReceipt(
@@ -845,6 +1052,18 @@ def _core_request(
     intent: SingleEntryDispatchIntent,
     envelope: RunnerDispatchEnvelope,
 ) -> dict[str, object]:
+    """由派发意图与信封组装调用 Core 的固定字段请求体。
+
+    Args:
+        intent: 派发意图。
+        envelope: 本次派发使用的信封。
+
+    Returns:
+        字段集合精确等于 Core 请求契约的 dict。
+
+    Raises:
+        ValueError: 字段集合与契约不符，或标识/时间字段校验失败。
+    """
     current = _rebuild_intent(intent)
     dispatch_id = _strict_identity(
         envelope.dispatch_id,
@@ -881,6 +1100,25 @@ def _validate_core_result(
     callback_request: dict[str, object],
     operation: str,
 ) -> tuple[str, bool, str]:
+    """严格校验 Core ensure / commit 的响应与请求逐项一致。
+
+    校验覆盖响应字段集合、phase 与 replayed 组合、委托引用约束、
+    allocation_ids 无别名且无重复、任务版本按 phase 精确推进、
+    各身份字段与请求相同，以及 state / state_changed_at 匹配。
+
+    Args:
+        value: Core 返回的响应 dict。
+        request: 本次发出的请求体。
+        callback_request: 回调路径使用的等价请求体。
+        operation: 操作类型，取 ensure 或 commit。
+
+    Returns:
+        (phase, replayed, 任务状态) 三元组。
+
+    Raises:
+        TypeError: 请求或响应容器类型、字段集合不符。
+        ValueError: phase、版本、身份或 allocation 集合与请求不匹配。
+    """
     if type(request) is not dict or frozenset(request) != _CORE_REQUEST_FIELDS:
         raise TypeError("core request 必须是精确固定字段 dict")
     if (
@@ -1003,6 +1241,14 @@ def _validate_core_result(
 
 
 def _delivery_counts(items: tuple[SchedulerDeliveryItem, ...]) -> SchedulerDeliveryCounts:
+    """按交付条目的实际状态统计各分类计数。
+
+    Args:
+        items: 交付条目元组。
+
+    Returns:
+        与条目实际状态一致的冻结计数对象。
+    """
     return SchedulerDeliveryCounts(
         total=len(items),
         skipped=sum(item.status == "skipped" for item in items),
@@ -1031,7 +1277,28 @@ def deliver_prepared_single_entries(
     deliver_runner: Callable[[str, str, str, dict[str, object]], object],
     durable_dispatch: bool = False,
 ) -> SchedulerDeliveryBatch:
-    """按 Core ensure、Runner、Core commit、Queue ACK 顺序协调派发。"""
+    """按 Core ensure、Runner、Core commit、Queue ACK 顺序协调派发。
+
+    每个准备结果独立收敛为一个交付结论：准备失败的条目就地结清为失败终态，
+    信封构建失败记为 build_failed，Runner 侧异常按「可安全重试 / 进行中 /
+    不确定」分别落 compensated、in_progress、uncertain，Core commit 与本地
+    ACK 失败分别记为可重试状态，全部成功后结清派发台账。
+
+    Args:
+        preparation: 调度准备批次。
+        repository: 调度器声明式数据仓储。
+        build_envelope: 由派发意图构建 Runner 信封的回调。
+        deliver_core: 调用 Core 服务的回调。
+        deliver_runner: 向 Runner 派发任务的回调。
+        durable_dispatch: 是否走持久派发台账路径（记录补偿账本与版本证明）。
+
+    Returns:
+        含逐条交付结论与精确状态计数的冻结批次。
+
+    Raises:
+        TypeError: 准备批次、仓储或回调类型不符。
+        ValueError: 回调返回的信封或 Core 响应与派发意图不一致。
+    """
 
     prepared_items = _rebuild_preparation_batch(preparation)
     if type(repository) is not SchedulerDataRepository:
@@ -1254,7 +1521,7 @@ def deliver_prepared_single_entries(
             # 不按 error_type 还原，RunnerDispatchCompensatedError 的「可安全
             # 重试」语义就丢了，任务会按 uncertain 永久锁死。
             if read_optional_member(exc, lambda member: member.error_type, None) == "RunnerDispatchInProgressError":
-                # Claimed dispatch is still preparing; poll the same dispatch identity.
+                # 已认领的派发仍在准备中；按同一派发身份继续轮询。
                 status = "in_progress"
             elif _compensated_dispatch_type(exc):
                 if durable_dispatch:

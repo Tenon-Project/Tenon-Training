@@ -54,6 +54,7 @@ _SENSITIVE_ENV_COMPACT_SUFFIXES = (
 
 
 def _copy_exact_utc_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为精确 UTC datetime，并重建为规范 UTC 实例保留 fold 语义。"""
     if (
         type(value) is not datetime
         or value.tzinfo is None
@@ -81,6 +82,22 @@ def _strict_text(
     allow_empty: bool = False,
     identity: bool = False,
 ) -> str:
+    """严格校验文本：禁首尾空白、限长、可 UTF-8 编码，且拒绝控制字符。
+
+    Args:
+        value: 待校验的原始值。
+        field_name: 字段名，用于生成错误文案。
+        max_characters: 最大字符数。
+        allow_empty: 是否允许空串。
+        identity: 为 True 时额外禁止任何空白字符（标识类字段）。
+
+    Returns:
+        原样返回的校验通过文本。
+
+    Raises:
+        TypeError: 值不是精确 str。
+        ValueError: 含首尾空白、为空、超长、非法 UTF-8、含控制字符或标识字段含空白。
+    """
     if type(value) is not str:
         raise TypeError(f"{field_name} 必须是精确字符串")
     if value != value.strip():
@@ -107,6 +124,7 @@ def _strict_identity(
     max_characters: int = 128,
     allow_empty: bool = False,
 ) -> str:
+    """以标识字段规则校验文本：禁止空值与任何空白字符。"""
     return _strict_text(
         value,
         field_name=field_name,
@@ -123,6 +141,7 @@ def _strict_int(
     minimum: int,
     maximum: int,
 ) -> int:
+    """校验整数值为精确 int 且落在闭区间内。"""
     if type(value) is not int:
         raise TypeError(f"{field_name} 必须是精确整数")
     if value < minimum or value > maximum:
@@ -131,6 +150,7 @@ def _strict_int(
 
 
 def _strict_json_string(value: object, *, field_name: str) -> str:
+    """校验 JSON 文本字段的类型、长度上限与 UTF-8 合法性。"""
     if type(value) is not str:
         raise TypeError(f"{field_name} 必须是精确 JSON 字符串")
     if len(value) > _MAX_JSON_STRING:
@@ -149,6 +169,24 @@ def _freeze_json(
     depth: int = 0,
     counter: list[int] | None = None,
 ) -> tuple:
+    """把 JSON 值递归冻结为带类型标签的不可变 tuple 形态。
+
+    对象键按字典序排序去重，浮点 -0.0 归一为 0.0，同时施加深度、
+    容器大小与节点总数上限，确保签名载荷可复现且不会被超大 JSON 撑爆。
+
+    Args:
+        value: 待冻结的 JSON 值。
+        field_name: 字段路径前缀，用于生成错误文案。
+        depth: 当前递归深度。
+        counter: 跨层共享的节点计数累加器。
+
+    Returns:
+        (tag, payload...) 形式的冻结 tuple。
+
+    Raises:
+        TypeError: 含非精确 JSON 类型。
+        ValueError: 超出深度/容器/节点上限，整数越界，浮点非有限或 key 重复。
+    """
     if counter is None:
         counter = [0]
     counter[0] += 1
@@ -215,6 +253,24 @@ def _thaw_json(
     depth: int = 0,
     counter: list[int] | None = None,
 ) -> object:
+    """把冻结的 JSON 形态还原为原生值，并逐项复验 shape 与规范化约束。
+
+    还原过程同时校验 key 严格递增（证明冻结时已排序去重）、浮点非负零、
+    整数在 64 位范围内，防止签名后载荷被替换成不等价的形态。
+
+    Args:
+        frozen: _freeze_json 产出的冻结 tuple。
+        field_name: 字段路径前缀，用于生成错误文案。
+        depth: 当前递归深度。
+        counter: 跨层共享的节点计数累加器。
+
+    Returns:
+        还原后的原生 Python 值。
+
+    Raises:
+        TypeError: 冻结形态或 tag 类型不符。
+        ValueError: shape 非法、tag 未知、超限或 key 顺序/唯一性无效。
+    """
     if counter is None:
         counter = [0]
     counter[0] += 1
@@ -293,6 +349,18 @@ def _thaw_json(
 
 
 def _rebuild_intent(value: object) -> SingleEntryDispatchIntent:
+    """按字段重建派发意图及其全部分配项，阻断跨层可变引用。
+
+    Args:
+        value: 待重建的派发意图。
+
+    Returns:
+        字段完全一致的新派发意图实例。
+
+    Raises:
+        TypeError: 意图或分配项类型不符。
+        ValueError: transitioned_at 不是精确 UTC datetime。
+    """
     if type(value) is not SingleEntryDispatchIntent:
         raise TypeError("intent 必须是精确 SingleEntryDispatchIntent")
     if type(value.allocations) is not tuple:
@@ -337,6 +405,23 @@ class RunnerGpuIndexBinding(tuple):
         node_uuid: str,
         gpu_index: int,
     ) -> RunnerGpuIndexBinding:
+        """逐项严格校验五个绑定字段后创建不可变 tuple 值。
+
+        Args:
+            cls: 被实例化的类，必须是精确 RunnerGpuIndexBinding。
+            allocation_id: GPU 分配 ID。
+            gpu_device_id: GPU 设备 ID。
+            mig_slice_id: MIG 切片标识，允许为空。
+            node_uuid: 节点 UUID。
+            gpu_index: 非 MIG 场景下的 GPU 索引，取值 0 到 65535。
+
+        Returns:
+            冻结后的绑定 tuple。
+
+        Raises:
+            TypeError: 尝试子类化，或字段类型不符。
+            ValueError: 标识字段非法或索引越界。
+        """
         if cls is not RunnerGpuIndexBinding:
             raise TypeError("RunnerGpuIndexBinding 不允许子类")
         values = (
@@ -359,26 +444,43 @@ class RunnerGpuIndexBinding(tuple):
 
     @property
     def allocation_id(self) -> str:
+        """返回绑定的 GPU 分配 ID。"""
         return self[0]
 
     @property
     def gpu_device_id(self) -> str:
+        """返回绑定的 GPU 设备 ID。"""
         return self[1]
 
     @property
     def mig_slice_id(self) -> str:
+        """返回绑定的 MIG 切片标识；非 MIG 场景为空串。"""
         return self[2]
 
     @property
     def node_uuid(self) -> str:
+        """返回绑定所属节点 UUID。"""
         return self[3]
 
     @property
     def gpu_index(self) -> int:
+        """返回绑定的 GPU 索引。"""
         return self[4]
 
 
 def _rebuild_binding(value: object) -> RunnerGpuIndexBinding:
+    """按底层 tuple 重建绑定，并复验属性访问与原始 tuple 完全一致。
+
+    Args:
+        value: 待重建的 GPU 索引绑定。
+
+    Returns:
+        校验通过的 RunnerGpuIndexBinding。
+
+    Raises:
+        TypeError: 绑定类型不符。
+        ValueError: tuple 长度不符，或重建结果与原始 tuple 不一致。
+    """
     if type(value) is not RunnerGpuIndexBinding:
         raise TypeError("binding 必须是精确 RunnerGpuIndexBinding")
     raw = tuple(value)
@@ -395,6 +497,22 @@ def _rebuild_bindings(
     *,
     intent: SingleEntryDispatchIntent,
 ) -> tuple[RunnerGpuIndexBinding, ...]:
+    """重建全部绑定并与派发意图的分配项逐一对齐。
+
+    校验数量一致、身份与顺序匹配、节点归属一致、GPU 索引不重复，
+    并拒绝 MIG 绑定（当前 Runner 信封不支持 MIG）。
+
+    Args:
+        values: 待重建的绑定元组。
+        intent: 对应的派发意图。
+
+    Returns:
+        与 intent.allocations 顺序一致的绑定元组。
+
+    Raises:
+        TypeError: 绑定容器或单个绑定类型不符。
+        ValueError: 数量、身份、顺序、节点或索引校验失败。
+    """
     if type(values) is not tuple:
         raise TypeError("bindings 必须是精确 tuple")
     if len(values) != len(intent.allocations):
@@ -425,6 +543,24 @@ def _strict_job_spec(
     expected_project_id: str,
     expected_runner_kind: str,
 ) -> tuple:
+    """严格校验 Runner 任务规格，确认其与派发意图的任务身份完全一致。
+
+    覆盖任务与项目身份、env 预设的 JSON 冻结往返、runner kind 匹配、
+    entrypoint 与 args 的限长有界校验，以及后续 GPU、密钥、服务端点等字段。
+
+    Args:
+        value: 待校验的 JobSpecForRunner。
+        expected_job_id: 期望的任务 ID。
+        expected_project_id: 期望的项目 ID。
+        expected_runner_kind: 期望的 runner 类型。
+
+    Returns:
+        校验通过的任务规格对象。
+
+    Raises:
+        TypeError: 规格或子字段类型不符。
+        ValueError: 身份不匹配、字段超限或含非法内容。
+    """
     if type(value) is not JobSpecForRunner:
         raise TypeError("job_spec 必须是精确 JobSpecForRunner")
     job_id = _strict_identity(value.job_id, field_name="job_spec job_id", max_characters=64)
@@ -629,6 +765,22 @@ def _strict_job_spec(
 
 
 def _job_from_payload(value: object, *, expected_job_id: str) -> JobSpecForRunner:
+    """从冻结还原出的 payload dict 重建 JobSpecForRunner 公开 DTO。
+
+    要求字段集合精确匹配（未知字段一律拒绝），嵌套容器逐项重建为
+    类型化 DTO，并确认任务身份与期望值一致。
+
+    Args:
+        value: 待重建的 job_spec payload dict。
+        expected_job_id: 期望的任务 ID。
+
+    Returns:
+        重建后的 JobSpecForRunner。
+
+    Raises:
+        TypeError: payload 或嵌套容器类型不符。
+        ValueError: 字段集合不精确、嵌套项 shape 非法或任务身份不匹配。
+    """
     if type(value) is not dict:
         raise TypeError("job_spec payload 必须是精确 dict")
     expected_fields = {
@@ -756,6 +908,21 @@ def _dispatch_id(
     actor_user_id: int,
     frozen_job: tuple,
 ) -> str:
+    """按意图、绑定、调用者与 job_spec 计算确定性的 dispatch_id。
+
+    各字段以长度前缀喂入 SHA-256 以避免拼接歧义；job_spec 先做幂等投影
+    （抹平短时凭据）再按 key 排序规范化序列化，保证同一派发意图在重签名
+    URL 或重签 token 后仍得到相同的 dispatch_id。
+
+    Args:
+        intent: 派发意图。
+        bindings: 与意图分配项对齐的 GPU 索引绑定。
+        actor_user_id: 触发派发的最终用户 ID。
+        frozen_job: 冻结后的 job_spec。
+
+    Returns:
+        64 位十六进制的 dispatch_id。
+    """
     digest = sha256()
     values: list[str] = [
         intent.entry_id,
@@ -810,6 +977,22 @@ class RunnerDispatchEnvelope(tuple):
         actor_user_id: int,
         frozen_job: tuple,
     ) -> RunnerDispatchEnvelope:
+        """重建意图、绑定与 job_spec 后创建冻结信封并派生 dispatch_id。
+
+        Args:
+            cls: 被实例化的类，必须是精确 RunnerDispatchEnvelope。
+            intent: 派发意图。
+            bindings: GPU 索引绑定元组。
+            actor_user_id: 触发派发的最终用户 ID。
+            frozen_job: 冻结后的 job_spec。
+
+        Returns:
+            含 dispatch_id 与全部公开载荷字段的不可变信封。
+
+        Raises:
+            TypeError: 尝试子类化，或入参类型不符。
+            ValueError: 绑定与意图不匹配、job_spec 冻结值不一致或身份校验失败。
+        """
         if cls is not RunnerDispatchEnvelope:
             raise TypeError("RunnerDispatchEnvelope 不允许子类")
         current_intent = _rebuild_intent(intent)
@@ -851,46 +1034,67 @@ class RunnerDispatchEnvelope(tuple):
 
     @property
     def dispatch_id(self) -> str:
+        """返回本次派发的确定性 ID。"""
         return self[0]
 
     @property
     def entry_id(self) -> str:
+        """返回队列条目 ID。"""
         return self[1]
 
     @property
     def entry_version(self) -> int:
+        """返回派发所依据的队列条目版本。"""
         return self[2]
 
     @property
     def job_id(self) -> str:
+        """返回训练任务 ID。"""
         return self[3]
 
     @property
     def project_id(self) -> str:
+        """返回任务所属项目 ID（从冻结意图重建）。"""
         return _rebuild_intent(self[8]).project_id
 
     @property
     def job_version(self) -> int:
+        """返回任务版本（从冻结意图重建）。"""
         return _rebuild_intent(self[8]).job_version
 
     @property
     def runner_kind(self) -> str:
+        """返回 runner 类型（docker / venv）。"""
         return self[4]
 
     @property
     def runner_plugin_id(self) -> str:
+        """返回承接派发的 runner 插件 ID。"""
         return self[5]
 
     @property
     def actor_user_id(self) -> int:
+        """返回触发派发的最终用户 ID。"""
         return self[6]
 
     @property
     def bindings(self) -> tuple[RunnerGpuIndexBinding, ...]:
+        """返回 GPU 索引绑定元组。"""
         return self[7]
 
     def to_event_payload(self) -> dict[str, object]:
-        """每次重新验证信封并返回一个全新的 JSON 载荷。"""
+        """每次重新验证信封并返回一个全新的 JSON 载荷。
+
+        逐字段复验 dispatch_id 格式、信封与意图一致性、job_spec 是否被篡改，
+        再重算 dispatch_id 比对，全部通过后才组装对外事件载荷。
+
+        Returns:
+            可直接发布给 Runner 的公开载荷字典。
+
+        Raises:
+            TypeError: 信封不是精确类型，或公开 DTO 重建失败。
+            ValueError: shape 非法、字段不一致、job_spec 被篡改或 ID 不匹配。
+        """
 
         if type(self) is not RunnerDispatchEnvelope:
             raise TypeError("envelope 必须是精确 RunnerDispatchEnvelope")
@@ -992,7 +1196,21 @@ def build_single_entry_runner_envelope(
     bindings: tuple[RunnerGpuIndexBinding, ...],
     actor_user_id: int,
 ) -> RunnerDispatchEnvelope:
-    """从准备 intent 和公开 Runner DTO 构造纯本地可重放信封。"""
+    """从准备 intent 和公开 Runner DTO 构造纯本地可重放信封。
+
+    Args:
+        intent: 已提交的派发意图。
+        job_spec: Runner 可见的任务规格公开 DTO。
+        bindings: 与意图分配项对齐的 GPU 索引绑定。
+        actor_user_id: 触发派发的最终用户 ID。
+
+    Returns:
+        可重复生成新鲜公开载荷的冻结信封。
+
+    Raises:
+        TypeError: 入参类型不符。
+        ValueError: 绑定与意图不匹配、job_spec 身份校验失败或冻结值不一致。
+    """
 
     current_intent = _rebuild_intent(intent)
     current_bindings = _rebuild_bindings(bindings, intent=current_intent)

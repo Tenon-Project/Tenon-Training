@@ -44,6 +44,7 @@ def require_scheduler_read(func: Callable) -> Callable:
     """
     @functools.wraps(func)
     def wrapper(actor_context: Mapping[str, Any] | None = None, *args, **kwargs):
+        """校验读取权限后透传调用；不满足条件时抛出权限错误。"""
         actor = dict(actor_context or {})
         permissions = _actor_permissions(actor)
         if actor.get('is_superuser') or 'training.scheduler.read' in permissions or 'training.scheduler.admin' in permissions:
@@ -57,6 +58,7 @@ def require_scheduler_capacity_read(func: Callable) -> Callable:
     """仅允许读取调度容量快照，不授予队列和资源池详情权限。"""
     @functools.wraps(func)
     def wrapper(actor_context: Mapping[str, Any] | None = None, *args, **kwargs):
+        """校验容量读取权限后透传调用；不满足条件时抛出权限错误。"""
         actor = dict(actor_context or {})
         permissions = _actor_permissions(actor)
         allowed = {
@@ -82,6 +84,7 @@ def require_scheduler_admin(func: Callable) -> Callable:
     """
     @functools.wraps(func)
     def wrapper(actor_context: Mapping[str, Any] | None = None, *args, **kwargs):
+        """校验管理权限后透传调用；不满足条件时抛出权限错误。"""
         actor = dict(actor_context or {})
         permissions = _actor_permissions(actor)
         if actor.get('is_superuser') or 'training.scheduler.admin' in permissions:
@@ -95,6 +98,7 @@ def require_scheduler_project_assignment_read(func: Callable) -> Callable:
     """允许 Core 在已完成项目管理员校验后读取可绑定资源池摘要。"""
     @functools.wraps(func)
     def wrapper(actor_context: Mapping[str, Any] | None = None, *args, **kwargs):
+        """校验项目绑定摘要读取权限后透传调用；不满足条件时抛出权限错误。"""
         actor = dict(actor_context or {})
         permissions = _actor_permissions(actor)
         allowed = {

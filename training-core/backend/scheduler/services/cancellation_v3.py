@@ -12,6 +12,7 @@ from ..repositories import (
 
 
 def _strict_job_id(value: object) -> str:
+    """严格校验训练任务 ID：非空、无空白字符、长度受限且可 UTF-8 编码。"""
     if (
         type(value) is not str
         or not value
@@ -34,19 +35,25 @@ def _strict_job_id(value: object) -> str:
 
 @dataclass(frozen=True)
 class JobCancellationRequest:
+    """取消请求的入参快照，构造时即校验任务 ID。"""
+
     job_id: str
 
     def __post_init__(self) -> None:
+        """严格校验任务 ID 合法性。"""
         _strict_job_id(self.job_id)
 
 
 @dataclass(frozen=True)
 class JobCancellationResult:
+    """单任务取消结果：队列取消记录及其提交后副作用意图。"""
+
     cancellation: QueueCancellationResult
     request_runner_cancellation_after_commit: bool
     settle_budget_after_commit: bool
 
     def __post_init__(self) -> None:
+        """按字段重建队列取消结果，校验结果未被篡改且意图与仓储一致。"""
         if type(self.cancellation) is not QueueCancellationResult:
             raise ValueError("队列取消结果类型无效")
         rebuilt = QueueCancellationResult(
@@ -75,6 +82,8 @@ class JobCancellationResult:
 
 @dataclass(frozen=True)
 class GangAwareCancellationResult:
+    """Gang 感知的取消结果：单任务与 gang 两条路径二选一，附提交后意图。"""
+
     job_id: str
     single: JobCancellationResult | None
     gang: GangCancellationResult | None
@@ -82,6 +91,7 @@ class GangAwareCancellationResult:
     release_rendezvous_after_commit: bool
 
     def __post_init__(self) -> None:
+        """校验 single/gang 互斥、runner 任务 ID 唯一有序，且提交后意图与结果一致。"""
         _strict_job_id(self.job_id)
         if (self.single is None) is (self.gang is None):
             raise ValueError("取消结果必须精确包含 single 或 gang")
@@ -117,7 +127,19 @@ def request_job_cancellation(
     *,
     request: JobCancellationRequest,
 ) -> JobCancellationResult:
-    """原子更新队列/GPU 状态，并将所有外部副作用保留为提交后意图。"""
+    """原子更新队列/GPU 状态，并将所有外部副作用保留为提交后意图。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        request: 已通过严格校验的取消请求。
+
+    Returns:
+        单任务取消结果，其身份必须与请求任务一致。
+
+    Raises:
+        TypeError: request 不是 JobCancellationRequest 实例。
+        ValueError: 仓储结果类型非法或身份不匹配。
+    """
     if type(request) is not JobCancellationRequest:
         raise TypeError("request 必须是 JobCancellationRequest")
     cancellation = repository.cancel_queue_entry(job_id=request.job_id)
@@ -150,7 +172,20 @@ def request_job_or_gang_cancellation(
     *,
     request: JobCancellationRequest,
 ) -> GangAwareCancellationResult:
-    """取消单任务或原子中止其所属 gang，并只返回提交后副作用意图。"""
+    """取消单任务或原子中止其所属 gang，并只返回提交后副作用意图。
+
+    Args:
+        repository: 调度器声明式数据仓储，必须是精确的 SchedulerDataRepository。
+        request: 已通过严格校验的取消请求。
+
+    Returns:
+        Gang 感知取消结果：无 gang 时填 single，有 gang 时填 gang 并列出全部成员。
+
+    Raises:
+        TypeError: repository 或 request 类型不符。
+        LookupError: 队列条目不存在。
+        ValueError: 取消结果校验失败。
+    """
     if type(repository) is not SchedulerDataRepository:
         raise TypeError("repository 必须是精确 SchedulerDataRepository")
     if type(request) is not JobCancellationRequest:

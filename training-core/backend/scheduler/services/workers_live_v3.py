@@ -1,4 +1,4 @@
-"""Real Host adapters for declared-data scheduler maintenance workers."""
+"""声明式数据调度维护 worker 的真实宿主适配器。"""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -22,6 +22,7 @@ from .reconciliation_v3 import TerminalJobState, reconcile_terminal_jobs
 
 
 def _payload(value: object, *, allowed: set[str]) -> dict[str, object]:
+    """校验 worker 载荷为字典且不含未知键，返回独立副本。"""
     if type(value) is not dict or set(value) - allowed:
         raise ValueError("worker payload 无效")
     return dict(value)
@@ -34,6 +35,7 @@ def _integer(
     minimum: int,
     maximum: int,
 ) -> int:
+    """按区间校验 worker 载荷中的整数字段，缺省时取默认值。"""
     value = data.get(key, default)
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{key} 无效")
@@ -41,6 +43,7 @@ def _integer(
 
 
 def _job(plugin: object, job_id: str) -> dict[str, object] | None:
+    """经 training-core 服务函数读取任务详情，任务不存在时返回 None。"""
     # 合并后调度器与 core 同进程：直调 core 服务函数，保留 plugin 形参以兼容
     # 既有调用点。
     from .. import call_training_core
@@ -58,6 +61,18 @@ def _job(plugin: object, job_id: str) -> dict[str, object] | None:
 
 
 def scan_queue_wait_alerts_handler_v3(plugin: object, value: object) -> dict[str, int]:
+    """队列等待告警扫描 worker 处理器：解析载荷、执行用例并发布告警事件。
+
+    Args:
+        plugin: training-core 插件实例，提供数据网关与事件发布能力。
+        value: worker 载荷，允许 limit、wait_threshold_seconds、include_allocating。
+
+    Returns:
+        含 scanned_entries、alert_intents、skipped_entries 的计数字典。
+
+    Raises:
+        ValueError: 载荷含未知键、include_allocating 非布尔或数值字段越界。
+    """
     data = _payload(
         value,
         allowed={"limit", "wait_threshold_seconds", "include_allocating"},
@@ -95,6 +110,7 @@ def scan_queue_wait_alerts_handler_v3(plugin: object, value: object) -> dict[str
 
 
 def _telemetry(plugin: object, node_uuid: str, accelerator_id: str, window: int):
+    """查询指定加速器在时间窗内的利用率遥测，返回均值与有效样本数摘要。"""
     now = system_now()
     rows = plugin.host_query_telemetry(
         {"user_id": 0, "is_superuser": True, "service_caller_plugin_id": "training-scheduler"},
@@ -126,6 +142,19 @@ def _telemetry(plugin: object, node_uuid: str, accelerator_id: str, window: int)
 
 
 def scan_low_gpu_utilization_handler_v3(plugin: object, value: object) -> dict[str, int]:
+    """低 GPU 利用率告警扫描 worker 处理器：拉取遥测、执行用例并发布告警事件。
+
+    Args:
+        plugin: training-core 插件实例，提供遥测查询与事件发布能力。
+        value: worker 载荷，允许 limit、window_seconds、min_runtime_seconds、
+            utilization_threshold、min_samples。
+
+    Returns:
+        含扫描分配数、已发布告警与恢复事件数、跳过分配数的计数字典。
+
+    Raises:
+        ValueError: 载荷含未知键、阈值为非数值或数值字段越界。
+    """
     data = _payload(
         value,
         allowed={"limit", "window_seconds", "min_runtime_seconds", "utilization_threshold", "min_samples"},
@@ -166,11 +195,24 @@ def scan_low_gpu_utilization_handler_v3(plugin: object, value: object) -> dict[s
 
 
 def _state(plugin: object, job_id: str, dto_type):
+    """读取任务状态并构造指定的冻结状态 DTO，任务不存在时返回 None。"""
     job = _job(plugin, job_id)
     return None if job is None else dto_type(job_id=job_id, state=job.get("state"))
 
 
 def scan_allocation_leaks_handler_v3(plugin: object, value: object) -> dict[str, int]:
+    """GPU 分配泄漏扫描 worker 处理器：核对终态任务并回收遗留分配。
+
+    Args:
+        plugin: training-core 插件实例。
+        value: worker 载荷，允许 limit 与 dry_run。
+
+    Returns:
+        含 scanned、orphaned、recovered、errors 的计数字典。
+
+    Raises:
+        ValueError: 载荷含未知键、dry_run 非布尔或 limit 越界。
+    """
     data = _payload(value, allowed={"limit", "dry_run"})
     dry_run = data.get("dry_run", False)
     if type(dry_run) is not bool:
@@ -197,6 +239,18 @@ def scan_allocation_leaks_handler_v3(plugin: object, value: object) -> dict[str,
 
 
 def scan_queue_orphans_handler_v3(plugin: object, value: object) -> dict[str, object]:
+    """队列孤儿扫描 worker 处理器：清理任务已终态或已消失的遗留队列条目。
+
+    Args:
+        plugin: training-core 插件实例。
+        value: worker 载荷，允许 limit 与 dry_run。
+
+    Returns:
+        含 scanned、orphaned、cleaned、errors、dry_run 的结果字典。
+
+    Raises:
+        ValueError: 载荷含未知键、dry_run 非布尔或 limit 越界。
+    """
     data = _payload(value, allowed={"limit", "dry_run"})
     dry_run = data.get("dry_run", False)
     if type(dry_run) is not bool:

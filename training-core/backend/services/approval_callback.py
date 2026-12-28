@@ -34,6 +34,8 @@ _MAX_REQUEST_CONTEXT_LENGTH = 64
 
 @dataclass(frozen=True, slots=True)
 class EnvPresetDeleteApproval:
+    """已批准的环境预设删除审批载荷。"""
+
     approval_id: str
     operation: str
     subject_id: str
@@ -46,6 +48,8 @@ class EnvPresetDeleteApproval:
 
 @dataclass(frozen=True, slots=True)
 class DatasetDeleteApproval:
+    """已批准的数据集删除审批载荷，按操作类型携带版本/标签/分支之一。"""
+
     approval_id: str
     operation: str
     subject_id: str
@@ -60,6 +64,8 @@ class DatasetDeleteApproval:
 
 @dataclass(frozen=True, slots=True)
 class ProjectDeleteApproval:
+    """已批准的项目删除审批载荷，含资产范围、取代关系与预检摘要。"""
+
     include_assets: bool
     workspace_scope: tuple
     repository_scope: tuple
@@ -74,6 +80,8 @@ class ProjectDeleteApproval:
 
 @dataclass(frozen=True, slots=True)
 class ExperimentDeleteApproval:
+    """已批准的实验删除审批载荷。"""
+
     approval_id: str
     requester_id: int
     project_id: str
@@ -83,6 +91,8 @@ class ExperimentDeleteApproval:
 
 @dataclass(frozen=True, slots=True)
 class EnvPresetModifyApproval:
+    """已批准的环境预设修改审批载荷，含目标配置与幂等键。"""
+
     approval_id: str
     requester_id: int
     project_id: str
@@ -94,6 +104,18 @@ class EnvPresetModifyApproval:
 
 
 def _uuid_text(value: object, field_name: str) -> str:
+    """把审批上下文中的标识解析为规范 UUID 文本。
+
+    Args:
+        value: 原始标识值。
+        field_name: 字段名，用于生成错误文案。
+
+    Returns:
+        规范形式的 UUID 字符串。
+
+    Raises:
+        ValueError: 类型不符、为空、超长或不是合法 UUID。
+    """
     if not isinstance(value, str):
         raise ValueError(f"{field_name} 类型无效")
     text = value.strip()
@@ -106,6 +128,20 @@ def _uuid_text(value: object, field_name: str) -> str:
 
 
 def _parse_request(request: Mapping[str, object]) -> EnvPresetDeleteApproval:
+    """解析并严格校验环境预设删除的审批回调请求。
+
+    校验审批单 ID、操作白名单、请求者身份、approved 状态，并要求
+    审批对象 subject_id 与上下文中的预设/版本 ID 完全一致。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        解析后的环境预设删除审批载荷。
+
+    Raises:
+        ValueError: 请求结构、状态或审批对象与上下文不一致。
+    """
     if not isinstance(request, Mapping):
         raise ValueError("审批请求不是对象")
 
@@ -157,6 +193,20 @@ def _parse_request(request: Mapping[str, object]) -> EnvPresetDeleteApproval:
 
 
 def _parse_dataset_request(request: Mapping[str, object]) -> DatasetDeleteApproval:
+    """解析并严格校验数据集删除的审批回调请求。
+
+    按操作类型（数据集 / 版本 / 标签 / 分支）要求对应的上下文字段与
+    subject_id 完全一致，并拒绝未知字段。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        解析后的数据集删除审批载荷。
+
+    Raises:
+        ValueError: 请求结构、状态或审批对象与上下文不一致。
+    """
     if not isinstance(request, Mapping):
         raise ValueError("审批请求不是对象")
 
@@ -222,6 +272,18 @@ def _parse_dataset_request(request: Mapping[str, object]) -> DatasetDeleteApprov
 def _approved_envelope(
     request: Mapping[str, object], operations: frozenset[str],
 ) -> tuple[str, str, str, int, Mapping[str, object]]:
+    """解析审批回调的公共信封：审批单、操作、审批对象、请求者与上下文。
+
+    Args:
+        request: Guard 审批回调请求。
+        operations: 允许的操作白名单。
+
+    Returns:
+        (审批单 ID, 操作, 审批对象 ID, 请求者用户 ID, 待审批上下文) 五元组。
+
+    Raises:
+        ValueError: 请求不是对象、操作不受支持、请求者无效或尚未 approved。
+    """
     if not isinstance(request, Mapping):
         raise ValueError("审批请求不是对象")
     approval_id = _uuid_text(request.get("approval_id") or request.get("uuid"), "approval_id")
@@ -242,6 +304,11 @@ def _approved_envelope(
 
 
 def _context_superuser(context: Mapping[str, object]) -> bool:
+    """读取审批上下文中的发起人超管标志，缺失时按 False 处理。
+
+    Raises:
+        ValueError: 标志存在但不是 bool。
+    """
     value = context.get("actor_is_superuser", False)
     if not isinstance(value, bool):
         raise ValueError("actor_is_superuser 类型无效")
@@ -249,6 +316,20 @@ def _context_superuser(context: Mapping[str, object]) -> bool:
 
 
 def _parse_project_request(request: Mapping[str, object]) -> ProjectDeleteApproval:
+    """解析项目删除审批请求，按操作类型校验资产范围与删除预检摘要。
+
+    专属仓库与续删操作要求非空仓库范围；带预检字段时校验摘要为 64 位
+    十六进制、项目版本非负、计数字典与配额字符串有界，且拒绝未知字段。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        解析后的项目删除审批载荷。
+
+    Raises:
+        ValueError: 操作不受支持、范围缺失、预检摘要无效或上下文含未知字段。
+    """
     approval_id, _operation, subject_id, requester_id, context = _approved_envelope(
         request, _PROJECT_DELETE_OPERATIONS,
     )
@@ -307,6 +388,17 @@ def _parse_project_request(request: Mapping[str, object]) -> ProjectDeleteApprov
 
 
 def _parse_experiment_request(request: Mapping[str, object]) -> ExperimentDeleteApproval:
+    """解析实验删除审批请求，确认审批对象与上下文中的实验 ID 一致。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        解析后的实验删除审批载荷。
+
+    Raises:
+        ValueError: 信封校验失败、上下文含未知字段或审批对象不匹配。
+    """
     approval_id, _operation, subject_id, requester_id, context = _approved_envelope(
         request, _EXPERIMENT_DELETE_OPERATIONS,
     )
@@ -327,6 +419,17 @@ def _parse_experiment_request(request: Mapping[str, object]) -> ExperimentDelete
 
 
 def _parse_envpreset_modify_request(request: Mapping[str, object]) -> EnvPresetModifyApproval:
+    """解析环境预设修改审批请求，校验目标类型、配置与幂等键。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        解析后的环境预设修改审批载荷。
+
+    Raises:
+        ValueError: 信封校验失败、上下文含未知字段、类型非法、配置缺失或幂等键无效。
+    """
     approval_id, _operation, subject_id, requester_id, context = _approved_envelope(
         request, _ENVPRESET_MODIFY_OPERATIONS,
     )
@@ -363,6 +466,14 @@ def _parse_envpreset_modify_request(request: Mapping[str, object]) -> EnvPresetM
 
 
 def _data_from_loaded_plugin():
+    """取回已加载 training-core 插件的数据客户端。
+
+    Returns:
+        插件上下文中的数据客户端。
+
+    Raises:
+        RuntimeError: 插件尚未加载或不可用。
+    """
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -372,6 +483,7 @@ def _data_from_loaded_plugin():
 
 
 def _decision_is_still_approved(approval_id: str) -> bool:
+    """重放前复查审批单当前是否仍处于 approved 状态。"""
     from .approval_gate import STATUS_APPROVED, get_decision
 
     return get_decision(approval_id).status == STATUS_APPROVED
@@ -380,7 +492,23 @@ def _decision_is_still_approved(approval_id: str) -> bool:
 def replay_approved_envpreset_delete(
     request: Mapping[str, object], *, data=None,
 ) -> dict[str, object]:
-    """重放一条已批准的删除请求；成功后由调用方标记 resumed。"""
+    """重放一条已批准的环境预设（或版本）删除请求。
+
+    重放前复查审批单仍为 approved；资源已不存在时按删除事件判定是否为
+    幂等的 already_deleted；项目归属不符直接拒绝；否则以发起人身份复核
+    项目管理权限后执行删除。
+
+    Args:
+        request: Guard 审批回调请求。
+        data: 可选的数据客户端，缺省取已加载插件的客户端。
+
+    Returns:
+        含 success、state、approval_id 与资源 ID 的结论字典。
+
+    Raises:
+        ValueError: 审批请求结构或审批对象与上下文不一致。
+        IDORError: 发起人当前不具备项目管理权限。
+    """
     parsed = _parse_request(request)
     if not _decision_is_still_approved(parsed.approval_id):
         return {"success": False, "error": "approval_not_approved"}
@@ -453,6 +581,17 @@ def replay_approved_envpreset_delete(
 
 
 def replay_approved_dataset_delete(request: Mapping[str, object]) -> dict[str, object]:
+    """重放一条已批准的数据集（版本/标签/分支）删除请求。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        数据集服务返回的删除结论字典。
+
+    Raises:
+        ValueError: 审批请求结构或审批对象与上下文不一致。
+    """
     parsed = _parse_dataset_request(request)
     if not _decision_is_still_approved(parsed.approval_id):
         return {"success": False, "error": "approval_not_approved"}
@@ -474,6 +613,22 @@ def replay_approved_dataset_delete(request: Mapping[str, object]) -> dict[str, o
 
 
 def replay_approved_project_delete(request: Mapping[str, object]) -> dict[str, object]:
+    """重放一条已批准的项目删除请求，必要时转入资产回收 saga。
+
+    带资产范围、仓库范围、取代关系或删除预检摘要时走 saga 异步回收；
+    否则直接删除项目树。执行时按当前权限复核发起人身份，存在运行中
+    任务时返回 active_jobs 而不删除。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        含 success、state（deleted / reclaiming / already_deleted）的结论字典。
+
+    Raises:
+        ValueError: 审批请求结构或预检范围无效。
+        IDORError: 发起人当前不具备项目管理员权限。
+    """
     parsed = _parse_project_request(request)
     if not _decision_is_still_approved(parsed.approval_id):
         return {"success": False, "error": "approval_not_approved"}
@@ -496,8 +651,8 @@ def replay_approved_project_delete(request: Mapping[str, object]) -> dict[str, o
     from ..models import ProjectRole
 
     if parsed.include_assets:
-        # The expanded approval must still authorize the original requester at
-        # execution time, not rely on a historic superuser flag.
+        # 扩大范围的审批在执行时仍必须授权原始请求者本人，
+        # 不能依赖审批单里记录的历史超管标志。
         from .. import _get_plugin
         users = _get_plugin().ctx.users
         permission = users.check_permission(
@@ -545,12 +700,25 @@ def replay_approved_project_delete(request: Mapping[str, object]) -> dict[str, o
 
 
 def replay_approved_job_delete(request: Mapping[str, object]) -> dict[str, object]:
+    """重放一条已批准的训练任务删除请求。
+
+    上下文中的 resource_name 仅作展示，识别与授权一律使用精确 ID 与
+    当前权限判定。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        含 success 与删除结果的结论字典。
+
+    Raises:
+        ValueError: 上下文含未知字段、显示名非法或审批对象与任务不一致。
+    """
     approval_id, _operation, subject_id, requester_id, context = _approved_envelope(request, frozenset({'training.delete.job'}))
     if set(context) - {'project_id', 'job_id', 'actor_is_superuser', 'resource_name'}:
         raise ValueError('审批上下文包含未知字段')
-    # Display-only metadata from the Guard request; never use the name to
-    # identify or authorize a target. The exact subject/job/project IDs and
-    # current permission/capability are independently checked below.
+    # Guard 请求里的展示型元数据；绝不能用它来识别或授权目标。
+    # 精确的 subject/job/project ID 与当前权限、能力会在下方独立校验。
     if 'resource_name' in context:
         name = context['resource_name']
         if not isinstance(name, str) or len(name) > 500 or any(ord(ch) < 32 for ch in name):
@@ -568,6 +736,18 @@ def replay_approved_job_delete(request: Mapping[str, object]) -> dict[str, objec
 
 
 def replay_approved_experiment_delete(request: Mapping[str, object]) -> dict[str, object]:
+    """重放一条已批准的实验删除请求，并按当前权限复核项目管理员身份。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        含 success、state（deleted / already_deleted）的结论字典。
+
+    Raises:
+        ValueError: 审批请求结构或审批对象与上下文不一致。
+        IDORError: 非超管发起人当前不具备项目管理员权限。
+    """
     parsed = _parse_experiment_request(request)
     if not _decision_is_still_approved(parsed.approval_id):
         return {"success": False, "error": "approval_not_approved"}
@@ -612,6 +792,18 @@ def replay_approved_experiment_delete(request: Mapping[str, object]) -> dict[str
 
 
 def replay_approved_envpreset_modify(request: Mapping[str, object]) -> dict[str, object]:
+    """重放一条已批准的环境预设修改请求，派生审批令牌后创建新版本。
+
+    Args:
+        request: Guard 审批回调请求。
+
+    Returns:
+        含 success、state 与预设/版本 ID 的结论字典；资源状态已变化时
+        返回 resource_state_changed。
+
+    Raises:
+        ValueError: 审批请求结构、类型、配置或幂等键无效。
+    """
     parsed = _parse_envpreset_modify_request(request)
     if not _decision_is_still_approved(parsed.approval_id):
         return {"success": False, "error": "approval_not_approved"}

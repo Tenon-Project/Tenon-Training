@@ -96,6 +96,7 @@ def _strict_event_identity(
     field_name: str,
     max_characters: int,
 ) -> str:
+    """以身份文本规则校验事件字段：禁止空值与任何空白字符。"""
     return _strict_event_text(
         value,
         field_name=field_name,
@@ -107,6 +108,7 @@ def _strict_event_identity(
 
 
 def _strict_memory_mib(value: object, *, field_name: str) -> int:
+    """校验显存容量为 bigint 范围内的非负 MiB 整数。"""
     if type(value) is not int or not 0 <= value <= _MAX_MEMORY_MIB:
         raise ValueError(f"{field_name} 必须是 bigint 范围内的非负整数")
     return value
@@ -147,6 +149,12 @@ def _event_payload(
     *,
     event_name: str,
 ) -> Mapping[str, object]:
+    """取出事件数据映射，并校验事件信封名称与 data 类型。
+
+    Raises:
+        ValueError: PluginEvent 的事件名与期望不符。
+        TypeError: 事件 data 不是映射对象。
+    """
     if isinstance(event_or_data, PluginEvent):
         if event_or_data.name != event_name:
             raise ValueError("事件名称无效")
@@ -159,6 +167,18 @@ def _event_payload(
 
 
 def _inventory_items(data: Mapping[str, object]) -> tuple[str, tuple[GpuInventoryItem, ...]]:
+    """严格解析加速器事件的字段集合，展开父设备与 MIG 子切片为清单项。
+
+    Args:
+        data: 事件数据映射，须恰好含 node_uuid 与 accelerators。
+
+    Returns:
+        (节点 UUID, 清单项元组) 二元组，父设备与子切片按上报顺序排列。
+
+    Raises:
+        ValueError: 顶层字段、字段集合、必填字段、标识唯一性或数量上限校验失败。
+        TypeError: accelerators 或 slices 不是列表。
+    """
     if set(data) != {"node_uuid", "accelerators"}:
         raise ValueError("加速器事件顶层字段无效")
     node_uuid = _strict_event_identity(
@@ -269,6 +289,7 @@ class AcceleratorInventoryEventResult:
     offlined: int
 
     def __post_init__(self) -> None:
+        """校验节点 UUID 身份与非负计数，并核对写入计数不超过设备总数。"""
         _strict_event_identity(
             self.node_uuid,
             field_name="node_uuid",
@@ -295,6 +316,7 @@ class NodeOfflineEventResult:
     offlined: int
 
     def __post_init__(self) -> None:
+        """校验节点 UUID 身份、可选节点名文本与下线计数范围。"""
         _strict_event_identity(
             self.node_uuid,
             field_name="uuid",
@@ -316,8 +338,19 @@ def handle_accelerator_inventory_updated(
     repository: SchedulerDataRepository,
     event_or_data: PluginEvent | Mapping[str, object],
 ) -> AcceleratorInventoryEventResult:
-    """严格解析通用 accelerator 事件并提交一个节点的完整快照。"""
+    """严格解析通用 accelerator 事件并提交一个节点的完整快照。
 
+    Args:
+        repository: 调度器声明式数据仓储。
+        event_or_data: 事件信封或事件数据映射。
+
+    Returns:
+        本次事件的已提交结果计数。
+
+    Raises:
+        ValueError: 事件字段非法，或仓储结果与提交清单不一致。
+        TypeError: 事件 data 或 accelerators/slices 类型不符。
+    """
     data = _event_payload(event_or_data, event_name=_ACCELERATOR_EVENT_NAME)
     node_uuid, items = _inventory_items(data)
     result = repository.sync_gpu_inventory(node_uuid=node_uuid, items=items)
@@ -355,8 +388,19 @@ def handle_node_offline(
     repository: SchedulerDataRepository,
     event_or_data: PluginEvent | Mapping[str, object],
 ) -> NodeOfflineEventResult:
-    """严格解析 node.offline 事件并仅下线匹配节点的在线设备。"""
+    """严格解析 node.offline 事件并仅下线匹配节点的在线设备。
 
+    Args:
+        repository: 调度器声明式数据仓储。
+        event_or_data: 事件信封或事件数据映射，允许 uuid 与可选 name。
+
+    Returns:
+        下线结果，含节点 UUID、可选节点名与下线设备数。
+
+    Raises:
+        ValueError: 事件字段非法或仓储下线计数越界。
+        TypeError: 事件 data 不是映射对象。
+    """
     data = _event_payload(event_or_data, event_name=_OFFLINE_EVENT_NAME)
     if set(data) not in ({"uuid"}, {"uuid", "name"}):
         raise ValueError("node.offline 字段无效")
@@ -382,6 +426,8 @@ def handle_node_offline(
 
 @dataclass(frozen=True)
 class InventoryRefreshResult:
+    """整轮清单刷新的汇总计数：节点数、写入数与下线数。"""
+
     nodes: int
     created: int
     updated: int
@@ -395,7 +441,19 @@ def refresh_inventory(
     online_node_uuids: tuple[str, ...],
     snapshots: Mapping[str, tuple[GpuInventoryItem, ...]],
 ) -> InventoryRefreshResult:
-    """同步宿主已验证的节点快照，并下线不再在线节点上的设备。"""
+    """同步宿主已验证的节点快照，并下线不再在线节点上的设备。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        online_node_uuids: 宿主确认在线的节点 UUID，内部去重并保序。
+        snapshots: 节点 UUID 到清单项的映射，键必须全部属于在线节点。
+
+    Returns:
+        整轮刷新汇总结果。
+
+    Raises:
+        ValueError: 快照包含非在线节点。
+    """
     online_nodes = tuple(dict.fromkeys(
         str(node_uuid).strip()
         for node_uuid in online_node_uuids

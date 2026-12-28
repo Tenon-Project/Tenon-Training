@@ -1,4 +1,4 @@
-"""Declared-data experiment archive worker entry points."""
+"""基于声明式数据的实验归档 worker 入口。"""
 
 from __future__ import annotations
 
@@ -16,12 +16,24 @@ ARCHIVE_KEY_PREFIX = "archives"
 
 
 def _resolve_plugin():
+    """惰性获取 training-core 插件实例，插件未加载时返回 None。"""
     from .. import _get_plugin
 
     return _get_plugin()
 
 
 def _sdk_storage(plugin):
+    """取得插件上下文暴露的对象存储客户端。
+
+    Args:
+        plugin: training-core 插件实例。
+
+    Returns:
+        SDK 对象存储客户端。
+
+    Raises:
+        RuntimeError: 插件上下文缺失或未暴露 object_storage。
+    """
     context = plugin.ctx
     storage = context.object_storage if context is not None else None
     if storage is None:
@@ -30,6 +42,7 @@ def _sdk_storage(plugin):
 
 
 def _retention_days() -> Optional[int]:
+    """从插件 manifest 读取归档保留天数，未配置时返回 None。"""
     from .. import get_manifest_storage_retention_days
 
     return get_manifest_storage_retention_days(default=None)
@@ -41,6 +54,16 @@ def archive_job(
     experiment_id: Optional[str] = None,
     project_id: Optional[str] = None,
 ) -> dict[str, object]:
+    """归档单个训练任务，把不可恢复的失败降级为可诊断结果。
+
+    Args:
+        job_id: 待归档的训练任务 ID。
+        experiment_id: 可选的实验 ID，用于辅助定位归档范围。
+        project_id: 可选的项目 ID，用于辅助定位归档范围。
+
+    Returns:
+        结果字典，含 archived 标志；失败时附 reason，可重试时附 retryable。
+    """
     plugin = _resolve_plugin()
     if plugin is None:
         return {
@@ -71,6 +94,14 @@ def archive_job(
 
 
 def archive_job_handler(payload: Mapping[str, object]) -> dict[str, object]:
+    """worker 任务入口：校验载荷字段后委派给 archive_job。
+
+    Args:
+        payload: 归档任务载荷，允许 job_id、experiment_id、project_id 三个键。
+
+    Returns:
+        归档结果字典；载荷非法时返回带 reason 的失败结果而不抛异常。
+    """
     if not isinstance(payload, Mapping):
         return {"archived": False, "reason": "invalid_payload"}
     values = dict(payload)
@@ -92,6 +123,14 @@ def archive_job_handler(payload: Mapping[str, object]) -> dict[str, object]:
 
 
 def on_job_settled(event_data: object) -> None:
+    """任务结算事件回调：把归档意图投递到宿主任务队列。
+
+    Args:
+        event_data: 事件载荷，可为映射对象或携带映射数据的 PluginEvent。
+
+    Raises:
+        RuntimeError: training-core 插件实例不可用。
+    """
     if isinstance(event_data, Mapping):
         payload = dict(event_data)
     elif type(event_data) is PluginEvent and isinstance(event_data.data, Mapping):

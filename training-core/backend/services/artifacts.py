@@ -1,4 +1,4 @@
-"""Artifact, checkpoint, model-version and evaluation metadata services."""
+"""产物、检查点、模型版本与评估的元数据服务。"""
 from __future__ import annotations
 
 import json
@@ -38,12 +38,14 @@ _PLUGIN_OBJECT_PREFIX = 'plugin/training-core/'
 
 
 def _repository() -> ArtifactRepository:
+    """构造绑定当前插件数据客户端的产物仓储。"""
     from .. import _get_plugin
 
     return ArtifactRepository(_get_plugin().ctx.data)
 
 
 def _json_value(value, default):
+    """把可能是 JSON 文本或已解析对象的值统一为 dict/list，异常回落默认值。"""
     if value is None:
         return default
     if isinstance(value, (dict, list)):
@@ -54,6 +56,14 @@ def _json_value(value, default):
 
 
 def _event_payload_and_source(event_or_payload) -> tuple[dict, str]:
+    """从事件信封或裸 payload 中同时取出数据体与来源插件标识。
+
+    Args:
+        event_or_payload: PluginEvent 信封、Mapping 或裸 payload。
+
+    Returns:
+        (数据体 dict, 来源插件标识) 二元组；无法解析时数据体为空 dict。
+    """
     if isinstance(event_or_payload, Mapping):
         source = str(event_or_payload.get('source_plugin') or event_or_payload.get('source') or '').strip()
         payload = event_or_payload.get('data')
@@ -70,6 +80,19 @@ def _event_payload_and_source(event_or_payload) -> tuple[dict, str]:
 
 
 def _authorize_job(actor: ActorContext, job_id: str):
+    """校验发起人对目标训练任务的可见性，返回任务记录。
+
+    Args:
+        actor: 发起人上下文。
+        job_id: 训练任务 ID。
+
+    Returns:
+        对应的任务记录。
+
+    Raises:
+        IDORError: 匿名访问，或发起人既非超管/服务身份也不是项目成员。
+        NotFound: 任务不存在。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权访问训练产出物')
     job = _repository().job(job_id)
@@ -84,6 +107,11 @@ def _authorize_job(actor: ActorContext, job_id: str):
 
 
 def _authorize_project(actor: ActorContext, project_id: str) -> None:
+    """校验发起人是项目成员；超管与服务身份直接放行。
+
+    Raises:
+        IDORError: 发起人不是项目成员。
+    """
     if actor.is_superuser or actor.is_service_actor:
         return
     if not ProjectAccessRepository(_get_data()).is_member(project_id, user_id=actor.user_id):
@@ -91,12 +119,25 @@ def _authorize_project(actor: ActorContext, project_id: str) -> None:
 
 
 def _get_data():
+    """取回已加载 training-core 插件的数据客户端。"""
     from .. import _get_plugin
 
     return _get_plugin().ctx.data
 
 
 def _validate_object_key(object_key: str) -> str:
+    """校验对象键位于受控命名空间内，拒绝绝对路径与路径穿越。
+
+    Args:
+        object_key: 待校验的对象存储键。
+
+    Returns:
+        去除首尾空白后的对象键。
+
+    Raises:
+        ValidationError: 为空、超长、含反斜杠或 NUL、含 ``..`` 穿越、
+            不在受控前缀内，或保护产物未引用精确清单。
+    """
     key = str(object_key or '').strip()
     if not key:
         raise ValidationError('object_key 不能为空')
@@ -118,6 +159,7 @@ def _validate_object_key(object_key: str) -> str:
 
 
 def _normalize_runner_object_key(object_key: str) -> str:
+    """去掉 Runner 上报对象键上的插件私有前缀，还原为受控命名空间键。"""
     key = str(object_key or '').strip()
     if key.startswith(_PLUGIN_OBJECT_PREFIX):
         key = key[len(_PLUGIN_OBJECT_PREFIX):]
@@ -125,6 +167,11 @@ def _normalize_runner_object_key(object_key: str) -> str:
 
 
 def _validate_sha256(value: str) -> str:
+    """校验摘要为 64 位十六进制并统一小写；空值原样放行。
+
+    Raises:
+        ValidationError: 非空但不是合法 SHA-256 摘要。
+    """
     digest = str(value or '').strip().lower()
     if digest and not _SHA256_RE.match(digest):
         raise ValidationError('sha256 必须是 64 位十六进制字符串')
@@ -132,6 +179,11 @@ def _validate_sha256(value: str) -> str:
 
 
 def _validate_choice(value: str, field_name: str, allowed: frozenset[str], default: str = '') -> str:
+    """校验枚举取值在允许集合内，空值回落到默认值。
+
+    Raises:
+        ValidationError: 取值不在允许集合内。
+    """
     item = str(value or default).strip() or default
     if item not in allowed:
         raise ValidationError(f'{field_name} 只能是 {sorted(allowed)}')
@@ -139,6 +191,11 @@ def _validate_choice(value: str, field_name: str, allowed: frozenset[str], defau
 
 
 def _validate_size(value: int) -> int:
+    """校验字节数为非负整数。
+
+    Raises:
+        ValidationError: 值为布尔、无法转整数或为负数。
+    """
     if isinstance(value, bool):
         raise ValidationError('size_bytes 必须是非负整数')
     try:
@@ -151,6 +208,11 @@ def _validate_size(value: int) -> int:
 
 
 def _validate_download_expires(value: int) -> int:
+    """校验下载链接有效期在 60 到 3600 秒之间，缺省 600 秒。
+
+    Raises:
+        ValidationError: 值为布尔、无法转整数或超出允许区间。
+    """
     if isinstance(value, bool):
         raise ValidationError('expires_seconds 必须是整数')
     try:
@@ -165,6 +227,11 @@ def _validate_download_expires(value: int) -> int:
 
 
 def _validate_cleanup_limit(value) -> int:
+    """校验清理批量的 limit 在 1 到 1000 之间，缺省 200。
+
+    Raises:
+        ValidationError: 值为布尔、无法转整数或超出允许区间。
+    """
     if isinstance(value, bool):
         raise ValidationError('limit 必须是整数')
     try:
@@ -177,12 +244,18 @@ def _validate_cleanup_limit(value) -> int:
 
 
 def _validate_cleanup_bool(value, field_name: str) -> bool:
+    """校验清理开关参数必须是真正的布尔值。
+
+    Raises:
+        ValidationError: 值不是 bool。
+    """
     if isinstance(value, bool):
         return value
     raise ValidationError(f'{field_name} 必须是布尔值')
 
 
 def _infer_artifact_type(kind: str, object_key: str) -> str:
+    """按上报类型与对象键前缀推断产物类型，无法判定时归为 other。"""
     raw = f'{kind} {object_key}'.lower()
     if 'checkpoint' in raw or object_key.startswith('checkpoints/'):
         return 'checkpoint'
@@ -198,6 +271,15 @@ def _infer_artifact_type(kind: str, object_key: str) -> str:
 
 
 def _runner_checkpoint_payload(payload: Mapping[str, object], artifact_type: str) -> Optional[dict]:
+    """为检查点类产物归集 Runner 上报的检查点字段。
+
+    Args:
+        payload: Runner 上报的产物 payload。
+        artifact_type: 推断出的产物类型。
+
+    Returns:
+        检查点字段字典；类型不是 checkpoint 时返回 None。
+    """
     if artifact_type != 'checkpoint':
         return None
     checkpoint = payload.get('checkpoint')
@@ -262,6 +344,11 @@ def _tensorboard_event_values(
 
 
 def _decimal_or_none(value) -> Optional[Decimal]:
+    """把指标值转为 Decimal，空值返回 None。
+
+    Raises:
+        ValidationError: 值不是合法数字。
+    """
     if value in (None, ''):
         return None
     try:
@@ -271,6 +358,7 @@ def _decimal_or_none(value) -> Optional[Decimal]:
 
 
 def artifact_to_response(row) -> dict:
+    """把产物数据库行投影为前端响应字典（含元数据 JSON 解析）。"""
     return {
         'id': _C.to_uuid_str(row.id),
         'project_id': _C.to_uuid_str(row.project_id),
@@ -293,6 +381,18 @@ def artifact_to_response(row) -> dict:
 
 
 def checkpoint_to_response(row, artifact=None) -> dict:
+    """把检查点行投影为响应字典，并推导展示用 step 及其来源。
+
+    step 为 0 且来源是 runner 时，只认可精确的检查点文件名约定
+    （``checkpoints/step_<N>.zip``）来恢复步数，不接受任意路径。
+
+    Args:
+        row: 检查点数据库行。
+        artifact: 可选的关联产物行，用于读取元数据与来源。
+
+    Returns:
+        检查点响应字典；传入 artifact 时附带 artifact 字段。
+    """
     step = int(row.step or 0)
     display_step, step_source = (step, 'reported') if step > 0 else (None, 'unknown')
     if artifact is not None:
@@ -302,8 +402,8 @@ def checkpoint_to_response(row, artifact=None) -> dict:
         if metadata.get('checkpoint_step_reported') is True:
             display_step, step_source = step, 'reported'
         elif step == 0 and artifact.source == 'runner':
-            # Historical runner output rules did not report a structured step.
-            # Only recognize the exact checkpoint filename convention, not arbitrary paths.
+            # 历史 Runner 输出规则不上报结构化 step。
+            # 只认可精确的检查点文件名约定，不接受任意路径。
             logical_path = metadata.get('logical_path')
             if isinstance(logical_path, str):
                 matched = re.fullmatch(r'(?:[^/]+/)*checkpoints/step_([1-9][0-9]{0,14})\.zip', logical_path)
@@ -331,6 +431,7 @@ def checkpoint_to_response(row, artifact=None) -> dict:
 
 
 def model_version_to_response(row) -> dict:
+    """把模型版本行投影为前端响应字典。"""
     return {
         'id': _C.to_uuid_str(row.id),
         'project_id': _C.to_uuid_str(row.project_id),
@@ -352,6 +453,7 @@ def model_version_to_response(row) -> dict:
 
 
 def evaluation_to_response(row) -> dict:
+    """把评估记录行投影为前端响应字典。"""
     return {
         'id': _C.to_uuid_str(row.id),
         'model_version_id': _C.to_uuid_str(row.model_version_id),
@@ -415,6 +517,12 @@ def list_artifacts(actor: ActorContext, job_id: str) -> list[dict]:
 
 
 def _artifact_visible(actor: ActorContext, artifact_id: str):
+    """按 ID 取产物并校验发起人项目可见性。
+
+    Raises:
+        NotFound: 产物不存在。
+        IDORError: 发起人不是产物所属项目的成员。
+    """
     artifact = _repository().artifact(artifact_id)
     if artifact is None:
         raise NotFound('训练产出物不存在')
@@ -423,6 +531,11 @@ def _artifact_visible(actor: ActorContext, artifact_id: str):
 
 
 def _artifact_storage():
+    """取回产物所在的 SDK 对象存储客户端。
+
+    Raises:
+        TrainingCoreError: 插件实例不可用，无法取得存储客户端。
+    """
     from .archival import _resolve_plugin, _sdk_storage
     plugin = _resolve_plugin()
     if plugin is None:
@@ -447,6 +560,21 @@ def require_stored_object(object_key: str, *, size_bytes: int = 0, sha256: str =
 
 
 def get_artifact_download_url(actor: ActorContext, artifact_id: str, *, expires_seconds: int = 600) -> dict:
+    """签发产物下载地址：保护产物走面板受权流，普通产物走预签名 URL。
+
+    Args:
+        actor: 调用者上下文。
+        artifact_id: 产物 ID。
+        expires_seconds: 预签名 URL 有效期秒数，限 60 到 3600。
+
+    Returns:
+        含产物信息、下载地址、有效期与下载模式的字典。
+
+    Raises:
+        NotFound: 产物或存储对象缺失。
+        ValidationError: 有效期、对象键非法或存储对象与元数据不一致。
+        TrainingCoreError: 对象存储不可用。
+    """
     artifact = _artifact_visible(actor, artifact_id)
     expires = _validate_download_expires(expires_seconds)
     object_key = _validate_object_key(artifact.object_key)
@@ -467,12 +595,21 @@ def get_artifact_download_url(actor: ActorContext, artifact_id: str, *, expires_
 
 
 def register_runner_artifact_ready(event_or_payload) -> dict:
-    """Register metadata from runner.exec.artifact_ready events.
+    """登记 runner.exec.artifact_ready 事件携带的产物元数据。
 
-    Runner plugins publish this after a log/checkpoint/model object has been
-    flushed to S3 storage. The event is intentionally treated as metadata only: no
-    storage read/head happens here, and object-key safety is still enforced by
-    ``register_artifact``.
+    Runner 插件在日志/检查点/模型对象已落 S3 后发布该事件。这里刻意只
+    当作元数据处理：不做任何存储读取或 head，对象键安全性仍由
+    ``register_artifact`` 强制校验。
+
+    Args:
+        event_or_payload: 事件信封或裸 payload。
+
+    Returns:
+        含 registered 标志与产物信息（或跳过原因）的字典。
+
+    Raises:
+        ValidationError: 类型、大小、摘要或对象键非法。
+        IDORError: 保护产物未经验证清单登记。
     """
     payload, source_plugin = _event_payload_and_source(event_or_payload)
     job_id = str(payload.get('job_id') or '').strip()
@@ -526,6 +663,7 @@ def register_runner_artifact_ready(event_or_payload) -> dict:
 
 
 def on_runner_artifact_ready(event_or_payload) -> dict:
+    """事件订阅入口：登记产物元数据，可预期的失败降级为跳过而不阻断事件。"""
     try:
         return register_runner_artifact_ready(event_or_payload)
     except (TrainingCoreError, ValueError, TypeError) as exc:
@@ -535,6 +673,19 @@ def on_runner_artifact_ready(event_or_payload) -> dict:
 
 
 def list_checkpoints(actor: ActorContext, job_id: str) -> list[dict]:
+    """列出任务的检查点，并附带各自关联的产物信息。
+
+    Args:
+        actor: 调用者上下文。
+        job_id: 任务 ID。
+
+    Returns:
+        检查点响应列表；任务无产物时返回空列表。
+
+    Raises:
+        IDORError: 发起人不是项目成员。
+        NotFound: 任务不存在。
+    """
     job = _authorize_job(actor, job_id)
     artifacts = {
         _C.to_uuid_str(row.id): row
@@ -564,6 +715,36 @@ def register_artifact(
     transaction=None,
     guarded_verified: bool = False,
 ) -> dict:
+    """登记一个训练产物元数据，必要时同事务写入检查点与 TensorBoard 事实。
+
+    校验类型与来源枚举、对象键命名空间、大小与摘要；保护（guarded/）对象
+    只允许经已验证的 Runner 清单路径登记。
+
+    Args:
+        actor: 调用者上下文。
+        job_id: 归属的训练任务 ID。
+        artifact_type: 产物类型。
+        name: 展示名称，缺省取对象键尾段。
+        object_key: 对象存储键。
+        size_bytes: 字节大小。
+        sha256: 内容摘要。
+        content_type: MIME 类型。
+        source: 来源标识。
+        metadata: 附加元数据 JSON 对象。
+        checkpoint: 检查点字段，非空时按检查点登记。
+        created_by_plugin: 登记方插件 ID。
+        verify_object: 是否先校验存储对象存在且大小/摘要一致。
+        transaction: 可选的外部事务，用于与调用方保持同事务写入。
+        guarded_verified: 保护产物是否已经过清单验证。
+
+    Returns:
+        产物响应字典；检查点登记时附带 checkpoint 字段。
+
+    Raises:
+        IDORError: 保护产物登记路径不合法，或发起人不是项目成员。
+        ValidationError: 枚举、对象键、大小、摘要、元数据或 content_type 非法。
+        NotFound: 任务不存在，或 verify_object 时存储对象缺失。
+    """
     job = _authorize_job(actor, job_id)
     artifact_type = _validate_choice(artifact_type, 'artifact_type', ARTIFACT_TYPES, 'other')
     source = _validate_choice(source, 'source', ARTIFACT_SOURCES, 'runner')
@@ -618,6 +799,11 @@ def register_artifact(
 
 
 def _checkpoint_values(checkpoint: dict) -> dict:
+    """校验并归一检查点字段（步数、指标、保留策略、latest/best 标志）。
+
+    Raises:
+        ValidationError: 步数非负整数校验、指标数字或保留策略枚举非法。
+    """
     step = _validate_size(checkpoint.get('step', 0))
     metric_name = str(checkpoint.get('metric_name') or '').strip()[:100]
     metric_value = _decimal_or_none(checkpoint.get('metric_value'))
@@ -636,6 +822,21 @@ def _checkpoint_values(checkpoint: dict) -> dict:
 
 
 def mark_checkpoint(actor: ActorContext, checkpoint_id: str, *, latest: bool = False, best: bool = False) -> dict:
+    """把指定检查点标记为最新或最佳，并返回更新后的检查点。
+
+    Args:
+        actor: 调用者上下文。
+        checkpoint_id: 检查点 ID。
+        latest: 是否标记为最新。
+        best: 是否标记为最佳。
+
+    Returns:
+        更新后的检查点响应字典。
+
+    Raises:
+        NotFound: 检查点或其产物不存在。
+        IDORError: 发起人不是检查点所属项目的成员。
+    """
     row = _repository().checkpoint(checkpoint_id)
     if row is None:
         raise NotFound('Checkpoint 不存在')
@@ -669,12 +870,27 @@ def _delete_object_after_commit(object_key: str) -> None:
 
 
 def delete_artifact(actor: ActorContext, artifact_id: str) -> dict:
-    """No standalone deletion of task-owned artifacts."""
+    """注销任务自有产物；任务产出的产物不支持单独删除。
+
+    只有来源为 user 且非保护对象的产物允许注销，且仍需确认没有其他资源
+    引用它；Runner/SDK 产出与 guarded 对象随任务生命周期删除。
+
+    Args:
+        actor: 调用者上下文。
+        artifact_id: 产物 ID。
+
+    Returns:
+        注销后的产物响应字典；已注销时幂等返回现状。
+
+    Raises:
+        NotFound: 产物不存在。
+        IDORError: 发起人不是产物所属项目的成员。
+        Conflict: 产物由任务生命周期拥有，或仍被其他资源引用。
+    """
     artifact=_repository().artifact(artifact_id,include_deleted=True)
     if artifact is None:raise NotFound("训练产出物不存在")
     _authorize_project(actor,artifact.project_id)
-    # Independent registration may only be deregistered, never physically
-    # removed by a job UI action.
+    # 独立登记的产物只能注销，绝不能被任务界面操作物理删除。
     if artifact.source!="user" or str(artifact.object_key).startswith("guarded/"):
         raise Conflict("任务产出物随任务删除，不支持单独删除")
     from .job_deletion import protected_reference,reserved_job_key
@@ -690,6 +906,7 @@ def delete_artifact(actor: ActorContext, artifact_id: str) -> dict:
 
 
 def _default_ttl_days() -> int:
+    """读取归档保留天数作为默认 TTL，读取失败时回落 365 天。"""
     try:
         from .archival import _retention_days
         value = _retention_days()
@@ -701,6 +918,7 @@ def _default_ttl_days() -> int:
 
 
 def _ttl_days_for_artifact(artifact) -> int:
+    """取产物元数据中声明的 TTL 天数，缺失或非法时回落默认 TTL。"""
     metadata = _json_value(artifact.metadata_json, {})
     raw = metadata.get('retention_ttl_days', metadata.get('ttl_days')) if isinstance(metadata, dict) else None
     if raw in (None, ''):
@@ -713,6 +931,16 @@ def _ttl_days_for_artifact(artifact) -> int:
 
 
 def _checkpoint_should_cleanup(row, artifact, *, now) -> tuple[bool, str]:
+    """按检查点的保留策略判定是否应清理，并给出判定原因。
+
+    Args:
+        row: 检查点行。
+        artifact: 关联产物行。
+        now: 当前时间基准。
+
+    Returns:
+        (是否清理, 原因标识) 二元组；保留策略为 keep 时不清理。
+    """
     policy = str(row.retention_policy or 'keep')
     if policy == 'delete':
         return True, 'retention_delete'
@@ -731,6 +959,22 @@ def _checkpoint_should_cleanup(row, artifact, *, now) -> tuple[bool, str]:
 
 
 def cleanup_artifact_retention(*, limit: int = 200, dry_run: bool = False, now=None) -> dict:
+    """扫描检查点并按保留策略清理过期产物，返回清理统计。
+
+    Runner/SDK 产出与保护对象只登记候选、绝不物理删除，避免越权删除
+    未证实归属的对象；dry_run 时只产出候选清单。
+
+    Args:
+        limit: 单轮扫描上限，取值 1 到 1000。
+        dry_run: 是否只演练不删除。
+        now: 当前时间基准，缺省取系统时间。
+
+    Returns:
+        含 scanned、candidates、deleted、跳过计数与候选明细的统计字典。
+
+    Raises:
+        ValidationError: limit 或 dry_run 非法。
+    """
     limit = _validate_cleanup_limit(limit)
     if not isinstance(dry_run, bool):
         raise ValidationError('dry_run 必须是布尔值')
@@ -766,7 +1010,7 @@ def cleanup_artifact_retention(*, limit: int = 200, dry_run: bool = False, now=N
         if dry_run:
             continue
         if artifact.source in {"runner","sdk"} or str(artifact.object_key).startswith("guarded/"):
-            continue  # owned task lifecycle only; never generic delete guarded or unproven objects
+            continue  # 仅由任务自身生命周期负责回收；通用清理绝不删除保护或来源未证实的对象
         deleted_artifact = _repository().delete_artifact(
             artifact.id, reason=reason, now=now,
         )
@@ -785,6 +1029,14 @@ def cleanup_artifact_retention(*, limit: int = 200, dry_run: bool = False, now=N
 
 
 def cleanup_artifacts_handler(payload: Mapping[str, object]) -> dict:
+    """周期任务入口：解析 limit / dry_run 并执行一轮产物保留清理。
+
+    Args:
+        payload: 任务载荷，仅允许 limit 与 dry_run 字段。
+
+    Returns:
+        清理统计字典；载荷非法或含未知字段时返回带 reason 的空统计。
+    """
     if not isinstance(payload, Mapping):
         return {'scanned': 0, 'candidates': 0, 'deleted': 0, 'reason': 'invalid_payload'}
     unknown = set(payload.keys()) - {'limit', 'dry_run'}
@@ -806,6 +1058,19 @@ def cleanup_artifacts_handler(payload: Mapping[str, object]) -> dict:
 
 
 def list_model_versions(actor: ActorContext, job_id: str) -> list[dict]:
+    """列出任务下的模型版本。
+
+    Args:
+        actor: 调用者上下文。
+        job_id: 任务 ID。
+
+    Returns:
+        模型版本响应列表。
+
+    Raises:
+        IDORError: 发起人不是项目成员。
+        NotFound: 任务不存在。
+    """
     job = _authorize_job(actor, job_id)
     rows = _repository().model_versions(job.id)
     return [model_version_to_response(row) for row in rows]
@@ -825,6 +1090,31 @@ def register_model_version(
     metrics: Optional[dict] = None,
     metadata: Optional[dict] = None,
 ) -> dict:
+    """把任务的模型产物登记为一个模型版本。
+
+    数据集版本、Git commit 与环境预设版本缺省时从任务复现包与任务字段继承。
+
+    Args:
+        actor: 调用者上下文。
+        job_id: 归属的训练任务 ID。
+        artifact_id: 模型产物 ID，必须属于该任务。
+        version_name: 版本名称，必填且不超过 120 字符。
+        dataset_version_ids: 关联的数据集版本 ID 列表。
+        git_commit_sha: 代码提交 SHA，缺省取复现包记录。
+        env_preset_version_id: 环境预设版本 ID，缺省取任务记录。
+        status: 模型状态枚举。
+        approval_state: 审批状态枚举。
+        metrics: 指标 JSON 对象。
+        metadata: 附加元数据 JSON 对象。
+
+    Returns:
+        模型版本响应字典。
+
+    Raises:
+        ValidationError: 状态、审批状态、名称长度或 JSON 字段非法。
+        NotFound: 任务或模型产物不存在（含产物不属于该任务）。
+        IDORError: 发起人不是项目成员。
+    """
     job = _authorize_job(actor, job_id)
     status = _validate_choice(status, 'status', MODEL_STATUSES, 'draft')
     approval_state = _validate_choice(approval_state, 'approval_state', APPROVAL_STATES, 'not_required')
@@ -851,6 +1141,12 @@ def register_model_version(
 
 
 def _get_model_version_visible(actor: ActorContext, model_version_id: str):
+    """按 ID 取模型版本并校验发起人项目可见性。
+
+    Raises:
+        NotFound: 模型版本不存在。
+        IDORError: 发起人不是所属项目的成员。
+    """
     row = _repository().model_version(model_version_id)
     if row is None:
         raise NotFound('模型版本不存在')
@@ -859,6 +1155,19 @@ def _get_model_version_visible(actor: ActorContext, model_version_id: str):
 
 
 def list_evaluations(actor: ActorContext, model_version_id: str) -> list[dict]:
+    """列出指定模型版本的评估记录。
+
+    Args:
+        actor: 调用者上下文。
+        model_version_id: 模型版本 ID。
+
+    Returns:
+        评估记录响应列表。
+
+    Raises:
+        NotFound: 模型版本不存在。
+        IDORError: 发起人不是所属项目的成员。
+    """
     row = _get_model_version_visible(actor, model_version_id)
     rows = _repository().evaluations(row.id)
     return [evaluation_to_response(item) for item in rows]
@@ -874,6 +1183,25 @@ def register_evaluation(
     status: str = 'completed',
     summary: str = '',
 ) -> dict:
+    """为模型版本登记一条评估记录。
+
+    Args:
+        actor: 调用者上下文。
+        model_version_id: 模型版本 ID。
+        evaluator: 评估器标识。
+        dataset_version_id: 评估所用数据集版本 ID。
+        metrics: 评估指标 JSON 对象。
+        status: 评估状态枚举。
+        summary: 评估结论摘要。
+
+    Returns:
+        评估记录响应字典。
+
+    Raises:
+        ValidationError: 状态枚举非法或 metrics 不是 JSON 对象。
+        NotFound: 模型版本不存在。
+        IDORError: 发起人不是所属项目的成员。
+    """
     model_version = _get_model_version_visible(actor, model_version_id)
     status = _validate_choice(status, 'status', EVALUATION_STATUSES, 'completed')
     if not isinstance(metrics, dict):
@@ -888,6 +1216,19 @@ def register_evaluation(
 
 
 def assert_checkpoint_visible(actor: ActorContext, checkpoint_id: str, *, project_id: Optional[str] = None) -> None:
+    """断言检查点对发起人可见，且（可选）属于指定项目。
+
+    供其他模块在跨模块引用检查点前做归属与权限前置校验。
+
+    Args:
+        actor: 调用者上下文。
+        checkpoint_id: 检查点 ID。
+        project_id: 可选的目标项目 ID，用于跨项目访问拦截。
+
+    Raises:
+        NotFound: 检查点或其产物不存在。
+        IDORError: 检查点不属于目标项目，或发起人不是所属项目的成员。
+    """
     row = _repository().checkpoint(checkpoint_id)
     if row is None:
         raise NotFound('Checkpoint 不存在')

@@ -1,4 +1,4 @@
-"""Restart-safe real Host orchestration for waiting gang jobs."""
+"""等待中 gang（多节点分布式）任务的重启安全真实宿主派发编排。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -18,6 +18,7 @@ from .scheduler_tick_v3 import DispatchAllocation, SingleEntryDispatchIntent
 
 
 def _text(value: object, *, field_name: str, maximum: int = 128) -> str:
+    """严格校验标识文本：非空、无空白与控制字符、长度受限且可 UTF-8 编码。"""
     if (
         type(value) is not str
         or value != value.strip()
@@ -31,16 +32,19 @@ def _text(value: object, *, field_name: str, maximum: int = 128) -> str:
 
 
 def _exact_int(value: object, *, field_name: str, minimum: int, maximum: int) -> int:
+    """严格校验整数值在闭区间内。"""
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{field_name} 无效")
     return value
 
 
 def _gang_dispatch_id(gang_id: str) -> str:
+    """由 gang ID 派生稳定的 64 位十六进制派发标识，用于跨重启幂等。"""
     return sha256(f"training-scheduler:gang:{gang_id}".encode("ascii")).hexdigest()
 
 
 def gang_root_handle(gang_id: str) -> str:
+    """构造 gang 根执行句柄，供终态事件与取消清理定位根进程。"""
     return f"dispatch-{_gang_dispatch_id(gang_id)}"
 
 
@@ -53,6 +57,7 @@ def _core_request(
     master_node_uuid: str,
     transitioned_at: datetime,
 ) -> dict[str, object]:
+    """构造提交给 Core 的 gang 派发请求，含期望任务版本与全部分配 ID。"""
     allocation_ids = sorted(allocation.id for allocation in preparation.allocations)
     return {
         "project_id": _text(payload.get("project_id"), field_name="project_id", maximum=64),
@@ -74,6 +79,7 @@ def _core_request(
 
 
 def _validate_core(value: object, request: dict[str, object], operation: str) -> None:
+    """校验 Core 侧 ensure/commit 回执与请求身份一致；列表字段转为可变副本比对。"""
     from .scheduler_delivery_v3 import _validate_core_result
 
     callback = {
@@ -89,6 +95,20 @@ def _validate_core(value: object, request: dict[str, object], operation: str) ->
 
 
 def _receipt(value: object, *, payload: dict[str, object], node_uuid: str) -> RunnerDispatchReceipt:
+    """把 Runner 回执解析为冻结 DTO，并核对派发身份与目标节点一致。
+
+    Args:
+        value: Runner 返回的原始回执，须为精确 dict。
+        payload: 成员派发 payload，提供期望的派发身份字段。
+        node_uuid: 该成员的目标节点 UUID。
+
+    Returns:
+        校验通过的 RunnerDispatchReceipt。
+
+    Raises:
+        TypeError: 回执不是精确 dict。
+        ValueError: 回执身份字段与期望不符。
+    """
     if type(value) is not dict:
         raise TypeError("gang Runner 回执必须是精确 dict")
     receipt = RunnerDispatchReceipt(
@@ -117,6 +137,21 @@ def _job_request(
     *,
     rendezvous_port: int,
 ) -> tuple[dict[str, object], GangDispatchRequest, str]:
+    """读取权威任务载荷并组装 gang 派发请求。
+
+    Args:
+        adapter: 调度器宿主适配器，提供任务载荷与放置策略解析。
+        candidate: 待派发的队列条目或单条目派发候选。
+        rendezvous_port: 已认领的 rendezvous 主节点端口。
+
+    Returns:
+        (原始任务载荷, gang 派发请求, runner 类型) 三元组。
+
+    Raises:
+        LookupError: 权威任务不存在。
+        ValueError: 任务状态不可派发、成员数少于 2、runner 非 Docker 或字段非法。
+        TypeError: node_constraint.gpu_counts 不是精确 dict。
+    """
     payload = adapter._job_payload(candidate.job_id)
     if payload is None:
         raise LookupError("gang authoritative job 不存在")
@@ -171,7 +206,21 @@ def dispatch_waiting_gangs_v3(
     now: datetime | None = None,
     limit: int = 50,
 ) -> dict[str, object]:
-    """Dispatch a bounded page; non-gang candidates remain for the single cycle."""
+    """派发一页有界的等待中 gang 任务；非 gang 候选留给单条目调度周期处理。
+
+    Args:
+        plugin: training-core 插件实例，提供 runner 解析、委托调用与事件发布能力。
+        repository: 调度器声明式数据仓储。
+        call_training_core: 调用 Core 服务的回调，用于 ensure/commit 与成员委托。
+        now: 时间基准，缺省取系统当前时间，必须带时区。
+        limit: 单轮扫描上限，取值 1..150。
+
+    Returns:
+        统计字典，含 scanned、gangs、dispatched、no_capacity、no_runner、errors 与 last_error。
+
+    Raises:
+        ValueError: now 不带时区或 limit 越界。
+    """
     current_time = system_now() if now is None else now
     if current_time.tzinfo is None or current_time.utcoffset() is None:
         raise ValueError("now 必须带时区")

@@ -1,4 +1,4 @@
-"""Real Host inventory refresh adapter backed by the declared-data repository."""
+"""基于声明式数据仓储的真实宿主加速器清单刷新适配器。"""
 from __future__ import annotations
 
 import csv
@@ -18,6 +18,7 @@ NVIDIA_SMI_COMMAND = (
 
 
 def _text(value: object, *, default: str, maximum: int) -> str:
+    """规范化清单文本字段：空值取默认，否则去空白并校验长度与控制字符。"""
     if value is None or value == "":
         return default
     if type(value) is not str:
@@ -34,6 +35,17 @@ def _text(value: object, *, default: str, maximum: int) -> str:
 
 
 def _memory_bytes(value: object) -> int:
+    """把显存容量解析为字节数，支持数值与带 B/KiB/MB/MiB/GB/GiB 单位的文本。
+
+    Args:
+        value: 原始显存容量，可为数值、带单位文本或空值。
+
+    Returns:
+        字节数；空值返回 0，无单位文本按 MiB 处理。
+
+    Raises:
+        ValueError: 值类型不支持、文本无数值部分或结果超出有符号 64 位范围。
+    """
     if value is None or value == "":
         return 0
     if type(value) is bool:
@@ -66,6 +78,7 @@ def _memory_bytes(value: object) -> int:
 
 
 def _timestamp_order_value(value: object) -> int | None:
+    """把遥测时间戳归一化为微秒整数用于排序，无法解析时返回 None。"""
     if type(value) is int:
         if value < 0:
             raise ValueError("telemetry ts 无效")
@@ -84,6 +97,7 @@ def _item(
     model: object = "unknown",
     memory: object = 0,
 ) -> GpuInventoryItem:
+    """由原始字段构造单条加速器清单项，扩展能力字段留空待后续探测填充。"""
     return GpuInventoryItem(
         node_uuid=node_uuid,
         accelerator_id=_text(accelerator_id, default="", maximum=128),
@@ -104,6 +118,19 @@ def telemetry_rows_to_items(
     node_uuid: str,
     rows: object,
 ) -> tuple[GpuInventoryItem, ...]:
+    """把加速器遥测行转换为清单项，按 accelerator_id 去重并保留最新时间点的样本。
+
+    Args:
+        node_uuid: 节点 UUID。
+        rows: 遥测行序列，每行为精确 dict。
+
+    Returns:
+        按 accelerator_id 升序排列的清单项元组；无可用行的节点返回空元组。
+
+    Raises:
+        TypeError: rows 不是 list/tuple，或某行不是精确 dict。
+        ValueError: 同一 accelerator_id 出现无法比较的时间戳或同时间点内容冲突。
+    """
     if type(rows) not in {tuple, list}:
         raise TypeError("telemetry rows 必须是 list 或 tuple")
     items: dict[str, tuple[object | None, GpuInventoryItem]] = {}
@@ -172,6 +199,20 @@ def telemetry_rows_to_gpu_indices(rows: object) -> dict[str, int]:
 
 
 def nvidia_smi_to_items(node_uuid: str, raw: object, *, use_uuid: bool = False) -> tuple[GpuInventoryItem, ...]:
+    """解析 nvidia-smi 的 CSV 输出为加速器清单项。
+
+    Args:
+        node_uuid: 节点 UUID。
+        raw: nvidia-smi 原始 stdout 文本。
+        use_uuid: 为 True 时用 GPU UUID 作为 accelerator_id，否则用 gpu-<索引>。
+
+    Returns:
+        清单项元组；输出为空时返回空元组。
+
+    Raises:
+        TypeError: raw 不是精确字符串。
+        ValueError: 解析出的 accelerator_id 重复。
+    """
     if type(raw) is not str:
         raise TypeError("nvidia-smi 输出必须是精确字符串")
     if not raw.strip():
@@ -196,6 +237,7 @@ def nvidia_smi_to_items(node_uuid: str, raw: object, *, use_uuid: bool = False) 
 
 
 def _run_nvidia_smi(plugin: object, node_uuid: str) -> str:
+    """在目标节点执行 nvidia-smi 并读取 stdout，无权限或执行失败时返回空串。"""
     try:
         handle = plugin.host_execute_command_on_node(
             node_uuid=node_uuid,
@@ -220,6 +262,19 @@ def _run_nvidia_smi(plugin: object, node_uuid: str) -> str:
 
 
 def refresh_inventory_handler_v3(plugin: object, payload: object = None) -> dict[str, int]:
+    """加速器清单刷新 worker 处理器：优先取遥测、缺失时回退节点直采，再落库。
+
+    Args:
+        plugin: training-core 插件实例，提供节点清单、遥测查询与命令执行能力。
+        payload: worker 载荷，可含 node_uuids 指定目标节点；为空表示刷新全部在线节点。
+
+    Returns:
+        含 nodes、created、updated、offlined、stale_nodes_offlined 的计数字典。
+
+    Raises:
+        ValueError: 载荷含未知键或 node_uuids 包含非在线节点。
+        TypeError: node_uuids 不是字符串列表。
+    """
     root = {} if payload is None else payload
     if type(root) is not dict or set(root) - {"node_uuids"}:
         raise ValueError("inventory payload 无效")

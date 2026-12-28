@@ -1,4 +1,4 @@
-"""Real completion and cancellation event adapters for declared scheduler data."""
+"""面向声明式调度数据的真实完成与取消事件适配层。"""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -70,6 +70,20 @@ _TERMINAL_MAP = {
 
 
 def _data(value: object, *, event_name: str, allowed: frozenset[str]) -> dict[str, object]:
+    """解包事件信封为普通 dict，并拒绝未知字段。
+
+    Args:
+        value: PluginEvent 信封或原始 dict payload。
+        event_name: 期望的事件名，用于校验信封。
+        allowed: 允许的字段白名单。
+
+    Returns:
+        字段全部在白名单内的新 dict 副本。
+
+    Raises:
+        ValueError: 信封事件名不符、data 不是 dict，或含未知字段。
+        TypeError: payload 既不是 PluginEvent 也不是精确 dict。
+    """
     if type(value) is PluginEvent:
         if value.name != event_name or type(value.data) is not dict:
             raise ValueError(f"{event_name} 事件信封无效")
@@ -85,6 +99,19 @@ def _data(value: object, *, event_name: str, allowed: frozenset[str]) -> dict[st
 
 
 def _identity(value: object, *, field_name: str, maximum: int = 128) -> str:
+    """校验标识字段：非空、无首尾空白、无空白与控制字符且可 UTF-8 编码。
+
+    Args:
+        value: 待校验的原始值。
+        field_name: 字段名，用于生成错误文案。
+        maximum: 最大字符数，默认 128。
+
+    Returns:
+        原样返回的校验通过标识。
+
+    Raises:
+        ValueError: 类型不符、为空、超长或含非法字符。
+    """
     if (
         type(value) is not str
         or value != value.strip()
@@ -98,12 +125,24 @@ def _identity(value: object, *, field_name: str, maximum: int = 128) -> str:
 
 
 def _exact_nonnegative_int(value: object, *, field_name: str) -> int:
+    """校验值为 0 到 2^63-1 之间的精确整数（用于时间戳与计数字段）。"""
     if type(value) is not int or not 0 <= value <= 2**63 - 1:
         raise ValueError(f"{field_name} 无效")
     return value
 
 
 def _actor(data: Mapping[str, object]) -> dict[str, object]:
+    """从事件 actor_context 提取最终用户 ID，并固定内部调用方身份。
+
+    Args:
+        data: 已校验的事件数据。
+
+    Returns:
+        含 user_id 与固定 service_caller_plugin_id 的调用方上下文。
+
+    Raises:
+        ValueError: actor_context.user_id 不是非负整数。
+    """
     raw = data.get("actor_context")
     actor = dict(raw) if type(raw) is dict else {}
     user_id = actor.get("user_id", 0)
@@ -116,6 +155,14 @@ def _actor(data: Mapping[str, object]) -> dict[str, object]:
 
 
 def _runner_kind(data: Mapping[str, object]) -> str | None:
+    """读取可选的 runner 类型字段，仅接受 docker 与 venv。
+
+    Returns:
+        runner 类型字符串；字段缺失时返回 None。
+
+    Raises:
+        ValueError: 字段存在但类型或取值非法。
+    """
     if 'runner_kind' not in data:
         return None
     value = data['runner_kind']
@@ -125,6 +172,7 @@ def _runner_kind(data: Mapping[str, object]) -> str | None:
 
 
 def _core_call(plugin: object, api_name: str, **kwargs):
+    """直调同进程的 training core 服务函数。"""
     # 合并后调度器与 core 同进程：直调 core 服务函数（身份校验由 core 认证层
     # 按受信内部身份完成），保留 plugin 形参以兼容既有调用点。
     from .. import call_training_core
@@ -142,6 +190,20 @@ def _push_terminal_state(
     assigned_node_uuids: tuple[str, ...],
     assigned_gpu_alloc_ids: tuple[str, ...],
 ) -> None:
+    """把 runner 终态数据投影为 core 的任务状态迁移。
+
+    仅当观测到真实进程启动（started_at > 0）时才尝试补写 running，
+    避免准备期失败被误认成训练进程曾经启动。
+
+    Args:
+        plugin: 插件运行时实例。
+        job_id: 训练任务 ID。
+        target_state: 目标终态（completed / failed / cancelled）。
+        actor_context: 调用方上下文。
+        data: 归一化后的终态事件数据。
+        assigned_node_uuids: 终态归属节点集合。
+        assigned_gpu_alloc_ids: 终态归属的 GPU 分配 ID 集合。
+    """
     handle = str(
         data.get("handle_id")
         or data.get("exec_handle")
@@ -158,9 +220,8 @@ def _push_terminal_state(
         "runner_kind": runner_kind,
         "started_at_ts": started_at,
     }
-    # A terminal preparation failure/cancellation is not evidence that a
-    # training process ever started. Only a real process start may repair a
-    # fast running→terminal event race.
+    # 准备期失败或取消并不能证明训练进程曾经启动。只有真实的进程启动
+    # 才允许修复 running→终态的事件竞态。
     if started_at > 0:
         try:
             _core_call(plugin, "training.job.update_state", new_state="running", **common)
@@ -185,6 +246,13 @@ def _release_gang_rendezvous(
     repository: SchedulerDataRepository,
     gang_id: str,
 ) -> None:
+    """释放 gang 的 rendezvous 端口占用与宿主密钥，供终态与取消路径复用。
+
+    Args:
+        plugin: 插件运行时实例。
+        repository: 调度器声明式数据仓储。
+        gang_id: gang 集合 ID。
+    """
     from .rendezvous_secret_binding_v3 import release_persisted_gang_rendezvous_secret
 
     clock_value = system_now()
@@ -202,6 +270,18 @@ def _release_gang_rendezvous(
 
 
 def _cancel_gang_runners(plugin, repository, gang_id: str, member_job_ids, reason: str) -> int:
+    """按冻结派发计划或成员任务列表逐个发布 runner 取消请求。
+
+    Args:
+        plugin: 插件运行时实例。
+        repository: 调度器声明式数据仓储。
+        gang_id: gang 集合 ID。
+        member_job_ids: 无派发计划时的兜底成员任务 ID 序列。
+        reason: 取消原因标识。
+
+    Returns:
+        实际发布的取消请求数量。
+    """
     plans = repository.list_gang_member_dispatch_plans(gang_id)
     if plans:
         job_id = repository.get_gang_set(gang_id).root_job_id
@@ -227,6 +307,22 @@ def _handle_gang_runner_state(
     plugin: object,
     data: dict[str, object],
 ) -> dict[str, object]:
+    """处理 gang 成员上报的 running / 终态，并驱动 gang 聚合状态机。
+
+    成员回执必须与冻结派发计划及当前任务执行完全对应；成员全部就绪后把
+    根任务推到 running，任一成员失败则取消整个 gang，全部完成时按根句柄
+    走一次终态结算并释放 rendezvous。
+
+    Args:
+        plugin: 插件运行时实例。
+        data: 已校验的 runner 终态事件数据。
+
+    Returns:
+        含 gang 聚合状态与是否终态的处理结论。
+
+    Raises:
+        ValueError: 成员回执与派发计划、当前任务执行不匹配。
+    """
     gang_id = _identity(data.get("gang_id"), field_name="gang_id")
     job_id = _identity(data.get("job_id"), field_name="job_id")
     member_id = _identity(
@@ -322,6 +418,24 @@ def _handle_gang_runner_state(
 
 def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_root: bool = False,
                                         verified_cleanup: bool = False) -> dict[str, object]:
+    """处理 runner.exec.state_changed 事件，驱动任务状态、结算与资源释放。
+
+    running 事件在状态机拒绝时延迟重放一次；终态事件依次完成可靠退出核对、
+    产物冻结、GPU 分配归属、GPU 时计费与终态落库，并发布完成/失败域事件。
+    取消栅栏存在时要求清理回执与持久凭据完全匹配，否则拒绝结算。
+
+    Args:
+        plugin: 插件运行时实例。
+        value: PluginEvent 信封或原始 dict payload。
+        gang_root: 是否为 gang 根任务的终态回调。
+        verified_cleanup: 是否已确认取消清理，用于跳过回执核对。
+
+    Returns:
+        含任务状态、是否终态及释放分配数等字段的处理结论。
+
+    Raises:
+        ValueError: 事件字段、runner_kind 来源、清理凭据或退出绑定不匹配。
+    """
     data = _data(
         value,
         event_name="runner.exec.state_changed",
@@ -346,7 +460,7 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_r
     if fence is not None:
         if not verified_cleanup:
             if data.get("cancel_cleanup_ack") is not True:
-                # Any old terminal/running frame may predate cancellation.
+                # 任何旧的终态/running 帧都可能早于取消请求到达。
                 return {"job_id": job_id, "state": state, "terminal": False,
                         "cancel_cleanup_pending": True}
             if type(value) is not PluginEvent or value.source_plugin != "training-runner-venv":
@@ -355,8 +469,8 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_r
             with plugin.ctx.data.transaction() as transaction:
                 repository._acquire_job_allocation_guard(transaction, job_id)
                 accept_cleanup(transaction, job_id=job_id, data=data)
-            # The persisted receipt is published by outbox after commit; if
-            # this call crashes, the durable event converges the same cleanup.
+            # 持久化回执由 outbox 在提交后发布；若本次调用崩溃，
+            # 持久事件会收敛到同一次清理。
             verified_cleanup = True
         if verified_cleanup:
             receipt = cleanup_receipt(plugin.ctx.data, job_id)
@@ -432,7 +546,7 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_r
         from ...services.artifact_delivery import stage_process_terminal
         job = JobQueryRepository(plugin.ctx.data).get(job_id)
         if job is not None:
-            # Normalize timestamps before freezing the actual process exit.
+            # 冻结真实进程退出前先归一化时间戳。
             normalized_event = dict(data)
             normalized_event['finished_at'] = _exact_nonnegative_int(data.get('finished_at', 0), field_name='finished_at') or int(system_now().timestamp())
             normalized_event['started_at'] = _exact_nonnegative_int(data.get('started_at', 0), field_name='started_at')
@@ -461,8 +575,8 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_r
     finished_at = _exact_nonnegative_int(data.get("finished_at", 0), field_name="finished_at")
     if finished_at == 0:
         finished_at = int(system_now().timestamp())
-    # Distinguish observed training start from the duration of reserved GPU
-    # resources. A prep failure may have a real allocation but no process.
+    # 区分「观测到的训练启动时间」与「GPU 资源预留时长」：
+    # 准备期失败可能有真实分配却没有进程。
     entry = repository.get_queue_entry_by_job(job_id)
     started_at = _exact_nonnegative_int(data.get("started_at", 0), field_name="started_at")
     job = None
@@ -473,8 +587,8 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_r
         started_at = int(observed.timestamp()) if observed is not None else 0
     billing_started_at = billing_reserved_at or started_at
     if not billing_started_at and allocations and entry is not None:
-        # The current allocation claim timestamps are durable and version
-        # scoped, unlike GpuAllocation.reserved_at reused on retries.
+        # 当前分配认领的时间戳是持久且带版本范围的，不同于重试时
+        # 会被复用的 GpuAllocation.reserved_at。
         from ..lifecycle_facts import read_queue_lifecycle
         facts = read_queue_lifecycle(plugin.ctx.data, job, entry) if job is not None else {}
         reserved = facts.get("initializing") or (
@@ -551,6 +665,22 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_r
 
 
 def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str, object]:
+    """处理 training.job.cancelled / cancel_requested 事件，落实取消语义。
+
+    cancel_requested 是命令式请求，要求调度器实际执行取消；cancelled 是
+    终态事实，重投递时必须收敛而非永久污染 Core outbox。venv 取消还需
+    校验清理栅栏与当前派发执行一致。
+
+    Args:
+        plugin: 插件运行时实例。
+        value: PluginEvent 信封或原始 dict payload。
+
+    Returns:
+        含取消动作结论（gang、action、runner 取消数等）的字典。
+
+    Raises:
+        ValueError: 事件来源、state 取值或取消栅栏与当前执行不匹配。
+    """
     event_name = (
         value.name
         if type(value) is PluginEvent
@@ -596,12 +726,10 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
             request=JobCancellationRequest(job_id),
         )
     except LookupError as exc:
-        # ``training.job.cancelled`` is a terminal fact, not an imperative
-        # cancellation request.  Historical jobs and already-cleaned replays
-        # may legitimately have no scheduler row left, so redelivery must
-        # converge instead of poisoning the Core outbox forever.  Keep the
-        # stricter missing-entry error for ``cancel_requested`` because that
-        # event still asks the scheduler to perform work.
+        # ``training.job.cancelled`` 是终态事实，而不是命令式取消请求。
+        # 历史任务和已清理完成的重放可能确实没有调度侧数据行，因此重投递
+        # 必须收敛，不能永久毒化 Core outbox。``cancel_requested`` 仍要求
+        # 调度器实际干活，所以保留更严格的队列条目缺失错误。
         if event_name == "training.job.cancelled" and str(exc) == "队列条目不存在":
             return {
                 "job_id": job_id,
@@ -616,8 +744,8 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
                 if (str(data.get("runner_exec_handle") or data.get("exec_handle") or "") != fence["exec_handle"]
                         or data.get("project_id") != fence["project_id"]):
                     raise ValueError("取消请求不是当前派发")
-                # The urgent dispatch and periodic scan enqueue the same exact
-                # durable generation task. No duplicate in-flight Node cleanup.
+                # 紧急派发路径与周期扫描入队的是同一个精确持久代次任务，
+                # 不会产生重复的在途 Node 清理。
                 from .cancellation_reconcile import enqueue_cancel_fence
                 enqueue_cancel_fence(plugin, job_id)
             else:
@@ -645,9 +773,8 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
     runner_cancellations = _cancel_gang_runners(
         plugin, repository, gang_id, result.runner_job_ids_after_commit, "gang_cancelled",
     )
-    # Always replay idempotent rendezvous cleanup. The gang transition may
-    # have committed before a Host Secret deletion failed, so the transition
-    # flag alone is not a sufficient recovery signal on redelivery.
+    # 幂等的 rendezvous 清理必须始终重放：gang 状态迁移可能在宿主密钥
+    # 删除失败之前就已提交，因此仅凭迁移标志不足以作为重投递的恢复信号。
     _release_gang_rendezvous(plugin, repository, gang_id)
     return {
         "job_id": job_id,
@@ -659,6 +786,18 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
 
 
 def handle_cancel_cleanup_confirmed_v3(plugin: object, value: object) -> dict[str, object]:
+    """处理 Core 发布的取消清理确认持久事件，以已验证清理路径收敛终态。
+
+    Args:
+        plugin: 插件运行时实例。
+        value: Core 发出的取消清理确认 PluginEvent。
+
+    Returns:
+        终态处理结论（等价于 verified_cleanup 的 runner 终态处理）。
+
+    Raises:
+        ValueError: 事件来源或事件名不符，或与持久凭据不匹配。
+    """
     if type(value) is not PluginEvent or value.source_plugin != "training-core" or value.name != ACK_EVENT:
         raise ValueError("取消清理确认必须来自 Core 持久事件")
     job_id = _identity(value.data.get("job_id"), field_name="job_id")

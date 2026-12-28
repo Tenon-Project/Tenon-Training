@@ -1,4 +1,4 @@
-"""Host event adapters for declared-data scheduler projections."""
+"""宿主事件到声明式数据调度投影的适配器。"""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -43,10 +43,24 @@ _SUBMISSION_FIELDS = frozenset({
 
 
 def _repository() -> SchedulerDataRepository:
+    """构造本模块使用的调度器声明式数据仓储。"""
     return SchedulerDataRepository()
 
 
 def _event_data(value: object, *, event_name: str) -> dict[str, object]:
+    """把事件载荷归一化为字典，并校验事件信封名称与类型。
+
+    Args:
+        value: 原始载荷，允许 PluginEvent 信封或精确 dict。
+        event_name: 期望的事件名，用于拒绝错误信封。
+
+    Returns:
+        事件数据的独立字典副本。
+
+    Raises:
+        ValueError: PluginEvent 的事件名或 data 类型不符。
+        TypeError: 载荷不是 PluginEvent 也不是精确 dict。
+    """
     if type(value) is PluginEvent:
         if value.name != event_name or type(value.data) is not dict:
             raise ValueError(f"{event_name} 事件信封无效")
@@ -57,6 +71,17 @@ def _event_data(value: object, *, event_name: str) -> dict[str, object]:
 
 
 def handle_training_job_submitted(value: object) -> dict[str, object]:
+    """处理训练任务提交事件，写入调度队列投影。
+
+    Args:
+        value: 原始事件载荷，允许 PluginEvent 信封或精确 dict。
+
+    Returns:
+        投影结果摘要；被忽略时含 created=False 与 reason，成功入队时含队列条目信息。
+
+    Raises:
+        ValueError: 事件包含未知字段、缺少必填字段或信封非法。
+    """
     data = _event_data(value, event_name="training.job.submitted")
     unknown = sorted(set(data) - _SUBMISSION_FIELDS)
     if unknown:
@@ -83,6 +108,14 @@ def handle_training_job_submitted(value: object) -> dict[str, object]:
 
 
 def handle_node_accelerator_inventory_updated(value: object) -> dict[str, object]:
+    """处理节点加速器清单更新事件，返回清单同步摘要。
+
+    Args:
+        value: 原始事件载荷，由 inventory_v3 负责字段校验。
+
+    Returns:
+        含 node_uuid、device_count、created、updated、offlined 的结果字典。
+    """
     result = handle_accelerator_inventory_updated(_repository(), value)
     return {
         "node_uuid": result.node_uuid,
@@ -94,6 +127,14 @@ def handle_node_accelerator_inventory_updated(value: object) -> dict[str, object
 
 
 def handle_node_offline_event(value: object) -> dict[str, object]:
+    """处理节点离线事件，把节点及其加速器标记为不可调度。
+
+    Args:
+        value: 原始事件载荷，由 inventory_v3 负责字段校验。
+
+    Returns:
+        含 node_uuid、name、offlined 的结果字典。
+    """
     result = handle_node_offline(_repository(), value)
     return {
         "node_uuid": result.node_uuid,

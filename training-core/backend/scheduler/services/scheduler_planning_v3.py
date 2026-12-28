@@ -26,12 +26,14 @@ from .scheduler_ordering_v3 import (
 
 
 def _strict_limit(value: object, *, field_name: str) -> int:
+    """严格校验批次上限为 1 到 150 之间的整数。"""
     if type(value) is not int or not 1 <= value <= 150:
         raise ValueError(f"{field_name} 必须在 1 到 150 之间")
     return value
 
 
 def _strict_aware_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为带时区的精确 datetime 实例，拒绝 naive 时间。"""
     if type(value) is not datetime:
         raise ValueError(f"{field_name} 必须是 exact datetime")
     try:
@@ -44,6 +46,7 @@ def _strict_aware_datetime(value: object, *, field_name: str) -> datetime:
 
 
 def _rebuild_aging_config(value: object) -> PriorityAgingConfig:
+    """按字段重建老化配置以验证类型与精确整数约束。"""
     if type(value) is not PriorityAgingConfig:
         raise TypeError("aging 必须是精确 PriorityAgingConfig")
     for field_name, field_value in (
@@ -63,6 +66,7 @@ def _rebuild_aging_config(value: object) -> PriorityAgingConfig:
 
 
 def _rebuild_fair_share_config(value: object) -> FairShareConfig:
+    """按字段重建公平份额配置以验证类型。"""
     if type(value) is not FairShareConfig:
         raise TypeError("fair_share 必须是精确 FairShareConfig")
     return FairShareConfig(
@@ -81,6 +85,7 @@ class SchedulerPlanningConfig:
     waiting_scan_limit: int
 
     def __post_init__(self) -> None:
+        """禁止子类化，校验子配置可重建，并限制两个扫描上限。"""
         if type(self) is not SchedulerPlanningConfig:
             raise TypeError("SchedulerPlanningConfig 不允许子类")
         if self.aging is not None:
@@ -92,6 +97,7 @@ class SchedulerPlanningConfig:
 
 
 def _rebuild_planning_config(value: object) -> SchedulerPlanningConfig:
+    """按字段重建规划配置，逐层验证子配置与扫描上限。"""
     if type(value) is not SchedulerPlanningConfig:
         raise TypeError("config 必须是精确 SchedulerPlanningConfig")
     aging = None if value.aging is None else _rebuild_aging_config(value.aging)
@@ -112,10 +118,12 @@ def _rebuild_planning_config(value: object) -> SchedulerPlanningConfig:
 
 
 def _empty_aging_result() -> PriorityAgingResult:
+    """构造空的老化结果，用于未启用老化配置的轮次。"""
     return PriorityAgingResult(aged_job_ids=(), skipped=0, capped=0)
 
 
 def _empty_fair_share_result() -> FairShareResult:
+    """构造空的公平份额结果，用于未启用公平调度的轮次。"""
     return FairShareResult(
         user_penalties=(),
         project_penalties=(),
@@ -129,6 +137,19 @@ def _rebuild_aging_result(
     *,
     maximum_count: int = 500,
 ) -> PriorityAgingResult:
+    """重建老化结果并校验总量不超过配置读取上限。
+
+    Args:
+        value: 待重建的老化结果对象。
+        maximum_count: 允许的最大总计数，默认 500。
+
+    Returns:
+        重建后的 PriorityAgingResult。
+
+    Raises:
+        TypeError: 结果类型或 aged_job_ids 元素类型不符。
+        ValueError: 计数非精确整数，或总量超过上限。
+    """
     if type(value) is not PriorityAgingResult:
         raise TypeError("aging 结果必须是精确 PriorityAgingResult")
     if type(value.aged_job_ids) is not tuple or any(
@@ -148,6 +169,7 @@ def _rebuild_aging_result(
 
 
 def _rebuild_fair_share_result(value: object) -> FairShareResult:
+    """按字段重建公平份额结果以验证类型。"""
     if type(value) is not FairShareResult:
         raise TypeError("fair_share 结果必须是精确 FairShareResult")
     return FairShareResult(
@@ -159,6 +181,7 @@ def _rebuild_fair_share_result(value: object) -> FairShareResult:
 
 
 def _rebuild_ordering_result(value: object) -> SchedulerOrderingBatch:
+    """按字段重建候选排序批次以触发其自洽校验。"""
     if type(value) is not SchedulerOrderingBatch:
         raise TypeError("ordering 结果必须是精确 SchedulerOrderingBatch")
     return SchedulerOrderingBatch(
@@ -179,8 +202,19 @@ class SchedulerPlanningResult(tuple):
         fair_share: FairShareResult,
         ordering: SchedulerOrderingBatch,
     ) -> SchedulerPlanningResult:
-        """重建三个阶段结果并创建无可变属性的精确 tuple 值。"""
+        """重建三个阶段结果并创建无可变属性的精确 tuple 值。
 
+        Args:
+            aging: 优先级老化结果。
+            fair_share: 公平份额结果。
+            ordering: 候选排序批次。
+
+        Returns:
+            不可变的规划结果 tuple。
+
+        Raises:
+            TypeError: 尝试子类化，或任一阶段结果类型不符。
+        """
         if cls is not SchedulerPlanningResult:
             raise TypeError("SchedulerPlanningResult 不允许子类")
         rebuilt_aging = _rebuild_aging_result(aging)
@@ -217,6 +251,7 @@ def _planning_result(
     fair_share: FairShareResult,
     ordering: SchedulerOrderingBatch,
 ) -> SchedulerPlanningResult:
+    """重建各阶段结果并组装规划结果三元组。"""
     return SchedulerPlanningResult(
         aging=_rebuild_aging_result(aging),
         fair_share=_rebuild_fair_share_result(fair_share),
@@ -232,8 +267,22 @@ def plan_scheduler_cycle(
     resolve_fair_share_job_identity: Callable[[str], JobFairShareIdentity | None],
     resolve_candidate_identity: Callable[[str], CandidateFairShareIdentity | None],
 ) -> SchedulerPlanningResult:
-    """依次执行本地老化、候选读取、公平份额与纯排序规划。"""
+    """依次执行本地老化、候选读取、公平份额与纯排序规划。
 
+    Args:
+        repository: 调度器声明式数据仓储。
+        now: 当前时间基准，必须带时区。
+        config: 单轮规划配置，决定老化、公平调度开关与扫描上限。
+        resolve_fair_share_job_identity: 按任务 ID 解析公平份额归属的回调。
+        resolve_candidate_identity: 按任务 ID 解析候选归属的回调。
+
+    Returns:
+        含老化、公平份额与候选排序三段结果的规划结果。
+
+    Raises:
+        TypeError: config 类型不符，或 waiting 候选批次不是精确 tuple。
+        ValueError: now 不带时区，或 waiting 候选批次超过请求上限。
+    """
     current_config = _rebuild_planning_config(config)
     current_time = _strict_aware_datetime(now, field_name="now")
 

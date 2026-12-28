@@ -188,6 +188,8 @@ class RunStructuredSearch(StrictSearchModel):
 
 
 class RunSearchQuery(StrictSearchModel):
+    """运行全文搜索的查询参数模型，字段不可变以防中途篡改。"""
+
     model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
 
     query: str = Field(default='', max_length=10000)
@@ -201,10 +203,23 @@ class RunSearchQuery(StrictSearchModel):
     @field_validator('experiment_id')
     @classmethod
     def validate_experiment_id(cls, value: str | None) -> str | None:
+        """校验可选实验 UUID 并规范化为标准形式。"""
         return _canonical_uuid(value) if value is not None else None
 
 
 def parse_run_search_query(params: Mapping[str, list[str]]) -> RunSearchQuery:
+    """解析运行搜索的查询参数并交给 Pydantic 模型校验。
+
+    Args:
+        params: 查询字符串解析出的多值映射，每个键只允许出现一次。
+
+    Returns:
+        校验后的 RunSearchQuery 实例。
+
+    Raises:
+        UnknownFieldError: 出现允许集合之外的未知参数。
+        ValidationError: 参数重复、sort_desc 非布尔、数值越界或模型校验失败。
+    """
     allowed = {'query', 'text', 'experiment_id', 'sort_by', 'sort_desc', 'limit', 'offset'}
     unknown = set(params) - allowed
     if unknown:

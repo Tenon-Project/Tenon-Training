@@ -1,3 +1,4 @@
+"""训练任务列表查询参数的解析契约。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,6 +9,8 @@ from ..serializers import parse_int, parse_optional_uuid
 
 @dataclass(frozen=True)
 class JobListQuery:
+    """任务列表接口的过滤、分页与排序条件。"""
+
     project_id: str | None
     experiment_id: str | None
     state: str | None
@@ -20,6 +23,18 @@ class JobListQuery:
     descending: bool = True
 
 def parse_job_list_query(params: Mapping[str, list[str]]) -> JobListQuery:
+    """解析任务列表的查询参数并归一化布尔与排序取值。
+
+    Args:
+        params: 查询字符串解析出的多值映射，每个键只允许出现一次。
+
+    Returns:
+        校验后的 JobListQuery，sort_by 限定为 entrypoint/state/submitted_at。
+
+    Raises:
+        UnknownFieldError: 出现允许集合之外的未知参数。
+        ValidationError: 参数重复、state 非法、布尔值无法识别或排序参数非法。
+    """
     allowed = {'project_id', 'experiment_id', 'state', 'node_uuid', 'active', 'include_archived', 'page', 'pageSize', 'sortBy', 'sortDesc'}
     unknown = set(params) - allowed
     if unknown:

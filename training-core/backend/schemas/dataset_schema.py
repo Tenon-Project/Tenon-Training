@@ -1,3 +1,4 @@
+"""数据集结构（schema）字段的入参解析与校验契约。"""
 import json
 from collections.abc import Mapping
 from ..exceptions import UnknownFieldError, ValidationError
@@ -5,6 +6,19 @@ from ..serializers import parse_bool, parse_str
 
 
 def parse_schema_fields(value: object, *, max_fields: int = 500) -> list[dict[str, object]]:
+    """解析数据集结构定义中的字段数组。
+
+    Args:
+        value: 请求体中 `fields_json` 的原始值，预期为对象数组。
+        max_fields: 允许声明的最大字段数量，默认 500。
+
+    Returns:
+        规范化后的字段字典列表，每项含 name、type、nullable，可选 constraints。
+
+    Raises:
+        ValidationError: 类型不符、字段名重复、字段数超限或 constraints 非合法 JSON。
+        UnknownFieldError: 字段对象出现 name/type/nullable/constraints 之外的未知键。
+    """
     if not isinstance(value, list):
         raise ValidationError('fields_json 必须是数组')
     if len(value) > max_fields:

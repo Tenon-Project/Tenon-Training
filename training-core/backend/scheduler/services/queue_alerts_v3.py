@@ -20,6 +20,7 @@ MAX_QUEUE_WAIT_ALERT_PAYLOAD_BYTES = 8_192
 
 
 def _required_identity_text(value: object, *, field_name: str) -> str:
+    """严格校验标识文本：必须为无空白、无控制字符且长度受限的字符串。"""
     if not isinstance(value, str):
         raise ValueError(f"{field_name} 必须是字符串")
     normalized = value.strip()
@@ -35,6 +36,7 @@ def _required_identity_text(value: object, *, field_name: str) -> str:
 
 
 def _aware_datetime(value: object, *, field_name: str) -> datetime:
+    """校验时间为带时区的 datetime，拒绝 naive 时间。"""
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field_name} 必须是带时区的 datetime")
     return value
@@ -55,6 +57,7 @@ class QueueJobIdentity:
     job_id: str
 
     def __post_init__(self) -> None:
+        """校验项目 ID 与任务 ID 的身份文本约束。"""
         _required_identity_text(self.project_id, field_name="project_id")
         _required_identity_text(self.job_id, field_name="job_id")
 
@@ -68,6 +71,7 @@ class QueueWaitAlertConfig:
     limit: int = 500
 
     def __post_init__(self) -> None:
+        """校验等待阈值、开关与扫描上限是否在允许区间内。"""
         if (
             isinstance(self.wait_threshold_seconds, bool)
             or not isinstance(self.wait_threshold_seconds, int)
@@ -98,6 +102,7 @@ class QueueWaitAlertIntent:
     event_name: str = field(default=EVENT_QUEUE_WAIT_OVERDUE, init=False)
 
     def __post_init__(self) -> None:
+        """校验身份、队列状态、时间与计数合法性，并确保 last_error 已脱敏且 payload 在字节预算内。"""
         _required_identity_text(self.project_id, field_name="project_id")
         _required_identity_text(self.job_id, field_name="job_id")
         _required_identity_text(self.queue_entry_id, field_name="queue_entry_id")
@@ -138,6 +143,7 @@ class QueueWaitAlertIntent:
             raise ValueError("队列等待告警 payload 超过字节预算")
 
     def _payload_values(self) -> dict[str, object]:
+        """构造事件 payload 的字典形式，时间字段序列化为 ISO 文本。"""
         return {
             "project_id": self.project_id,
             "job_id": self.job_id,
@@ -170,6 +176,7 @@ class QueueWaitAlertScanResult:
     intents: tuple[QueueWaitAlertIntent, ...]
 
     def __post_init__(self) -> None:
+        """校验计数为非负整数、intents 类型正确，且计数与意图集合自洽。"""
         if (
             isinstance(self.scanned_entries, bool)
             or not isinstance(self.scanned_entries, int)
@@ -205,7 +212,20 @@ def scan_queue_wait_alerts(
     config: QueueWaitAlertConfig,
     resolve_job_identity: Callable[[str], QueueJobIdentity | None],
 ) -> QueueWaitAlertScanResult:
-    """读取逾期投影并在事务外调用 resolver；本模块不直接访问 host 或发布事件。"""
+    """读取逾期投影并在事务外调用 resolver；本模块不直接访问 host 或发布事件。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        now: 当前时间基准，必须带时区。
+        config: 告警扫描配置，决定阈值、是否含 allocating 与扫描上限。
+        resolve_job_identity: 按任务 ID 解析项目归属的回调，异常或身份不符按跳过计入。
+
+    Returns:
+        只读扫描结果，含扫描、告警与跳过计数及可发布的意图元组。
+
+    Raises:
+        TypeError: repository、config 或 resolve_job_identity 类型不符。
+    """
     if not isinstance(repository, SchedulerDataRepository):
         raise TypeError("repository 必须是 SchedulerDataRepository")
     current_time = _aware_datetime(now, field_name="now")
@@ -253,6 +273,7 @@ def _intent_from_entry(
     now: datetime,
     threshold_seconds: int,
 ) -> QueueWaitAlertIntent:
+    """由队列条目与任务身份构造告警意图，等待时长按提交时间推算并做下限保护。"""
     return QueueWaitAlertIntent(
         project_id=identity.project_id,
         job_id=entry.job_id,

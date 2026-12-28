@@ -17,6 +17,7 @@ _LAST_ERROR_MAX_BYTES = 3_000
 
 
 def _strict_job_id(value: object) -> str:
+    """严格校验训练任务 ID：非空、无空白、长度与字符集受限且可 UTF-8 编码。"""
     if (
         type(value) is not str
         or not value
@@ -38,6 +39,7 @@ def _strict_job_id(value: object) -> str:
 
 
 def _strict_last_error(value: object) -> str:
+    """严格校验终态原因文本：限制字符与 UTF-8 字节长度，且不得使用保留取消 marker。"""
     if (
         type(value) is not str
         or len(value) > _LAST_ERROR_MAX_CHARACTERS
@@ -57,11 +59,14 @@ def _strict_last_error(value: object) -> str:
 
 @dataclass(frozen=True)
 class TerminalJobCompletion:
+    """训练任务终态完成的入参快照，构造时即完成严格校验。"""
+
     job_id: str
     state: str
     last_error: str = ""
 
     def __post_init__(self) -> None:
+        """校验任务 ID、终态取值与终态原因是否合法。"""
         _strict_job_id(self.job_id)
         if type(self.state) is not str or self.state not in _TERMINAL_STATES:
             raise ValueError("训练任务终态无效")
@@ -70,10 +75,13 @@ class TerminalJobCompletion:
 
 @dataclass(frozen=True)
 class TerminalJobCompletionResult:
+    """终态完成结果：队列完成记录与其对应的任务终态。"""
+
     completion: QueueCompletionResult
     state: str
 
     def __post_init__(self) -> None:
+        """按字段重建队列完成结果以验证未被篡改，并校验终态取值。"""
         if type(self.completion) is not QueueCompletionResult:
             raise ValueError("队列完成结果类型无效")
         rebuilt = QueueCompletionResult(
@@ -94,7 +102,19 @@ def complete_terminal_job(
     *,
     completion: TerminalJobCompletion,
 ) -> TerminalJobCompletionResult:
-    """原子完成队列投影与 GPU 回收，并返回提交后预算结算意图。"""
+    """原子完成队列投影与 GPU 回收，并返回提交后预算结算意图。
+
+    Args:
+        repository: 调度器声明式数据仓储。
+        completion: 已通过严格校验的终态完成入参。
+
+    Returns:
+        终态完成结果，其队列记录身份与终态原因必须与入参一致。
+
+    Raises:
+        TypeError: completion 不是 TerminalJobCompletion 实例。
+        ValueError: 仓储结果类型非法、身份或终态原因不匹配。
+    """
     if type(completion) is not TerminalJobCompletion:
         raise TypeError("completion 必须是 TerminalJobCompletion")
     queue_completion = repository.complete_terminal_queue_entry(
