@@ -40,6 +40,11 @@ _MAX_CATALOG_ITEMS: Final = 2_000
 
 
 def _require_admin(actor: ActorContext) -> None:
+    """校验操作者为已认证的超级管理员。
+
+    Raises:
+        IDORError: 匿名或非超管时抛出。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError("未授权访问")
     if not actor.is_superuser:
@@ -47,12 +52,14 @@ def _require_admin(actor: ActorContext) -> None:
 
 
 def _positive_user_id(value: object, field: str = "user_id") -> int:
+    """校验正整数用户 id。"""
     if type(value) is not int or value <= 0:
         raise ValidationError(f"{field} 必须是正整数")
     return value
 
 
 def _canonical_uuid(value: object, field: str) -> str:
+    """校验标准形式（带连字符小写）的 UUID 文本。"""
     if type(value) is not str:
         raise ValidationError(f"{field} 必须是 UUID")
     try:
@@ -65,6 +72,7 @@ def _canonical_uuid(value: object, field: str) -> str:
 
 
 def _nonnegative_int(value: object, field: str, *, allow_none: bool = False) -> int | None:
+    """校验非负整数（可选允许 None）。"""
     if value is None and allow_none:
         return None
     if type(value) is not int or value < 0:
@@ -73,6 +81,7 @@ def _nonnegative_int(value: object, field: str, *, allow_none: bool = False) -> 
 
 
 def _bounded_text(value: object, field: str, *, maximum: int, allow_blank: bool = False) -> str:
+    """校验有界长度字符串（可选允许空白）。"""
     if type(value) is not str:
         raise ValidationError(f"{field} 必须是字符串")
     normalized = value.strip()
@@ -84,6 +93,11 @@ def _bounded_text(value: object, field: str, *, maximum: int, allow_blank: bool 
 
 
 def normalize_gpu_quotas(value: object, field: str = "gpu_quotas") -> list[dict[str, object]]:
+    """严格解析 GPU 额度策略：固定字段集合、维度去重（vendor+model+显存）。
+
+    Raises:
+        ValidationError: 类型、字段或重复维度非法时抛出。
+    """
     if not isinstance(value, list):
         raise ValidationError(f"{field} 必须是数组")
     if len(value) > _MAX_GPU_POLICY_ITEMS:
@@ -109,6 +123,7 @@ def normalize_gpu_quotas(value: object, field: str = "gpu_quotas") -> list[dict[
 def normalize_runtime_instance_quotas(
     value: object, field: str = "runtime_instance_quotas"
 ) -> list[dict[str, object]]:
+    """严格解析 Runtime 实例额度策略：按实例类型去重。"""
     if not isinstance(value, list):
         raise ValidationError(f"{field} 必须是数组")
     if len(value) > _MAX_RUNTIME_POLICY_ITEMS:
@@ -130,6 +145,7 @@ def normalize_runtime_instance_quotas(
 
 
 def normalize_storage_quotas(value: object, field: str = "storage_quotas") -> list[dict[str, object]]:
+    """严格解析存储额度策略：按存储类型去重。"""
     if not isinstance(value, list):
         raise ValidationError(f"{field} 必须是数组")
     if len(value) > _MAX_STORAGE_POLICY_ITEMS:
@@ -151,6 +167,7 @@ def normalize_storage_quotas(value: object, field: str = "storage_quotas") -> li
 
 
 def quota_policy_from_pool(pool: UserPoolRecord | None) -> dict[str, object]:
+    """把用户资源池记录解析为额度策略字典；无记录时返回全空策略。"""
     if pool is None:
         return {
             "gpu_cards_limit": None,
@@ -209,6 +226,7 @@ def quota_policy_for_update(
 
 
 def _mapping_value(value: object, key: str, default: object = None) -> object:
+    """从 Mapping 或 dataclass 实例读取键值；其余类型返回默认值。"""
     if isinstance(value, Mapping):
         return value.get(key, default)
     if is_dataclass(value) and not isinstance(value, type):
@@ -217,6 +235,7 @@ def _mapping_value(value: object, key: str, default: object = None) -> object:
 
 
 def _source(state: str) -> dict[str, str]:
+    """构造数据源状态字典（fresh/partial/unavailable）。"""
     return {"state": state}
 
 
@@ -232,7 +251,7 @@ def _project_operations():
 
 
 def _workspace_snapshot(plugin, *, user_id: int, project_id: str) -> dict[str, object] | None:
-    """Call the workspace provider and reject malformed cross-plugin data."""
+    """调用 Workspace 提供方并拒绝畸形的跨插件数据；不可用时返回 None。"""
     try:
         raw = plugin.call_plugin_api(
             "training-workspace",
@@ -288,6 +307,11 @@ def _workspace_snapshot(plugin, *, user_id: int, project_id: str) -> dict[str, o
 
 
 def _scheduler_inventory(plugin, actor: ActorContext) -> tuple[list[dict[str, object]], str]:
+    """从调度器只读容量快照聚合 GPU 库存（按 vendor/model/显存分组）。
+
+    Returns:
+        (分组库存行, 数据源状态) 二元组；调度器不可用时返回空列表与 unavailable。
+    """
     try:
         from ..api.scheduler_facade import _call_scheduler
 
@@ -348,6 +372,12 @@ def _scheduler_inventory(plugin, actor: ActorContext) -> tuple[list[dict[str, ob
 
 
 def _active_job_usage(data, *, user_id: int, project_id: str) -> tuple[int, int | None, dict[tuple[str, int], int]]:
+    """统计用户在项目内未归档非终态任务的并发数与 GPU 使用量。
+
+    Returns:
+        (任务数, GPU 使用量, 按 vendor+显存分组的用量) 三元组；
+        任务数超过扫描上限时 GPU 使用量与分组为 None/空。
+    """
     page = JobQueryRepository(data).list(
         project_id=project_id,
         submitted_by_user_id=user_id,
@@ -377,12 +407,14 @@ def _active_job_usage(data, *, user_id: int, project_id: str) -> tuple[int, int 
 
 
 def _remaining(limit: int | None, used: int | None) -> int | None:
+    """计算剩余额度；限额或使用量任一未知时返回 None。"""
     if limit is None or used is None:
         return None
     return limit - used
 
 
 def _storage_limit_bytes(policy: dict[str, object], pool: UserPoolRecord | None) -> int | None:
+    """解析存储限额字节数：优先分类型配额求和，回退旧的 storage_gb_limit。"""
     configured = policy["storage_quotas"]
     if isinstance(configured, list) and configured:
         return sum(int(item["quota_bytes"]) for item in configured)
@@ -400,6 +432,18 @@ def _merge_gpu_rows(
     *,
     job_usage_known: bool,
 ) -> list[dict[str, object]]:
+    """合并调度器库存、GPU 配额与任务用量为按 vendor/model/显存分组的行。
+
+    Args:
+        inventory: 调度器只读容量快照分组行。
+        policy_rows: 规范化后的 GPU 配额行。
+        job_groups: 按 vendor+显存分组的在用任务 GPU 数。
+        job_usage_known: 任务用量是否已知（扫描未超限才为真）。
+
+    Returns:
+        合并后的 GPU 配额行，按 vendor/model/显存排序；
+        无库存覆盖的型号 free/total 为 None。
+    """
     rows: dict[tuple[str, str, int], dict[str, object]] = {}
     for item in inventory:
         memory = int(round(float(item["memory_gb"])))
@@ -440,6 +484,15 @@ def _merge_gpu_rows(
 def _merge_runtime_rows(
     workspace: dict[str, object] | None, policy_rows: list[dict[str, object]],
 ) -> list[dict[str, object]]:
+    """合并 Workspace 运行时实例用量与配额策略为按类型排序的行。
+
+    Args:
+        workspace: Workspace 快照；None 表示用量不可用。
+        policy_rows: 规范化后的运行时实例配额行。
+
+    Returns:
+        合并后的运行时配额行；仅出现在用量中的类型也保留一行（配额为 None）。
+    """
     usage: dict[str, int] = {}
     if workspace is not None:
         for item in workspace["runtime_instance_types"]:
@@ -458,6 +511,15 @@ def _merge_runtime_rows(
 def _merge_storage_rows(
     workspace: dict[str, object] | None, policy_rows: list[dict[str, object]],
 ) -> list[dict[str, object]]:
+    """合并 Workspace 存储用量与配额策略为按类型排序的行。
+
+    Args:
+        workspace: Workspace 快照；None 表示用量不可用。
+        policy_rows: 规范化后的存储配额行。
+
+    Returns:
+        合并后的存储配额行；仅出现在用量中的类型也保留一行（配额为 None）。
+    """
     usage: dict[str, int] = {}
     if workspace is not None:
         for item in workspace["storage_types"]:
@@ -474,6 +536,11 @@ def _merge_storage_rows(
 
 
 def quota_catalog(actor: ActorContext) -> dict[str, object]:
+    """枚举管理员可选择的「用户 × 未归档项目」组合，供额度页下拉框使用。
+
+    Returns:
+        ``{"items": [...], "truncated": bool}``；组合数达到上限时截断并标记。
+    """
     _require_admin(actor)
     users = identity.active_user_summaries()
     projects = _project_operations().list_projects_for_user(actor)
@@ -510,6 +577,23 @@ def quota_catalog(actor: ActorContext) -> dict[str, object]:
 
 
 def quota_overview(actor: ActorContext, *, user_id: int, project_id: str) -> dict[str, object]:
+    """聚合指定用户在指定项目内的额度总览（管理员视角）。
+
+    汇总任务并发、GPU、运行时实例、Workspace 并发与持久存储五类额度的
+    限额 / 已用 / 剩余，并逐类标注数据来源状态（fresh/partial/unavailable）。
+
+    Args:
+        actor: 操作者上下文；必须为系统管理员。
+        user_id: 目标用户 ID。
+        project_id: 目标项目 UUID。
+
+    Returns:
+        含 selected/summary/三类配额明细/sources/notes 的总览字典。
+
+    Raises:
+        ValidationError: 非管理员、参数非法或插件上下文不可用。
+        NotFound: 用户不存在或已停用、项目不存在或已归档。
+    """
     _require_admin(actor)
     target_user_id = _positive_user_id(user_id)
     target_project_id = _canonical_uuid(project_id, "project_id")

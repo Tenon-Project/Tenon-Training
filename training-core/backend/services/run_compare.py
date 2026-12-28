@@ -1,4 +1,4 @@
-"""Live JSON facade for declared-data run comparisons and visualizations."""
+"""声明式数据运行对比与可视化的 JSON 门面。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ MAX_VIS_DIMENSIONS = 20
 
 
 def _raise_public(error: Exception) -> None:
+    """把内部异常转换为对外公开的 IDOR/校验错误，其余原样抛出。"""
     if isinstance(error, PermissionError):
         raise IDORError("不是项目成员或运行记录不属于当前项目") from error
     if isinstance(error, (TypeError, ValueError)):
@@ -31,6 +32,7 @@ def _raise_public(error: Exception) -> None:
 
 
 def _comparison_response(value: RunComparisonDTO) -> dict[str, object]:
+    """把运行对比 DTO 序列化为前端 JSON 响应结构。"""
     return {
         "runs": [asdict(run) for run in value.runs],
         "metrics": [
@@ -78,6 +80,24 @@ def compare_runs(
     param_keys: list[str] | None = None,
     max_points: int | None = DEFAULT_MAX_POINTS,
 ) -> dict[str, object]:
+    """对比多个运行的指标曲线、参数与标签。
+
+    Args:
+        data: 插件 SDK 数据客户端。
+        actor: 操作者上下文。
+        project_id: 项目 id。
+        run_ids: 待对比的运行 id 列表（上限 MAX_COMPARE_RUNS）。
+        metric_names: 可选的指标名过滤。
+        param_keys: 可选的参数键过滤。
+        max_points: 每条序列最大点数（降采样阈值）。
+
+    Returns:
+        含 runs、metrics、params、tags、rankings 的响应字典。
+
+    Raises:
+        IDORError: 非项目成员或运行不属于当前项目时抛出。
+        ValidationError: 参数非法时抛出。
+    """
     try:
         result = RunComparisonV3Service(data).compare(
             actor_user_id=actor.user_id,
@@ -94,6 +114,7 @@ def compare_runs(
 
 
 def _parallel_response(value: ParallelCoordinatesDTO) -> dict[str, object]:
+    """把平行坐标 DTO 序列化为前端 JSON 响应结构。"""
     dimensions = []
     for dimension in value.dimensions:
         item = {"name": dimension.name, "kind": dimension.kind, "key": dimension.key}
@@ -124,6 +145,24 @@ def build_parallel_coordinates(
     param_keys: list[str] | None = None,
     metric_aggregation: str = "last",
 ) -> dict[str, object]:
+    """构建平行坐标图数据：每个运行一个点，各维度为指标/参数值。
+
+    Args:
+        data: 插件 SDK 数据客户端。
+        actor: 操作者上下文。
+        project_id: 项目 id。
+        run_ids: 运行 id 列表（上限 MAX_VIS_RUNS）。
+        metric_names: 指标名列表（上限 MAX_VIS_DIMENSIONS）。
+        param_keys: 参数键列表。
+        metric_aggregation: 指标聚合方式（默认 last）。
+
+    Returns:
+        含 runs、dimensions、points 的响应字典。
+
+    Raises:
+        IDORError: 非项目成员或运行不属于当前项目时抛出。
+        ValidationError: 维度数量超限或参数非法时抛出。
+    """
     try:
         result = RunVisualizationV3Service(data).parallel_coordinates(
             actor_user_id=actor.user_id,
@@ -140,6 +179,17 @@ def build_parallel_coordinates(
 
 
 def _dimension(value: object) -> tuple[str, str, str]:
+    """解析维度表达式（param.<key> 或 metric.<name>），返回 (原始名, 类型, 键)。
+
+    Args:
+        value: 维度表达式字符串。
+
+    Returns:
+        (完整名称, 维度类型, 键名) 三元组。
+
+    Raises:
+        ValidationError: 表达式格式非法时抛出。
+    """
     if type(value) is not str or len(value) > 167:
         raise ValidationError("维度格式非法")
     parts = value.split(".", 1)
@@ -159,6 +209,25 @@ def build_scatter_plot(
     color_by: str | None = None,
     metric_aggregation: str = "last",
 ) -> dict[str, object]:
+    """构建散点图数据：以 x/y（及 color_by）维度取值，复用平行坐标投影。
+
+    Args:
+        data: 插件 SDK 数据客户端。
+        actor: 操作者上下文。
+        project_id: 项目 id。
+        run_ids: 运行 id 列表。
+        x_axis: x 轴维度表达式（param.<key> 或 metric.<name>）。
+        y_axis: y 轴维度表达式。
+        color_by: 可选的颜色维度表达式。
+        metric_aggregation: 指标聚合方式（默认 last）。
+
+    Returns:
+        含 runs、x_axis、y_axis、color_by、points 的响应字典。
+
+    Raises:
+        ValidationError: 维度表达式非法或维度超限。
+        IDORError: 非项目成员或运行不属于当前项目。
+    """
     x = _dimension(x_axis)
     y = _dimension(y_axis)
     color = _dimension(color_by) if color_by is not None else None

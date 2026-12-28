@@ -1,4 +1,4 @@
-"""Evaluate bounded run-search ASTs over immutable declared-data facts."""
+"""在不可变声明式数据事实上求值有界的运行搜索 AST。"""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ _STRUCTURED_OPERATOR_MAP = {
 
 
 def _data(value=None):
+    """返回传入的数据客户端；缺省时取当前插件实例的数据客户端。"""
     if value is not None:
         return value
     from .. import _get_plugin
@@ -36,6 +37,16 @@ def _data(value=None):
 
 
 def _authorize_project(data, actor: ActorContext, project_id: str) -> None:
+    """校验操作者对项目的访问权：服务调用或超管放行，其余须为项目成员。
+
+    Args:
+        data: 插件 SDK 数据客户端。
+        actor: 操作者上下文。
+        project_id: 项目 id。
+
+    Raises:
+        IDORError: 非项目成员时抛出。
+    """
     is_service = _assert_actor_authorized(actor)
     if is_service or actor.is_superuser:
         return
@@ -48,6 +59,7 @@ def _authorize_project(data, actor: ActorContext, project_id: str) -> None:
 def _response(
     row: SearchRunRecord, presentation: SearchRunPresentation | None = None,
 ) -> dict[str, object]:
+    """把搜索命中行序列化为前端响应字典（可选附展示投影）。"""
     result: dict[str, object] = {
         'id': row.id, 'project_id': row.project_id, 'experiment_id': row.experiment_id,
         'job_id': row.job_id, 'name': row.name, 'status': row.status,
@@ -101,6 +113,7 @@ def _matches_search_text(row: SearchRunRecord, text: str) -> bool:
 
 
 def _run_field(row: SearchRunRecord, field: str):
+    """按字段名读取运行记录的对应取值；未知字段拒绝。"""
     if field == 'status':
         return row.status
     if field == 'framework':
@@ -117,6 +130,7 @@ def _run_field(row: SearchRunRecord, field: str):
 
 
 def _decimal(value: object) -> Decimal | None:
+    """把值转换为 Decimal；无法转换时返回 None。"""
     try:
         return Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
@@ -124,6 +138,7 @@ def _decimal(value: object) -> Decimal | None:
 
 
 def _matches(value: object, op: str, expected: object) -> bool:
+    """按操作符判定单个值是否匹配（支持 in/like/数值比较/等值）。"""
     if op == 'in':
         return value in expected
     if op == 'like':
@@ -137,7 +152,16 @@ def _matches(value: object, op: str, expected: object) -> bool:
 
 
 class _Facts:
+    """搜索求值的事实集：缓存项目内运行、参数、标签与指标数据。"""
+
     def __init__(self, repository: RunSearchRepository, project_id: str, runs: tuple[SearchRunRecord, ...]):
+        """初始化事实集。
+
+        Args:
+            repository: 运行搜索仓储。
+            project_id: 项目 id。
+            runs: 项目内全部运行记录。
+        """
         self.repository = repository
         self.project_id = project_id
         self.runs = runs
@@ -149,12 +173,14 @@ class _Facts:
 
     @staticmethod
     def _keys(predicates: Iterable[Predicate], namespace: str) -> tuple[str, ...]:
+        """收集谓词中出现的命名空间子键（metric 取 name 部分），排序去重。"""
         return tuple(sorted({
             pred.sub_key.rsplit('.', 1)[0] if namespace == 'metric' else pred.sub_key
             for pred in predicates if pred.namespace == namespace
         }))
 
     def load(self, predicates: tuple[Predicate, ...]) -> None:
+        """按谓词涉及的键批量加载参数、标签与指标样本到缓存。"""
         param_keys = self._keys(predicates, 'param')
         tag_keys = self._keys(predicates, 'tag')
         metric_names = self._keys(predicates, 'metric')
@@ -169,6 +195,17 @@ class _Facts:
             self._metrics.setdefault((str(row['run_id']), str(row['name'])), []).append(row)
 
     def predicate(self, pred: Predicate) -> set[str]:
+        """对单个谓词求值，返回匹配的运行 id 集合。
+
+        Args:
+            pred: 待求值的谓词。
+
+        Returns:
+            匹配的运行 id 集合。
+
+        Raises:
+            ValidationError: 字段命名空间未知时抛出。
+        """
         if pred.namespace in _DIRECT_FIELDS:
             return {
                 row.id for row in self.runs
@@ -221,6 +258,7 @@ class _Facts:
 
 
 def _predicates(node: Any) -> tuple[Predicate, ...]:
+    """递归收集 AST 中的全部谓词（用于确定需要加载的事实键）。"""
     if node is None:
         return ()
     if isinstance(node, Predicate):
@@ -231,6 +269,7 @@ def _predicates(node: Any) -> tuple[Predicate, ...]:
 
 
 def _evaluate(node: Any, facts: _Facts) -> set[str]:
+    """递归求值 AST：叶子谓词查事实集，逻辑节点做并/交集。"""
     if node is None:
         return set(facts.all_ids)
     if isinstance(node, Predicate):
@@ -245,6 +284,20 @@ def _evaluate(node: Any, facts: _Facts) -> set[str]:
 
 
 def _structured_predicate(namespace: str, key: str, expression: ComparisonFilter, *, aggregation: str = '') -> Predicate:
+    """把结构化过滤器（ComparisonFilter）转换为内部 Predicate。
+
+    Args:
+        namespace: 字段命名空间（param/tag/metric）。
+        key: 键名（metric 为指标名）。
+        expression: 结构化比较过滤器。
+        aggregation: metric 聚合方式（min/max/last）。
+
+    Returns:
+        内部谓词对象。
+
+    Raises:
+        ValidationError: like 操作符值非字符串时抛出。
+    """
     sub_key = key if not aggregation else f'{key}.{aggregation}'
     value = expression.value
     if expression.operator == 'like':
@@ -260,6 +313,7 @@ def _structured_predicate(namespace: str, key: str, expression: ComparisonFilter
 def _sort_page(
     rows: Iterable[SearchRunRecord], *, sort_by: str, sort_desc: bool, limit: int, offset: int,
 ) -> tuple[list[SearchRunRecord], int]:
+    """对命中行排序并分页，返回 (当前页行, 总数)。"""
     values = list(rows)
     values.sort(
         key=lambda row: (
@@ -273,6 +327,11 @@ def _sort_page(
 
 
 def _validate_page(sort_by: str, limit: int, offset: int) -> tuple[int, int]:
+    """校验排序字段与分页参数，返回规范化后的 (limit, offset)。
+
+    Raises:
+        ValidationError: 排序字段非法、limit/offset 非整数或越界时抛出。
+    """
     if sort_by not in _SORT_FIELDS:
         raise ValidationError(f'排序字段非法: {sort_by!r}，支持 {sorted(_SORT_FIELDS)}')
     try:
@@ -291,6 +350,27 @@ def search_runs(
     sort_by: str = 'created_at', sort_desc: bool = True, limit: int = DEFAULT_SEARCH_LIMIT,
     offset: int = 0, text: str = '', data=None,
 ) -> dict[str, object]:
+    """执行 DSL 运行搜索：解析查询、求值 AST、应用过滤并分页返回。
+
+    Args:
+        actor: 操作者上下文。
+        project_id: 项目 id。
+        query: 搜索 DSL 表达式。
+        experiment_id: 可选的实验过滤 id。
+        sort_by: 排序字段。
+        sort_desc: 是否降序。
+        limit: 每页条数。
+        offset: 偏移量。
+        text: 全文筛选词。
+        data: 可选的数据客户端。
+
+    Returns:
+        含 items、total、query、limit、offset、sort_by、sort_desc、text 的字典。
+
+    Raises:
+        IDORError: 非项目成员时抛出。
+        ValidationError: 查询语法、分页或排序参数非法时抛出。
+    """
     client = _data(data)
     _authorize_project(client, actor, project_id)
     limit_i, offset_i = _validate_page(sort_by, limit, offset)
@@ -323,6 +403,20 @@ def search_runs(
 def search_runs_structured(
     actor: ActorContext, project_id: str, query: RunStructuredSearch, *, data=None,
 ) -> dict[str, object]:
+    """执行结构化运行搜索：按参数、标签、指标、数据集、模型等条件求交集。
+
+    Args:
+        actor: 操作者上下文。
+        project_id: 项目 id。
+        query: 结构化搜索查询对象。
+        data: 可选的数据客户端。
+
+    Returns:
+        含 items、total、structured_query、limit、offset、sort_by、sort_desc 的字典。
+
+    Raises:
+        IDORError: 非项目成员时抛出。
+    """
     client = _data(data)
     _authorize_project(client, actor, project_id)
     repository = RunSearchRepository(client)
@@ -392,6 +486,7 @@ def count_runs_by_query(
     actor: ActorContext, project_id: str, *, query: str = '',
     experiment_id: str | None = None, data=None,
 ) -> int:
+    """统计满足 DSL 查询条件的运行总数（limit=1 只取 total）。"""
     return int(search_runs(
         actor, project_id, query=query, experiment_id=experiment_id,
         limit=1, offset=0, data=data,

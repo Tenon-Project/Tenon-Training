@@ -1,3 +1,14 @@
+"""venv 环境依赖的 wheel 缓存构建与分发服务。
+
+venv 运行时在节点上没有直连网络安装能力，依赖必须先经宿主 ``pip wheel``
+预构建为 tar.gz 缓存包并存入对象存储。本模块负责：
+
+- 由 requirements 内容派生缓存键（依赖哈希 + Python/平台/架构/CUDA 维度），
+  幂等复用已就绪的构建；
+- 经 worker 任务异步执行构建，产出物按项目与版本隔离存储；
+- 为 Runner 签发预签名下载 URL，并按目标节点架构挑选匹配的缓存，
+  避免把面板架构构建的二进制包下发给异构节点。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -33,16 +44,19 @@ _MAX_REQUIREMENTS_BYTES = 2 * 1024 * 1024
 
 
 def _data():
+    """取当前插件实例的 DataClient（插件不可用时抛异常）。"""
     from .. import _get_plugin
 
     return _get_plugin().ctx.data
 
 
 def _repository() -> WheelhouseRepository:
+    """构造 Wheelhouse 仓储实例。"""
     return WheelhouseRepository(_data())
 
 
 def _require_member(actor: ActorContext, project_id: str) -> None:
+    """要求操作者为项目成员（超管与服务调用方放行）。"""
     if actor.is_superuser or actor.is_service_actor:
         return
     try:
@@ -52,6 +66,7 @@ def _require_member(actor: ActorContext, project_id: str) -> None:
 
 
 def _sdk_facades(plugin):
+    """从插件上下文取临时存储与对象存储门面；上下文缺失时返回 None。"""
     ctx = plugin.ctx or plugin.context
     temp_storage = ctx.temp_storage if ctx is not None else None
     storage = ctx.object_storage if ctx is not None else None
@@ -59,7 +74,11 @@ def _sdk_facades(plugin):
 
 
 def maybe_prepare_wheelhouse_for_version(actor: ActorContext, version) -> Optional[dict]:
-    """Create/cache a wheelhouse build record for venv EnvPresetVersion rows."""
+    """为 venv 类型的 EnvPresetVersion 惰性创建/复用 wheel 缓存构建记录。
+
+    不适用的版本（非 venv、旧式整包分发、缺 requirements）直接返回 None；
+    入队失败只记告警不阻断调用方。
+    """
     if version.kind != 'venv':
         return None
     spec = _spec_dict(version.spec_json or {})
@@ -91,6 +110,22 @@ def ensure_wheelhouse_build(
     preset_id: str = '',
     force: bool = False,
 ) -> WheelhouseBuildRecord:
+    """确保指定 venv 版本存在 wheel 缓存构建，必要时入队构建任务。
+
+    Args:
+        actor: 操作者上下文，须为版本所属项目的成员。
+        env_preset_version_id: EnvPreset 版本 ID。
+        preset_id: 可选的预设 ID，用于交叉校验版本归属。
+        force: 是否强制重建（忽略近期重复请求）。
+
+    Returns:
+        最新状态的构建记录。
+
+    Raises:
+        IDORError: 未授权或非项目成员。
+        NotFound: 版本不存在。
+        ValidationError: 非 venv 版本、旧式整包分发、远程 requirements 或未声明架构。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
 
@@ -133,6 +168,11 @@ def ensure_wheelhouse_build(
 
 
 def normalize_venv_spec(spec_json: Mapping) -> dict:
+    """规范化 venv 环境 spec：校验 python_version 并归一各维度字段。
+
+    Raises:
+        ValidationError: python_version 缺失/格式非法，或维度字段含非法字符。
+    """
     spec = _spec_dict(spec_json)
     python_version = str(spec.get('python_version') or spec.get('python') or '').strip()
     if not python_version:
@@ -159,6 +199,7 @@ def build_cache_key(
     architecture: str,
     cuda_version: str,
 ) -> str:
+    """由依赖哈希与解释器/平台/架构/CUDA 维度派生稳定缓存键。"""
     dims = {
         'requirements_sha256': _normalize_sha(requirements_sha, 'requirements_sha256'),
         'python_version': python_version,
@@ -172,6 +213,7 @@ def build_cache_key(
 
 
 def build_to_response(build: WheelhouseBuildRecord, *, include_presigned: bool = False) -> dict:
+    """把构建记录序列化为响应字典；include_presigned 时附带预签名 URL。"""
     data = {
         'id': build.id,
         'env_preset_version_id': build.env_preset_version_id,
@@ -207,6 +249,7 @@ def get_wheelhouse_for_version(
     *,
     preset_id: str = '',
 ) -> Optional[object]:
+    """取指定版本最新一份 wheel 缓存记录（任意状态）；无记录返回 None。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     repository = _repository()
@@ -226,6 +269,7 @@ def list_wheelhouses_for_version(
     *,
     preset_id: str = '',
 ):
+    """列出指定版本的全部 wheel 缓存记录（项目成员可见）。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     repository = _repository()
@@ -280,6 +324,7 @@ def ready_wheelhouse_for_architecture(
 
 
 def latest_requirements_build_for_version(version) -> Optional[WheelhouseBuildRecord]:
+    """取最新一份带 requirements 存储键的构建记录（可能未就绪）。"""
     rows = _repository().list_for_version(str(version.id), newest_field='updated_at')
     return next((row for row in rows if row.requirements_object_key), None)
 
@@ -397,6 +442,7 @@ def presign_wheelhouse(build: WheelhouseBuildRecord, *, absolute: bool = False) 
 
 
 def build_wheelhouse_handler(payload: Mapping[str, object]) -> dict:
+    """worker 任务入口：校验 payload 后执行构建。"""
     if not isinstance(payload, Mapping):
         return {'built': False, 'reason': 'invalid_payload'}
     build_id = str(payload.get('build_id') or '')
@@ -406,6 +452,11 @@ def build_wheelhouse_handler(payload: Mapping[str, object]) -> dict:
 
 
 def run_wheelhouse_build(build_id: str) -> dict:
+    """执行一次 wheel 缓存构建：claim 记录 → pip wheel → 打包上传 → 落终态。
+
+    并发安全由仓储 claim 保证（30 分钟过期可被接管）；已就绪时直接返回。
+    任何失败都会标记 failed 并推送终态事件。
+    """
     repository = _repository()
     build = repository.get(build_id)
     if build is None:
@@ -521,6 +572,7 @@ def _run_pip_wheel(
 
 
 def _pack_wheelhouse(wheel_dir: Path, archive_path: Path) -> tuple[str, int]:
+    """把 wheel 目录按名排序打包为 tar.gz；返回 (SHA-256, 字节数)。"""
     with tarfile.open(archive_path, 'w:gz') as archive:
         for path in sorted(wheel_dir.iterdir(), key=lambda p: p.name):
             if not path.is_file():
@@ -531,6 +583,15 @@ def _pack_wheelhouse(wheel_dir: Path, archive_path: Path) -> tuple[str, int]:
 
 
 def _materialize_requirements(actor: ActorContext, version, spec: dict) -> tuple[str, str, str]:
+    """把 requirements 声明落为对象存储内容，返回 (文本, 对象键, SHA-256)。
+
+    优先使用内联文本（≤2MiB，按内容哈希写键）；其次复用已声明的对象键。
+    远程 requirements_url 被拒绝：服务端构建不允许拉取任意外部地址。
+
+    Raises:
+        ValidationError: 文本超限、哈希非法、仅远程地址或完全缺失声明。
+        RuntimeError: 插件实例或对象存储不可用。
+    """
     text = str(spec.get('requirements_text') or '')
     key = str(spec.get('requirements_object_key') or spec.get('requirements_key') or '').strip()
     declared_hash = str(spec.get('requirements_sha256') or spec.get('requirements_hash') or '').strip()
@@ -566,6 +627,7 @@ def _materialize_requirements(actor: ActorContext, version, spec: dict) -> tuple
 def _enqueue_if_needed(
     build: WheelhouseBuildRecord, *, request_event_id: str = '',
 ) -> WheelhouseBuildRecord:
+    """按需入队构建任务；幂等键绑定构建、缓存键与请求事件，防重复派发。"""
     if build.status == WHEELHOUSE_STATUS_READY:
         return build
     plugin = _resolve_plugin()
@@ -587,6 +649,7 @@ def _enqueue_if_needed(
 
 
 def _mark_failed(build: WheelhouseBuildRecord, message: str) -> None:
+    """把构建记录标记为失败并记录原因。"""
     _repository().fail(build.id, message=message)
 
 
@@ -614,6 +677,7 @@ def resolve_runtime_plugin():
 
 
 def _resolve_plugin():
+    """尽力获取 training-core 插件实例；任何异常都吞掉返回 None。"""
     try:
         from .. import _get_plugin
         return _get_plugin()
@@ -622,6 +686,7 @@ def _resolve_plugin():
 
 
 def _spec_dict(value: Mapping) -> dict:
+    """把 spec 映射安全转为可变字典；非 dict 返回空字典。"""
     if isinstance(value, dict):
         return dict(value)
     return {}
@@ -642,6 +707,7 @@ def _normalize_dim(value, field_name: str) -> str:
 
 
 def _has_legacy_venv_archive(spec: Mapping) -> bool:
+    """判断 spec 是否携带旧式整包分发字段（与 wheel 缓存模式互斥）。"""
     return bool(
         spec.get('venv_archive_url')
         or spec.get('venv_package_url')

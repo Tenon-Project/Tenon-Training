@@ -1,4 +1,4 @@
-"""Read-only project deletion inventory and short-lived, requester-bound review snapshot."""
+"""只读的项目删除资产盘点，以及绑定发起人、短时效的删除范围审阅快照。"""
 from __future__ import annotations
 
 from src.plugin_sdk.optional_member import read_optional_member
@@ -39,18 +39,30 @@ _CATALOG = (
 )
 
 def _hash(value) -> str:
+    """对可序列化值做规范化 JSON 后取 SHA-256 摘要。"""
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 def _name(value, fallback: str) -> str:
+    """清洗展示名：去空白、截断 200 字符，为空时回退到给定兜底值。"""
     clean = str(value or "").strip()[:200]
     return clean or fallback
 
 def _group(key: str, items) -> dict:
+    """把条目列表分组为展示结构：排序、计数、截取前 N 条并给出剩余数。"""
     values = sorted(items, key=lambda item: (item["name"].casefold(), item["id"]))
     return {"key": key, "count": len(values), "items": values[:_DISPLAY_LIMIT],
             "remaining": max(0, len(values) - _DISPLAY_LIMIT)}
 
 def local_inventory(data, project_id: str):
+    """盘点项目关联的全部资产：分组计数、资产快照摘要与名称映射。
+
+    Args:
+        data: 插件 SDK 数据客户端。
+        project_id: 项目 id。
+
+    Returns:
+        (分组列表, 资产摘要哈希, 各组名称映射) 三元组。
+    """
     groups: dict[str, list] = {}
     names: dict[str, dict] = {}
     snapshots = []
@@ -69,15 +81,21 @@ def local_inventory(data, project_id: str):
             names.setdefault(group, {})[identity] = label
             snapshots.append((model, identity, row.version, label))
         groups.setdefault(group, [])
-    # These are associated with the objects above; their references are checked
-    # again by the authoritative deletion transaction, not counted as disk bytes.
+    # 这些对象与上面的资产关联；其引用由权威删除事务再次核对，
+    # 这里不计入磁盘字节。
     return [_group(key, items) for key, items in groups.items()], _hash(sorted(snapshots)), names
 
 def assert_asset_digest(data, project_id, expected):
+    """核对当前资产盘点摘要与期望值一致；不一致说明资产已变化。
+
+    Raises:
+        Conflict: 资产摘要不匹配时抛出。
+    """
     if expected and local_inventory(data, project_id)[1] != expected:
         raise Conflict("项目关联资产已变化，请重新查看删除范围并审批")
 
 def _repositories(data, project_id, approved):
+    """统计项目代码仓库：已批准删除的与需保留的分组及仓库快照摘要。"""
     from .project_deletion_saga import _repo_path
     active = _rows(data, "CodeRepository", filters=(DataFilter("project_id", "eq", project_id),
         DataFilter("status", "eq", "active")), fields=("external_id", "url", "web_url", "status"), page_size=100)
@@ -94,6 +112,7 @@ def _repositories(data, project_id, approved):
         _group("preserved_repositories", preserved), _hash(sorted(snapshots))
 
 def _storage(data, project_id, scope, display):
+    """汇总项目存储账本：预留、已分配、未分配与不确定用量及账本摘要。"""
     owner = {item["id"]: item["owner_user_id"] for item in scope}
     project = DataFilter("project_id", "eq", project_id)
     approved = lambda fields: (fields["owner_plugin_id"] == "training-workspace"
@@ -126,8 +145,8 @@ def _storage(data, project_id, scope, display):
         unallocated += amount
         allocation_id = str(row.fields.get("allocation_id") or "")
         if allocation_id in allocations:
-            # The approved workspace now requires a terminal zero receipt.
-            # Its observed logical bytes cannot be charged again after deletion.
+            # 已批准的工作区现在要求终态零回执：
+            # 其观察到的逻辑字节在删除后不得再次计费。
             delta = int(row.fields["logical_bytes"]) - amount
             if not 0 <= delta <= allocations[allocation_id]:
                 raise Conflict("项目存储账本的已分配和实际计费量不一致")
@@ -142,12 +161,19 @@ def _storage(data, project_id, scope, display):
             "workspace_count": len(scope)}, _hash(sorted(ledger))
 
 def _key(project_id, user_id, token):
+    """构造快照缓存键（项目、用户、令牌三元组）。"""
     return CacheKey({"project_id": project_id, "user_id": user_id, "token": token})
 
 def _cache(plugin):
+    """获取删除预览命名空间缓存。"""
     return plugin.ctx.cache.namespace(_NAMESPACE)
 
 def _cross_dataset_blocker(data, project_id, dataset_ids):
+    """阻断跨项目数据集引用：其他项目任务仍引用待删数据集版本时拒绝删除。
+
+    Raises:
+        Conflict: 存在跨项目引用时抛出。
+    """
     if not dataset_ids: return
     for row in _rows(data, "TrainingJob", fields=("project_id", "dataset_version_ids_json", "repro_bundle_json"), page_size=100):
         if str(row.fields["project_id"]) == project_id: continue
@@ -156,6 +182,17 @@ def _cross_dataset_blocker(data, project_id, dataset_ids):
             raise Conflict("其他项目任务仍引用该数据集版本，无法删除")
 
 def preview(actor, project, repository):
+    """生成项目删除范围预览：资产分组、存储汇总、阻断项与审阅令牌。
+
+    Args:
+        actor: 操作者上下文。
+        project: 项目记录。
+        repository: 代码仓库服务适配器。
+
+    Returns:
+        含 project_id、project_name、groups、storage、blockers、
+        preview_token、expires_in_seconds（可选 resume_approval_id）的字典。
+    """
     from .. import _get_plugin
     from .project_deletion_saga import active_intent, PARTIAL, inspect_workspace_scope_details, inspect_repository_scope
     plugin = _get_plugin()
@@ -197,7 +234,7 @@ def preview(actor, project, repository):
               for item in workspace_scope for point in item["recovery_points"]]
     groups.extend((_group("workspaces", workspaces), _group("recovery_points", points)))
     owned, preserved, repo_digest = _repositories(data, project_id, repository_scope)
-    # An unavailable provider is not evidence that its repositories will be preserved.
+    # 提供方不可用不能作为「其仓库将被保留」的证据。
     if repo_unknown:
         owned["unknown"] = preserved["unknown"] = True
     if workspace_unknown:
@@ -224,6 +261,21 @@ def preview(actor, project, repository):
     return result
 
 def resolve_preview(actor, project, repository, token, supersedes):
+    """校验并解析删除审阅快照：令牌、摘要、版本与 supersedes 必须全部一致。
+
+    Args:
+        actor: 操作者上下文。
+        project: 项目记录。
+        repository: 代码仓库服务适配器。
+        token: 预览令牌（64 位十六进制）。
+        supersedes: 续接的审批 id。
+
+    Returns:
+        (工作区范围, 仓库范围, 资产摘要, 计数, 配额字节) 五元组。
+
+    Raises:
+        Conflict: 令牌缺失、快照失效、摘要或版本变化时抛出。
+    """
     from .. import _get_plugin
     from .project_deletion_saga import _optional_scope, _repo_scope, _repo_bindings
     if type(token) is not str or not _TOKEN.fullmatch(token):
@@ -246,7 +298,6 @@ def resolve_preview(actor, project, repository, token, supersedes):
     if _storage(plugin.ctx.data, project.id, scope, [])[1] != snapshot["ledger_digest"]:
         raise Conflict("项目存储用量已变化，请重新查看删除范围")
     repository.assert_project_delete_ready(project.id, approved_workspace_scope=scope)
-    # Provider exact versions, remote refs and full workspace set are verified
-    # again at execution. Keeping the approved snapshot avoids a duplicate
-    # synchronous remote request storm immediately on submit.
+    # 提供方的精确版本、远端引用与完整工作区集合在执行时再次核验。
+    # 保留已批准快照，避免提交瞬间触发重复的同步远端请求风暴。
     return scope, repositories, snapshot["asset_digest"], snapshot["counts"], snapshot["quota_bytes"]

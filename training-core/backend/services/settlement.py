@@ -1,4 +1,4 @@
-"""Declared-data budget settlement entry points."""
+"""声明式数据预算结算的兼容入口（SettlementService 与 api_settle）。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from ..repositories.settlement import ALLOWED_TERMINAL_OUTCOMES
 
 
 def _plugin():
+    """获取 training-core 插件实例，不可用时抛出 RuntimeError。"""
     from .. import _get_plugin
 
     value = _get_plugin()
@@ -22,6 +23,8 @@ def _plugin():
 
 
 class SettlementService:
+    """声明式数据预算结算服务入口，委托 SDK V3 结算实现。"""
+
     @staticmethod
     def settle(
         *,
@@ -31,6 +34,18 @@ class SettlementService:
         actual_gpu_hours: object,
         outcome: str,
     ):
+        """执行任务预算结算（扣费/退费/状态收尾）。
+
+        Args:
+            caller_plugin_id: 调用方插件 id。
+            actor: 操作者上下文。
+            job_id: 待结算任务 id。
+            actual_gpu_hours: 实际 GPU 小时数。
+            outcome: 任务结果。
+
+        Returns:
+            SDK V3 结算结果对象。
+        """
         return settlement_service_v3(_plugin()).settle(
             caller_plugin_id=caller_plugin_id,
             actor=actor,
@@ -49,6 +64,19 @@ def api_settle(
     outcome,
     idempotency_token: Optional[str] = None,
 ) -> dict[str, object]:
+    """调度器专用结算 API：校验调用方后执行结算并返回摘要字典。
+
+    Args:
+        actor_context: 调度器侧操作者上下文。
+        job_id: 待结算任务 id。
+        actual_gpu_hours: 实际 GPU 小时数。
+        outcome: 任务结果。
+        idempotency_token: 幂等令牌（当前未使用）。
+
+    Returns:
+        含 job_id、settled、refund_amount、charge_amount、final_state、
+        actual_gpu_hours、over_commit_cleared 的字典。
+    """
     del idempotency_token
     result = SettlementService.settle(
         caller_plugin_id=effective_service_caller(actor_context),
@@ -69,6 +97,7 @@ def api_settle(
 
 
 def _coerce_actor_context(value: object) -> ActorContext:
+    """把多种形态的调用方上下文规范化为精确 ActorContext。"""
     if type(value) is ActorContext:
         return value
     if type(value) is SchedulerServiceActor:

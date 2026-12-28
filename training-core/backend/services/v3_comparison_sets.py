@@ -19,6 +19,11 @@ class ComparisonSetV3Service:
     __slots__ = ("__access", "__repository")
 
     def __init__(self, data):
+        """初始化对比集用例服务。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+        """
         self.__access = ProjectAccessRepository(data)
         self.__repository = ComparisonSetRepository(data)
 
@@ -30,6 +35,21 @@ class ComparisonSetV3Service:
         draft: ComparisonSetDraft,
         idempotency_key: str,
     ) -> ComparisonSetRecord:
+        """创建对比集：校验属主一致性与项目成员身份后落库。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            draft: 对比集草稿。
+            idempotency_key: 幂等键。
+
+        Returns:
+            创建的对比集记录。
+
+        Raises:
+            TypeError: draft 类型或超管标志类型不符时抛出。
+            PermissionError: 属主与调用用户不一致时抛出。
+        """
         if not isinstance(draft, ComparisonSetDraft):
             raise TypeError("draft 必须是 ComparisonSetDraft")
         actor_id = require_actor_user_id(actor_user_id)
@@ -50,6 +70,22 @@ class ComparisonSetV3Service:
         page: int = 1,
         page_size: int = 50,
     ) -> ComparisonSetPage:
+        """分页列出对比集：超管看项目全部，普通用户仅看自己创建的。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            page: 页码。
+            page_size: 每页条数。
+
+        Returns:
+            对比集分页结果。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")
@@ -66,6 +102,21 @@ class ComparisonSetV3Service:
         project_id: str,
         set_id: str,
     ) -> ComparisonSetRecord | None:
+        """按 id 获取对比集：超管看项目全部，普通用户仅能看自己创建的。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            set_id: 对比集 id。
+
+        Returns:
+            对比集记录；不存在或无权时返回 None。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")
@@ -85,6 +136,22 @@ class ComparisonSetV3Service:
         set_id: str,
         update: ComparisonSetUpdate,
     ) -> ComparisonSetRecord:
+        """更新对比集：超管可改项目内任意记录，普通用户仅能改自己的。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            set_id: 对比集 id。
+            update: 更新内容。
+
+        Returns:
+            更新后的对比集记录。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 记录不存在或无权修改时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")
@@ -105,6 +172,21 @@ class ComparisonSetV3Service:
         self, *, actor_user_id: object, actor_is_superuser: bool = False,
         project_id: str, set_id: str,
     ) -> bool:
+        """删除对比集：超管可删项目内任意记录，普通用户仅能删自己的。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            set_id: 对比集 id。
+
+        Returns:
+            是否实际删除了记录。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")

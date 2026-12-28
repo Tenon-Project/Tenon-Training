@@ -21,6 +21,11 @@ class ExperimentReportV3Service:
     __slots__ = ("__access", "__authorization", "__repository")
 
     def __init__(self, data):
+        """初始化实验报告用例服务。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+        """
         self.__access = ProjectAccessRepository(data)
         self.__authorization = ProjectAuthorizationRepository(data)
         self.__repository = ExperimentReportRepository(data)
@@ -33,6 +38,22 @@ class ExperimentReportV3Service:
         draft: ExperimentReportDraft,
         idempotency_key: str,
     ) -> ExperimentReportRecord:
+        """创建实验报告：校验创建者一致性与项目成员身份后落库。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            draft: 实验报告草稿。
+            idempotency_key: 幂等键。
+
+        Returns:
+            创建的实验报告记录。
+
+        Raises:
+            TypeError: draft 类型或超管标志类型不符时抛出。
+            PermissionError: 创建者与调用用户不一致时抛出。
+            NotFound: 项目不存在时抛出。
+        """
         if not isinstance(draft, ExperimentReportDraft):
             raise TypeError("draft 必须是 ExperimentReportDraft")
         actor_id = require_actor_user_id(actor_user_id)
@@ -47,6 +68,24 @@ class ExperimentReportV3Service:
         return self.__repository.create(draft, idempotency_key=idempotency_key)
 
     def catalog_for_project(self, *, actor_user_id: object, actor_is_superuser: bool = False, project_id: str, experiment_id: str | None = None, page: int = 1, page_size: int = 200) -> ExperimentReportCatalog:
+        """返回项目内实验报告目录（可按实验过滤、分页）。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            experiment_id: 可选的实验过滤 id。
+            page: 页码。
+            page_size: 每页条数。
+
+        Returns:
+            实验报告目录。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+            NotFound: 项目不存在时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")
@@ -66,6 +105,23 @@ class ExperimentReportV3Service:
         page: int = 1,
         page_size: int = 50,
     ) -> ExperimentReportPage:
+        """分页列出项目内的实验报告（可按实验过滤）。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            experiment_id: 可选的实验过滤 id。
+            page: 页码。
+            page_size: 每页条数。
+
+        Returns:
+            实验报告分页结果。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")
@@ -86,6 +142,21 @@ class ExperimentReportV3Service:
         project_id: str,
         report_id: str,
     ) -> ExperimentReportRecord | None:
+        """按 id 获取项目内的实验报告。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            report_id: 报告 id。
+
+        Returns:
+            实验报告记录；不存在时返回 None。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")
@@ -101,6 +172,21 @@ class ExperimentReportV3Service:
         project_id: str,
         idempotency_key: str,
     ) -> ExperimentReportRecord | None:
+        """按幂等键查找项目内的实验报告（用于创建去重）。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            idempotency_key: 幂等键。
+
+        Returns:
+            匹配的实验报告记录；不存在时返回 None。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")
@@ -116,6 +202,21 @@ class ExperimentReportV3Service:
         project_id: str,
         report_id: str,
     ) -> bool:
+        """删除实验报告：仅报告创建者或项目管理员可删。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            report_id: 报告 id。
+
+        Returns:
+            是否实际删除了记录。
+
+        Raises:
+            TypeError: 超管标志类型不符时抛出。
+            PermissionError: 非超管且非项目成员、或既非创建者也非管理员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")

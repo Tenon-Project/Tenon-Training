@@ -74,6 +74,7 @@ def _now() -> datetime:
 
 
 def _uuid(value: object) -> str:
+    """尽力把任意值解析为规范 UUID 字符串；非法时返回空串。"""
     try:
         return str(UUID(str(value)))
     except (TypeError, ValueError, AttributeError):
@@ -81,6 +82,7 @@ def _uuid(value: object) -> str:
 
 
 def _repository() -> UnifiedTimelineRepository:
+    """构造统一时间线仓储实例。"""
     from .. import _get_plugin
 
     return UnifiedTimelineRepository(_get_plugin().ctx.data)
@@ -105,12 +107,21 @@ def _normalize_wall_time(value: object) -> datetime | None:
 
 
 def _cursor_predicate(value: str | None):
+    """把分页游标解析为 DataPredicate/DataFilter；非法游标抛 ValidationError。
+
+    新格式 ``v1.<base64url>`` 解码为 (wall_time, created_at, id) 三元组，
+    用精确时间戳 + 创建时间 + UUID 做同刻行的 tie-break；旧格式纯 wall_time
+    游标退化为单条 gt 过滤。
+
+    Raises:
+        ValidationError: 游标超长、前缀未知或解码失败。
+    """
     if not value:
         return None
     if not isinstance(value, str) or len(value) > 512:
         raise ValidationError('时间线游标非法')
     if not value.startswith('v1.'):
-        # Older clients may still hold a wall-time-only cursor.
+        # 旧客户端可能仍持有仅含 wall_time 的游标。
         wall = _normalize_wall_time(value)
         if wall is None:
             raise ValidationError('时间线游标非法')
@@ -133,6 +144,7 @@ def _cursor_predicate(value: str | None):
 
 
 def _next_cursor(row: UnifiedTimelineRecord) -> str | None:
+    """为当前页最后一行生成 v1 游标；缺时间戳时返回 None。"""
     if row.wall_time is None or row.created_at is None:
         return None
     payload = json.dumps([row.wall_time.isoformat(), row.created_at.isoformat(), row.id], separators=(',', ':')).encode()
@@ -297,15 +309,15 @@ def list_unified_timeline(
         node_uuid=str(node_uuid) if node_uuid else None, rank=rank,
     )
     cursor = _cursor_predicate(cursor_wall_time)
-    # A legacy wall-time cursor is a single filter; the new cursor preserves all
-    # rows at identical timestamps with exact creation time + UUID tie-breaks.
+    # 旧版 wall_time 游标是单条过滤；新游标用精确创建时间 + UUID
+    # tie-break 保留同一时间戳上的全部行。
     if isinstance(cursor, DataFilter):
         filters += (cursor,)
         cursor = None
     page = repository.list(filters, limit=page_size, scope=scope, after=cursor)
     if scope is not None and scope.operator == 'or':
-        # A new attempt may have been admitted after the first scope lookup.
-        # Never return job-level rows under a now ambiguous Run association.
+        # 首次 scope 查询后可能有新 attempt 被纳入；Run 关联已模糊时
+        # 绝不返回任务级行。
         confirmed_scope = repository.run_scope(project_uuid, run_uuid, job_id=job_uuid or None,
                                                 experiment_id=exp_uuid or None)
         if confirmed_scope != scope:
@@ -523,8 +535,8 @@ def materialize_unified_timeline_from_outbox(
         technical = event_type in TECHNICAL_EVENT_LABELS
         delivery_failure = technical and (event.failure_count > 0 or event.dead_lettered_at is not None)
         if technical:
-            # Exact internal schemas can contain object keys and lease/receipt
-            # identifiers; projected failure metadata must not expose them.
+            # 内部精确 schema 可能含对象键与 lease/receipt 标识；
+            # 投影出的失败元数据不得暴露它们。
             payload = {}
             source = 'runner'
         wall_time = event.created_at

@@ -182,6 +182,7 @@ def resource_series(
 
 
 def _task_cpu_capacity(job, data, precision: str) -> int | None:
+    """读取任务分配的 CPU 核数容量（仅容器/cgroup 归因粒度下有意义）。"""
     if ((precision, read_optional_member(job, lambda member: member.runner_kind, None))
             not in ((PRECISION_CONTAINER, 'docker'), (PRECISION_CGROUP, 'venv'))):
         return None
@@ -189,16 +190,22 @@ def _task_cpu_capacity(job, data, precision: str) -> int | None:
     try:
         return assigned_cpu_capacity(data, job)
     except Exception:
-        # A missing or inconsistent historical allocation cannot justify a percentage.
+        # 缺失或不一致的历史分配无法支撑百分比换算。
         return None
 
 
 def _project_task_cpu(point: dict, capacity: int | None) -> None:
+    """把任务 CPU 样本投影为等量核数与配额百分比字段。
+
+    Args:
+        point: 单个曲线点（就地修改）。
+        capacity: 分配核数容量；None 表示不可投影。
+    """
     raw = point.get('cpu_usage')
     used = raw / 100.0 if isinstance(raw, (float, int)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0 else None
     ratio = used * 100.0 / capacity if used is not None and capacity is not None and capacity > 0 else None
-    # Preserve the established per-core raw percentage and equivalent cores.
-    # A bounded capacity chart must not hide actual measurements above the quota.
+    # 保留既有的按核原始百分比与等效核数语义；
+    # 有界容量图不得掩盖超出配额的实际测量值。
     point['cpu_used_cores'] = used
     point['cpu_usage_percent'] = min(ratio, 100.0) if ratio is not None else None
     point['cpu_over_capacity'] = ratio > 100.0 if ratio is not None else None
@@ -223,7 +230,7 @@ def _resolve_time_window(
     actual_end = int((job.finished_at or _utcnow()).timestamp() * 1000)
     window_start = max(actual_start, requested_start) if requested_start is not None else actual_start
     window_end = min(actual_end, requested_end) if requested_end is not None else actual_end
-    # Non-overlapping historic ranges and not-yet-started tasks are empty, not errors.
+    # 不重叠的历史区间与尚未开始的任务返回空窗口，而不是报错。
     return min(window_start, window_end), window_end
 
 
@@ -324,7 +331,7 @@ def _bucket_rows(
 
 
 def _assigned_devices(job, assigned_nodes: list[str], client) -> dict[tuple[str, str], str]:
-    """Resolve only current task allocation identities; never infer all devices on a node."""
+    """仅解析当前任务的分配设备身份；绝不推断节点上的全部设备。"""
     from ..scheduler.repositories import SchedulerDataRepository
 
     request = read_optional_member(job, lambda member: member.gpu_request_json, {}) or {}
@@ -348,7 +355,7 @@ def _assigned_devices(job, assigned_nodes: list[str], client) -> dict[tuple[str,
 
 
 def _device_rows(degraded, actor, table, devices, start_ts, end_ts, *, job_id=None):
-    """Filter each exact node/device set at the host port and again after decoding."""
+    """在宿主端口按节点/设备集合过滤，解码后再复核一次。"""
     from collections import defaultdict
     by_node = defaultdict(list)
     for node, accelerator_id in devices:
@@ -370,9 +377,10 @@ def _device_rows(degraded, actor, table, devices, start_ts, end_ts, *, job_id=No
 
 
 def _device_series_key(row, devices):
+    """构造设备序列键：同一 accelerator_id 出现在多个节点时加节点前缀消歧。"""
     node = str(row['node_uuid'])
     accelerator_id = str(row['accelerator_id'])
-    # Legacy device ids such as gpu-0 are only unique within one node.
+    # gpu-0 这类历史设备 id 仅在单个节点内唯一。
     return f'{node}/{accelerator_id}' if sum(key[1] == accelerator_id for key in devices) > 1 else accelerator_id
 
 
@@ -485,6 +493,7 @@ def _query_accelerator_process(
 
 
 def _process_sample_average(items, field: str, *, cap=None):
+    """对同一时间戳的进程采样求和（多进程同卡）后再取均值，可选封顶。"""
     samples = {}
     for row in items:
         value = _average_field([row], field)

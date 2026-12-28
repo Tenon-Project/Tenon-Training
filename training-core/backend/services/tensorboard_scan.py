@@ -1,4 +1,4 @@
-"""Bounded TensorBoard event-file scan through declared plugin data."""
+"""通过声明式插件数据对 TensorBoard event 文件做有界扫描与上传。"""
 
 from __future__ import annotations
 
@@ -17,15 +17,37 @@ from .tracking import _presigned_put_to_response
 
 
 class TensorBoardScanService:
+    """TensorBoard 扫描服务：遍历运行中的扫描任务，收集并上传节点上的 event 文件。"""
+
     __slots__ = ("_repository", "_plugin")
 
     def __init__(self, repository: TensorBoardScanRepository, plugin) -> None:
+        """初始化扫描服务。
+
+        Args:
+            repository: 扫描任务仓储（精确 TensorBoardScanRepository）。
+            plugin: training-core 插件实例。
+
+        Raises:
+            TypeError: 仓储类型不匹配时抛出。
+        """
         if type(repository) is not TensorBoardScanRepository:
             raise TypeError("repository must be exact TensorBoardScanRepository")
         self._repository = repository
         self._plugin = plugin
 
     def scan(self, payload: object) -> dict[str, int]:
+        """扫描一轮运行中的 TensorBoard 任务并收集节点 event 文件。
+
+        Args:
+            payload: 必须是空对象。
+
+        Returns:
+            含 scanned、uploaded、skipped、errors 计数的字典。
+
+        Raises:
+            ValueError: payload 非空对象时抛出。
+        """
         if not isinstance(payload, Mapping) or payload:
             raise ValueError("TensorBoard scan payload must be an empty object")
         jobs = self._repository.list_running(limit=500)
@@ -63,7 +85,9 @@ class TensorBoardScanService:
 
 
 def _scan_node_for_job(plugin, job: TensorBoardScanJob, node_uuid: str, repository: TensorBoardScanRepository) -> dict[str, int]:
+    """在单个节点上收集并上传该任务的 event 文件，返回上传计数。"""
     def collect(files):
+        # 调用 runner 插件的 tensorboard.collect action 收集文件清单或执行单文件上传。
         result = plugin.call_plugin_api(
             f"training-runner-{job.runner_kind}", "training.runner.tensorboard.collect",
             {"job_id": job.id, "node_uuid": node_uuid, "handle": job.runner_exec_handle, "files": files},
@@ -119,10 +143,21 @@ def scan_tensorboard_jobs(
     plugin,
     payload: object | None = None,
 ) -> dict[str, int]:
+    """执行一轮 TensorBoard 任务扫描（payload 为空时默认空对象）。
+
+    Args:
+        repository: 扫描任务仓储。
+        plugin: training-core 插件实例。
+        payload: 扫描参数。
+
+    Returns:
+        各项扫描计数结果字典。
+    """
     return TensorBoardScanService(repository, plugin).scan({} if payload is None else payload)
 
 
 def tensorboard_scan_handler(payload: object) -> dict[str, int]:
+    """后台任务处理器：从插件运行时取实例并执行扫描。"""
     plugin = get_plugin("training-core")
     return scan_tensorboard_jobs(
         TensorBoardScanRepository(plugin.ctx.data),

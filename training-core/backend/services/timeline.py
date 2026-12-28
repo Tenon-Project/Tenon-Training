@@ -1,4 +1,8 @@
-"""Job timeline and fault diagnosis read model."""
+"""训练任务时间线与故障诊断读模型。
+
+从任务事件流物化用户可读的生命周期阶段、诊断建议与故障条目，
+并负责诊断的持久化、解决标记与 runner 清理重放的审批联动。
+"""
 from __future__ import annotations
 
 import json
@@ -129,12 +133,14 @@ RUNNER_CLEANUP_REPLAY_PLUGINS = frozenset({
 
 
 def _repository() -> JobObservabilityRepository:
+    """构造任务可观测性仓储实例。"""
     from .. import _get_plugin
 
     return JobObservabilityRepository(_get_plugin().ctx.data)
 
 
 def _visible_job(actor: ActorContext, job_id: str):
+    """取操作者有权查看的任务（超管放行，其余须为项目成员）。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     job = _repository().job(job_id)
@@ -165,6 +171,7 @@ def _require_project_admin(actor: ActorContext, project_id: object) -> None:
 
 
 def _json_value(value, default):
+    """安全解析 JSON 字段值；None/非法内容回退 default。"""
     if value is None:
         return default
     if isinstance(value, (dict, list)):
@@ -178,10 +185,12 @@ def _json_value(value, default):
 
 
 def _iso(value) -> Optional[str]:
+    """datetime 转 ISO 字符串；空值返回 None。"""
     return value.isoformat() if value else None
 
 
 def _duration_seconds(start, end) -> Optional[int]:
+    """计算两个时间点的间隔秒数（非负）；任一侧非法返回 None。"""
     start_dt = _utc_dt(start)
     end_dt = _utc_dt(end)
     if start_dt is None or end_dt is None:
@@ -216,6 +225,7 @@ def _user_actor_label(user_id: object) -> str:
 
 
 def _event_actor(payload: Mapping[str, object]) -> str:
+    """从事件载荷推断操作者标签：优先插件标识，回退用户展示名。"""
     for key in ('caller_plugin_id', 'source_plugin', 'runner_plugin_id', 'actor', 'created_by_plugin'):
         value = payload.get(key)
         if value:
@@ -317,8 +327,8 @@ def _event_to_timeline_item(event: object) -> dict[str, object]:
         is_error_event=is_error_event,
     )
     if event.event_type in TECHNICAL_EVENT_LABELS:
-        # Technical payloads can contain object keys and internal identities.
-        # Use only bounded, structured delivery facts in the user timeline.
+        # 技术载荷可能含对象键与内部标识；用户时间线只使用
+        # 有界的、结构化的投递事实。
         failures = int(event.failure_count or 0)
         dead = event.dead_lettered_at is not None
         if failures or dead:
@@ -851,6 +861,7 @@ def _diagnose(job: object, events: list[object], *, log_chunk_count: int,
 
 
 def _dedupe_diagnostics(items: list[dict]) -> list[dict]:
+    """按诊断编码去重，保留首次出现的条目。"""
     seen = set()
     out = []
     for item in items:
@@ -1283,7 +1294,7 @@ def _timeline_items_for_job(
     milestone_events: Sequence[object] | None = None,
     include_base_phases: bool = True,
 ) -> list[dict[str, object]]:
-    """Show lifecycle and diagnostic events; raw log chunks remain in logs."""
+    """组装生命周期与诊断事件条目；原始日志分片仍留在日志侧。"""
     base = _base_phase_items(job, events if milestone_events is None else milestone_events) if include_base_phases else []
     items = base + [_event_to_timeline_item(event) for event in events]
     items.sort(key=_timeline_sort_key)
@@ -1443,6 +1454,7 @@ def _suggestion_for_code(code: str) -> str:
 
 
 def job_timeline(actor: ActorContext, job_id: str, *, view: str = 'timeline', limit: int = 100, page: int = 1) -> dict:
+    """任务时间线 API：timeline 视图返回阶段+诊断，events 视图返回技术事件分页。"""
     job = _visible_job(actor, job_id)
     repository = _repository()
     if view not in ('timeline', 'events') or type(limit) is not int or not 1 <= limit <= 100 or type(page) is not int or not 1 <= page <= 10000:

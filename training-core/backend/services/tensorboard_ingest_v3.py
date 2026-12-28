@@ -1,4 +1,4 @@
-"""SDK V3 TensorBoard event-file parser orchestration."""
+"""SDK V3 TensorBoard event 文件解析编排服务。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ _MAX_ABS = Decimal("1000000000000")
 
 
 def _decimal(value: object) -> Decimal:
+    """把任意值量化为 8 位小数的有限 Decimal；非法或超界值归零。"""
     try:
         result = Decimal(str(value)).quantize(_QUANT, rounding=ROUND_HALF_UP)
     except (InvalidOperation, TypeError, ValueError):
@@ -33,15 +34,19 @@ def _decimal(value: object) -> Decimal:
 
 
 def _wall_time(value: object) -> datetime:
+    """把秒级时间戳转换为 UTC  aware datetime。"""
     return datetime.fromtimestamp(float(value), tz=timezone.utc)
 
 
 def _idempotency(job_id: str, object_key: str) -> str:
+    """按任务 id 与对象键生成 event 文件注册的幂等键。"""
     return "tb-event:" + hashlib.sha256(f"{job_id}\0{object_key}".encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardIngestDependencies:
+    """TensorBoard 摄取服务的存储依赖集合。"""
+
     storage_read: object
 
     def __post_init__(self) -> None:
@@ -50,15 +55,36 @@ class TensorBoardIngestDependencies:
 
 
 class TensorBoardIngestV3Service:
+    """TensorBoard event 文件摄取服务：注册、解析与批量扫描。"""
+
     __slots__ = ("__dependencies", "__repository")
 
     def __init__(self, data: DataClient, dependencies: TensorBoardIngestDependencies) -> None:
+        """初始化摄取服务。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+            dependencies: 存储读取依赖。
+
+        Raises:
+            TypeError: 依赖类型不满足要求时抛出。
+        """
         if type(data) is not DataClient or type(dependencies) is not TensorBoardIngestDependencies:
             raise TypeError("TensorBoardIngestV3Service 依赖无效")
         self.__repository = TensorBoardIngestRepository(data)
         self.__dependencies = dependencies
 
     def parse_file(self, event_file_id: str, *, now: datetime) -> dict[str, object]:
+        """解析单个 event 文件：支持断点续读，增量摄取标量、超参与 profiler 数据。
+
+        Args:
+            event_file_id: event 文件记录 id。
+            now: 当前时间。
+
+        Returns:
+            含 status（parsed/pending/failed/missing/deleted/archived）、
+            摄取计数与错误信息的字典。
+        """
         event = self.__repository.get(event_file_id)
         if event is None:
             return {"event_file_id": event_file_id, "status": "missing", "error": "event_file_not_found"}
@@ -117,6 +143,18 @@ class TensorBoardIngestV3Service:
         }
 
     def scan(self, payload: Mapping[str, object], *, now: datetime) -> dict[str, int]:
+        """批量扫描待解析的 event 文件并逐个解析。
+
+        Args:
+            payload: 仅接受 limit 键（1-200，默认 50）。
+            now: 当前时间。
+
+        Returns:
+            含 scanned、parsed、failed、skipped、metrics_created 计数的字典。
+
+        Raises:
+            ValueError: payload 含未知键或 limit 非法时抛出。
+        """
         if type(payload) is not dict or set(payload) - {"limit"}:
             raise ValueError("TensorBoard scan payload 无效")
         limit = payload.get("limit", 50)
@@ -149,6 +187,27 @@ class TensorBoardIngestV3Service:
         rank: int = 0, size_bytes: int = 0, sha256: str = "",
         uploaded_at: datetime | None = None,
     ) -> dict[str, object]:
+        """登记一个 TensorBoard event 文件（幂等，重复登记返回已有记录）。
+
+        Args:
+            job_id: 关联任务 id。
+            project_id: 项目 id。
+            object_key: 对象存储键（不超过 500 字符）。
+            now: 当前时间。
+            run_id: 可选的 run id。
+            attempt_id: 可选的尝试 id。
+            node_uuid: 节点 uuid。
+            rank: 分布式 rank（非负整数）。
+            size_bytes: 文件大小（非负整数）。
+            sha256: 内容摘要。
+            uploaded_at: 上传时间，缺省用 now。
+
+        Returns:
+            含 event_file_id 与 created 标志的字典。
+
+        Raises:
+            ValueError: 标识或数值字段非法时抛出。
+        """
         if not job_id or not project_id or not object_key or len(object_key) > 500:
             raise ValueError("TensorBoard event file 标识无效")
         if type(rank) is not int or rank < 0 or type(size_bytes) is not int or size_bytes < 0:

@@ -1,4 +1,4 @@
-"""Durable reliable-output exit and positively quiesced compute release."""
+"""持久化的可靠输出退出登记，以及经正向静止证明后的算力释放。"""
 from collections.abc import Mapping
 from datetime import datetime
 import re
@@ -17,6 +17,7 @@ _QUIESCENCE_KEYS = frozenset({"version", "workload_id", "exec_handle_id", "attem
 
 
 def _attempt(data, job):
+    """读取任务当前执行句柄对应的最新一次尝试记录；不存在返回 None。"""
     return next(iter(data.repository("TrainingJobAttempt").list(DataQuery(filters=(
         DataFilter("job_id", "eq", str(job.id)), DataFilter("project_id", "eq", str(job.project_id)),
         DataFilter("runner_exec_handle", "eq", job.runner_exec_handle),
@@ -27,14 +28,26 @@ def _attempt(data, job):
 
 
 def current_exit(data, job):
+    """读取任务当前的可靠退出凭证；不满足条件返回 None，身份不符抛 Conflict。
+
+    Args:
+        data: 插件 SDK 数据客户端。
+        job: 任务记录。
+
+    Returns:
+        可靠退出凭证字典；不适用时返回 None。
+
+    Raises:
+        Conflict: 凭证与当前派发不一致时抛出。
+    """
     if (job is None or job.runner_kind != "venv" or len(job.assigned_node_uuids) != 1
             or not re.fullmatch(r"dispatch-[a-f0-9]{64}", job.runner_exec_handle or "")):
         return None
     attempt = _attempt(data, job)
     if (attempt is not None and job.state in ("running", "dispatching", "allocating")
             and attempt.fields["state"] not in ("running", "dispatching")):
-        # A newly allocated retry must not inherit an old terminal attempt's
-        # exit proof while its new execution handle is not yet bound.
+        # 新分配的重试在新执行句柄尚未绑定时，
+        # 不得继承旧终态尝试的退出证明。
         return None
     facts = (attempt.fields["artifact_delivery_json"] or {}).get("reliable_exit") if attempt else None
     if facts is None:
@@ -47,6 +60,7 @@ def current_exit(data, job):
 
 
 def current_exit_for_id(data, job_id):
+    """按任务 id 读取活动状态任务的可靠退出凭证；不适用返回 None。"""
     job = JobQueryRepository(data).get(job_id)
     if job is None or job.state not in ("running", "dispatching", "allocating"):
         return None
@@ -54,6 +68,7 @@ def current_exit_for_id(data, job_id):
 
 
 def _cursor(data, job_id, handle, node):
+    """读取可靠输出日志游标（必须唯一）；缺失或多条时抛 Conflict。"""
     page = data.repository("TrainingReliableOutputCursor").list(DataQuery(filters=(
         DataFilter("job_id", "eq", job_id), DataFilter("exec_handle_id", "eq", handle),
         DataFilter("node_uuid", "eq", node)), page_size=2,
@@ -65,6 +80,14 @@ def _cursor(data, job_id, handle, node):
 
 
 def delivery_complete(data, job, facts):
+    """核对可靠退出凭证与封存日志游标是否匹配（输出是否交付完整）。
+
+    Returns:
+        游标已确认到最终序列时返回 True。
+
+    Raises:
+        Conflict: 游标缺失或不匹配时抛出。
+    """
     cur = _cursor(data, str(job.id), facts["handle"], facts["node_uuid"])
     if (str(cur["project_id"]) != str(job.project_id) or cur["runner_kind"] != "venv"
             or cur["terminal_final_sequence"] != facts["final_sequence"]):
@@ -74,6 +97,14 @@ def delivery_complete(data, job, facts):
 
 
 def recover_terminal_receipt(data, job):
+    """从可靠退出凭证与游标恢复终态回执（含输出完整性与静止证明）。
+
+    Returns:
+        终态回执字典；无凭证时返回 None。
+
+    Raises:
+        Conflict: 身份不匹配或游标非法时抛出。
+    """
     facts = current_exit(data, job)
     if not facts:
         return None
@@ -95,6 +126,14 @@ def recover_terminal_receipt(data, job):
 
 
 def _validate_process(process):
+    """严格校验进程退出证明与可选的计算资源静止证明字段。
+
+    Returns:
+        规范化后的进程证明字典。
+
+    Raises:
+        Conflict: 字段集合、类型或取值范围非法时抛出。
+    """
     if (not isinstance(process, Mapping) or set(process) != _PROCESS_KEYS
             or process["status"] not in ("completed", "failed", "killed", "timeout")
             or type(process["exit_code"]) is not int or not -(2**31) <= process["exit_code"] < 2**31
@@ -110,7 +149,21 @@ def _validate_process(process):
 
 
 def record_exit(data, scope, *, final_sequence, process):
-    """Freeze original allocation and billing facts, atomically release only verified quiesced compute."""
+    """冻结原始分配与计费事实，仅对已验证静止的计算资源做原子释放。
+
+    Args:
+        data: 插件 SDK 数据客户端。
+        scope: 派发范围（job_id、exec_handle_id、node_uuid）。
+        final_sequence: 已封存的日志最终序列号。
+        process: 进程退出证明。
+
+    Returns:
+        可靠退出事实字典（released 标志表示是否已释放算力）。
+
+    Raises:
+        Forbidden: 派发不匹配或静止证明与原始派发不符时抛出。
+        Conflict: 身份、游标、状态或时间校验失败时抛出。
+    """
     from ..scheduler.repositories import SchedulerDataRepository
     from ..scheduler.compute_resources import release_compute
     from ..repositories.dispatch_ledger import _lookup, _payload
@@ -150,9 +203,8 @@ def record_exit(data, scope, *, final_sequence, process):
         if job.state not in ("running", "dispatching") or attempt.fields["state"] not in ("running", "dispatching"):
             raise Conflict("可靠退出只能登记当前活动尝试")
         start_time = job.started_at if job.started_at is not None else attempt.fields.get("started_at")
-        # SDK repository datetime fields may be ISO strings. Require an
-        # explicit offset: the shared parser accepts legacy naive values,
-        # which cannot prove this attempt's exact start time.
+        # SDK repository 的 datetime 字段可能是 ISO 字符串。要求显式时区偏移：
+        # 共享解析器会接受无时区的历史值，但那无法证明本次尝试的精确开始时间。
         try:
             if isinstance(start_time, str):
                 if not re.search(r"(?:Z|[+-]\d{2}:\d{2})$", start_time.strip()):
@@ -229,8 +281,8 @@ def record_exit(data, scope, *, final_sequence, process):
         tx.repository("TrainingJobAttempt").update(attempt.key, UpdateRecord(updates), expected_version=attempt.version)
         event_type = ("training.job.reliable_exit.compute_released" if prior is not None
                       else "training.job.reliable_exit.recorded")
-        # A committed domain record drives the existing durable outbox and the
-        # normal job telemetry stream; no false raw status transition is emitted.
+        # 已提交的领域记录驱动既有持久 outbox 与正常任务遥测流；
+        # 不发出虚假的原始状态迁移事件。
         tx.repository("JobOutboxEvent").create(CreateRecord({
             "aggregate_id": scope.job_id, "project_id": str(job.project_id),
             "event_type": event_type,

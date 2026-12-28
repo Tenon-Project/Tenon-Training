@@ -1,4 +1,9 @@
-"""Declared-data pipeline definition and run state-machine operations."""
+"""流水线定义与运行的状态机操作（声明式数据层）。
+
+覆盖流水线的创建/校验/更新/删除、运行触发与推进（依赖解锁、条件分支、
+步骤重试与传递跳过）、步骤任务派发与终态对账、产物绑定解析、步骤输入/
+输出契约与缓存条目管理。所有写操作在事务内完成并带确定性 write_key 幂等。
+"""
 
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ from . import pipeline as facade
 
 
 def data():
+    """取 training-core 插件的 DataClient；插件不可用时抛 RuntimeError。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -36,10 +42,12 @@ def data():
 
 
 def repo(source=None) -> PipelineRepository:
+    """构造流水线仓储；传入事务对象时绑定到该事务。"""
     return PipelineRepository(source or data())
 
 
 def _run_definition(repository, run):
+    """取运行记录的冻结定义快照；定义损坏时返回 None。"""
     try:
         return repository.definition_for_run(run)
     except ValidationError:
@@ -52,6 +60,12 @@ def require_project(
     *,
     actor_is_superuser: bool = False,
 ):
+    """校验项目存在且操作者有成员资格（超管或缺省 actor 跳过成员校验）。
+
+    Raises:
+        NotFound: 项目不存在。
+        IDORError: 操作者不是项目成员。
+    """
     repository = ProjectManagementRepository(data())
     project = repository.project(project_id)
     if project is None:
@@ -67,6 +81,7 @@ def require_project(
 
 
 def _definition_values(step_def: Mapping[str, Any]) -> tuple[str, dict]:
+    """解析步骤定义，返回 (step_key, 规范化字段字典)。"""
     parsed = parse_pipeline_step(step_def)
     return parsed['step_key'], parsed
 
@@ -74,6 +89,12 @@ def _definition_values(step_def: Mapping[str, Any]) -> tuple[str, dict]:
 def _validate_definition(
     steps: Sequence[Mapping[str, Any]], edges: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict], list[dict[str, str]], list[dict[str, Any]]]:
+    """校验步骤/边草稿：结构、step_key 唯一性、边引用、DAG 无环与产物绑定。
+
+    Returns:
+        (解析后的步骤, 规范化的边, 问题与告警列表) 三元组；
+        ``step_incomplete`` 计入告警，其余计入错误。
+    """
     if not isinstance(steps, ABCSequence) or isinstance(steps, (str, bytes, bytearray)):
         raise ValidationError('steps 必须是数组')
     if not isinstance(edges, ABCSequence) or isinstance(edges, (str, bytes, bytearray)):
@@ -104,10 +125,9 @@ def _validate_definition(
     if not step_keys:
         issues.append({'code': 'no_steps'})
     elif not any(issue['code'] in {'duplicate_step_key', 'missing_edge_step', 'self_edge'} for issue in issues):
-        # The editor draft is expressed by stable step keys. The shared DAG
-        # validator accepts opaque step identifiers, so use those keys as the
-        # identifiers at this pre-write stage instead of passing the
-        # from_step_key/to_step_key field names it does not consume.
+        # 编辑器草稿以稳定的 step_key 表达；共享 DAG 校验器接受不透明
+        # 步骤标识，因此这一写前阶段直接用这些 key 作标识，而不传它
+        # 不消费的 from_step_key/to_step_key 字段名。
         valid, _ = facade.validate_dag(
             step_keys,
             [
@@ -143,6 +163,7 @@ def _validate_definition(
 
 
 def _artifact_binding_issues(steps: list[dict], edges: list[dict[str, str]]) -> list[dict[str, str]]:
+    """校验步骤间产物绑定：来源必须是依赖、输出必须已声明且非多文件。"""
     outputs_by_step = {
         step['step_key']: {output['name']: output.get('mode', 'file') for output in step['job_spec_json'].get('outputs', [])}
         for step in steps
@@ -173,6 +194,7 @@ def _create_steps_edges(
     steps: Sequence[Mapping[str, Any]], edges: Sequence[Mapping[str, str]],
     *, generation: object,
 ):
+    """在事务内批量创建步骤与边，写键按 generation 幂等；返回 (step_map, 边列表)。"""
     if not isinstance(steps, ABCSequence) or isinstance(steps, (str, bytes, bytearray)):
         raise ValidationError('steps 必须是数组')
     if not isinstance(edges, ABCSequence) or isinstance(edges, (str, bytes, bytearray)):
@@ -214,6 +236,12 @@ def create_pipeline(
     actor_user_id: int, *, project_id: str, name: str, description: str = '',
     steps: Sequence[Mapping[str, Any]] = (), edges: Sequence[Mapping[str, str]] = (),
 ) -> dict:
+    """创建流水线：事务内写流水线、步骤与边，并落 DAG 校验结果。
+
+    Raises:
+        ValidationError: name 为空或步骤/边/产物绑定校验失败。
+        Conflict: 写键冲突。
+    """
     if not name or not name.strip():
         raise ValidationError('name 不能为空')
     require_project(project_id)
@@ -255,7 +283,7 @@ def validate_pipeline_definition(
     edges: Sequence[Mapping[str, Any]] | None = None,
     actor_is_superuser: bool = False,
 ) -> dict:
-    """Validate an editor draft without writing a new pipeline version."""
+    """校验编辑器草稿但不写入新流水线版本；缺省字段取当前已存定义。"""
     pipeline = repo().pipeline(pipeline_id)
     if pipeline is None:
         raise NotFound('流水线不存在')
@@ -296,6 +324,7 @@ def validate_pipeline_definition(
 
 
 def _step_is_ready_to_run(step) -> bool:
+    """判断步骤是否配置完整（环境、入口、GPU vendor）可执行。"""
     spec = step.job_spec_json if isinstance(step.job_spec_json, ABCMapping) else {}
     gpu = spec.get('gpu_request')
     return bool(
@@ -307,16 +336,16 @@ def _step_is_ready_to_run(step) -> bool:
 
 
 def _pipeline_is_ready_to_run(pipeline, steps) -> bool:
-    """Project the same completeness gate used by the editor into read APIs.
+    """把编辑器的完整性门槛投影到读 API。
 
-    ``is_valid`` is intentionally kept as the DAG-only flag for existing
-    state-machine consumers.  ``ready_to_run`` is the public execution gate,
-    so a valid-but-unconfigured draft cannot be presented as runnable.
+    ``is_valid`` 仍仅作 DAG 校验标志供既有状态机消费；``ready_to_run``
+    才是公开的执行门槛，未配置完整的草稿不会被当作可运行。
     """
     return bool(pipeline.is_valid and steps and all(_step_is_ready_to_run(step) for step in steps))
 
 
 def _serialize_pipeline(repository: PipelineRepository, pipeline) -> dict:
+    """序列化流水线详情：步骤、边、最近运行与创建者展示名。"""
     steps = repository.steps(pipeline.id)
     edges = repository.edges(pipeline.id)
     latest_run = repository.first(
@@ -362,6 +391,7 @@ def _serialize_pipeline(repository: PipelineRepository, pipeline) -> dict:
 
 
 def get_pipeline(pipeline_id: str) -> dict:
+    """取流水线详情；不存在时抛 NotFound。"""
     repository = repo()
     pipeline = repository.pipeline(pipeline_id)
     if pipeline is None:
@@ -376,6 +406,7 @@ def list_pipelines(
     limit: int = 100,
     actor_is_superuser: bool = False,
 ) -> list[dict]:
+    """列出项目内流水线概览：步骤数、校验状态、最近运行与创建者名。"""
     require_project(
         project_id,
         actor_user_id,
@@ -391,10 +422,9 @@ def list_pipelines(
     if not rows:
         return []
 
-    # P16 needs a real list overview instead of making the UI guess from the
-    # definition endpoint. These are all declared-data reads owned by this
-    # plugin; the owner label comes through the host's public user port and
-    # never exposes the internal numeric user id.
+    # 列表页需要真实的概览数据而不是让 UI 从定义端点猜测。这些都是
+    # 本插件拥有的声明式数据读取；创建者标签经宿主公开用户端口获取，
+    # 绝不暴露内部数字用户 ID。
     owner_names: dict[int, str] = {}
     try:
         from .identity import user_summary_map
@@ -442,6 +472,15 @@ def update_pipeline(
     edges: Sequence[Mapping[str, str]] | None = None,
     actor_is_superuser: bool = False,
 ) -> dict:
+    """更新流水线元数据；提供 steps 时事务内重建步骤/边并迁移契约与条件。
+
+    重建按 step_key 对齐旧契约与条件分支；无法对齐的旧定义被丢弃。
+
+    Raises:
+        NotFound: 流水线不存在。
+        ValidationError: name 为空或新定义校验失败。
+        Conflict: 并发修改冲突。
+    """
     repository = repo()
     pipeline = repository.pipeline(pipeline_id)
     if pipeline is None:
@@ -547,6 +586,16 @@ def trigger_pipeline_run(
     actor_user_id: int, *, pipeline_id: str, experiment_id: str | None = None,
     actor_is_superuser: bool = False,
 ) -> dict:
+    """触发流水线运行：冻结定义快照、创建运行与步骤运行并派发入口步骤。
+
+    必须指定项目内实验；DAG 无效或无步骤时拒绝。事务提交后以真实触发者
+    身份派发入口步骤，派发失败即标记步骤失败驱动运行收敛。
+
+    Raises:
+        NotFound: 流水线不存在。
+        ValidationError: 实验缺失/跨项目、流水线无效或无步骤。
+        Conflict: 运行创建写键冲突。
+    """
     repository = repo()
     pipeline = repository.pipeline(pipeline_id)
     if pipeline is None:
@@ -637,6 +686,7 @@ def trigger_pipeline_run(
 
 
 def _duration_seconds(started_at, finished_at) -> int | None:
+    """计算运行时长秒数（未结束按当前时间）；时间戳非法时返回 None。"""
     if started_at is None:
         return None
     end = finished_at or system_now()
@@ -647,11 +697,11 @@ def _duration_seconds(started_at, finished_at) -> int | None:
 
 
 def _pipeline_input_summary(project_id: str, steps) -> dict[str, object]:
-    """Project-scoped, display-safe input projection for the run detail page.
+    """构造运行详情页的项目级、展示安全的输入摘要。
 
-    Pipeline steps persist a JobSpec-like object rather than a TrainingJob DTO.
-    Resolve only the references that belong to this project and expose labels,
-    never raw UUIDs, host Secret refs, or Secret values.
+    流水线步骤持久化的是类 JobSpec 对象而非 TrainingJob DTO。只解析
+    属于本项目的引用并暴露标签，绝不暴露原始 UUID、宿主 Secret 引用
+    或 Secret 值。
     """
     from ..repositories.datasets import DatasetRepository
     from ..repositories.env_presets import EnvPresetRepository
@@ -743,6 +793,7 @@ def _pipeline_input_summary(project_id: str, steps) -> dict[str, object]:
 
 
 def _serialize_run(repository: PipelineRepository, run) -> dict:
+    """序列化运行详情：按定义顺序排列步骤运行，附输入摘要与耗时。"""
     definition = _run_definition(repository, run)
     pipeline_steps = definition.steps if definition else ()
     step_order = {step.id: index for index, step in enumerate(pipeline_steps)}
@@ -789,6 +840,7 @@ def _serialize_run(repository: PipelineRepository, run) -> dict:
 
 
 def _common_user_display_name(user_id: int) -> str:
+    """尽力取用户展示名；查询失败时返回空串。"""
     try:
         from ._common import user_display_name
         return user_display_name(user_id)
@@ -797,6 +849,7 @@ def _common_user_display_name(user_id: int) -> str:
 
 
 def get_pipeline_run(run_id: str) -> dict:
+    """取流水线运行详情；不存在时抛 NotFound。"""
     repository = repo()
     run = repository.run(run_id)
     if run is None:
@@ -805,6 +858,7 @@ def get_pipeline_run(run_id: str) -> dict:
 
 
 def _skip_unstarted_branches(tx, step_map, roots, edge_values, now) -> list[str]:
+    """把根步骤及其全部未开始的传递下游置为 skipped；返回被跳过 ID。"""
     blocked = set(roots)
     for root in roots:
         blocked.update(facade._get_transitive_downstream_steps(root, edge_values))
@@ -821,6 +875,7 @@ def _skip_unstarted_branches(tx, step_map, roots, edge_values, now) -> list[str]
 
 
 def _fail_unfrozen_steps(tx, step_map, now) -> list[str]:
+    """把定义无法恢复时仍未开始的步骤全部置为 failed；返回失败 ID。"""
     failed = []
     for step_id, step in tuple(step_map.items()):
         if step.state not in ('pending', 'waiting_deps'):
@@ -837,6 +892,16 @@ def advance_pipeline_run(
     *, run_id: str, completed_step_id: str, completed_job_id: str | None = None,
     step_context: dict | None = None,
 ) -> dict:
+    """推进运行：标记步骤完成、解锁下游、评估条件跳过并收敛运行终态。
+
+    延迟到达的事件（运行已终态）被忽略而不是抛错。定义无法恢复时
+    未开始的步骤全部置为失败。
+
+    Raises:
+        NotFound: 运行或步骤不存在。
+        ValidationError: 步骤已终态。
+        Conflict: 并发推进冲突。
+    """
     repository = repo()
     run = repository.run(run_id)
     if run is None:
@@ -934,6 +999,14 @@ def advance_pipeline_run(
 
 
 def mark_step_failed(*, run_id: str, step_id: str, error_message: str = '', expected_job_id: str | None = None) -> dict:
+    """标记步骤失败：retry 预算内回到 pending 重派，否则置 failed 并传递跳过下游。
+
+    运行或步骤已终态、或任务执行不匹配时忽略（幂等吸收延迟事件）。
+
+    Raises:
+        NotFound: 运行或步骤不存在。
+        Conflict: 并发冲突。
+    """
     repository = repo()
     run = repository.run(run_id)
     if run is None:
@@ -1011,6 +1084,13 @@ def cancel_pipeline_run(
     *, run_id: str, actor_user_id: int | None = None,
     actor_is_superuser: bool = False,
 ) -> dict:
+    """取消流水线运行：事务内收敛运行与全部步骤，提交后回收已派发任务。
+
+    Raises:
+        NotFound: 运行不存在。
+        ValidationError: 运行已终态。
+        Conflict: 并发冲突。
+    """
     repository = repo()
     run = repository.run(run_id)
     if run is None:
@@ -1087,6 +1167,7 @@ def list_pipeline_runs(
     project_id: str | None = None, state: str | None = None, limit: int = 100,
     actor_is_superuser: bool = False,
 ) -> list[dict]:
+    """列出流水线运行（可按流水线/状态过滤）；须为项目成员。"""
     if state and state not in facade.PIPELINE_RUN_STATES:
         raise ValidationError(f'非法状态: {state}')
     repository = repo()
@@ -1127,6 +1208,13 @@ def delete_pipeline(
     pipeline_id: str,
     actor_is_superuser: bool = False,
 ) -> dict:
+    """删除流水线：先拒绝存在活动运行，再事务内级联删除全部关联记录。
+
+    Raises:
+        NotFound: 流水线不存在。
+        ValidationError: 存在 pending/running 的运行。
+        Conflict: 并发冲突。
+    """
     repository = repo()
     pipeline = repository.pipeline(pipeline_id)
     if pipeline is None:
@@ -1179,6 +1267,14 @@ def dispatch_step_job(
     actor_user_id: int, *, pipeline_run_id: str, pipeline_step_id: str,
     experiment_id: str | None = None, actor_is_superuser: bool = False,
 ) -> dict:
+    """派发单个步骤任务：构建 JobSpec（含产物输入解析）并经提交服务入队。
+
+    幂等键按 (run, step, retry 次数) 确定性生成；重复补派命中幂等回放。
+    前置校验失败或提交异常时返回 ``{'error': ...}`` 而不抛出。
+
+    Returns:
+        成功时含 step_run_id/job_id/state；失败时含 error。
+    """
     repository = repo()
     run = repository.run(pipeline_run_id)
     if run is None:
@@ -1266,6 +1362,7 @@ def compute_cache_key(
     step_key: str, job_spec_json: Mapping[str, Any],
     input_artifact_uris: Sequence[str] = (),
 ) -> str:
+    """由 step_key、JobSpec 与排序后的输入产物 URI 计算规范化缓存键（MD5）。"""
     canonical = json.dumps({
         'step_key': step_key, 'job_spec': job_spec_json or {},
         'inputs': sorted(input_artifact_uris or []),
@@ -1274,6 +1371,7 @@ def compute_cache_key(
 
 
 def lookup_cache(pipeline_id: str, step_key: str, cache_key: str) -> dict | None:
+    """查未过期的步骤缓存条目；不存在或已过期返回 None。"""
     rows = repo().list('PipelineCacheEntry', (
         DataFilter('pipeline_id', 'eq', pipeline_id),
         DataFilter('step_key', 'eq', step_key), DataFilter('cache_key', 'eq', cache_key),
@@ -1295,6 +1393,7 @@ def save_cache_entry(
     job_id: str, artifact_uri: str = '', cache_value: dict | None = None,
     expires_in_seconds: int | None = None,
 ) -> dict:
+    """写入步骤缓存条目：同事务登记任务与缓存引用的删除围栏。"""
     expires_at = (
         system_now() + timedelta(seconds=expires_in_seconds)
         if expires_in_seconds else None
@@ -1317,6 +1416,7 @@ def save_cache_entry(
 
 
 def invalidate_cache(*, pipeline_id: str, step_key: str | None = None) -> dict:
+    """删除流水线（或指定步骤）的全部缓存条目；返回删除数量。"""
     filters = [DataFilter('pipeline_id', 'eq', pipeline_id)]
     if step_key:
         filters.append(DataFilter('step_key', 'eq', step_key))
@@ -1336,6 +1436,14 @@ def set_step_contract(
     contract_type: str, name: str, schema_json: dict | None = None,
     artifact_uri_pattern: str = '', required: bool = True,
 ) -> dict:
+    """设置步骤输入/输出契约：校验归属后 upsert，并递增流水线版本。
+
+    Raises:
+        ValidationError: 类型/名称/schema/URI 模式/required 非法。
+        NotFound: 流水线或步骤不存在。
+        IDORError: 步骤不属于该流水线或项目。
+        Conflict: 写键冲突。
+    """
     if contract_type not in ('input', 'output'):
         raise ValidationError('contract_type 只能是 input 或 output')
     if not name or not name.strip():
@@ -1388,6 +1496,7 @@ def get_step_contracts(
     pipeline_step_id: str, *, pipeline_id: str | None = None,
     contract_type: str | None = None,
 ) -> list[dict]:
+    """列出步骤契约（可按类型过滤）；按类型/名称/ID 排序。"""
     step = repo().get('PipelineStep', pipeline_step_id)
     if step is None:
         raise NotFound('步骤不存在')
@@ -1408,6 +1517,12 @@ def get_step_contracts(
 def validate_contract_output(
     step_run_id: str, output_artifacts: Sequence[Mapping[str, Any]],
 ) -> dict:
+    """校验步骤运行的产物是否满足全部必须的输出契约。
+
+    Returns:
+        ``{'valid': bool, 'errors': [...], 'checked_count': int}``；
+        运行定义无法恢复时视为无效。
+    """
     repository = repo()
     step_run = repository.get('PipelineStepRun', step_run_id)
     if step_run is None:
@@ -1427,6 +1542,14 @@ def set_conditional_edge(
     *, pipeline_id: str, from_step_id: str, to_step_id: str,
     condition_expr: str = '', condition_type: str = 'expr', priority: int = 0,
 ) -> dict:
+    """设置条件分支边：校验两端步骤与既有依赖边后 upsert 条件定义。
+
+    Raises:
+        ValidationError: 条件类型/表达式/优先级非法、自环或缺少依赖边。
+        NotFound: 流水线或步骤不存在。
+        IDORError: 步骤不属于该流水线。
+        Conflict: 写键冲突。
+    """
     if condition_type not in ('expr', 'always', 'on_success', 'on_failure'):
         raise ValidationError('condition_type 只能是 expr/always/on_success/on_failure')
     repository = repo()
@@ -1479,6 +1602,7 @@ def set_conditional_edge(
 
 
 def get_conditionals(pipeline_id: str) -> list[dict]:
+    """列出流水线的全部条件分支定义。"""
     return [{
         'conditional_id': row.id, 'from_step_id': row.from_step_id,
         'to_step_id': row.to_step_id, 'condition_expr': row.condition_expr,
@@ -1490,6 +1614,7 @@ def advance_with_conditionals(
     *, run_id: str, completed_step_id: str, completed_job_id: str | None = None,
     step_context: dict | None = None,
 ) -> dict:
+    """带条件评估的运行推进入口：结果总是附带 skipped_steps 字段。"""
     result = advance_pipeline_run(
         run_id=run_id, completed_step_id=completed_step_id,
         completed_job_id=completed_job_id, step_context=step_context or {},
@@ -1498,6 +1623,10 @@ def advance_with_conditionals(
 
 
 def get_pipeline_lineage(pipeline_id: str, *, run_id: str | None = None) -> dict:
+    """构造流水线血缘图：节点/边/条件、运行状态与各步骤产物清单。
+
+    提供 run_id 时使用该运行的冻结定义快照（定义损坏时退化为空图）。
+    """
     repository = repo()
     pipeline = repository.pipeline(pipeline_id)
     if pipeline is None:
@@ -1560,6 +1689,11 @@ def get_pipeline_lineage(pipeline_id: str, *, run_id: str | None = None) -> dict
 
 
 def _recover_unfrozen_run(run_id: str) -> int:
+    """定义无法恢复的活动运行：把仍在跑的任务对应步骤回置 running，其余未开始步骤置失败。
+
+    Returns:
+        被置为失败的步骤数；运行已终态或定义可恢复时返回 0。
+    """
     from ..repositories.job_queries import JobQueryRepository
 
     with data().transaction() as transaction:
@@ -1706,12 +1840,17 @@ def reconcile_stale_runs() -> dict:
 
 
 def pipeline_reconcile_handler(payload: Mapping[str, object]) -> dict:
+    """worker 入口：执行滞留运行对账；payload 含未知字段时拒绝。"""
     if payload and set(payload):
         raise ValidationError(f'worker payload 包含未知字段: {", ".join(sorted(payload))}')
     return reconcile_stale_runs()
 
 
 def _resolve_artifact_inputs(repository, run, definition, values) -> tuple[ResolvedArtifactInput, ...]:
+    """把步骤的产物输入绑定解析为 (artifact_id, path) 列表。
+
+    来源步骤必须已完成且任务产物就绪，否则抛 ValidationError。
+    """
     from ..repositories.job_queries import JobQueryRepository
     from .artifact_delivery import output_results
 
@@ -1735,6 +1874,11 @@ def _resolve_artifact_inputs(repository, run, definition, values) -> tuple[Resol
 
 
 def advance_linked_pipeline_for_job(job_id: str, payload: Mapping[str, object]) -> None:
+    """任务终态事件入口：推进所属流水线运行并补派被解锁的下游步骤。
+
+    失败/取消/抢占终态走 mark_step_failed；完成时先确认必需产物就绪，
+    再按有无条件分支选择推进路径。任务不属于任何流水线时静默返回。
+    """
     repository = repo()
     step_run = repository.step_run_for_job(job_id)
     if step_run is None:

@@ -114,6 +114,7 @@ class WheelhouseBuildLogSink:
                 excess = 0
 
     def _maybe_flush(self) -> None:
+        """按时间与累计量节流：到期则推送待推送文本，快照到期则落盘。"""
         now = time.monotonic()
         pending_chars = sum(len(item) for item in self.__pending)
         due = (

@@ -1,4 +1,4 @@
-"""Stable input contracts shared by training submission entry points."""
+"""训练任务提交入口共享的稳定输入契约（JobSpec）。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from ..artifact_delivery import ArtifactOutput, ResolvedArtifactInput
 
 @dataclass(frozen=True, slots=True)
 class JobSpec:
+    """训练任务提交规格：描述一次提交所需的全部字段（资源、数据集、密钥、血缘等）。"""
+
     project_id: str
     experiment_id: str
     env_preset_version_id: str

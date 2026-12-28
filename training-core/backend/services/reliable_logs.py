@@ -1,4 +1,4 @@
-"""Authenticated, durable formal process log frames. No polling or raw browser push."""
+"""经过认证、持久化的正式进程日志帧：无轮询、无浏览器原始推送。"""
 from __future__ import annotations
 
 import base64
@@ -31,26 +31,31 @@ _RECEIPT_FIELDS = ('cursor_id','project_id','job_id','sequence','stream','stream
 
 
 def _hash(value: bytes) -> str:
+    """计算字节的 SHA-256 十六进制摘要。"""
     return hashlib.sha256(value).hexdigest()
 
 
 def _stable_key(prefix, *parts):
+    """由前缀与字段拼接的摘要生成确定性稳定键。"""
     return prefix+':'+_hash('\0'.join(map(str,parts)).encode())
 
 
 def _int(value, field, *, max_value=2**63-1):
+    """校验非负整数且在 max_value 范围内；非法抛 ValidationError。"""
     if type(value) is not int or not 0 <= value <= max_value:
         raise ValidationError(f'{field} 非法')
     return value
 
 
 def _digest(value, field):
+    """校验 64 位十六进制摘要字符串；非法抛 ValidationError。"""
     if type(value) is not str or _HASH.fullmatch(value) is None:
         raise ValidationError(f'{field} 非法')
     return value
 
 
 def _one(repo, filters, fields):
+    """按过滤条件读取单条记录；命中多条抛 Conflict，无命中返回 None。"""
     page=repo.list(DataQuery(filters=tuple(filters),select=fields,page_size=1))
     if page.total>1:
         raise Conflict('可靠输出身份不唯一')
@@ -59,6 +64,8 @@ def _one(repo, filters, fields):
 
 @dataclass(frozen=True, slots=True)
 class ReliableFrame:
+    """类型化可靠日志帧：身份、序号、流偏移、摘要与脱敏后字节。"""
+
     job_id: str
     exec_handle_id: str
     node_uuid: str
@@ -76,6 +83,11 @@ class ReliableFrame:
     def parse(cls, job_id, exec_handle_id, node_uuid, runner_kind, *, sequence,
               stream, stream_offset, prefix_length, prefix_digest, tail_digest,
               raw_digest, data_base64):
+        """严格校验帧各字段并解码 base64 数据；非法输入抛 ValidationError。
+
+        Returns:
+            构造完成的 ReliableFrame。
+        """
         if type(job_id) is not str or not job_id or len(job_id)>64 or _HANDLE.fullmatch(job_id) is None:
             raise ValidationError('任务 ID 非法')
         if type(exec_handle_id) is not str or _HANDLE.fullmatch(exec_handle_id) is None:
@@ -102,9 +114,11 @@ class ReliableFrame:
 
     @property
     def object_key(self):
+        """按任务、句柄、流、脱敏摘要与偏移生成内容寻址的对象键。"""
         return reliable_log_key(self.job_id,self.exec_handle_id,self.stream,_hash(self.redacted),self.stream_offset)
 
     def receipt_fields(self, cursor):
+        """生成写入回执所需的字段字典（关联游标与帧内容摘要）。"""
         return {'cursor_id':str(cursor.key.id),'project_id':str(cursor.fields['project_id']),
                 'job_id':self.job_id,'sequence':self.sequence,'stream':self.stream,
                 'stream_offset':self.stream_offset,'byte_size':len(self.redacted),
@@ -114,25 +128,46 @@ class ReliableFrame:
 
 
 class ReliableLogStore:
-    """Receipt before external storage, cursor+log chunk+receipt transaction.
+    """先写回执再写外部存储，游标+日志块+回执同事务提交。
 
-    The storage port is called *outside* data.transaction. A pending receipt
-    makes the exact content-addressed object discoverable for a safe replay
-    after a process failure. No ACK is issued until the atomic final commit.
+    存储端口在 ``data.transaction`` *之外* 调用：pending 回执使内容寻址
+    对象可被发现，进程故障后可安全重放。原子最终提交前不发出任何 ACK。
     """
     def __init__(self,data,log_repository,dependencies):
+        """初始化可靠日志存储。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+            log_repository: 日志摄取仓储。
+            dependencies: 存储与推送依赖集合。
+        """
         self.data=data
         self.logs=log_repository
         self.deps=dependencies
 
     @staticmethod
     def _current(job,frame):
+        """判断帧身份是否与任务当前绑定的执行（句柄、节点、runner 类型）一致。"""
         facts=job.fields
         return (facts['runner_kind']==frame.runner_kind and str(facts['runner_exec_handle'] or '')==frame.exec_handle_id
                 and tuple(str(x) for x in (facts['assigned_node_uuids_json'] or []))==(frame.node_uuid,))
 
     @classmethod
     def _job(cls,tx,frame,*,allow_historical=False):
+        """读取并校验帧所属任务；历史帧须有已封存游标与终态尝试绑定。
+
+        Args:
+            tx: 当前事务。
+            frame: 日志帧。
+            allow_historical: 是否允许历史执行帧。
+
+        Returns:
+            任务记录。
+
+        Raises:
+            NotFound: 任务不存在时抛出。
+            IDORError: 身份不匹配或历史凭证不足时抛出。
+        """
         job=tx.repository('TrainingJob').get(key=RecordKey(frame.job_id),select=(
             'project_id','experiment_id','submitted_by_user_id','runner_kind','runner_exec_handle','assigned_node_uuids_json','state'))
         if job is None:
@@ -141,8 +176,8 @@ class ReliableLogStore:
             return job
         if not allow_historical:
             raise IDORError('日志帧与已绑定单节点执行身份不匹配')
-        # Historical traffic requires an exact *existing sealed* cursor and a
-        # durable terminal attempt binding, never a guessed current assignment.
+        # 历史流量要求精确匹配一个*已存在且已封存*的游标和持久的终态
+        # 尝试绑定，绝不接受猜测出的当前分配。
         try:
             cursor=cls._cursor(tx,frame,job,create=False)
         except Conflict as exc:
@@ -165,15 +200,29 @@ class ReliableLogStore:
 
     @staticmethod
     def _cursor(tx,frame,job,*,create):
+        """读取（或按需创建）可靠输出游标并校验归属。
+
+        Args:
+            tx: 当前事务。
+            frame: 日志帧。
+            job: 任务记录。
+            create: 不存在时是否允许创建。
+
+        Returns:
+            游标记录。
+
+        Raises:
+            Conflict: create=False 且游标不存在时抛出。
+            IDORError: 游标归属与任务不匹配时抛出。
+        """
         repo=tx.repository('TrainingReliableOutputCursor')
         row=_one(repo,(DataFilter('job_id','eq',frame.job_id),DataFilter('exec_handle_id','eq',frame.exec_handle_id),
                   DataFilter('node_uuid','eq',frame.node_uuid)),_CURSOR_FIELDS)
         if row is None:
             if not create:
                 raise Conflict('日志帧缺少持久游标')
-            # One-time shared job version fence: destructive project/experiment
-            # transactions read job versions before checking for cursors and
-            # delete by that version. Neither side can orphan a first cursor.
+            # 一次性的共享任务版本围栏：破坏性的项目/实验事务在检查游标
+            # 之前先读取任务版本并按该版本删除，双方都无法孤儿化首个游标。
             updated_job=tx.repository('TrainingJob').update(job.key,
                 UpdateRecord({'runner_exec_handle':frame.exec_handle_id}),
                 expected_version=job.version,select=('runner_exec_handle',))
@@ -195,6 +244,7 @@ class ReliableLogStore:
 
     @staticmethod
     def _receipt(tx,cursor,frame):
+        """读取（游标, 序号）对应的写入回执；已存在但内容不一致时抛 Conflict。"""
         repo=tx.repository('TrainingReliableOutputReceipt')
         row=_one(repo,(DataFilter('cursor_id','eq',str(cursor.key.id)),
                        DataFilter('sequence','eq',frame.sequence)),_RECEIPT_FIELDS)
@@ -210,6 +260,11 @@ class ReliableLogStore:
 
     @staticmethod
     def _expected(cursor,frame):
+        """校验帧序号与游标期望一致：全局序号连续、流偏移与脱敏前缀连续。
+
+        Raises:
+            Conflict: 序号不连续或超出终态确认范围时抛出。
+        """
         facts=cursor.fields
         final=facts.get('terminal_final_sequence')
         if final is not None and frame.sequence>final:
@@ -223,6 +278,11 @@ class ReliableLogStore:
 
     @staticmethod
     def _ack(row,cursor,job):
+        """构造 ACK 回执字典（全局序号、流偏移、日志序号与终态信息）。
+
+        Raises:
+            Conflict: 回执尚未完成持久化时抛出。
+        """
         if row.fields['state']!='committed' or row.fields['log_sequence'] is None:
             raise Conflict('日志帧尚未完成持久化')
         return {'ack_global_seq':int(cursor.fields['next_sequence'])-1,
@@ -234,6 +294,14 @@ class ReliableLogStore:
                 'capture_incomplete':bool(cursor.fields.get('capture_incomplete'))}
 
     def claim(self,frame):
+        """认领日志帧：已提交则直接返回 ACK；否则创建 pending 回执占位。
+
+        Args:
+            frame: 日志帧。
+
+        Returns:
+            已提交时返回 ACK 字典；新认领时返回 None。
+        """
         with self.data.transaction() as tx:
             job=self._job(tx,frame,allow_historical=True)
             cursor=self._cursor(tx,frame,job,create=False)
@@ -241,7 +309,7 @@ class ReliableLogStore:
             if receipt is not None and receipt.fields['state']=='committed':
                 return self._ack(receipt,cursor,job)
             self._expected(cursor,frame)
-            # Serialize the claim against another frame for this cursor.
+            # 通过游标版本更新把认领与同游标的其他帧串行化。
             tx.repository('TrainingReliableOutputCursor').update(cursor.key,
                 UpdateRecord({'next_sequence':cursor.fields['next_sequence']}),
                 expected_version=cursor.version,select=('next_sequence',))
@@ -256,6 +324,11 @@ class ReliableLogStore:
 
     @staticmethod
     def _metrics_and_tail(cursor, frame):
+        """从帧内容提取通用 JSON 指标、框架指标，并更新有界尾部窗口。
+
+        Returns:
+            (通用指标, 框架指标草稿, 游标尾部更新字段) 三元组。
+        """
         from .log_ingest_v3 import _metrics
         from .framework_log_metrics import parse_framework_metrics
         if frame.stream != 'stdout':
@@ -268,16 +341,14 @@ class ReliableLogStore:
             raise Conflict('日志指标尾部超出限制')
         window = old + frame.redacted
         start_offset = frame.stream_offset - len(old)
-        # The persisted bounded window contains *only redacted bytes*. A
-        # framework record can begin before this frame (e.g. an SB3 table or
-        # Ultralytics CR progress row); accept only records completed in this
-        # frame, never infer a missing header/step or join another execution.
+        # 持久化的有界窗口*只含脱敏后字节*。框架记录可能始于本帧之前
+        # （如 SB3 表格或 Ultralytics CR 进度行）；只接受在本帧内完成的
+        # 记录，绝不推断缺失的头部/步数，也绝不拼接另一次执行的内容。
         framework = (tuple(observed.draft for observed in parse_framework_metrics(
             window, start_offset=start_offset) if observed.anchor > frame.stream_offset)
             if b"\n" in frame.redacted or b"\r" in frame.redacted else ())
-        # Generic JSON metrics retain their original complete-LF-line semantics.
-        # A window beginning inside a truncated long line must not make a
-        # suffix look like a new valid metric line.
+        # 通用 JSON 指标保持原有「完整 LF 行」语义：
+        # 从被截断长行中间开始的窗口，不得让后缀看起来像新的有效指标行。
         prior_tail = old.rsplit(b'\n', 1)[-1]
         generic = prior_tail + frame.redacted
         discard = bool(cursor.fields.get('stdout_metric_discard'))
@@ -297,6 +368,17 @@ class ReliableLogStore:
         }
 
     def finalize(self,frame):
+        """最终提交：写回执、推进游标；活动执行另写日志与 outbox 事件。
+
+        Args:
+            frame: 日志帧。
+
+        Returns:
+            ACK 字典；历史帧不含 push_event_id 等推送字段。
+
+        Raises:
+            Conflict: 回执缺失或状态不符时抛出。
+        """
         from .log_ingest_v3 import _line_count
         with self.data.transaction() as tx:
             job=self._job(tx,frame,allow_historical=True)
@@ -310,9 +392,8 @@ class ReliableLogStore:
             metrics,framework,tail=self._metrics_and_tail(cursor,frame)
             historical=not self._current(job,frame)
             if historical:
-                # No global job-log sequence, current metrics or live event for
-                # a late prior attempt. The exact committed receipt itself is
-                # the authorized attempt-scoped history source.
+                # 迟到的旧尝试不写全局任务日志序号、当前指标或实时事件；
+                # 已提交的回执本身就是受权的尝试级历史数据来源。
                 log_sequence=-1
             else:
                 if metrics or framework:
@@ -350,6 +431,17 @@ class ReliableLogStore:
             }
 
     def store(self,frame):
+        """完整存储流水线：认领（带重试）→ 不可变写 → 写后校验 → 提交。
+
+        Args:
+            frame: 日志帧。
+
+        Returns:
+            ACK 字典（含 push_event_id 等推送字段时由调用方消费）。
+
+        Raises:
+            Conflict: 认领、写入、校验或提交失败时抛出。
+        """
         acknowledgement=None
         for _ in range(3):
             try:
@@ -359,12 +451,11 @@ class ReliableLogStore:
         else:
             raise Conflict('日志帧保留记录并发冲突')
         if acknowledgement is not None:
-            # Committed duplicate is only an ACK replay. Never re-push output
-            # after an authenticated terminal capture can be purged.
+            # 已提交的重复帧只是 ACK 重放。经认证的终态采集被清理后，
+            # 绝不重新推送输出。
             return acknowledgement
-        # Competing pending workers may attempt the same write. The dedicated
-        # guarded bucket's immutable conditional PUT and persistent tombstone
-        # fence prevent a delayed writer from resurrecting purged log bytes.
+        # 并发的 pending worker 可能尝试同一写入。专用受保护 bucket 的
+        # 不可变条件 PUT 与持久墓碑围栏可阻止迟到的写入者复活已清理的日志字节。
         digest = _hash(frame.redacted)
         if self.deps.immutable_write is None or self.deps.immutable_read is None:
             raise Conflict('可靠日志保护存储不可用')
@@ -382,9 +473,8 @@ class ReliableLogStore:
                 continue
         else:
             raise Conflict('日志帧持久化并发冲突')
-        # The durable receipt outbox is the sole SSE publisher. Its immediate
-        # claim accelerates realtime delivery; the worker retries independently.
-        # No bare push is permitted after commit, including concurrent replay.
+        # 持久回执 outbox 是唯一的 SSE 发布方：立即认领可加速实时投递，
+        # worker 会独立重试。提交之后（含并发重放）不允许裸推送。
         event_id = acknowledgement.pop('push_event_id',None)
         telemetry_metrics_created = int(acknowledgement.pop('telemetry_metrics_created', 0) or 0)
         telemetry_owner_user_id = int(acknowledgement.pop('telemetry_owner_user_id', 0) or 0)
@@ -412,6 +502,7 @@ class ReliableLogStore:
         return acknowledgement
 
     def output_scope(self,scope):
+        """查询输出范围信息：任务归属、终态序号与是否仅历史。"""
         with self.data.transaction() as tx:
             job=self._job(tx,scope,allow_historical=True)
             cursor=self._cursor(tx,scope,job,create=False)
@@ -421,7 +512,7 @@ class ReliableLogStore:
                     'history_only':not self._current(job,scope)}
 
     def existing_open_scope(self,scope,*,actor_user_id,project_id,project_ids=()):
-        """Read-only recovery proof; never create or reopen a cursor."""
+        """只读恢复凭证：校验身份后返回已开启范围；绝不创建或重开游标。"""
         with self.data.transaction() as tx:
             job=self._job(tx,scope)
             if (job.fields['state'] not in ('allocating','dispatching','running')
@@ -442,7 +533,7 @@ class ReliableLogStore:
                     'cursor_id':str(cursor.key.id),'next_sequence':int(cursor.fields['next_sequence'])}
 
     def open(self, scope):
-        """Durable capture intent *before* the signed Node launch/follow call."""
+        """在签名的 Node 启动/跟随调用*之前*持久化采集意图。"""
         for _ in range(3):
             try:
                 with self.data.transaction() as tx:
@@ -460,6 +551,24 @@ class ReliableLogStore:
         raise Conflict('可靠日志采集意图并发冲突')
 
     def seal(self, scope, final_sequence: int, capture_incomplete: bool, ack_sequence=None, *, allow_create=False, no_capture=False, late_ack=False):
+        """封存终态日志：确认最终序号、采集完整性与节点确认序号。
+
+        Args:
+            scope: 输出范围。
+            final_sequence: 最终日志序号。
+            capture_incomplete: 采集是否不完整。
+            ack_sequence: 节点确认序号。
+            allow_create: 是否允许创建（当前未用）。
+            no_capture: 无采集模式。
+            late_ack: 迟到确认模式。
+
+        Returns:
+            含封存结果与输出尾部的字典。
+
+        Raises:
+            Conflict: 终态序号已确认不可改、序号倒挂或并发冲突时抛出。
+            ValidationError: 迟到确认但终态未确认时抛出。
+        """
         for _ in range(3):
             try:
                 with self.data.transaction() as tx:
@@ -498,6 +607,7 @@ class ReliableLogStore:
         raise Conflict("终态日志确认并发冲突")
 
     def push_receipt(self,receipt_id,*,raw_bytes: bytes | None = None):
+        """按回执推送日志块：校验归属与对象路径后推送并登记可观测任务。"""
         receipt=self.data.repository('TrainingReliableOutputReceipt').get(
             key=RecordKey(str(receipt_id)),select=_RECEIPT_FIELDS)
         if receipt is None or receipt.fields['state']!='committed':
@@ -518,7 +628,7 @@ class ReliableLogStore:
             raise IDORError('日志推送任务归属不匹配')
         if (str(job.fields['runner_exec_handle'] or '')!=cursor.fields['exec_handle_id']
                 or tuple(str(x) for x in job.fields['assigned_node_uuids_json'] or ())!=(cursor.fields['node_uuid'],)):
-            return  # historical receipt, never push into a newer live attempt
+            return  # 历史回执，绝不推入更新的活跃尝试
         expected_size=int(facts['byte_size'])
         expected_digest=facts['redacted_digest']
         if (type(raw_bytes) is bytes and len(raw_bytes)==expected_size
@@ -539,7 +649,27 @@ class ReliableLogStore:
 def api_commit_reliable_frame(job_id: str, *, exec_handle_id: str, sequence: int, stream: str,
                               stream_offset: int, prefix_length: int, prefix_digest: str,
                               tail_digest: str, raw_digest: str, data_base64: str) -> dict:
-    """Valid only inside the authenticated runner-owned Node output_frame event."""
+    """仅在已认证的 runner 所属 Node output_frame 事件内有效。
+
+    Args:
+        job_id: 任务 id。
+        exec_handle_id: 执行句柄 id。
+        sequence: 全局序号。
+        stream: 输出流（stdout/stderr）。
+        stream_offset: 流偏移。
+        prefix_length: 脱敏重叠前缀长度。
+        prefix_digest: 前缀摘要。
+        tail_digest: 尾部摘要。
+        raw_digest: 原始内容摘要。
+        data_base64: base64 编码的帧数据。
+
+    Returns:
+        存储结果字典。
+
+    Raises:
+        IDORError: 缺少已认证节点事件来源时抛出。
+        ValidationError: 帧字段非法时抛出。
+    """
     caller=_current_caller_plugin_id()
     origin=get_node_action_origin()
     if origin is None or origin[1]!=f'plugin:{caller}:output_frame':
@@ -554,6 +684,8 @@ def api_commit_reliable_frame(job_id: str, *, exec_handle_id: str, sequence: int
 
 @dataclass(frozen=True, slots=True)
 class ReliableOutputScope:
+    """可靠输出范围：任务、执行句柄、节点与 runner 类型的绑定。"""
+
     job_id: str
     exec_handle_id: str
     node_uuid: str
@@ -561,7 +693,7 @@ class ReliableOutputScope:
 
 @caller_required("training-runner-venv", "training-runner-docker")
 def api_open_reliable_output(job_id: str, *, exec_handle_id: str, node_uuid: str) -> dict:
-    """Trusted runner-only exact execution binding; no frame or ACK is created."""
+    """仅可信 runner 的精确执行绑定；不创建帧或 ACK。"""
     caller = _current_caller_plugin_id()
     if get_node_action_origin() is not None:
         raise IDORError('可靠日志采集意图必须由可信 Runner 启动路径创建')
@@ -578,6 +710,7 @@ def api_open_reliable_output(job_id: str, *, exec_handle_id: str, node_uuid: str
 
 @caller_required("training-runner-docker")
 def api_existing_output_scope(job_id: str,*,exec_handle_id: str,node_uuid: str,project_id: str) -> dict:
+    """查询已存在的可靠输出范围（Docker runner 恢复路径）。"""
     from src.plugin_sdk.runtime import get_actor_user_id,get_invocation_project_ids
     if (get_node_action_origin() is not None or type(job_id) is not str or _HANDLE.fullmatch(job_id) is None or len(job_id)>64
         or type(exec_handle_id) is not str or re.fullmatch(r'dispatch-[0-9a-f]{64}',exec_handle_id) is None
@@ -591,6 +724,7 @@ def api_existing_output_scope(job_id: str,*,exec_handle_id: str,node_uuid: str,p
 
 @caller_required("training-runner-venv", "training-runner-docker")
 def api_reliable_output_scope(job_id: str, *, exec_handle_id: str, node_uuid: str) -> dict:
+    """查询可靠输出范围（须来自已认证节点输出动作）。"""
     caller=_current_caller_plugin_id()
     if get_node_action_origin()!=(node_uuid,f'plugin:{caller}:output_frame'):
         raise IDORError('可靠日志范围查询必须来自已认证节点输出动作')
@@ -608,6 +742,25 @@ def api_reliable_output_scope(job_id: str, *, exec_handle_id: str, node_uuid: st
 def api_seal_reliable_output(job_id: str, *, exec_handle_id: str, node_uuid: str,
                              final_sequence: int, capture_incomplete: bool, ack_sequence=None, no_capture=False,
                              terminal_process=None) -> dict:
+    """封存可靠输出终态；可选携带可信 Venv 进程退出证明做可靠退出登记。
+
+    Args:
+        job_id: 任务 id。
+        exec_handle_id: 执行句柄 id。
+        node_uuid: 节点 uuid。
+        final_sequence: 最终日志序号。
+        capture_incomplete: 采集是否不完整。
+        ack_sequence: 节点确认序号。
+        no_capture: 无采集模式。
+        terminal_process: 可选的进程退出证明（仅 Venv 可信探测）。
+
+    Returns:
+        封存结果字典；可靠退出时附 reliable_exit 字段。
+
+    Raises:
+        IDORError: 节点身份不匹配或退出证明来源非法时抛出。
+        ValidationError: 终态字段非法或不一致时抛出。
+    """
     caller=_current_caller_plugin_id()
     origin=get_node_action_origin()
     late=origin==(node_uuid,f"plugin:{caller}:output_frame")

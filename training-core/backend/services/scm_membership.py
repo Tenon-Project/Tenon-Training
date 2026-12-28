@@ -1,3 +1,4 @@
+"""项目成员与 SCM（源代码管理） membership 同步的跨插件查询服务。"""
 from __future__ import annotations
 
 import uuid

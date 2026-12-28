@@ -48,11 +48,13 @@ _AGGREGATE_QUANTUM = Decimal('0.00000001')
 
 
 def _aggregate_decimal(value: Decimal) -> Decimal:
+    """按统一精度量化聚合值（银行家舍入）。"""
     return value.quantize(_AGGREGATE_QUANTUM, rounding=ROUND_HALF_EVEN)
 MAX_ARTIFACT_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024
 
 
 def _data():
+    """取 training-core 插件的 DataClient；插件不可用时抛 RuntimeError。"""
     from .. import _get_plugin as get_plugin
 
     plugin = get_plugin()
@@ -62,6 +64,7 @@ def _data():
 
 
 def _repo(source=None) -> TrackingRepository:
+    """构造 Tracking 仓储；传入事务对象时绑定到该事务。"""
     return TrackingRepository(source or _data())
 
 
@@ -1017,6 +1020,7 @@ def _ensure_attempt_row(
     assigned_gpu_alloc_ids: Sequence[str] = (),
     state: str = 'pending',
 ):
+    """幂等确保任务的第 attempt_no 次执行尝试行存在；缺省时自动递增编号。"""
     if attempt_no is None:
         previous = repository.first(
             'TrainingJobAttempt', (DataFilter('job_id', 'eq', job.id),),
@@ -1532,9 +1536,9 @@ def prepare_artifact_upload_with_token(
     _metadata_object(metadata)
     _bounded_str(logical_path or '', 'logical_path', max_length=500)
     from . import artifacts as artifact_service
-    # Preserve existing independent Tracking upload API/URL shape; record
-    # exact direct grant admission durably so job deletion never infers expiry
-    # to mean accepted writes are finished.
+    # 保持既有独立 Tracking 上传 API/URL 形态不变；持久化登记精确的
+    # 直连 grant 准入，使任务删除绝不会把「过期」推断为「已接受的
+    # 写入已完成」。
     from .job_deletion import reserve_external_write,begin_external_write,close_external_write
     _validate_token(token,required_scope="artifact:write")
     claim=reserve_external_write(_data(),job_id=str(run.job_id),project_id=str(run.project_id),object_key=object_key,kind="sdk_presign")
@@ -1819,6 +1823,7 @@ _RUNNER_KIND_BY_PLUGIN = {
 
 
 def _runner_identity(value: object, field_name: str, *, maximum: int = 200) -> str:
+    """校验并返回非空的 runner 身份字符串（截断到 maximum）。"""
     return _bounded_str(
         value, field_name, max_length=maximum, allow_blank=False,
     )
@@ -1918,6 +1923,7 @@ def api_get_runner_execution(
 
 
 def _runner_execution_payload(row, job, *, caller: str, runner_kind: str):
+    """构造 runner 活动执行索引条目；执行句柄/节点/状态与任务不一致时返回 None。"""
     resource_id = str(row.runner_resource_id or '').strip()
     exec_handle_id = str(row.runner_exec_handle or '').strip()
     node_ids = tuple(str(item) for item in (row.assigned_node_uuids_json or ()))
@@ -2034,6 +2040,7 @@ def _runner_job_projection(run: object):
 
 
 def _legacy_runner_metric_points(run: object, job: object, *, name: str | None = None):
+    """分页遍历旧 TrainingJobMetric 镜像，产出合法指标点；超限或不完整抛 ValueError。"""
     filters = [DataFilter('job_id', 'eq', job.id)]
     if name:
         filters.append(DataFilter('name', 'eq', name))
@@ -2107,6 +2114,7 @@ def _run_metric_points(run: object, actor: ActorContext, *, name=None, rank=None
 
 
 def _dataset_version_payload(run: object, dataset_version_id: str) -> dict[str, object]:
+    """解析 run 引用的数据版本元数据；版本或数据集缺失时返回空字典。"""
     if not dataset_version_id:
         return {}
     version = DatasetVersionReadRepository(_data()).get_for_project(run.project_id, dataset_version_id)
@@ -2120,6 +2128,7 @@ def _dataset_version_payload(run: object, dataset_version_id: str) -> dict[str, 
 
 
 def _job_artifact_response(artifact: object) -> dict[str, object]:
+    """把任务 artifact 序列化为 API 响应字典（source 标记为 job）。"""
     return {
         'artifact_id': _C.to_uuid_str(artifact.id), 'kind': str(artifact.artifact_type or 'other'),
         'logical_path': '', 'metadata': {}, 'source': 'job',

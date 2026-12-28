@@ -1,4 +1,4 @@
-"""Typed audit facts for project Webhook mutations."""
+"""项目 Webhook 变更的类型化审计事件构造与 outbox 载荷生成。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ _FIELDS = frozenset({"name", "url", "events", "enabled", "deleted"})
 
 @dataclass(frozen=True, slots=True)
 class ProjectWebhookAuditEvent:
+    """项目 Webhook 审计事件：记录操作者、动作、变更字段与幂等键。"""
+
     actor_id: int
     event_type: str
     project_id: str
@@ -37,6 +39,23 @@ class ProjectWebhookAuditEvent:
         changed_fields: tuple[str, ...],
         enabled: bool | None,
     ) -> "ProjectWebhookAuditEvent":
+        """校验各字段后构造审计事件，并生成确定性幂等键。
+
+        Args:
+            actor_id: 操作者用户 id（正整数）。
+            action: 动作（created/updated/deleted）。
+            project_id: 项目 uuid。
+            webhook_id: Webhook uuid。
+            version: 版本号（非负整数）。
+            changed_fields: 变更字段元组（非空、唯一、属于允许集合）。
+            enabled: 启用状态（可为 None）。
+
+        Returns:
+            构造完成的审计事件。
+
+        Raises:
+            ValueError: 任一字段校验失败时抛出。
+        """
         if type(actor_id) is not int or actor_id <= 0:
             raise ValueError("Webhook audit actor is invalid")
         if action not in _EVENTS:
@@ -56,6 +75,7 @@ class ProjectWebhookAuditEvent:
         return cls(actor_id, event_type, project, webhook, changed_fields, enabled, f"training-webhook-audit:{key}")
 
     def outbox_values(self) -> dict[str, object]:
+        """生成 outbox 事件载荷（含聚合 id、项目、事件类型与序列化 JSON）。"""
         payload: dict[str, object] = {
             "actor_user_id": self.actor_id,
             "project_id": self.project_id,

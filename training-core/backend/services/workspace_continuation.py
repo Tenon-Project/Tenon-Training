@@ -1,3 +1,4 @@
+"""工作区续作（continuation）调用的跨插件权限与成员一致性校验。"""
 from __future__ import annotations
 
 from src.plugin_sdk.data import RecordKey
@@ -14,6 +15,19 @@ from .scm_membership import ScmMembershipQuery, _membership_snapshot
 
 
 def require_workspace_continuation(actor: ActorContext, project_id: str, *, write: bool) -> None:
+    """校验 training-workspace 续作调用方的身份、项目归属与成员权限。
+
+    Args:
+        actor: 操作者上下文（须为受信真实用户）。
+        project_id: 目标项目 id。
+        write: 是否为写操作（写操作要求 admin/write 角色）。
+
+    Raises:
+        PluginPermissionError: 调用方非 training-workspace、身份不受信、
+            非项目成员或角色不足时抛出。
+        PluginConflictError: 项目成员版本与查询快照不一致时抛出。
+        PluginValidationError / PluginUnavailableError: 内部错误按状态码映射抛出。
+    """
     if get_caller_plugin_id() != 'training-workspace':
         return
     project_id = canonical_id(project_id)

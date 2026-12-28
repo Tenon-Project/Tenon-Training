@@ -1,4 +1,4 @@
-"""TensorBoard session metadata lifecycle backed only by declared data."""
+"""仅依赖声明式数据的 TensorBoard 会话元数据生命周期服务。"""
 
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ _PREFIX_RE = re.compile(r"^[A-Za-z0-9._\-/]+$")
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardSessionDependencies:
+    """TensorBoard 会话服务的宿主依赖集合（时间、任务队列、运行时控制与审计）。"""
+
     now: Callable[[], datetime]
     enqueue_prepare: Callable[[str, int], object]
     stop_runtime: Callable[[str], object]
@@ -42,6 +44,7 @@ class TensorBoardSessionDependencies:
 
 
 def _canonical_uuid(value: object, *, field: str, nullable: bool = False) -> str | None:
+    """校验并规范化 uuid 文本；nullable 时空值返回 None，非法值抛 ValidationError。"""
     text = str(value or "").strip()
     if not text and nullable:
         return None
@@ -80,6 +83,12 @@ def _prefix(value: object, *, job_id: str | None) -> str:
 
 
 def _expiry(now: datetime, seconds: object) -> datetime:
+    """校验过期秒数范围（60 秒至 24 小时）并计算到期时间。
+
+    Raises:
+        ValueError: now 无时区信息时抛出。
+        ValidationError: expires_seconds 非正整数或越界时抛出。
+    """
     if type(now) is not datetime or now.tzinfo is None:
         raise ValueError("now 必须是时区时间")
     if type(seconds) is not int:
@@ -90,6 +99,7 @@ def _expiry(now: datetime, seconds: object) -> datetime:
 
 
 def _response(row: TensorBoardSessionRecord) -> dict[str, object]:
+    """把会话记录序列化为前端响应字典（含代理路径）。"""
     proxy_path = f"/api/plugins/training-core/tensorboard-sessions/{row.id}/proxy"
     return {
         "id": row.id, "project_id": row.project_id, "run_id": row.run_id,
@@ -104,9 +114,20 @@ def _response(row: TensorBoardSessionRecord) -> dict[str, object]:
 
 
 class TensorBoardSessionV3Service:
+    """TensorBoard 会话服务：创建、查询、代理票据签发与生命周期巡检。"""
+
     __slots__ = ("__dependencies", "__repository", "__access")
 
     def __init__(self, data: DataClient, dependencies: TensorBoardSessionDependencies) -> None:
+        """初始化会话服务。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+            dependencies: 宿主依赖集合。
+
+        Raises:
+            TypeError: 依赖类型不满足要求时抛出。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         if type(dependencies) is not TensorBoardSessionDependencies:
@@ -116,6 +137,11 @@ class TensorBoardSessionV3Service:
         self.__access = ProjectAccessRepository(data)
 
     def _member(self, actor: ActorContext, project_id: str) -> None:
+        """校验操作者为项目成员（超管与服务身份放行）。
+
+        Raises:
+            IDORError: 匿名或非项目成员时抛出。
+        """
         if type(actor) is not ActorContext or actor.is_anonymous:
             raise IDORError("未授权")
         if actor.is_superuser or actor._is_service:
@@ -127,10 +153,21 @@ class TensorBoardSessionV3Service:
 
     @staticmethod
     def _owner(actor: ActorContext, row: TensorBoardSessionRecord) -> None:
+        """校验操作者为会话所有者或管理员。
+
+        Raises:
+            Forbidden: 非所有者且非管理员时抛出。
+        """
         if not (actor.is_superuser or actor._is_service or actor.user_id == row.owner_user_id):
             raise Forbidden("只有会话所有者或管理员可执行此操作")
 
     def _get(self, actor: ActorContext, session_id: str) -> TensorBoardSessionRecord:
+        """按 id 读取会话并校验成员权限。
+
+        Raises:
+            NotFound: 会话不存在时抛出。
+            IDORError: 非项目成员时抛出。
+        """
         normalized = _canonical_uuid(session_id, field="session_id")
         row = self.__repository.get(normalized)
         if row is None:
@@ -179,9 +216,11 @@ class TensorBoardSessionV3Service:
         return _response(row)
 
     def get(self, actor: ActorContext, session_id: str) -> dict[str, object]:
+        """读取单个会话详情（须为项目成员）。"""
         return _response(self._get(actor, session_id))
 
     def proxy_info(self, actor: ActorContext, session_id: str) -> dict[str, object]:
+        """返回会话代理信息：数据摘要、可打开性、原因与访问模式。"""
         row = self._get(actor, session_id)
         now = self.__dependencies.now()
         summary = self.__repository.data_summary(row)
@@ -208,6 +247,23 @@ class TensorBoardSessionV3Service:
         self, actor: ActorContext, *, project_id: str, run_id: str | None = None,
         job_id: str | None = None, status: str | None = None, limit: int = 100,
     ) -> dict[str, object]:
+        """列出项目内会话（可按 run/job/状态过滤，附所有者名称）。
+
+        Args:
+            actor: 操作者上下文。
+            project_id: 项目 id。
+            run_id: 可选的 run 过滤。
+            job_id: 可选的 job 过滤。
+            status: 可选的状态过滤。
+            limit: 条数上限（1-500）。
+
+        Returns:
+            含 items 列表的字典。
+
+        Raises:
+            ValidationError: limit 或状态非法时抛出。
+            IDORError: 非项目成员时抛出。
+        """
         project = _canonical_uuid(project_id, field="project_id")
         self._member(actor, project)
         if type(limit) is not int or not 1 <= limit <= 500:
@@ -231,6 +287,7 @@ class TensorBoardSessionV3Service:
         ]}
 
     def touch(self, actor: ActorContext, session_id: str) -> dict[str, object]:
+        """刷新会话最近访问时间；已停止或过期会话抛 Conflict。"""
         row = self._get(actor, session_id)
         if row.status in {"stopped", "archived"}:
             raise Conflict("TensorBoard 会话已停止")
@@ -242,6 +299,7 @@ class TensorBoardSessionV3Service:
         return _response(self.__repository.update(row, {"last_accessed_at": now}))
 
     def stop(self, actor: ActorContext, session_id: str) -> dict[str, object]:
+        """停止会话：撤销代理票据并停止本地服务（仅所有者或管理员）。"""
         row = self._get(actor, session_id)
         self._owner(actor, row)
         stopped = self.__repository.stop_and_revoke(row, now=self.__dependencies.now())
@@ -253,6 +311,7 @@ class TensorBoardSessionV3Service:
     def extend(
         self, actor: ActorContext, session_id: str, *, expires_seconds: int,
     ) -> dict[str, object]:
+        """延长会话有效期；expired/failed 会话重新入队 prepare。"""
         row = self._get(actor, session_id)
         self._owner(actor, row)
         if row.status in {"stopped", "archived"}:
@@ -273,6 +332,14 @@ class TensorBoardSessionV3Service:
         return _response(updated)
 
     def issue_proxy_ticket(self, actor: ActorContext, session_id: str) -> dict[str, object]:
+        """签发短期代理票据：仅 active 且本地服务在运行时可用。
+
+        Returns:
+            含 session_id、proxy_url、cookie_name、expires_at、max_age_seconds 的字典。
+
+        Raises:
+            Conflict: 会话未就绪、已过期或本地服务未运行时抛出。
+        """
         row = self._get(actor, session_id)
         now = self.__dependencies.now()
         if row.status != "active" or row.expires_at <= now:
@@ -301,6 +368,18 @@ class TensorBoardSessionV3Service:
     def authorize_proxy_ticket(
         self, session_id: str, raw_token: str,
     ) -> tuple[dict[str, object], ActorContext]:
+        """校验代理票据并返回会话信息与票据对应的最终用户上下文。
+
+        Args:
+            session_id: 会话 id。
+            raw_token: 原始代理票据。
+
+        Returns:
+            (会话响应字典, ActorContext) 二元组。
+
+        Raises:
+            Forbidden: 票据无效、过期或用户账户不可用时抛出。
+        """
         token = str(raw_token or "").strip()
         if not token.startswith("tbp_") or len(token) > 200:
             raise Forbidden("TensorBoard 代理票据无效")

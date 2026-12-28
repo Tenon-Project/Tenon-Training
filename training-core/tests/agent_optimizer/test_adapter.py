@@ -1,4 +1,4 @@
-"""Tests for the read-only training adapter — dispatches to training-core plugin_api."""
+"""只读 training 适配器的测试——经 training-core plugin_api 分发操作。"""
 
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +19,7 @@ def mock_plugin(monkeypatch):
 
 @pytest.fixture
 def actor():
+    """构造 Agent 工具调用上下文对应的 actor_context 载荷。"""
     from src.apps.agent.tools.base import ToolContext
     from src.apps.agent.tools.plugin_tools import build_hook_payload
 
@@ -32,7 +33,10 @@ def identity():
 
 
 class TestListProjects:
+    """training.list_projects 适配器分发测试。"""
+
     def test_calls_training_core(self, mock_plugin, actor, identity):
+        """list_projects 应透传到 training.project.list 并回传项目列表。"""
         mock_plugin.call_plugin_api.return_value = [{"id": 1, "name": "P1"}]
         result = execute_operation("training.list_projects", {}, actor, mock_plugin)
         assert result["success"] is True
@@ -43,7 +47,10 @@ class TestListProjects:
 
 
 class TestListExperiments:
+    """training.list_experiments 适配器分发测试。"""
+
     def test_calls_training_core_with_project_id(self, mock_plugin, actor, identity):
+        """list_experiments 应携带 project_id 透传到 training.experiment.list。"""
         mock_plugin.call_plugin_api.return_value = []
         result = execute_operation(
             "training.list_experiments", {"project_id": 10}, actor, mock_plugin,
@@ -55,7 +62,10 @@ class TestListExperiments:
         )
 
 class TestListJobs:
+    """training.list_jobs 适配器分发测试。"""
+
     def test_basic_call(self, mock_plugin, actor, identity):
+        """基础调用应把 project_id 与默认 pageSize 组装进 filters。"""
         mock_plugin.call_plugin_api.return_value = []
         result = execute_operation(
             "training.list_jobs", {"project_id": 10}, actor, mock_plugin,
@@ -68,6 +78,7 @@ class TestListJobs:
         )
 
     def test_with_optional_params(self, mock_plugin, actor, identity):
+        """可选参数（experiment_id/state/limit）应映射进 filters。"""
         mock_plugin.call_plugin_api.return_value = []
         execute_operation(
             "training.list_jobs",
@@ -82,7 +93,10 @@ class TestListJobs:
         )
 
 class TestDescribeJob:
+    """training.describe_job 适配器分发测试。"""
+
     def test_returns_job(self, mock_plugin, actor, identity):
+        """返回的任务对象应原样透出 job 字段。"""
         mock_plugin.call_plugin_api.return_value = {"id": 42, "name": "train-bert"}
         result = execute_operation(
             "training.describe_job", {"job_id": 42}, actor, mock_plugin,
@@ -95,6 +109,7 @@ class TestDescribeJob:
         )
 
     def test_job_not_found(self, mock_plugin, actor):
+        """任务不存在时应返回 job_not_found 错误而非抛出。"""
         mock_plugin.call_plugin_api.return_value = None
         result = execute_operation(
             "training.describe_job", {"job_id": 999}, actor, mock_plugin,
@@ -104,7 +119,10 @@ class TestDescribeJob:
 
 
 class TestGetJobMetrics:
+    """training.get_job_metrics 适配器分发测试。"""
+
     def test_basic_call(self, mock_plugin, actor, identity):
+        """基础调用应透传 job_id 并回传指标列表。"""
         mock_plugin.call_plugin_api.return_value = [{"name": "loss", "value": 0.5}]
         result = execute_operation(
             "training.get_job_metrics", {"job_id": 42}, actor, mock_plugin,
@@ -117,6 +135,7 @@ class TestGetJobMetrics:
         )
 
     def test_with_optional_filters(self, mock_plugin, actor, identity):
+        """metric_name/last_n 可选过滤应原样透传给 core。"""
         mock_plugin.call_plugin_api.return_value = []
         result = execute_operation(
             "training.get_job_metrics",
@@ -133,7 +152,10 @@ class TestGetJobMetrics:
 
 
 class TestGetJobGpuSeries:
+    """training.get_job_gpu_series 适配器分发测试。"""
+
     def test_calls_with_timestamps(self, mock_plugin, actor, identity):
+        """from_ts/to_ts 应映射为 core 的 start_ts/end_ts 参数。"""
         mock_plugin.call_plugin_api.return_value = []
         result = execute_operation(
             "training.get_job_gpu_series",
@@ -151,7 +173,10 @@ class TestGetJobGpuSeries:
 
 
 class TestGetBudget:
+    """training.get_budget 适配器分发测试。"""
+
     def test_basic_call(self, mock_plugin, actor, identity):
+        """预算快照应透传到 training.budget.snapshot 并回传 budget。"""
         mock_plugin.call_plugin_api.return_value = {"user_pool": 100, "project_pool": 50}
         result = execute_operation(
             "training.get_budget", {"project_id": 10}, actor, mock_plugin,
@@ -165,6 +190,7 @@ class TestGetBudget:
 
 @pytest.mark.parametrize("operation", ("list_experiments", "list_jobs", "get_budget"))
 def test_downstream_project_denial_does_not_expose_data(mock_plugin, actor, operation):
+    """下游项目访问被拒时不得透出任何数据，统一归为 core 错误。"""
     mock_plugin.call_plugin_api.side_effect = PermissionError("项目访问被拒绝")
     result = execute_operation(f"training.{operation}", {"project_id": 99}, actor, mock_plugin)
     assert result["success"] is False
@@ -173,12 +199,16 @@ def test_downstream_project_denial_does_not_expose_data(mock_plugin, actor, oper
 
 
 class TestAdapterErrorHandling:
+    """适配器错误处理：未知操作与 core 异常都应收敛为结构化错误。"""
+
     def test_unknown_operation(self, mock_plugin, actor):
+        """未知操作应返回含 unknown operation 的错误。"""
         result = execute_operation("training.bogus", {}, actor, mock_plugin)
         assert result["success"] is False
         assert "unknown operation" in result["error"]
 
     def test_training_core_exception(self, mock_plugin, actor):
+        """core 抛出异常时应归为 training_core_error 并携带 detail。"""
         mock_plugin.call_plugin_api.side_effect = RuntimeError("core down")
         result = execute_operation("training.list_projects", {}, actor, mock_plugin)
         assert result["success"] is False

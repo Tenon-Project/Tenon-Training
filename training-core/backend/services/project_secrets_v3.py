@@ -1,4 +1,10 @@
-"""Project Secret metadata service backed by declared data and Host claims."""
+"""项目 Secret 元数据服务：元数据落库，密文由宿主 Secret 能力托管。
+
+本服务只保存 Secret 的名称、描述、掩码值与宿主引用等元数据；真实密文
+通过依赖注入的宿主 claim/resolve/delete 能力存取，永不落本插件数据库。
+创建与轮换都带幂等键与 claim token，宿主引用身份不匹配或落库失败时
+回收已 claim 的密文，保证两侧状态一致。
+"""
 
 from __future__ import annotations
 
@@ -35,6 +41,8 @@ _SENSITIVE_ENV_KEY_RE = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class SecretClaim:
+    """宿主 Secret claim 结果：引用、掩码值与 claim 身份凭据。"""
+
     secret_ref: str
     masked_value: str
     claim_token: str
@@ -45,6 +53,8 @@ class SecretClaim:
 
 @dataclass(frozen=True, slots=True)
 class ProjectSecretDependencies:
+    """宿主 Secret 能力的注入集合：claim/删除/删除引用/解析/审计/时钟。"""
+
     claim: Callable[..., object]
     delete_claim: Callable[[str, str, str, str, int], object]
     delete: Callable[[str, str], object]
@@ -54,6 +64,7 @@ class ProjectSecretDependencies:
 
 
 def _name(value: object) -> str:
+    """规范化并校验 Secret 名称（字母/数字/点/下划线/短横线，1-160 位）。"""
     result = str(value or "").strip()
     if not _SECRET_NAME_RE.fullmatch(result):
         raise ValidationError("Secret 名称只能包含字母、数字、点、下划线和短横线，长度 1-160")
@@ -61,14 +72,21 @@ def _name(value: object) -> str:
 
 
 def _namespace(project_id: str) -> str:
+    """项目 Secret 的宿主命名空间标识（按项目隔离）。"""
     return f"project-{project_id}"
 
 
 def _host_claim_token(idempotency_key: str) -> str:
+    """由幂等键派生稳定的宿主 claim token（SHA-256 前缀形式）。"""
     return 'claim-' + hashlib.sha256(idempotency_key.encode('utf-8')).hexdigest()
 
 
 def _claim(value: object) -> SecretClaim:
+    """把宿主 claim 返回（对象或 dict）严格校验并规范化为 SecretClaim。
+
+    Raises:
+        ValidationError: 任一字段缺失或类型非法时。
+    """
     if type(value) is dict:
         reference = value.get("reference")
         reference_values = reference if type(reference) is dict else value
@@ -107,6 +125,11 @@ def _claim(value: object) -> SecretClaim:
 
 
 def _secret_location(secret_ref: str, *, project_id: str) -> tuple[str, str]:
+    """解析宿主引用 URI，校验命名空间归属与名称合法性后返回 (namespace, key)。
+
+    Raises:
+        ValidationError: 引用格式非法或不属于本项目命名空间时。
+    """
     parsed = urlsplit(secret_ref)
     parts = tuple(part for part in parsed.path.split("/") if part)
     expected_namespace = _namespace(project_id)
@@ -120,6 +143,7 @@ def _secret_location(secret_ref: str, *, project_id: str) -> tuple[str, str]:
 
 
 def _response(row: ProjectSecretRecord) -> dict[str, object]:
+    """把 Secret 记录序列化为对外响应字典（不含任何宿主 claim 凭据）。"""
     return {
         "id": row.id,
         "project_id": row.project_id,
@@ -140,9 +164,16 @@ def _response(row: ProjectSecretRecord) -> dict[str, object]:
 
 
 class ProjectSecretV3Service:
+    """项目 Secret 元数据的读写服务：列表/创建/轮换/吊销/解析。
+
+    所有写操作要求项目管理员权限，读操作要求项目成员身份；密文本身
+    始终经宿主能力存取，本服务只维护元数据与宿主引用的一致性。
+    """
+
     __slots__ = ("__data", "__dependencies", "__repository")
 
     def __init__(self, data: DataClient, dependencies: ProjectSecretDependencies) -> None:
+        """构造服务并校验注入类型（精确 DataClient 与依赖集合）。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         if type(dependencies) is not ProjectSecretDependencies:
@@ -152,6 +183,7 @@ class ProjectSecretV3Service:
         self.__repository = ProjectSecretRepository(data)
 
     def _require_project(self, project_id: str) -> None:
+        """校验项目存在，不存在时抛 NotFound。"""
         page = self.__data.repository("Project").list(DataQuery(
             filters=(DataFilter("id", "eq", project_id),), page_size=1,
         ))
@@ -159,6 +191,7 @@ class ProjectSecretV3Service:
             raise NotFound("项目不存在")
 
     def _require_member(self, actor: ActorContext, project_id: str) -> None:
+        """要求操作者为项目成员（超管与服务调用方放行）。"""
         if type(actor) is not ActorContext or actor.is_anonymous:
             raise IDORError("未授权")
         self._require_project(project_id)
@@ -170,6 +203,7 @@ class ProjectSecretV3Service:
             raise IDORError("不是项目成员") from exc
 
     def _require_admin(self, actor: ActorContext, project_id: str) -> None:
+        """要求操作者为项目管理员（超管放行）。"""
         if type(actor) is not ActorContext or actor.is_anonymous:
             raise IDORError("未授权")
         self._require_project(project_id)
@@ -183,6 +217,7 @@ class ProjectSecretV3Service:
             raise IDORError("需要项目管理员权限") from exc
 
     def list(self, actor: ActorContext, project_id: str, *, include_revoked: bool = False):
+        """列出项目内 Secret 元数据；include_revoked 控制是否含已吊销项。"""
         self._require_member(actor, project_id)
         return {"items": [
             _response(row)
@@ -203,6 +238,25 @@ class ProjectSecretV3Service:
         metadata: Mapping[str, object] | None = None,
         expires_at: datetime | None = None,
     ) -> dict[str, object]:
+        """创建项目 Secret：宿主 claim 密文后写入元数据（幂等）。
+
+        Args:
+            actor: 操作者上下文，必须为项目管理员。
+            project_id: 项目 UUID。
+            name: Secret 名称（1-160 位安全字符）。
+            value: 明文值，仅送宿主 claim，不落库。
+            idempotency_key: 幂等键（8-128 位），重复提交返回同一结果。
+            description: 描述（截断至 500 字符）。
+            metadata: 附加元数据字典。
+            expires_at: 过期时间；None 表示永不过期。
+
+        Returns:
+            Secret 元数据响应字典。
+
+        Raises:
+            ValidationError: 参数非法或宿主 claim 身份不匹配。
+            Conflict: 名称或幂等键已被不同请求占用。
+        """
         self._require_admin(actor, project_id)
         return self._create_claimed(
             actor,
@@ -227,6 +281,7 @@ class ProjectSecretV3Service:
         metadata: Mapping[str, object] | None,
         expires_at: datetime | None,
     ) -> dict[str, object]:
+        """执行带宿主 claim 的创建：先 claim 密文，再落元数据，失败回收 claim。"""
         normalized_name = _name(name)
         if type(value) is not str or not value:
             raise ValidationError("Secret 值不能为空")
@@ -295,6 +350,14 @@ class ProjectSecretV3Service:
         actor_user_id: int,
         idempotency_key: str,
     ) -> str:
+        """供 training-workspace 运行时以服务对象身份创建托管 Secret。
+
+        Returns:
+            规范化后的 Secret 名称。
+
+        Raises:
+            ValidationError: actor_user_id 非法或 claim 失败。
+        """
         if type(actor_user_id) is not int or actor_user_id <= 0:
             raise ValidationError("actor_user_id 无效")
         self._require_project(project_id)
@@ -326,6 +389,16 @@ class ProjectSecretV3Service:
         metadata: Mapping[str, object] | None = None,
         expires_at: datetime | None | object = ...,
     ) -> dict[str, object]:
+        """更新 Secret 的描述/元数据/过期时间（不可延长有效期）。
+
+        expires_at 缺省（...）表示不修改；只能缩短或清空有效期，
+        延长必须走 rotate。
+
+        Raises:
+            NotFound: Secret 不存在。
+            Conflict: Secret 已吊销。
+            ValidationError: expires_at 非法或试图延长有效期。
+        """
         self._require_admin(actor, project_id)
         current = self.__repository.get_for_project(project_id, secret_id)
         if current is None:
@@ -361,6 +434,16 @@ class ProjectSecretV3Service:
         idempotency_key: str,
         expires_at: datetime | None | object = ...,
     ) -> dict[str, object]:
+        """轮换 Secret 值：claim 新密文、更新元数据并清理旧密文。
+
+        物理 key 为 ``rotation-<sha256(secret_id:idempotency_key)>``，
+        与新值一一对应；旧引用在更新成功后尽力删除（失败仅告警）。
+
+        Raises:
+            NotFound: Secret 不存在。
+            Conflict: Secret 已吊销或幂等键被不同请求占用。
+            ValidationError: 参数非法或宿主 claim 身份不匹配。
+        """
         self._require_admin(actor, project_id)
         if type(value) is not str or not value:
             raise ValidationError("Secret 值不能为空")
@@ -436,6 +519,7 @@ class ProjectSecretV3Service:
         return _response(updated)
 
     def delete(self, actor: ActorContext, project_id: str, secret_id: str) -> dict[str, object]:
+        """吊销并删除 Secret：标记 revoked_at 后清理宿主密文（尽力而为）。"""
         self._require_admin(actor, project_id)
         current = self.__repository.get_for_project(project_id, secret_id)
         if current is None:
@@ -463,6 +547,7 @@ class ProjectSecretV3Service:
         return {"deleted": True, "secret_id": secret_id}
 
     def delete_runtime(self, *, project_id: str, name: str, actor_user_id: int) -> None:
+        """供 training-workspace 运行时吊销其托管的运行时 Secret（幂等）。"""
         if type(actor_user_id) is not int or actor_user_id <= 0:
             raise ValidationError("actor_user_id 无效")
         self._require_project(project_id)
@@ -473,6 +558,7 @@ class ProjectSecretV3Service:
         self.delete(actor, project_id, current.id)
 
     def _resolve_value(self, row: ProjectSecretRecord) -> str:
+        """经宿主能力解析单条记录的真实密文值。"""
         namespace, key = _secret_location(row.host_secret_ref, project_id=row.project_id)
         result = self.__dependencies.resolve(namespace, key)
         value = result.get("value") if isinstance(result, Mapping) else result.value
@@ -481,6 +567,7 @@ class ProjectSecretV3Service:
         return value
 
     def resolve_runtime_value(self, *, project_id: str, name: str) -> str:
+        """供运行时按名称解析唯一有效 Secret 的明文值，并记录使用时间。"""
         self._require_project(project_id)
         normalized_name = _name(name)
         rows = self.__repository.active_by_names(
@@ -494,6 +581,16 @@ class ProjectSecretV3Service:
         return value
 
     def resolve_for_job(self, job_id: str, *, caller_plugin_id: str) -> dict[str, object]:
+        """供受信任 Runner 解析任务全部 Secret 引用（直连 + 绑定）。
+
+        仅 training-runner-docker / training-runner-venv 可调用；
+        终态任务拒绝解析。返回项含环境变量名与明文值，另附脱敏值列表。
+
+        Raises:
+            IDORError: 调用方不是受信任 Runner。
+            NotFound: 任务或任一 Secret 不存在/已吊销。
+            Conflict: 任务处于终态。
+        """
         if caller_plugin_id not in {"training-runner-docker", "training-runner-venv"}:
             raise IDORError("只有受信任 Runner 可解析任务 Secret")
         job = self.__repository.get_job(job_id)
@@ -545,6 +642,14 @@ class ProjectSecretV3Service:
     def validate_refs(
         self, actor: ActorContext, project_id: str, secret_refs: Sequence[str],
     ) -> tuple[str, ...]:
+        """校验 Secret 名称列表全部有效（项目成员身份 + 存在且未吊销）。
+
+        Returns:
+            去重后的规范化名称元组。
+
+        Raises:
+            NotFound: 任一名称不存在或已吊销。
+        """
         self._require_member(actor, project_id)
         names = tuple(dict.fromkeys(_name(item) for item in tuple(secret_refs or ())))
         if not names:
@@ -561,6 +666,14 @@ class ProjectSecretV3Service:
     def validate_bindings(
         self, actor: ActorContext, project_id: str, secret_bindings: object,
     ) -> tuple[dict[str, str], ...]:
+        """校验 Secret→环境变量绑定：字段、环境变量名合法性、保留前缀与重复。
+
+        Returns:
+            规范化后的绑定元组（仅 env_name 与 secret_ref 两键）。
+
+        Raises:
+            ValidationError: 元素字段非法、环境变量名不合法/重复或占用平台保留前缀。
+        """
         normalized: list[dict[str, str]] = []
         env_names: set[str] = set()
         secret_names: list[str] = []
@@ -584,6 +697,7 @@ class ProjectSecretV3Service:
 
     @staticmethod
     def reject_sensitive_env_vars(env_vars: Mapping[str, object]) -> None:
+        """拒绝在 env_vars 中出现疑似凭据的环境变量名（须改用 Secret 引用）。"""
         for key in dict(env_vars or {}):
             if _SENSITIVE_ENV_KEY_RE.search(str(key or "")):
                 raise ValidationError(

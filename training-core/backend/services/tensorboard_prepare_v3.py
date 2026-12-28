@@ -1,4 +1,4 @@
-"""Crash-recoverable TensorBoard local-service preparation worker."""
+"""可崩溃恢复的 TensorBoard 本地服务准备 Worker。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ TENSORBOARD_SESSION_PREPARE_TASK_TYPE = "training_core.tensorboard_session.prepa
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardPrepareDependencies:
+    """TensorBoard 会话准备 Worker 的宿主依赖集合（时间、存储、运行时控制）。"""
+
     now: Callable[[], datetime]
     storage_list: Callable[[str], Sequence[str]]
     storage_read: Callable[[str, int], bytes]
@@ -33,6 +35,18 @@ class TensorBoardPrepareDependencies:
 
 
 def _relative_path(object_key: str, prefix: str) -> str:
+    """把对象键规范化为会话前缀下的相对路径，拒绝越界与非法路径。
+
+    Args:
+        object_key: 对象存储键。
+        prefix: 会话日志目录对象前缀。
+
+    Returns:
+        前缀下的相对 POSIX 路径。
+
+    Raises:
+        ValidationError: 对象不属于会话前缀或路径非法（绝对路径、.. 穿越）时抛出。
+    """
     key = str(object_key or "").replace("\\", "/").lstrip("/")
     namespace = "plugin/training-core/"
     if key.startswith(namespace):
@@ -48,9 +62,20 @@ def _relative_path(object_key: str, prefix: str) -> str:
 
 
 class TensorBoardPrepareV3Service:
+    """TensorBoard 会话准备服务：领取准备任务、拉取 event 文件并启动本地服务。"""
+
     __slots__ = ("__dependencies", "__repository")
 
     def __init__(self, data: DataClient, dependencies: TensorBoardPrepareDependencies) -> None:
+        """初始化准备服务。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+            dependencies: 宿主依赖集合。
+
+        Raises:
+            TypeError: 依赖类型不满足要求时抛出。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         if type(dependencies) is not TensorBoardPrepareDependencies:
@@ -59,6 +84,19 @@ class TensorBoardPrepareV3Service:
         self.__dependencies = dependencies
 
     def prepare(self, session_id: str) -> dict[str, object]:
+        """执行一次会话准备：认领任务、拷贝 event 文件、启动本地服务。
+
+        Args:
+            session_id: TensorBoard 会话 id。
+
+        Returns:
+            含 session_id、status、event_files（及 size_bytes）的字典；
+            未认领到任务时返回对应 disposition 状态。
+
+        Raises:
+            ValidationError: 文件数量或总大小超限、路径非法时抛出。
+            RuntimeError: 本地服务未能进入运行态时抛出。
+        """
         token = secrets.token_hex(24)
         now = self.__dependencies.now()
         disposition, claim = self.__repository.claim_prepare(

@@ -48,11 +48,13 @@ def _record_observation(event_name: str, payload: Mapping[str, object]) -> None:
 
 
 def on_gpu_allocated(*args, **kwargs):
+    """记录 GPU 分配 Hook 观察事件。"""
     _record_observation('training.scheduler.gpu.allocated', kwargs or (args[0] if args else {}))
     return {'observed': True}
 
 
 def on_job_dispatched(*args, **kwargs):
+    """记录任务派发 Hook 观察事件。"""
     payload = kwargs or (args[0] if args else {})
     _record_observation('training.scheduler.job.dispatched', payload)
     return {'observed': True}
@@ -72,6 +74,8 @@ def _advance_pipeline_if_linked(job_id: str, payload: Mapping[str, object]) -> N
 
 @dataclass(frozen=True, slots=True)
 class SchedulerTerminalReceipt:
+    """任务终态事件的类型化回执：任务、状态、释放的分配数与实际 GPU 小时数。"""
+
     job_id: str
     state: str
     released_allocations: int
@@ -79,6 +83,18 @@ class SchedulerTerminalReceipt:
 
 
 def _terminal_receipt(value: object) -> SchedulerTerminalReceipt:
+    """严格校验任务终态事件信封并构造类型化回执。
+
+    Args:
+        value: 事件总线传入的 PluginEvent。
+
+    Returns:
+        终态回执对象。
+
+    Raises:
+        PermissionError: 事件发布方不是 training-core 时抛出。
+        ValueError: 事件名、字段、任务 id、状态或用量数值非法时抛出。
+    """
     if type(value) is not PluginEvent or value.source_plugin != 'training-core':
         raise PermissionError('任务终态事件发布方无效')
     expected_states = {'training.scheduler.job.completed': {JobState.COMPLETED},
@@ -109,6 +125,18 @@ def _terminal_receipt(value: object) -> SchedulerTerminalReceipt:
 
 
 def on_job_terminal(value: PluginEvent) -> dict[str, object]:
+    """消费任务终态事件：校验回执、推进关联流水线并记录观察。
+
+    Args:
+        value: 任务终态 PluginEvent（completed/failed）。
+
+    Returns:
+        含 observed 标志的字典；任务状态与回执不符时返回 job_state_mismatch。
+
+    Raises:
+        RuntimeError: 插件上下文不可用时抛出。
+        ValueError: 任务与流水线项目不一致时抛出。
+    """
     from .. import _get_plugin
     from ..repositories.job_queries import JobQueryRepository
     from ..repositories.pipelines import PipelineRepository
@@ -149,13 +177,14 @@ def on_job_cancelled(*args, **kwargs):
 
 
 def on_runner_state_changed(*args, **kwargs):
+    """记录 Runner 执行状态变化 Hook 观察事件。"""
     payload = kwargs or (args[0] if args else {})
     _record_observation('runner.exec.state_changed', payload)
     return {'observed': True}
 
 
 def on_verified_runner_cleanup(event: object) -> dict[str, bool]:
-    """Only a host-attested runner event proves environment reclamation."""
+    """仅宿主背书的 runner 清理事件才视为环境回收证据并记录观察。"""
     if type(event) is not PluginEvent or event.name not in {'runner.cleanup.completed', 'runner.cleanup.failed'} or type(event.data) is not dict:
         return {'observed': False}
     payload = event.data
@@ -226,6 +255,7 @@ _RECONCILED_RUNNING_HANDLES: dict[tuple[str, str], float] = {}
 
 
 def _is_reconciled_running_cached(job_id: str, handle_id: str, now: float) -> bool:
+    """查询 (job, handle) 是否已在 TTL 内做过 running 收敛（惰性清理过期项）。"""
     expires_at = _RECONCILED_RUNNING_HANDLES.get((job_id, handle_id))
     if expires_at is None:
         return False
@@ -236,6 +266,7 @@ def _is_reconciled_running_cached(job_id: str, handle_id: str, now: float) -> bo
 
 
 def _mark_reconciled_running(job_id: str, handle_id: str, now: float) -> None:
+    """标记 (job, handle) 已完成 running 收敛；缓存超限时先清过期项再整体清空。"""
     if len(_RECONCILED_RUNNING_HANDLES) >= _RECONCILED_RUNNING_MAX_ENTRIES:
         expired = [key for key, exp in _RECONCILED_RUNNING_HANDLES.items() if exp <= now]
         for key in expired:
@@ -382,6 +413,7 @@ def _heartbeat_payload(args: tuple, kwargs: Mapping[str, object]) -> object:
 
 
 def on_approval_decision(*args, **kwargs):
+    """记录审批决策 Hook 观察事件。"""
     _record_observation('approval.decision', kwargs or (args[0] if args else {}))
     return {'observed': True}
 

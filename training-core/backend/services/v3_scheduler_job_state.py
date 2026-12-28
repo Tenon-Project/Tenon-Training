@@ -28,6 +28,16 @@ class SchedulerJobStateV3Service:
         *,
         caller_plugin_id: str,
     ) -> None:
+        """初始化派发状态机服务，仅允许 training-scheduler 插件调用。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+            caller_plugin_id: 调用方插件 id。
+
+        Raises:
+            PermissionError: 调用方不是 training-scheduler 时抛出。
+            TypeError: data 不是精确 DataClient 时抛出。
+        """
         if (
             type(caller_plugin_id) is not str
             or caller_plugin_id != _SCHEDULER_PLUGIN_ID
@@ -43,6 +53,7 @@ class SchedulerJobStateV3Service:
         self,
         request: SchedulerDispatchBinding,
     ) -> SchedulerJobDispatchResult:
+        """预派发（prepared 阶段）：登记派发意图并重建结果视图。"""
         binding = rebuild_scheduler_dispatch_binding(request)
         result = self.__repository.prepare_dispatch(binding)
         return rebuild_scheduler_job_dispatch_result(
@@ -55,6 +66,7 @@ class SchedulerJobStateV3Service:
         self,
         request: SchedulerDispatchBinding,
     ) -> SchedulerJobDispatchResult:
+        """确保派发（幂等）：保证派发记录存在并返回当前派发结果。"""
         binding = rebuild_scheduler_dispatch_binding(request)
         result = self.__repository.ensure_dispatch(binding)
         return rebuild_scheduler_job_ensure_dispatch_result(
@@ -66,6 +78,7 @@ class SchedulerJobStateV3Service:
         self,
         request: SchedulerDispatchBinding,
     ) -> SchedulerJobDispatchResult:
+        """提交派发（committed 阶段）：确认派发完成并推进任务状态。"""
         binding = rebuild_scheduler_dispatch_binding(request)
         result = self.__repository.commit_dispatch(binding)
         return rebuild_scheduler_job_dispatch_result(

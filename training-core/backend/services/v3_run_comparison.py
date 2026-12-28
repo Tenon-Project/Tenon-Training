@@ -22,6 +22,12 @@ _MAX_POINTS = 200
 
 
 def _run_ids(values: tuple[object, ...] | list[object]) -> tuple[str, ...]:
+    """校验并规范化 run id 列表：去空白、uuid 归一、去重，数量 1-12。
+
+    Raises:
+        TypeError: 值不是数组或元素不是字符串时抛出。
+        ValueError: 元素为空、超长或数量越界时抛出。
+    """
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
         raise TypeError("run_ids 必须是数组")
     normalized: list[str] = []
@@ -49,6 +55,20 @@ def _names(
     field: str,
     maximum_items: int,
 ) -> tuple[str, ...] | None:
+    """校验并规范化名称列表（去空白、去重、长度与数量上限）。
+
+    Args:
+        values: 原始值（None 表示不过滤）。
+        field: 字段名（用于错误信息）。
+        maximum_items: 数量上限。
+
+    Returns:
+        规范化元组；输入为 None 或空列表时返回 None。
+
+    Raises:
+        TypeError: 值不是数组或元素不是字符串时抛出。
+        ValueError: 元素非法或数量超限时抛出。
+    """
     if values is None:
         return None
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
@@ -70,6 +90,7 @@ def _names(
 
 
 def _points(value: object) -> int:
+    """校验降采样点数上限（None 取默认，否则 10-200）。"""
     if value is None:
         return _DEFAULT_MAX_POINTS
     if type(value) is not int or not 10 <= value <= _MAX_POINTS:
@@ -78,6 +99,7 @@ def _points(value: object) -> int:
 
 
 def _metric_direction(name: str) -> str:
+    """按指标名推断优化方向：含 loss/error 等为 minimize，否则 maximize。"""
     lowered = name.lower()
     if any(token in lowered for token in ("loss", "error", "wer", "cer", "perplexity", "ppl")):
         return "minimize"
@@ -86,6 +108,8 @@ def _metric_direction(name: str) -> str:
 
 @dataclass(frozen=True)
 class RunSummaryDTO:
+    """运行摘要 DTO：对比视图中的单个运行基本信息。"""
+
     id: str
     name: str
     status: str
@@ -99,6 +123,7 @@ class RunSummaryDTO:
 
     @classmethod
     def from_record(cls, record: TrackingRunReadRecord) -> "RunSummaryDTO":
+        """从只读仓储记录构造运行摘要 DTO。"""
         return cls(
             id=record.id,
             name=record.name,
@@ -115,6 +140,8 @@ class RunSummaryDTO:
 
 @dataclass(frozen=True)
 class MetricPointDTO:
+    """指标采样点 DTO：步数、值与墙钟时间。"""
+
     step: int
     value: str
     wall_time: str | None
@@ -122,6 +149,8 @@ class MetricPointDTO:
 
 @dataclass(frozen=True)
 class RunMetricSeriesDTO:
+    """单个运行的指标序列 DTO：降采样后的点、原始点数与降采样标志。"""
+
     run_id: str
     points: tuple[MetricPointDTO, ...]
     raw_points: int
@@ -130,6 +159,8 @@ class RunMetricSeriesDTO:
 
 @dataclass(frozen=True)
 class MetricComparisonDTO:
+    """指标对比 DTO：指标名、优化方向与各运行序列。"""
+
     name: str
     direction: str
     per_run: tuple[RunMetricSeriesDTO, ...]
@@ -137,30 +168,40 @@ class MetricComparisonDTO:
 
 @dataclass(frozen=True)
 class RunValueDTO:
+    """单运行单键值 DTO。"""
+
     run_id: str
     value: str
 
 
 @dataclass(frozen=True)
 class ParameterComparisonDTO:
+    """参数对比 DTO：参数键与各运行取值。"""
+
     key: str
     values: tuple[RunValueDTO, ...]
 
 
 @dataclass(frozen=True)
 class TagComparisonDTO:
+    """标签对比 DTO：标签键与各运行取值。"""
+
     key: str
     values: tuple[RunValueDTO, ...]
 
 
 @dataclass(frozen=True)
 class RankingItemDTO:
+    """排名条目 DTO：运行 id 与其指标值。"""
+
     run_id: str
     value: str
 
 
 @dataclass(frozen=True)
 class MetricRankingDTO:
+    """指标排名 DTO：方向、条目前十与最优运行 id。"""
+
     name: str
     direction: str
     items: tuple[RankingItemDTO, ...]
@@ -169,6 +210,8 @@ class MetricRankingDTO:
 
 @dataclass(frozen=True)
 class RunComparisonDTO:
+    """运行对比聚合 DTO：运行摘要、指标、参数、标签与排名。"""
+
     runs: tuple[RunSummaryDTO, ...]
     metrics: tuple[MetricComparisonDTO, ...]
     params: tuple[ParameterComparisonDTO, ...]
@@ -177,6 +220,7 @@ class RunComparisonDTO:
 
 
 def _downsample(points: tuple[MetricPointDTO, ...], maximum: int) -> tuple[MetricPointDTO, ...]:
+    """等间距降采样：保留首尾点，超出上限时按索引均匀抽样。"""
     if len(points) <= maximum:
         return points
     last_index = len(points) - 1
@@ -191,6 +235,7 @@ def _downsample(points: tuple[MetricPointDTO, ...], maximum: int) -> tuple[Metri
 
 
 def _decimal(value: str) -> Decimal | None:
+    """把字符串解析为有限 Decimal；解析失败或非有限值返回 None。"""
     try:
         result = Decimal(value)
     except (InvalidOperation, ValueError, TypeError):
@@ -204,6 +249,11 @@ class RunComparisonV3Service:
     __slots__ = ("__access", "__runs", "__reads")
 
     def __init__(self, data):
+        """初始化运行对比服务。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+        """
         self.__access = ProjectAccessRepository(data)
         self.__runs = TrackingRunReadRepository(data)
         self.__reads = RunComparisonReadRepository(data)
@@ -219,6 +269,25 @@ class RunComparisonV3Service:
         param_keys: tuple[object, ...] | list[object] | None = None,
         max_points: int | None = _DEFAULT_MAX_POINTS,
     ) -> RunComparisonDTO:
+        """聚合多个运行的指标曲线、参数、标签与指标排名。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            run_ids: 待对比的运行 id（1-12 个）。
+            metric_names: 可选的指标名过滤（上限 30）。
+            param_keys: 可选的参数键过滤（上限 50）。
+            max_points: 每条序列最大点数（10-200）。
+
+        Returns:
+            运行对比聚合 DTO。
+
+        Raises:
+            TypeError: 参数类型不符时抛出。
+            ValueError: 参数取值越界时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         normalized_run_ids = _run_ids(run_ids)
         normalized_metric_names = _names(
@@ -335,6 +404,8 @@ class RunComparisonV3Service:
 
 @dataclass(frozen=True)
 class VisualizationDimensionDTO:
+    """可视化维度 DTO：维度名、类型（param/metric）、键与方向。"""
+
     name: str
     kind: str
     key: str
@@ -343,6 +414,8 @@ class VisualizationDimensionDTO:
 
 @dataclass(frozen=True)
 class VisualizationPointDTO:
+    """可视化点 DTO：运行 id、展示名与各维度取值。"""
+
     run_id: str
     run_name: str
     values: tuple[tuple[str, str | None], ...]
@@ -350,12 +423,15 @@ class VisualizationPointDTO:
 
 @dataclass(frozen=True)
 class ParallelCoordinatesDTO:
+    """平行坐标图 DTO：运行摘要、维度与点集。"""
+
     runs: tuple[RunSummaryDTO, ...]
     dimensions: tuple[VisualizationDimensionDTO, ...]
     points: tuple[VisualizationPointDTO, ...]
 
 
 def _visual_run_ids(values: tuple[object, ...] | list[object]) -> tuple[str, ...]:
+    """校验并规范化可视化 run id 列表：uuid 归一、去重，数量 2-30。"""
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
         raise TypeError("run_ids 必须是数组")
     normalized: list[str] = []
@@ -377,11 +453,16 @@ def _visual_run_ids(values: tuple[object, ...] | list[object]) -> tuple[str, ...
 
 
 class RunVisualizationV3Service:
-    """Build bounded comparison visualizations from declared read repositories."""
+    """从声明式只读仓储构建有界的对比可视化（平行坐标）。"""
 
     __slots__ = ("__access", "__runs", "__reads")
 
     def __init__(self, data):
+        """初始化可视化服务。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+        """
         self.__access = ProjectAccessRepository(data)
         self.__runs = TrackingRunReadRepository(data)
         self.__reads = RunComparisonReadRepository(data)
@@ -397,6 +478,25 @@ class RunVisualizationV3Service:
         param_keys: tuple[object, ...] | list[object] | None = None,
         metric_aggregation: str = "last",
     ) -> ParallelCoordinatesDTO:
+        """构建平行坐标数据：每个运行一个点，维度为参数与聚合后的指标。
+
+        Args:
+            actor_user_id: 调用用户 id。
+            actor_is_superuser: 调用者是否超管。
+            project_id: 项目 id。
+            run_ids: 运行 id（2-30 个）。
+            metric_names: 指标名过滤（上限 20）。
+            param_keys: 参数键过滤（上限 20）。
+            metric_aggregation: 指标聚合方式（last 取最后值，best 按方向取最优）。
+
+        Returns:
+            平行坐标 DTO。
+
+        Raises:
+            TypeError: 参数类型不符时抛出。
+            ValueError: 聚合方式非法或数量越界时抛出。
+            PermissionError: 非超管且非项目成员时抛出。
+        """
         actor_id = require_actor_user_id(actor_user_id)
         if type(actor_is_superuser) is not bool:
             raise TypeError("actor_is_superuser 必须是布尔值")

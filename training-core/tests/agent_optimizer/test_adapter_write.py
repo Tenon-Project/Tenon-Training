@@ -1,4 +1,4 @@
-"""Tests for the write adapter — approval-gated submit_job and kill_job."""
+"""写适配器的测试——审批门控的 submit_job 与 kill_job。"""
 
 from unittest.mock import MagicMock
 
@@ -32,6 +32,7 @@ def mock_plugin(monkeypatch):
 
 @pytest.fixture
 def actor():
+    """最小 actor 载荷：仅身份与项目字段。"""
     return {"user_id": 1, "project_id": "proj-10"}
 
 
@@ -57,6 +58,8 @@ def rich_actor():
 
 
 class TestSubmitJobAutoApprove:
+    """submit_job 自动批准路径：阈值与预算判定。"""
+
     def test_auto_approve_within_threshold(self, mock_plugin, actor):
         """阈值内且预算充足时自动批准提交。"""
         mock_plugin.call_plugin_api.side_effect = [
@@ -108,6 +111,7 @@ class TestSubmitJobAutoApprove:
             assert forwarded["user_id"] == 1
 
     def test_auto_approve_at_exact_threshold(self, mock_plugin, actor):
+        """估算恰好等于阈值时应仍自动批准（边界含等号）。"""
         mock_plugin.call_plugin_api.side_effect = [
             {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
             {"pool_remaining_gpu_hours": "100.0"},
@@ -170,6 +174,7 @@ class TestSubmitJobAutoApprove:
         assert result["status"] == "pending_approval"
 
     def test_missing_project_id(self, mock_plugin, actor):
+        """缺少 project_id 应返回 missing_project_id 错误。"""
         result = execute_write_operation(
             "training.submit_job",
             {"name": "test"},
@@ -180,6 +185,7 @@ class TestSubmitJobAutoApprove:
         assert result["error"] == "missing_project_id"
 
     def test_empty_name_rejected(self, mock_plugin, actor):
+        """空任务名应被拒绝为 invalid_argument。"""
         result = execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "", "experiment_id": "exp-1"},
@@ -190,6 +196,7 @@ class TestSubmitJobAutoApprove:
         assert result["error"] == "invalid_argument"
 
     def test_negative_gpu_hours_rejected(self, mock_plugin, actor):
+        """负数 estimated_gpu_hours 应被拒绝为 invalid_argument。"""
         result = execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": -5,
@@ -201,6 +208,7 @@ class TestSubmitJobAutoApprove:
         assert result["error"] == "invalid_argument"
 
     def test_project_not_found(self, mock_plugin, actor):
+        """项目不存在时应返回 project_not_found 错误。"""
         mock_plugin.call_plugin_api.return_value = None
         result = execute_write_operation(
             "training.submit_job",
@@ -213,7 +221,10 @@ class TestSubmitJobAutoApprove:
 
 
 class TestSubmitJobApprovalGate:
+    """submit_job 审批门控：超阈值发起审批与审批服务异常处理。"""
+
     def test_beyond_threshold_requests_approval(self, mock_plugin, actor, monkeypatch):
+        """估算超阈值时应发起审批并返回 pending_approval。"""
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
         import src.plugin_sdk.services.business_approval as approval_service
         calls = []
@@ -232,6 +243,7 @@ class TestSubmitJobApprovalGate:
         assert calls[0].resource_id == "proj-10"
 
     def test_approval_service_error(self, mock_plugin, actor, monkeypatch):
+        """审批服务抛异常时应归为 approval_service_error。"""
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
         import src.plugin_sdk.services.business_approval as approval_service
         monkeypatch.setattr(approval_service, 'request', lambda _request: (_ for _ in ()).throw(RuntimeError("approval service down")))
@@ -290,6 +302,7 @@ class TestSubmitJobPriorityNormalization:
     """
 
     def _auto_args(self, **extra):
+        """自动批准路径的标准提交参数，可叠加额外字段。"""
         base = {
             "project_id": "proj-10", "name": "test",
             "estimated_gpu_hours": 3.0, "experiment_id": "exp-1",
@@ -298,6 +311,7 @@ class TestSubmitJobPriorityNormalization:
         return base
 
     def _auto_side_effects(self):
+        """自动批准路径的 core 调用序列：项目 → 预算 → 提交结果。"""
         return [
             {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
             {"pool_remaining_gpu_hours": "100.0"},
@@ -305,9 +319,11 @@ class TestSubmitJobPriorityNormalization:
         ]
 
     def _submit_kwargs(self, mock_plugin):
+        """取第三次 core 调用（training.job.submit）的关键字参数。"""
         return mock_plugin.call_plugin_api.call_args_list[2][1]
 
     def test_tier_normal_maps_to_zero(self, mock_plugin, actor):
+        """priority=normal 应映射为 0。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         result = execute_write_operation(
             "training.submit_job", self._auto_args(priority="normal"), actor, mock_plugin)
@@ -315,54 +331,63 @@ class TestSubmitJobPriorityNormalization:
         assert self._submit_kwargs(mock_plugin)["priority"] == 0
 
     def test_tier_high_maps_to_1000(self, mock_plugin, actor):
+        """priority=high 应映射为 1000。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         execute_write_operation(
             "training.submit_job", self._auto_args(priority="high"), actor, mock_plugin)
         assert self._submit_kwargs(mock_plugin)["priority"] == 1000
 
     def test_tier_low_maps_to_minus_1000(self, mock_plugin, actor):
+        """priority=low 应映射为 -1000。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         execute_write_operation(
             "training.submit_job", self._auto_args(priority="low"), actor, mock_plugin)
         assert self._submit_kwargs(mock_plugin)["priority"] == -1000
 
     def test_tier_is_case_insensitive(self, mock_plugin, actor):
+        """档位字符串应大小写不敏感（HIGH 等价 high）。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         execute_write_operation(
             "training.submit_job", self._auto_args(priority="HIGH"), actor, mock_plugin)
         assert self._submit_kwargs(mock_plugin)["priority"] == 1000
 
     def test_int_passthrough(self, mock_plugin, actor):
+        """整数 priority 应原样透传。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         execute_write_operation(
             "training.submit_job", self._auto_args(priority=500), actor, mock_plugin)
         assert self._submit_kwargs(mock_plugin)["priority"] == 500
 
     def test_int_string_parsed(self, mock_plugin, actor):
+        """数字字符串 priority（"250"）应解析为整数。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         execute_write_operation(
             "training.submit_job", self._auto_args(priority="250"), actor, mock_plugin)
         assert self._submit_kwargs(mock_plugin)["priority"] == 250
 
     def test_int_clamped_to_max(self, mock_plugin, actor):
+        """超过上限的整数 priority 应被钳制到 1000。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         execute_write_operation(
             "training.submit_job", self._auto_args(priority=99999), actor, mock_plugin)
         assert self._submit_kwargs(mock_plugin)["priority"] == 1000
 
     def test_int_clamped_to_min(self, mock_plugin, actor):
+        """低于下限的整数 priority 应被钳制到 -1000。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         execute_write_operation(
             "training.submit_job", self._auto_args(priority=-99999), actor, mock_plugin)
         assert self._submit_kwargs(mock_plugin)["priority"] == -1000
 
     def test_none_dropped_from_submit(self, mock_plugin, actor):
+        """priority=None 应从提交参数中剔除而非传 None。"""
         mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
         execute_write_operation(
             "training.submit_job", self._auto_args(priority=None), actor, mock_plugin)
         assert "priority" not in self._submit_kwargs(mock_plugin)
 
     def test_invalid_string_rejected_before_submit(self, mock_plugin, actor):
+        """非法档位字符串应在提交前被拒，不触达 training.job.submit。"""
         mock_plugin.call_plugin_api.side_effect = [
             {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
             {"pool_remaining_gpu_hours": "100.0"},
@@ -375,6 +400,7 @@ class TestSubmitJobPriorityNormalization:
         assert len(mock_plugin.call_plugin_api.call_args_list) == 2
 
     def test_bool_rejected(self, mock_plugin, actor):
+        """布尔值 priority 应被拒绝（bool 不是合法整数输入）。"""
         mock_plugin.call_plugin_api.side_effect = [
             {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
             {"pool_remaining_gpu_hours": "100.0"},
@@ -408,6 +434,7 @@ class TestSubmitJobIdempotencyKey:
     """
 
     def _auto_args(self, **extra):
+        """幂等键测试的标准提交参数（含 config）。"""
         base = {
             "project_id": "proj-10", "name": "test",
             "estimated_gpu_hours": 3.0, "experiment_id": "exp-1",
@@ -417,6 +444,7 @@ class TestSubmitJobIdempotencyKey:
         return base
 
     def _side_effects(self):
+        """幂等键测试的 core 调用序列：项目 → 预算 → 提交结果。"""
         return [
             {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
             {"pool_remaining_gpu_hours": "100.0"},
@@ -424,9 +452,11 @@ class TestSubmitJobIdempotencyKey:
         ]
 
     def _submit_config(self, mock_plugin):
+        """取 training.job.submit 调用中的 config 字段。"""
         return mock_plugin.call_plugin_api.call_args_list[2][1]["config"]
 
     def test_derived_key_injected_into_config(self, mock_plugin, actor):
+        """未提供显式键时应注入 agent-sub: 前缀的派生幂等键。"""
         mock_plugin.call_plugin_api.side_effect = self._side_effects()
         result = execute_write_operation(
             "training.submit_job", self._auto_args(), actor, mock_plugin)
@@ -442,18 +472,21 @@ class TestSubmitJobIdempotencyKey:
         assert _derive_idempotency_key(args, actor) == _derive_idempotency_key(args, actor)
 
     def test_derived_key_differs_for_different_name(self, mock_plugin, actor):
+        """任务名不同应派生不同幂等键。"""
         from backend.agent_optimizer.adapters.training_write import _derive_idempotency_key
         a = self._auto_args(name="job-a")
         b = self._auto_args(name="job-b")
         assert _derive_idempotency_key(a, actor) != _derive_idempotency_key(b, actor)
 
     def test_derived_key_differs_for_different_user(self, mock_plugin, actor):
+        """提交用户不同应派生不同幂等键。"""
         from backend.agent_optimizer.adapters.training_write import _derive_idempotency_key
         args = self._auto_args()
         other = {**actor, "user_id": 99}
         assert _derive_idempotency_key(args, actor) != _derive_idempotency_key(args, other)
 
     def test_explicit_top_level_key_preferred(self, mock_plugin, actor):
+        """顶层显式 idempotency_key 应优先于派生键。"""
         mock_plugin.call_plugin_api.side_effect = self._side_effects()
         execute_write_operation(
             "training.submit_job",
@@ -461,6 +494,7 @@ class TestSubmitJobIdempotencyKey:
         assert self._submit_config(mock_plugin)["idempotency_key"] == "my-client-key-123"
 
     def test_explicit_config_key_preferred(self, mock_plugin, actor):
+        """config 内显式 idempotency_key 应优先于派生键。"""
         mock_plugin.call_plugin_api.side_effect = self._side_effects()
         execute_write_operation(
             "training.submit_job",
@@ -469,6 +503,7 @@ class TestSubmitJobIdempotencyKey:
         assert self._submit_config(mock_plugin)["idempotency_key"] == "cfg-key-xyz"
 
     def test_config_created_when_absent(self, mock_plugin, actor):
+        """参数无 config 时应自动创建并注入幂等键。"""
         mock_plugin.call_plugin_api.side_effect = self._side_effects()
         args = self._auto_args()
         del args["config"]
@@ -478,6 +513,7 @@ class TestSubmitJobIdempotencyKey:
         assert "idempotency_key" in self._submit_config(mock_plugin)
 
     def test_replay_path_injects_key(self, mock_plugin, actor):
+        """审批重放路径同样应注入派生幂等键。"""
         mock_plugin.call_plugin_api.side_effect = [{"id": "job-replay"}]
         result = execute_approved_operation(
             mock_plugin,
@@ -492,7 +528,10 @@ class TestSubmitJobIdempotencyKey:
 
 
 class TestKillJobAutoApprove:
+    """kill_job 自动批准路径：提交者身份与项目访问校验。"""
+
     def test_auto_approve_when_agent_submitted_by_same_user(self, mock_plugin, actor):
+        """同一用户提交的 agent 任务可自动批准取消。"""
         # 项目访问校验通过
         mock_plugin.call_plugin_api.side_effect = [
             {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 1, "version": 3, "project_id": "proj-10"},
@@ -528,6 +567,7 @@ class TestKillJobAutoApprove:
         assert result["state"] == "completed"
 
     def test_requires_approval_when_different_user(self, mock_plugin, actor, monkeypatch):
+        """他人提交的 agent 任务取消应走审批。"""
         mock_plugin.call_plugin_api.side_effect = [
             {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 99, "project_id": "proj-10"},
             {"id": "proj-10", "name": "test-proj"},  # project access check passes
@@ -544,6 +584,7 @@ class TestKillJobAutoApprove:
         assert result["status"] == "pending_approval"
 
     def test_requires_approval_when_not_agent_submitted(self, mock_plugin, actor, monkeypatch):
+        """手动提交的任务取消应走审批。"""
         mock_plugin.call_plugin_api.side_effect = [
             {"id": "job-42", "submitted_via": "manual", "submitted_by_user_id": 1, "project_id": "proj-10"},
             {"id": "proj-10", "name": "test-proj"},  # project access check passes
@@ -560,6 +601,7 @@ class TestKillJobAutoApprove:
         assert result["status"] == "pending_approval"
 
     def test_missing_job_id(self, mock_plugin, actor):
+        """缺少 job_id 应返回 missing_job_id 错误。"""
         result = execute_write_operation(
             "training.kill_job",
             {},
@@ -570,6 +612,7 @@ class TestKillJobAutoApprove:
         assert result["error"] == "missing_job_id"
 
     def test_job_not_found(self, mock_plugin, actor):
+        """任务不存在时应返回 job_not_found 错误。"""
         mock_plugin.call_plugin_api.return_value = None
         result = execute_write_operation(
             "training.kill_job",
@@ -613,6 +656,8 @@ class TestKillJobAutoApprove:
 
 
 class TestApprovalCallback:
+    """审批通过后的回调重放：预算复查与项目访问校验。"""
+
     def test_execute_approved_submit(self, mock_plugin, actor):
         """审批通过后重放 submit_job — 预算仍需再次检查。"""
         mock_plugin.call_plugin_api.side_effect = [
@@ -672,6 +717,7 @@ class TestApprovalCallback:
         assert result["error"] == "project_access_denied"
 
     def test_execute_approved_kill_job_not_found(self, mock_plugin, actor):
+        """重放 kill_job 时任务不存在应返回 job_not_found。"""
         mock_plugin.call_plugin_api.return_value = None
         result = execute_approved_operation(
             mock_plugin,
@@ -683,6 +729,7 @@ class TestApprovalCallback:
         assert result["error"] == "job_not_found"
 
     def test_execute_approved_unknown_operation(self, mock_plugin, actor):
+        """重放未知写操作应返回失败。"""
         result = execute_approved_operation(
             mock_plugin,
             "training.delete_secret",
@@ -693,6 +740,8 @@ class TestApprovalCallback:
 
 
 class TestPhase4Writes:
+    """Phase4 领域写操作（环境预设修改/数据集/项目/实验/预设删除）的分发与审批门控。"""
+
     @pytest.mark.parametrize(
         "operation,args,plugin_api,success_field",
         [
@@ -711,6 +760,7 @@ class TestPhase4Writes:
     def test_pending_domain_approval_is_returned(
         self, mock_plugin, actor, operation, args, plugin_api, success_field,
     ):
+        """领域返回 pending_approval 时应原样透出审批状态与 ID。"""
         mock_plugin.call_plugin_api.return_value = {
             success_field: False,
             "state": "pending_approval",
@@ -744,6 +794,7 @@ class TestPhase4Writes:
         ],
     )
     def test_domain_success_is_returned(self, mock_plugin, actor, operation, args, result):
+        """领域操作成功时应透出 success/state/approval_id。"""
         mock_plugin.call_plugin_api.return_value = result
 
         response = execute_write_operation(operation, args, actor, mock_plugin)
@@ -753,6 +804,7 @@ class TestPhase4Writes:
         assert response["approval_id"] == "approval-1"
 
     def test_approval_unavailable_is_not_reported_as_success(self, mock_plugin, actor):
+        """审批服务不可用不得伪装成成功，应归为 approval_unavailable。"""
         mock_plugin.call_plugin_api.return_value = {
             "deleted": False,
             "state": "pending_approval_unavailable",
@@ -780,6 +832,7 @@ class TestPhase4Writes:
     def test_invalid_phase4_arguments_fail_before_domain_call(
         self, mock_plugin, actor, operation, args, error,
     ):
+        """非法参数应在触达领域调用前被拒（core API 零调用）。"""
         result = execute_write_operation(operation, args, actor, mock_plugin)
 
         assert result["success"] is False
@@ -788,7 +841,10 @@ class TestPhase4Writes:
 
 
 class TestUnknownWriteOperation:
+    """未知写操作的分发兜底。"""
+
     def test_unknown_operation_returns_error(self, mock_plugin, actor):
+        """未知写操作应返回含 unknown write operation 的错误。"""
         result = execute_write_operation(
             "training.delete_secret",
             {},
@@ -800,6 +856,8 @@ class TestUnknownWriteOperation:
 
 
 class TestActorContextAsNonDict:
+    """actor_context 缺失/非 dict 时的容错行为。"""
+
     def test_non_dict_actor_handled(self, mock_plugin, monkeypatch):
         """非 dict actor_context 在提交超阈值时走审批，不应崩溃。"""
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"}

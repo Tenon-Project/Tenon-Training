@@ -32,6 +32,18 @@ _REQUEST_FIELDS = frozenset({
 
 
 def _request(value: object) -> SchedulerDispatchBinding:
+    """严格校验派发请求字段并构造 SchedulerDispatchBinding。
+
+    Args:
+        value: 原始请求 dict（必须恰好包含固定字段集合）。
+
+    Returns:
+        类型化的派发绑定对象。
+
+    Raises:
+        TypeError: 字段集合、allocation_ids 或 transitioned_at 类型不符时抛出。
+        ValueError: transitioned_at 不是规范 UTC ISO 字符串时抛出。
+    """
     if type(value) is not dict or frozenset(value) != _REQUEST_FIELDS:
         raise TypeError("Scheduler dispatch 请求必须是精确固定字段 dict")
     allocation_ids = value["allocation_ids"]
@@ -62,6 +74,19 @@ def _request(value: object) -> SchedulerDispatchBinding:
 
 
 def _response(value: object, *, delegation_reference: str = "") -> dict[str, object]:
+    """严格校验派发结果 shape 并序列化为跨插件响应字典。
+
+    Args:
+        value: 派发结果对象。
+        delegation_reference: 可选的委托凭证引用。
+
+    Returns:
+        含 phase、replayed、delegation_reference 与 job 投影的字典。
+
+    Raises:
+        TypeError: 结果或 job 类型不匹配时抛出。
+        ValueError: 结果或 job 字段 shape 不符时抛出。
+    """
     if type(value) is not SchedulerJobDispatchResult:
         raise TypeError("Scheduler dispatch 结果类型无效")
     raw = tuple(value)
@@ -94,6 +119,19 @@ def _response(value: object, *, delegation_reference: str = "") -> dict[str, obj
 
 
 def _dispatch(value: object, *, operation: str) -> dict[str, object]:
+    """执行派发操作：校验 core 进程内调度器身份后走状态机并返回响应。
+
+    Args:
+        value: 原始派发请求。
+        operation: 操作类型（ensure / commit）。
+
+    Returns:
+        序列化后的派发结果字典（ensure 附委托凭证引用）。
+
+    Raises:
+        PermissionError: 调用方非 core 进程内调度器或无法建立可信委托时抛出。
+        ValueError: operation 非法时抛出。
+    """
     from ..dtos import CORE_PLUGIN_ID, is_core_process_caller
 
     raw_caller = get_caller_plugin_id()
@@ -133,10 +171,12 @@ def _dispatch(value: object, *, operation: str) -> dict[str, object]:
 
 
 def ensure_dispatch_from_plugin_api(value: object) -> dict[str, object]:
+    """plugin API 入口：确保派发并签发 runner 委托凭证。"""
     return _dispatch(value, operation="ensure")
 
 
 def commit_dispatch_from_plugin_api(value: object) -> dict[str, object]:
+    """plugin API 入口：提交派发并推进任务状态。"""
     return _dispatch(value, operation="commit")
 
 
