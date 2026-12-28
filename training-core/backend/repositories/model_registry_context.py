@@ -30,6 +30,7 @@ def _same_project(value: object, project_id: object) -> bool:
 
 
 def _timestamp(value: object) -> str | None:
+    """将 Host 返回的时间值归一化为 ISO 字符串；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -38,6 +39,7 @@ def _timestamp(value: object) -> str | None:
 
 
 def _text(value: object) -> str:
+    """把任意值转为去空白文本。"""
     return str(value or "").strip()
 
 
@@ -46,6 +48,7 @@ def _dataset_context(
     project_id: str,
     version_id: str | None,
 ) -> dict[str, object] | None:
+    """解析数据集版本上下文；跨项目引用返回 None 防止 IDOR。"""
     if not version_id:
         return None
     version = repository.get("DatasetVersion", version_id)
@@ -68,6 +71,7 @@ def _environment_context(
     project_id: str,
     version_id: str | None,
 ) -> dict[str, object] | None:
+    """解析环境预设版本上下文；跨项目引用返回 None 防止 IDOR。"""
     if not version_id:
         return None
     version = repository.get_version(version_id)
@@ -88,6 +92,7 @@ def _environment_context(
 
 
 def _run_context(run: TrackingRunReadRecord | None) -> dict[str, object] | None:
+    """把 tracking run 记录整理为展示用上下文。"""
     if run is None:
         return None
     return {
@@ -106,6 +111,7 @@ def _job_context(
     project_id: str,
     job: TrainingJobDTO | None,
 ) -> tuple[dict[str, object] | None, dict[str, object] | None, dict[str, object] | None]:
+    """解析来源任务及其数据集/环境上下文，返回 (任务, 数据集, 环境) 三元组。"""
     if job is None or not _same_project(job.project_id, project_id):
         return None, None, None
     experiment = ExperimentReadRepository(data).get_for_project(project_id, job.experiment_id)
@@ -134,6 +140,7 @@ def _job_context(
 
 
 def _artifact_context(artifact: ArtifactRecord | None, project_id: str) -> dict[str, object] | None:
+    """把产物记录整理为展示用上下文；已删除或跨项目返回 None。"""
     if artifact is None or not _same_project(artifact.project_id, project_id) or artifact.deleted:
         return None
     return {
@@ -149,12 +156,14 @@ def _artifact_context(artifact: ArtifactRecord | None, project_id: str) -> dict[
 
 
 def _metric_value(value: object) -> object:
+    """把非 JSON 原生类型的指标值降级为字符串表示。"""
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     return str(value)
 
 
 def _evaluation_context(evaluation: EvaluationRecord, project_id: str) -> dict[str, object] | None:
+    """把评估记录整理为展示用上下文；跨项目返回 None 防止 IDOR。"""
     if not _same_project(evaluation.project_id, project_id):
         return None
     return {

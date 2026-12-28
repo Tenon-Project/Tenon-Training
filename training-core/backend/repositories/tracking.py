@@ -1,4 +1,4 @@
-"""Declared persistence for tracking runs, attempts, metrics, and lineage."""
+"""训练 TrackingRun、尝试、指标与血缘的声明式数据持久化。"""
 
 from __future__ import annotations
 
@@ -70,11 +70,13 @@ VERSIONED = frozenset({"TrackingRun", "TrackingTag", "TrackingMetricAgg", "Train
 
 
 def stable_key(prefix: str, *values: object) -> str:
+    """以 SHA-256 摘要派生稳定的幂等键。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
     return f"{prefix}:{digest}"
 
 
 def _time(value: object) -> datetime | None:
+    """把时间值解析为 datetime；空值返回 None，字符串支持 Z 后缀。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -83,16 +85,19 @@ def _time(value: object) -> datetime | None:
 
 
 def _optional(value: object) -> str | None:
+    """把空值（None 或空串）规范化为 None，其余转为字符串。"""
     return None if value in (None, "") else str(value)
 
 
 def _mapping(value: object) -> Mapping[str, object]:
+    """校验 JSON 对象字段并复制为普通 dict。"""
     if not isinstance(value, Mapping):
         raise ValueError("Tracking Host JSON 对象无效")
     return dict(value)
 
 
 def _tuple(value: object) -> tuple[object, ...]:
+    """校验 JSON 列表字段并复制为元组。"""
     if not isinstance(value, (list, tuple)):
         raise ValueError("Tracking Host JSON 列表无效")
     return tuple(value)
@@ -100,6 +105,8 @@ def _tuple(value: object) -> tuple[object, ...]:
 
 @dataclass(frozen=True, slots=True)
 class TrackingRecord:
+    """Tracking 各模型的统一只读记录：全模型字段并集，按 model 区分。"""
+
     model: str
     id: str
     project_id: str = ""
@@ -166,6 +173,7 @@ class TrackingRecord:
 
     @classmethod
     def from_dto(cls, model: str, value) -> "TrackingRecord":
+        """从 Host 返回的 RecordDTO 构造统一记录；版本化模型严格校验并发版本。"""
         fields = value.fields
         if set(fields) != set(FIELDS[model]):
             raise ValueError(f"{model} Host 返回字段无效")
@@ -236,12 +244,16 @@ class TrackingRecord:
 
 
 class TrackingRepository:
+    """Tracking 通用仓储：按模型名的读取、幂等创建与 CAS 更新原语。"""
+
     __slots__ = ("data",)
 
     def __init__(self, data) -> None:
+        """保存 DataClient 句柄。"""
         self.data = data
 
     def first(self, model: str, filters=(), *, ordering=()) -> TrackingRecord | None:
+        """按过滤与排序读取指定模型首条记录；无命中返回 None。"""
         page = self.data.repository(model).list(DataQuery(
             filters=tuple(filters), ordering=tuple(ordering), page_size=1,
             select=FIELDS[model],
@@ -249,9 +261,11 @@ class TrackingRepository:
         return TrackingRecord.from_dto(model, page.records[0]) if page.records else None
 
     def get(self, model: str, record_id: str) -> TrackingRecord | None:
+        """按主键读取指定模型记录；不存在返回 None。"""
         return self.first(model, (DataFilter("id", "eq", record_id),))
 
     def list(self, model: str, filters=(), *, ordering=(), maximum=500):
+        """读取指定模型的记录列表；总数超过 maximum 抛错。"""
         page = self.data.repository(model).list(DataQuery(
             filters=tuple(filters), ordering=tuple(ordering), page_size=maximum,
             select=FIELDS[model],
@@ -261,6 +275,7 @@ class TrackingRepository:
         return tuple(TrackingRecord.from_dto(model, value) for value in page.records)
 
     def page(self, model: str, filters=(), *, ordering=(), page=1, page_size=500):
+        """分页读取指定模型记录；返回记录元组与总行数。"""
         result = self.data.repository(model).list(DataQuery(
             filters=tuple(filters), ordering=tuple(ordering), page=page,
             page_size=page_size, select=FIELDS[model],
@@ -271,6 +286,7 @@ class TrackingRepository:
         )
 
     def all(self, model: str, filters=(), *, ordering=(), maximum=10_000):
+        """分页读取全部记录直至达到 maximum；超限抛错拒绝截断。"""
         records = []
         page_number = 1
         while True:
@@ -289,12 +305,14 @@ class TrackingRepository:
             page_number += 1
 
     def create(self, model: str, values: Mapping[str, object], *, write_key: str):
+        """以幂等键创建指定模型记录。"""
         value = self.data.repository(model).create(
             CreateRecord(dict(values)), idempotency_key=write_key, select=FIELDS[model],
         )
         return TrackingRecord.from_dto(model, value)
 
     def update(self, current: TrackingRecord, changes: Mapping[str, object]):
+        """以 CAS 更新版本化模型记录；非版本化模型抛错。"""
         if current.model not in VERSIONED:
             raise ValueError(f"{current.model} 不支持更新")
         value = self.data.repository(current.model).update(
@@ -307,6 +325,7 @@ class TrackingRepository:
         self, *, event_type: str, aggregate_id: str, project_id: str,
         payload: Mapping[str, object], generation: object,
     ) -> None:
+        """写入 Tracking 领域事件 outbox，幂等键由事件类型、聚合与代次派生。"""
         self.data.repository("JobOutboxEvent").create(
             CreateRecord({
                 "aggregate_id": aggregate_id, "project_id": project_id,
@@ -320,6 +339,7 @@ class TrackingRepository:
     def mirror_job_metric(
         self, *, job_id: str, project_id: str, step: int, name: str, value: Decimal,
     ) -> None:
+        """把 Tracking 指标镜像到 TrainingJobMetric；同任务同步骤同名幂等跳过。"""
         repository = self.data.repository("TrainingJobMetric")
         page = repository.list(DataQuery(
             filters=(

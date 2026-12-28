@@ -1,4 +1,4 @@
-"""Declared-data persistence for experiment CRUD, analysis, and deletion."""
+"""声明式数据持久化：实验的增删改查、分析数据读取与级联删除。"""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ _TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "preempted"})
 
 
 def _datetime(value: object) -> datetime | None:
+    """将 Host 返回的时间值解析为 datetime；空值返回 None，ISO 字符串按 UTC 处理。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -49,6 +50,7 @@ def _datetime(value: object) -> datetime | None:
 
 
 def _mapping(value: object, *, default: Mapping[str, object] | None = None) -> Mapping[str, object]:
+    """将 Host 返回的 JSON 字段拷贝为 dict；None 时返回默认值。"""
     if value is None and default is not None:
         return dict(default)
     if not isinstance(value, Mapping):
@@ -57,6 +59,7 @@ def _mapping(value: object, *, default: Mapping[str, object] | None = None) -> M
 
 
 def _list(value: object) -> tuple[object, ...]:
+    """将 Host 返回的 JSON 列表字段拷贝为元组。"""
     if not isinstance(value, (list, tuple)):
         raise ValueError("Host 返回 JSON 列表无效")
     return tuple(value)
@@ -64,6 +67,8 @@ def _list(value: object) -> tuple[object, ...]:
 
 @dataclass(frozen=True, slots=True)
 class ExperimentRecord:
+    """实验记录，含代码仓库溯源字段与 Host 并发版本号。"""
+
     id: str
     project_id: str
     name: str
@@ -79,6 +84,7 @@ class ExperimentRecord:
 
     @classmethod
     def from_dto(cls, value: RecordDTO) -> "ExperimentRecord":
+        """从 Host 返回的 RecordDTO 构造实验记录，并校验并发版本号一致。"""
         fields = value.fields
         if type(value.version) is not int or int(fields["version"]) != value.version:
             raise ValueError("Experiment Host 并发版本无效")
@@ -95,6 +101,8 @@ class ExperimentRecord:
 
 @dataclass(frozen=True, slots=True)
 class ExperimentPage:
+    """实验分页结果，可附带各实验运行中任务数。"""
+
     records: tuple[ExperimentRecord, ...]
     total: int
     page: int
@@ -104,6 +112,8 @@ class ExperimentPage:
 
 @dataclass(frozen=True, slots=True)
 class ExperimentDraft:
+    """创建实验时通过校验的草稿字段。"""
+
     project_id: str
     name: str
     description: str
@@ -114,6 +124,8 @@ class ExperimentDraft:
 
 @dataclass(frozen=True, slots=True)
 class AnalysisJobRecord:
+    """训练任务的分析视图记录，含 GPU 申请、时长与 repro bundle 等字段。"""
+
     id: str
     experiment_id: str
     project_id: str
@@ -138,6 +150,7 @@ class AnalysisJobRecord:
 
     @classmethod
     def from_dto(cls, value: RecordDTO) -> "AnalysisJobRecord":
+        """从 Host 返回的 RecordDTO 构造任务分析记录，GPU 时长用 Decimal 保留精度。"""
         fields = value.fields
         if type(value.version) is not int or int(fields["version"]) != value.version:
             raise ValueError("TrainingJob Host 并发版本无效")
@@ -169,6 +182,8 @@ class AnalysisJobRecord:
 
 @dataclass(frozen=True, slots=True)
 class MetricRecord:
+    """任务训练指标采样记录。"""
+
     id: str
     job_id: str
     step: int
@@ -179,6 +194,8 @@ class MetricRecord:
 
 @dataclass(frozen=True, slots=True)
 class ArtifactRecord:
+    """任务产物记录，含对象存储 key 与逻辑路径。"""
+
     id: str
     job_id: str
     object_key: str
@@ -188,6 +205,8 @@ class ArtifactRecord:
 
 @dataclass(frozen=True, slots=True)
 class CheckpointRecord:
+    """检查点记录，含最新/最优标记与评估指标值。"""
+
     id: str
     artifact_id: str
     job_id: str
@@ -200,6 +219,8 @@ class CheckpointRecord:
 
 
 class ExperimentRepository:
+    """实验仓储：实验本体读写、分析数据聚合与级联删除。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
@@ -207,9 +228,11 @@ class ExperimentRepository:
 
     @staticmethod
     def _experiment(value: RecordDTO) -> ExperimentRecord:
+        """将 Host 返回的 RecordDTO 转换为实验记录。"""
         return ExperimentRecord.from_dto(value)
 
     def get(self, experiment_id: str, *, repository=None) -> ExperimentRecord | None:
+        """按主键读取单个实验；不存在时返回 None。"""
         target = repository or self.__data.repository("Experiment")
         value = target.get(key=RecordKey(experiment_id), select=_EXPERIMENT_FIELDS)
         return None if value is None else self._experiment(value)
@@ -235,6 +258,7 @@ class ExperimentRepository:
         }
 
     def list_for_project(self, project_id: str, *, page: int, page_size: int, sort_by: str = 'created_at', descending: bool = True) -> ExperimentPage:
+        """分页列出项目内实验，支持指定排序字段与方向。"""
         result = self.__data.repository("Experiment").list(DataQuery(
             filters=(DataFilter("project_id", "eq", project_id),),
             ordering=(DataSort(sort_by, 'desc' if descending else 'asc'), DataSort("id", "desc")),
@@ -281,6 +305,15 @@ class ExperimentRepository:
         return counts
 
     def create(self, draft: ExperimentDraft, *, idempotency_key: str) -> ExperimentRecord:
+        """幂等创建实验并在同一事务写入创建 outbox 事件。
+
+        Args:
+            draft: 已通过校验的实验草稿。
+            idempotency_key: 幂等键。
+
+        Returns:
+            新建的实验记录。
+        """
         with self.__data.transaction() as transaction:
             experiments = transaction.repository("Experiment")
             value = experiments.create(CreateRecord({
@@ -303,6 +336,7 @@ class ExperimentRepository:
     def list_jobs(
         self, experiment_id: str, *, requested_ids: tuple[str, ...] = (), limit: int = 8,
     ) -> tuple[AnalysisJobRecord, ...]:
+        """列出实验下未归档的任务，可限定任务 ID 或按提交时间取前 N 条。"""
         filters = [
             DataFilter("experiment_id", "eq", experiment_id),
             DataFilter("archived_at", "is_null", True),
@@ -318,6 +352,7 @@ class ExperimentRepository:
     def list_metrics(
         self, job_ids: tuple[str, ...], *, metric_names: tuple[str, ...] = (),
     ) -> tuple[MetricRecord, ...]:
+        """分页拉取指定任务（可选限定指标名）的全部训练指标采样。"""
         filters = [DataFilter("job_id", "in", job_ids)]
         if metric_names:
             filters.append(DataFilter("name", "in", metric_names))
@@ -343,6 +378,7 @@ class ExperimentRepository:
     def list_tracking_params(
         self, job_ids: tuple[str, ...], *, project_id: str = "",
     ) -> dict[str, dict[str, str]]:
+        """按任务聚合其最新 tracking run 的全部超参数键值。"""
         if not job_ids:
             return {}
         run_filters = [DataFilter("job_id", "in", job_ids)]
@@ -389,6 +425,7 @@ class ExperimentRepository:
     def checkpoint_recommendations(
         self, job_ids: tuple[str, ...],
     ) -> dict[str, tuple[CheckpointRecord, ArtifactRecord]]:
+        """为每个任务挑选推荐检查点（最优优先、最新次之）并关联产物记录。"""
         if not job_ids:
             return {}
         artifacts_page = self.__data.repository("TrainingArtifact").list(DataQuery(
@@ -439,6 +476,7 @@ class ExperimentRepository:
 
     @staticmethod
     def _delete_matching(repository, filters: tuple[DataFilter, ...]) -> None:
+        """循环分页删除匹配过滤条件的全部记录，逐条带并发版本号。"""
         while True:
             page = repository.list(DataQuery(filters=filters, page_size=500))
             if not page.records:
@@ -447,6 +485,17 @@ class ExperimentRepository:
                 repository.delete(RecordKey(item.key.id), expected_version=item.version)
 
     def delete(self, current: ExperimentRecord, *, approval_id: str, actor_user_id: int) -> None:
+        """删除实验及其全部关联任务、指标、日志与产物对象，写入删除 outbox 事件。
+
+        Args:
+            current: 调用方持有的实验记录，用于并发版本校验。
+            approval_id: 关联审批 ID，写入 outbox 载荷。
+            actor_user_id: 操作者用户 ID，写入 outbox 载荷。
+
+        Raises:
+            NotFound: 实验不存在。
+            Conflict: 实验被并发修改、任务数超限或仍有未结束任务。
+        """
         from ..services.job_deletion import (touch_project_scope, assert_scope_independent_assets,
                                              assert_scope_no_retained_artifacts)
         with self.__data.transaction() as transaction:

@@ -1,8 +1,8 @@
-"""Frozen dataclass DTOs returned by ``scheduler.*`` plugin APIs.
+"""``scheduler.*`` 插件 API 返回的冻结 dataclass DTO。
 
-Per AGENTS.md cross-plugin invariant: every plugin API must return immutable
-DTOs, never ORM models. Callers (UI, agent-optimizer, training-core for
-sanity check) consume these as opaque snapshots.
+遵循 AGENTS.md 跨插件不变量：每个插件 API 必须返回不可变 DTO，绝不返回
+ORM 模型。调用方（UI、agent-optimizer、training-core 健全性检查）把这些
+DTO 当作不透明快照消费。
 """
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from typing import Mapping
 
 @dataclass(frozen=True)
 class GpuAllocationDTO:
+    """GPU 分配记录快照：分配 id、任务、节点与设备身份。"""
+
     allocation_id: str
     job_id: str
     node_uuid: str
@@ -26,6 +28,8 @@ class GpuAllocationDTO:
 
 @dataclass(frozen=True)
 class QueueEntryDTO:
+    """队列条目快照：任务、优先级、状态与尝试次数。"""
+
     entry_id: str
     job_id: str
     priority: int
@@ -37,6 +41,8 @@ class QueueEntryDTO:
 
 @dataclass(frozen=True)
 class QueueSnapshotDTO:
+    """队列快照：按状态分组的条目与状态计数。"""
+
     waiting: tuple[QueueEntryDTO, ...]
     allocating: tuple[QueueEntryDTO, ...]
     ready: tuple[QueueEntryDTO, ...]
@@ -46,6 +52,8 @@ class QueueSnapshotDTO:
 
 @dataclass(frozen=True)
 class NodeCapacityDTO:
+    """节点容量快照：按厂商的 GPU 总量/空闲量与 CPU/内存规格。"""
+
     node_uuid: str
     total_by_vendor: Mapping[str, int]
     free_by_vendor: Mapping[str, int]
@@ -70,6 +78,8 @@ class NodeCapacityDeviceDTO:
 
 @dataclass(frozen=True)
 class ClusterCapacityDTO:
+    """集群容量快照：按厂商的 GPU 总量/空闲量、节点明细与 CPU 节点数。"""
+
     total_gpus_by_vendor: Mapping[str, int]
     free_gpus_by_vendor: Mapping[str, int]
     by_node: tuple[NodeCapacityDTO, ...]
@@ -106,6 +116,8 @@ class GpuInventoryNodeDTO:
 
 @dataclass(frozen=True)
 class GpuInventorySummaryDTO:
+    """GPU 库存摘要：节点数、GPU 总量/空闲量与可调度节点数。"""
+
     node_count: int
     gpu_total: int
     gpu_idle: int
@@ -114,6 +126,8 @@ class GpuInventorySummaryDTO:
 
 @dataclass(frozen=True)
 class GpuInventoryDTO:
+    """GPU 库存快照：节点明细、摘要与最近同步时间。"""
+
     nodes: tuple[GpuInventoryNodeDTO, ...]
     summary: GpuInventorySummaryDTO
     last_sync_at: str
@@ -121,6 +135,8 @@ class GpuInventoryDTO:
 
 @dataclass(frozen=True)
 class ResourcePoolDeviceDTO:
+    """资源池设备成员：节点与加速器 id。"""
+
     node_uuid: str
     accelerator_id: str
 
@@ -165,6 +181,8 @@ class GpuDeviceSpecDTO:
 
 @dataclass(frozen=True)
 class ResourcePoolDTO:
+    """资源池完整快照：标识、加速器后端、版本约束与节点/设备成员。"""
+
     pool_id: str
     slug: str
     name: str

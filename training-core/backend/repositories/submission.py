@@ -1,4 +1,4 @@
-"""Declared-data unit of work for atomic two-tier training-job reservation."""
+"""训练任务原子双层额度预留的声明式数据工作单元。"""
 
 from __future__ import annotations
 
@@ -57,6 +57,7 @@ _RUNTIME_FIELDS = frozenset({
 
 
 def _submission_fingerprint(values: Mapping[str, object]) -> str:
+    """对提交意图做规范化 JSON 摘要，用于幂等键下的意图一致性校验。"""
     normalized = {key: str(value.normalize()) if isinstance(value, Decimal) else value
         for key, value in values.items()}
     return hashlib.sha256(json.dumps(normalized, sort_keys=True, ensure_ascii=False,
@@ -64,6 +65,7 @@ def _submission_fingerprint(values: Mapping[str, object]) -> str:
 
 
 def _decimal(value: object, *, field: str, nullable: bool = False) -> Decimal | None:
+    """把额度值解析为有限非负 Decimal；nullable=True 时允许 None。"""
     if value is None and nullable:
         return None
     if isinstance(value, bool):
@@ -78,12 +80,14 @@ def _decimal(value: object, *, field: str, nullable: bool = False) -> Decimal | 
 
 
 def _integer(value: object, *, field: str, minimum: int = 0) -> int:
+    """校验整数字段：严格 int 类型且不小于 minimum。"""
     if type(value) is not int or value < minimum:
         raise ValueError(f"{field} 无效")
     return value
 
 
 def _record_fields(value: object, expected: frozenset[str], *, label: str) -> Mapping[str, object]:
+    """校验记录字段集与并发版本，返回字段映射。"""
     if type(value) is not RecordDTO or value.relations or set(value.fields) != expected:
         raise ValueError(f"{label} Host 返回字段无效")
     if type(value.version) is not int or value.version < 0:
@@ -93,6 +97,8 @@ def _record_fields(value: object, expected: frozenset[str], *, label: str) -> Ma
 
 @dataclass(frozen=True, slots=True)
 class ProjectBudgetRecord:
+    """项目 GPU 预算记录：总额、已用、预留与超卖状态。"""
+
     id: str
     budget_source_user_id: int
     total: Decimal
@@ -104,6 +110,7 @@ class ProjectBudgetRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "ProjectBudgetRecord":
+        """从 Host 返回的 RecordDTO 构造项目预算记录，严格校验版本与状态字段。"""
         fields = _record_fields(value, _PROJECT_FIELDS, label="Project")
         if fields["version"] != value.version:
             raise ValueError("Project 版本字段不一致")
@@ -125,6 +132,8 @@ class ProjectBudgetRecord:
 
 @dataclass(frozen=True, slots=True)
 class UserPoolBudgetRecord:
+    """用户资源池预算记录：月度 GPU 额度与 CPU/内存/存储/型号限制。"""
+
     id: str
     user_id: int
     total: Decimal | None
@@ -139,6 +148,7 @@ class UserPoolBudgetRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "UserPoolBudgetRecord":
+        """从 Host 返回的 RecordDTO 构造用户资源池记录，校验版本与型号字段。"""
         fields = _record_fields(value, _POOL_FIELDS, label="UserResourcePool")
         if fields["version"] != value.version:
             raise ValueError("UserResourcePool 版本字段不一致")
@@ -165,6 +175,8 @@ class UserPoolBudgetRecord:
 
 @dataclass(frozen=True, slots=True)
 class SubmittedJobRecord:
+    """已提交任务记录：额度、复现包与提交幂等结果。"""
+
     id: str
     project_id: str
     submitted_by_user_id: int
@@ -178,6 +190,7 @@ class SubmittedJobRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "SubmittedJobRecord":
+        """从 Host 返回的 RecordDTO 构造提交结果；created=False 标记为重放。"""
         if type(value) is not RecordDTO or value.relations or set(value.fields) != _JOB_RESULT_FIELDS:
             raise ValueError("TrainingJob Host 返回字段无效")
         fields = value.fields
@@ -205,6 +218,8 @@ class SubmittedJobRecord:
 
 @dataclass(frozen=True, slots=True)
 class SubmissionWrite:
+    """提交写入草稿：任务字段、outbox 载荷与幂等键。"""
+
     project_id: str
     submitted_by_user_id: int
     estimated_gpu_hours: Decimal
@@ -216,6 +231,7 @@ class SubmissionWrite:
     automatic_code_ref: str | None = None
 
     def intent_fingerprint(self) -> str:
+        """计算提交意图指纹；自动代码引用存在时以固定 commit 形式归一。"""
         if self.automatic_code_ref is None:
             return _submission_fingerprint(self.job_values)
         values = dict(self.job_values)
@@ -228,6 +244,7 @@ class SubmissionWrite:
 
 
 def _constraint_decimal(values: Mapping[str, object], keys: tuple[str, ...]) -> Decimal | None:
+    """按候选键顺序读取第一个非空的数值约束。"""
     for key in keys:
         if key in values and values[key] not in (None, ""):
             return _decimal(values[key], field=key)
@@ -235,6 +252,7 @@ def _constraint_decimal(values: Mapping[str, object], keys: tuple[str, ...]) -> 
 
 
 def _validate_resource_limits(pool: UserPoolBudgetRecord, write: SubmissionWrite) -> None:
+    """校验提交请求是否符合用户资源池限制：runner 类型、CPU/内存/存储与处理器型号。"""
     runner_limit = pool.runner_kind_limit.strip().lower()
     runner = write.runner_kind.strip().lower()
     if runner_limit and runner != runner_limit:
@@ -262,21 +280,26 @@ def _validate_resource_limits(pool: UserPoolBudgetRecord, write: SubmissionWrite
 
 
 class SubmissionUnitOfWork:
+    """提交工作单元：项目/用户双层额度 CAS 预留、任务创建与 outbox 事件同事务。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _single(repository, query: DataQuery, *, label: str) -> RecordDTO | None:
+        """校验单行响应形状并返回记录；无命中返回 None。"""
         page = repository.list(query)
         if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
             raise ValueError(f"{label} 查询响应无效")
         return page.records[0] if page.records else None
 
     def _replay(self, write: SubmissionWrite, repository) -> SubmittedJobRecord | None:
+        """按幂等键核对既有任务；归属不符或意图不同抛错，一致返回重放结果。"""
         existing = self._single(repository, DataQuery(
             filters=(DataFilter("idempotency_key", "eq", write.idempotency_key),),
             page_size=1,
@@ -311,6 +334,7 @@ class SubmissionUnitOfWork:
         return existing_result
 
     def submit(self, write: SubmissionWrite) -> SubmittedJobRecord:
+        """提交任务：CAS 冲突时最多重试 5 次，期间命中幂等重放则直接返回。"""
         # 不同训练提交可能同时读到同一项目/用户资源池的版本。Host 将冲突
         # 事务完整回滚；在新事务里重新读取额度和引用，不能只重试单个更新。
         for attempt in range(5):
@@ -325,11 +349,12 @@ class SubmissionUnitOfWork:
         raise AssertionError("unreachable submission retry")
 
     def _submit_once(self, write: SubmissionWrite) -> SubmittedJobRecord:
+        """在自开事务中执行单次提交。"""
         with self.__data.transaction() as transaction:
             return self.submit_in(transaction, write)
 
     def submit_in(self, transaction, write: SubmissionWrite) -> SubmittedJobRecord:
-        """Apply a submission inside a caller-owned Host transaction."""
+        """在调用方持有的 Host 事务内执行提交：幂等核对、双层额度 CAS 预留与事件写入。"""
         if type(write) is not SubmissionWrite:
             raise TypeError("write 类型无效")
         estimated = _decimal(write.estimated_gpu_hours, field="estimated_gpu_hours")

@@ -1,4 +1,4 @@
-"""Atomic declared-data budget settlement for TrainingJob."""
+"""训练任务预算结算的原子声明式数据写入。"""
 
 from __future__ import annotations
 
@@ -47,6 +47,7 @@ _GPU_HOUR_QUANTUM = Decimal("0.000001")
 
 
 def _decimal(value: object, *, field: str) -> Decimal:
+    """把 GPU 时长解析为量化到微小时的有限非负 Decimal；非法抛 ValidationError。"""
     if isinstance(value, bool):
         raise ValidationError(f"{field} 必须是非负数字")
     try:
@@ -62,12 +63,14 @@ def _decimal(value: object, *, field: str) -> Decimal:
 
 
 def _one(page: object, *, label: str) -> RecordDTO | None:
+    """校验单行响应形状并返回记录；无命中返回 None。"""
     if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
         raise ValueError(f"{label} Host 响应无效")
     return page.records[0] if page.records else None
 
 
 def _record(record: object, fields: frozenset[str], *, label: str) -> RecordDTO:
+    """校验记录字段集与并发版本一致。"""
     if (
         type(record) is not RecordDTO
         or record.relations
@@ -81,21 +84,27 @@ def _record(record: object, fields: frozenset[str], *, label: str) -> RecordDTO:
 
 @dataclass(frozen=True, slots=True)
 class SettlementCommit:
+    """结算提交结果：结算结论、写入的事件 id 与是否重放。"""
+
     result: BudgetSettleResult
     event_ids: tuple[str, ...]
     replayed: bool
 
 
 class SettlementUnitOfWork:
+    """预算结算工作单元：任务、项目与用户池额度的同事务 CAS 结算。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _job(repository, job_id: str) -> RecordDTO:
+        """按主键读取任务结算字段；任务不存在抛 NotFound。"""
         value = repository.get(key=RecordKey(job_id), select=tuple(sorted(_JOB_FIELDS)))
         if value is None:
             raise NotFound("训练任务不存在")
@@ -103,6 +112,7 @@ class SettlementUnitOfWork:
 
     @staticmethod
     def _has_cancel_intent(repository, job_id: str) -> bool:
+        """判断任务是否已有取消请求/已取消意图事件。"""
         page = repository.list(DataQuery(
             filters=(
                 DataFilter("aggregate_id", "eq", job_id),
@@ -117,6 +127,7 @@ class SettlementUnitOfWork:
 
     @staticmethod
     def _existing(job: RecordDTO, *, final_state: str | None = None) -> BudgetSettleResult:
+        """基于已结算任务记录构造结算结论（幂等重放路径）。"""
         actual = _decimal(job.fields["actual_gpu_hours"], field="actual_gpu_hours")
         reserved = _decimal(job.fields["reserved_gpu_hours"], field="reserved_gpu_hours")
         return BudgetSettleResult(
@@ -128,6 +139,7 @@ class SettlementUnitOfWork:
 
     @staticmethod
     def _latest_attempt(repository, job_id: str) -> RecordDTO | None:
+        """读取任务最新一次尝试记录；不存在返回 None。"""
         page = repository.list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),),
             ordering=(DataSort("attempt_no", "desc"),), page_size=1,
@@ -148,6 +160,7 @@ class SettlementUnitOfWork:
         cls, repository, job_id: str, *, outcome: str, now: datetime,
         failure_type: str, failure_reason: str, exit_code: object,
     ) -> None:
+        """把最新尝试记录的终态、失败信息与完成时间同步为结算结论。"""
         attempt = cls._latest_attempt(repository, job_id)
         if attempt is None:
             return
@@ -168,6 +181,7 @@ class SettlementUnitOfWork:
         cls, repository, job_id: str, *, outcome: str, now: datetime,
         cancel_corrected: bool = False,
     ) -> None:
+        """分页同步任务关联 TrackingRun 的状态与结束时间，与任务终态对齐。"""
         target_status = {
             JobState.COMPLETED: "finished",
             JobState.FAILED: "failed",
@@ -207,6 +221,7 @@ class SettlementUnitOfWork:
     @staticmethod
     def _event(repository, *, job_id: str, project_id: str, event_type: str,
                payload: dict[str, object], idempotency_key: str) -> tuple[str, bool]:
+        """幂等写入结算领域事件；返回事件 id 与是否新建。"""
         event = repository.create(CreateRecord({
             "aggregate_id": job_id, "project_id": project_id, "event_type": event_type,
             "payload_json": payload, "published": False,
@@ -220,6 +235,26 @@ class SettlementUnitOfWork:
         actor_user_id: int, caller_plugin_id: str, now: datetime,
         transaction: DataTransaction | None = None,
     ) -> SettlementCommit:
+        """结算任务的 GPU 预算：校验入参后执行结算，并发冲突时按幂等重放处理。
+
+        Args:
+            job_id: 任务 ID。
+            actual_gpu_hours: 实际消耗的 GPU 小时数。
+            outcome: 终态结论，必须属于 ALLOWED_TERMINAL_OUTCOMES。
+            actor_user_id: 发起结算的用户 ID。
+            caller_plugin_id: 调用方插件 ID。
+            now: 结算时间（必须含时区）。
+            transaction: 可选的既有事务；冲突时不再重试。
+
+        Returns:
+            结算提交结果；重放时 event_ids 为空。
+
+        Raises:
+            InvalidStateTransition: 终态结论非法。
+            ValidationError: 入参或额度校验失败。
+            NotFound: 任务或项目不存在。
+            PluginConflictError: 并发 CAS 冲突且无既有事务。
+        """
         if outcome not in ALLOWED_TERMINAL_OUTCOMES:
             raise InvalidStateTransition(current="?", requested=outcome)
         if type(actor_user_id) is not int or actor_user_id < 0:
@@ -247,6 +282,7 @@ class SettlementUnitOfWork:
         caller_plugin_id: str, now: datetime,
         transaction: DataTransaction | None = None,
     ) -> SettlementCommit:
+        """单次结算：取分配守护锁，处理取消纠正，按 CAS 结算任务/项目/用户池。"""
         scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
         with scope as transaction:
             from ..scheduler.repositories import SchedulerDataRepository

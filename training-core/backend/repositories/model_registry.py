@@ -1,4 +1,4 @@
-"""Declared persistence for registered models, versions, metadata, and promotions."""
+"""注册模型、版本、别名、签名、模型卡与晋级请求的声明式持久化。"""
 
 from __future__ import annotations
 
@@ -46,11 +46,13 @@ _GATE_FIELDS = ("project_id", "touched_at", "version", "idempotency_key")
 
 
 def _key(prefix: str, *values: object) -> str:
+    """以 SHA-256 摘要派生稳定的幂等键。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
     return f"{prefix}:{digest}"
 
 
 def _time(value):
+    """将 Host 返回的时间值解析为 datetime；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -59,6 +61,7 @@ def _time(value):
 
 
 def _one(repository, filters, fields, *, ordering=()):
+    """读取满足过滤条件的第一条记录；无命中返回 None。"""
     page = repository.list(DataQuery(
         filters=tuple(filters), ordering=tuple(ordering), page_size=1, select=tuple(fields),
     ))
@@ -66,6 +69,7 @@ def _one(repository, filters, fields, *, ordering=()):
 
 
 def _all(repository, *, filters=(), ordering=(), fields=(), max_rows=10_000):
+    """分页拉取全部匹配记录，行数超过 max_rows 上限时抛错。"""
     rows = []
     page_no = 1
     while True:
@@ -83,6 +87,8 @@ def _all(repository, *, filters=(), ordering=(), fields=(), max_rows=10_000):
 
 @dataclass(frozen=True, slots=True)
 class RegisteredModelRecord:
+    """注册模型记录，含版本号序列与可见性字段。"""
+
     id: str
     project_id: str
     name: str
@@ -97,6 +103,7 @@ class RegisteredModelRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造注册模型记录。"""
         fields = value.fields
         if set(fields) != set(_MODEL_FIELDS) or fields["version"] != value.version:
             raise ValueError("RegisteredModel Host 返回字段无效")
@@ -111,6 +118,8 @@ class RegisteredModelRecord:
 
 @dataclass(frozen=True, slots=True)
 class RegisteredModelVersionRecord:
+    """注册模型版本记录，含来源引用与血缘快照。"""
+
     id: str
     registered_model_id: str
     project_id: str
@@ -131,6 +140,7 @@ class RegisteredModelVersionRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造版本记录，校验行版本与血缘字段。"""
         fields = value.fields
         if set(fields) != set(_VERSION_FIELDS) or fields["row_version"] != value.version:
             raise ValueError("RegisteredModelVersion Host 返回字段无效")
@@ -152,6 +162,8 @@ class RegisteredModelVersionRecord:
 
 @dataclass(frozen=True, slots=True)
 class ModelAliasRecord:
+    """模型别名记录，把稳定别名指向具体版本。"""
+
     id: str
     registered_model_id: str
     project_id: str
@@ -164,6 +176,7 @@ class ModelAliasRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造别名记录。"""
         fields = value.fields
         if set(fields) != set(_ALIAS_FIELDS) or fields["version"] != value.version:
             raise ValueError("ModelAlias Host 返回字段无效")
@@ -177,6 +190,8 @@ class ModelAliasRecord:
 
 @dataclass(frozen=True, slots=True)
 class ModelSignatureRecord:
+    """模型签名记录：输入/输出 schema 与参数定义。"""
+
     id: str
     version_id: str
     project_id: str
@@ -192,6 +207,7 @@ class ModelSignatureRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造签名记录，校验 JSON 字段类型。"""
         fields = value.fields
         if set(fields) != set(_SIGNATURE_FIELDS) or fields["version"] != value.version:
             raise ValueError("ModelSignature Host 返回字段无效")
@@ -211,6 +227,8 @@ class ModelSignatureRecord:
 
 @dataclass(frozen=True, slots=True)
 class ModelCardRecord:
+    """模型卡记录：Markdown 正文、风险与预期用途说明。"""
+
     id: str
     version_id: str
     project_id: str
@@ -225,6 +243,7 @@ class ModelCardRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造模型卡记录。"""
         fields = value.fields
         if set(fields) != set(_CARD_FIELDS) or fields["version"] != value.version:
             raise ValueError("ModelCard Host 返回字段无效")
@@ -239,6 +258,8 @@ class ModelCardRecord:
 
 @dataclass(frozen=True, slots=True)
 class ModelPromotionRecord:
+    """模型晋级请求记录，含审批状态与晋级前后阶段。"""
+
     id: str
     version_id: str
     registered_model_id: str
@@ -258,6 +279,7 @@ class ModelPromotionRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造晋级请求记录。"""
         fields = value.fields
         if set(fields) != set(_PROMOTION_FIELDS) or fields["version"] != value.version:
             raise ValueError("ModelPromotionRequest Host 返回字段无效")
@@ -273,12 +295,15 @@ class ModelPromotionRecord:
 
 
 class ModelRegistryRepository:
+    """模型注册表仓储：模型、版本、别名、签名、模型卡与晋级状态机。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
         self.__data = data
 
     def model(self, model_id: str, project_id: str | None = None):
+        """读取注册模型；可选限定项目范围防 IDOR。"""
         filters = [DataFilter("id", "eq", model_id)]
         if project_id is not None:
             filters.append(DataFilter("project_id", "eq", project_id))
@@ -286,6 +311,7 @@ class ModelRegistryRepository:
         return None if value is None else RegisteredModelRecord.from_dto(value)
 
     def version(self, version_id: str, project_id: str | None = None):
+        """读取注册模型版本；可选限定项目范围防 IDOR。"""
         filters = [DataFilter("id", "eq", version_id)]
         if project_id is not None:
             filters.append(DataFilter("project_id", "eq", project_id))
@@ -295,6 +321,7 @@ class ModelRegistryRepository:
         return None if value is None else RegisteredModelVersionRecord.from_dto(value)
 
     def promotion(self, request_id: str, project_id: str | None = None):
+        """读取晋级请求；可选限定项目范围防 IDOR。"""
         filters = [DataFilter("id", "eq", request_id)]
         if project_id is not None:
             filters.append(DataFilter("project_id", "eq", project_id))
@@ -304,6 +331,7 @@ class ModelRegistryRepository:
         return None if value is None else ModelPromotionRecord.from_dto(value)
 
     def models(self, project_id: str, *, include_archived: bool):
+        """列出项目内注册模型，默认排除已归档。"""
         filters = [DataFilter("project_id", "eq", project_id)]
         if not include_archived:
             filters.append(DataFilter("archived", "eq", False))
@@ -315,6 +343,7 @@ class ModelRegistryRepository:
         return tuple(RegisteredModelRecord.from_dto(value) for value in values)
 
     def _ensure_gate(self, project_id: str):
+        """确保项目准入门禁行存在；并发创建冲突时重读既有行。"""
         gates = self.__data.repository("ModelRegistryAdmissionGate")
         existing = _one(
             gates, (DataFilter("project_id", "eq", project_id),), _GATE_FIELDS,
@@ -336,6 +365,18 @@ class ModelRegistryRepository:
             return existing
 
     def create_model(self, values: dict) -> RegisteredModelRecord:
+        """创建注册模型：经准入门禁原子更新、数量上限与同名检查。
+
+        Args:
+            values: 已组装好的 CreateRecord 字段。
+
+        Returns:
+            新建的注册模型记录。
+
+        Raises:
+            ValueError: 数量达到上限或同名模型已存在。
+            PluginConflictError: 并发冲突重试耗尽。
+        """
         project_id = str(values["project_id"])
         for attempt in range(8):
             try:
@@ -371,6 +412,7 @@ class ModelRegistryRepository:
         raise PluginConflictError("注册模型并发创建失败")
 
     def update_model(self, model: RegisteredModelRecord, **changes):
+        """以 CAS 更新注册模型字段。"""
         value = self.__data.repository("RegisteredModel").update(
             RecordKey(model.id), UpdateRecord(changes), expected_version=model.version,
             select=_MODEL_FIELDS,
@@ -381,6 +423,7 @@ class ModelRegistryRepository:
         self, model_id: str, project_id: str, *, stage: str | None = None,
         status: str | None = None,
     ):
+        """列出模型的版本，可按阶段与状态过滤，按版本号倒序。"""
         filters = [
             DataFilter("registered_model_id", "eq", model_id),
             DataFilter("project_id", "eq", project_id),
@@ -397,6 +440,7 @@ class ModelRegistryRepository:
         return tuple(RegisteredModelVersionRecord.from_dto(value) for value in values)
 
     def versions_for_project(self, project_id: str | None = None):
+        """跨模型列出项目内版本（project_id 为 None 时全量），按版本号升序。"""
         filters = () if project_id is None else (
             DataFilter("project_id", "eq", project_id),
         )
@@ -408,6 +452,7 @@ class ModelRegistryRepository:
         return tuple(RegisteredModelVersionRecord.from_dto(value) for value in values)
 
     def create_version(self, model_id: str, project_id: str, values: dict):
+        """创建模型版本：冲突时最多重试 8 次，版本号经原子分配。"""
         for attempt in range(8):
             try:
                 return self._create_version_once(model_id, project_id, values)
@@ -419,6 +464,7 @@ class ModelRegistryRepository:
     def _create_version_once(
         self, model_id: str, project_id: str, values: dict,
     ):
+        """单次尝试：事务内分配版本号并创建版本，处理来源产物引用登记。"""
         with self.__data.transaction() as transaction:
             from ..services.job_deletion import touch_project_scope
             touch_project_scope(transaction, project_id=project_id)
@@ -479,6 +525,7 @@ class ModelRegistryRepository:
             return RegisteredModelVersionRecord.from_dto(created), False
 
     def update_version(self, version: RegisteredModelVersionRecord, **changes):
+        """以 CAS 更新版本字段；涉及来源产物或对象 key 时先登记引用。"""
         if ("source_artifact_id" in changes or "object_key" in changes):
             with self.__data.transaction() as tx:
                 from ..services.job_deletion import touch_artifact_reference
@@ -500,6 +547,7 @@ class ModelRegistryRepository:
         return RegisteredModelVersionRecord.from_dto(value)
 
     def aliases(self, model_id: str, project_id: str):
+        """列出模型的全部别名，按别名排序。"""
         values = _all(
             self.__data.repository("ModelAlias"),
             filters=(
@@ -513,6 +561,7 @@ class ModelRegistryRepository:
         self, *, model_id: str, project_id: str, alias: str, version_id: str,
         actor_user_id: int, expected_version: int | None,
     ):
+        """设置别名指向的版本；版本必须属于该模型与项目，否则返回 None。"""
         with self.__data.transaction() as transaction:
             versions = transaction.repository("RegisteredModelVersion")
             version = _one(versions, (
@@ -547,11 +596,13 @@ class ModelRegistryRepository:
             return ModelAliasRecord.from_dto(created)
 
     def delete_alias(self, alias: ModelAliasRecord) -> None:
+        """以 CAS 删除模型别名。"""
         self.__data.repository("ModelAlias").delete(
             RecordKey(alias.id), expected_version=alias.version,
         )
 
     def alias(self, model_id: str, project_id: str, alias: str):
+        """按模型与别名读取单条记录；不存在返回 None。"""
         value = _one(self.__data.repository("ModelAlias"), (
             DataFilter("registered_model_id", "eq", model_id),
             DataFilter("project_id", "eq", project_id), DataFilter("alias", "eq", alias),
@@ -559,6 +610,7 @@ class ModelRegistryRepository:
         return None if value is None else ModelAliasRecord.from_dto(value)
 
     def signature(self, version_id: str, project_id: str):
+        """读取版本签名；不存在返回 None。"""
         value = _one(self.__data.repository("ModelSignature"), (
             DataFilter("version_id", "eq", version_id),
             DataFilter("project_id", "eq", project_id),
@@ -566,6 +618,7 @@ class ModelRegistryRepository:
         return None if value is None else ModelSignatureRecord.from_dto(value)
 
     def set_signature(self, current: ModelSignatureRecord | None, values: dict):
+        """写入或更新版本签名；示例产物引用先行登记。"""
         with self.__data.transaction() as transaction:
             if values.get("examples_artifact_id"):
                 from ..services.job_deletion import touch_artifact_reference
@@ -580,6 +633,7 @@ class ModelRegistryRepository:
             return ModelSignatureRecord.from_dto(created)
 
     def card(self, version_id: str, project_id: str):
+        """读取版本模型卡；不存在返回 None。"""
         value = _one(self.__data.repository("ModelCard"), (
             DataFilter("version_id", "eq", version_id),
             DataFilter("project_id", "eq", project_id),
@@ -587,6 +641,7 @@ class ModelRegistryRepository:
         return None if value is None else ModelCardRecord.from_dto(value)
 
     def set_card(self, current: ModelCardRecord | None, values: dict):
+        """写入或更新版本模型卡。"""
         cards = self.__data.repository("ModelCard")
         if current is not None:
             updated = cards.update(
@@ -603,6 +658,7 @@ class ModelRegistryRepository:
     def promotions(
         self, project_id: str, *, version_id: str | None = None, state: str | None = None,
     ):
+        """列出项目内晋级请求，可按版本与状态过滤。"""
         filters = [DataFilter("project_id", "eq", project_id)]
         if version_id:
             filters.append(DataFilter("version_id", "eq", version_id))
@@ -616,6 +672,7 @@ class ModelRegistryRepository:
         return tuple(ModelPromotionRecord.from_dto(value) for value in values)
 
     def promotion_by_token(self, version_id: str, idempotency_key: str):
+        """按版本与幂等令牌读取晋级请求，供重放查询。"""
         value = _one(self.__data.repository("ModelPromotionRequest"), (
             DataFilter("version_id", "eq", version_id),
             DataFilter("idempotency_key", "eq", idempotency_key),
@@ -623,6 +680,11 @@ class ModelRegistryRepository:
         return None if value is None else ModelPromotionRecord.from_dto(value)
 
     def create_promotion(self, values: dict):
+        """幂等创建晋级请求：同版本同幂等键重放返回已有记录。
+
+        Returns:
+            (晋级请求记录, 是否本次新建) 元组。
+        """
         promotions = self.__data.repository("ModelPromotionRequest")
         existing = _one(promotions, (
             DataFilter("version_id", "eq", values["version_id"]),
@@ -642,6 +704,14 @@ class ModelRegistryRepository:
         self, promotion: ModelPromotionRecord, *, state: str, actor_user_id: int,
         reason: str | None = None, promote: bool,
     ):
+        """处理晋级请求：pending 才可操作；批准晋级时同步切换版本阶段并写事件。
+
+        Returns:
+            (更新后的晋级请求, 版本记录) 元组；版本缺失或跨项目返回 None。
+
+        Raises:
+            PluginConflictError: 请求非 pending 或模型阶段已变化。
+        """
         with self.__data.transaction() as transaction:
             promotions = transaction.repository("ModelPromotionRequest")
             current_value = promotions.get(
@@ -697,6 +767,7 @@ class ModelRegistryRepository:
         self, version: RegisteredModelVersionRecord, *, to_stage: str, actor_user_id: int,
         promotion_request_id: str = "",
     ):
+        """直接切换版本阶段；进入 prod 时写晋级事件 outbox。"""
         with self.__data.transaction() as transaction:
             versions = transaction.repository("RegisteredModelVersion")
             updated_value = versions.update(
@@ -724,6 +795,7 @@ class ModelRegistryRepository:
             return updated
 
     def delete_model_tree(self, model: RegisteredModelRecord) -> None:
+        """级联删除模型树：签名、模型卡、晋级请求、别名、版本与模型本体。"""
         with self.__data.transaction() as transaction:
             versions = _all(
                 transaction.repository("RegisteredModelVersion"),

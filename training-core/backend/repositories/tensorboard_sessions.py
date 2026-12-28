@@ -1,4 +1,4 @@
-"""Declared persistence for TensorBoard session and proxy-grant lifecycles."""
+"""TensorBoard 会话与代理授权票据生命周期的声明式持久化。"""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ _GRANT_FIELDS = frozenset({
 
 
 def _timestamp(value: object, *, field: str, nullable: bool = False) -> datetime | None:
+    """解析必须带时区的时间值；nullable=True 时缺失返回 None。"""
     result = parse_datetime_value(value)
     if result is None:
         if nullable:
@@ -39,6 +40,7 @@ def _timestamp(value: object, *, field: str, nullable: bool = False) -> datetime
 
 
 def _page(value: object, *, label: str, limit: int) -> PageDTO:
+    """校验分页响应形状与数量上限。"""
     if type(value) is not PageDTO or value.total != len(value.records) or value.total > limit:
         raise ValueError(f"{label} 响应超过上限或格式无效")
     return value
@@ -46,6 +48,8 @@ def _page(value: object, *, label: str, limit: int) -> PageDTO:
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardSessionRecord:
+    """TensorBoard 会话记录：状态机、准备认领令牌与有效期。"""
+
     id: str
     project_id: str
     run_id: str | None
@@ -67,6 +71,7 @@ class TensorBoardSessionRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "TensorBoardSessionRecord":
+        """从 Host 返回的 RecordDTO 构造会话记录，严格校验版本与关键字段。"""
         if type(value) is not RecordDTO or value.relations or set(value.fields) != _SESSION_FIELDS:
             raise ValueError("TensorBoardSession Host 返回字段无效")
         fields = value.fields
@@ -101,6 +106,8 @@ class TensorBoardSessionRecord:
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardSessionDraft:
+    """创建 TensorBoard 会话的草稿字段。"""
+
     project_id: str
     run_id: str | None
     job_id: str | None
@@ -112,6 +119,8 @@ class TensorBoardSessionDraft:
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardProxyGrantRecord:
+    """TensorBoard 代理授权票据记录：token 哈希、有效期与吊销状态。"""
+
     id: str
     session_id: str
     project_id: str
@@ -124,6 +133,7 @@ class TensorBoardProxyGrantRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "TensorBoardProxyGrantRecord":
+        """从 Host 返回的 RecordDTO 构造授权票据记录。"""
         if type(value) is not RecordDTO or value.relations or set(value.fields) != _GRANT_FIELDS:
             raise ValueError("TensorBoardProxyGrant Host 返回字段无效")
         fields = value.fields
@@ -143,18 +153,23 @@ class TensorBoardProxyGrantRecord:
 
 
 class TensorBoardSessionRepository:
+    """TensorBoard 会话仓储：状态机迁移、代理票据签发/吊销与清理扫描。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _session(value: object) -> TensorBoardSessionRecord:
+        """构造会话记录。"""
         return TensorBoardSessionRecord.from_dto(value)
 
     def get(self, session_id: str, *, repository=None) -> TensorBoardSessionRecord | None:
+        """按主键读取会话记录；可指定事务内仓储，不存在返回 None。"""
         target = repository or self.__data.repository("TensorBoardSession")
         value = target.get(key=RecordKey(session_id), select=tuple(sorted(_SESSION_FIELDS)))
         return None if value is None else self._session(value)
@@ -201,6 +216,7 @@ class TensorBoardSessionRepository:
     def create(
         self, draft: TensorBoardSessionDraft, *, idempotency_key: str,
     ) -> TensorBoardSessionRecord:
+        """以幂等键创建 preparing 状态的新会话。"""
         with self.__data.transaction() as transaction:
             sessions = transaction.repository("TensorBoardSession")
             value = sessions.create(CreateRecord({
@@ -217,6 +233,7 @@ class TensorBoardSessionRepository:
         self, project_id: str, *, run_id: str | None = None, job_id: str | None = None,
         status: str | None = None, limit: int = 100,
     ) -> tuple[TensorBoardSessionRecord, ...]:
+        """按项目读取会话列表，可选按 run/job/状态过滤，按创建时间倒序。"""
         filters = [DataFilter("project_id", "eq", project_id)]
         if run_id:
             filters.append(DataFilter("run_id", "eq", run_id))
@@ -233,6 +250,7 @@ class TensorBoardSessionRepository:
     def update(
         self, current: TensorBoardSessionRecord, changes: dict[str, object],
     ) -> TensorBoardSessionRecord:
+        """以 CAS 更新会话字段并返回新记录。"""
         value = self.__data.repository("TensorBoardSession").update(
             RecordKey(current.id), UpdateRecord(changes), expected_version=current.version,
             select=tuple(sorted(_SESSION_FIELDS)),
@@ -242,11 +260,13 @@ class TensorBoardSessionRepository:
     def stop_and_revoke(
         self, current: TensorBoardSessionRecord, *, now: datetime,
     ) -> TensorBoardSessionRecord:
+        """停止会话并吊销其全部未撤销票据。"""
         return self.transition_and_revoke(current, target="stopped", now=now)
 
     def transition_and_revoke(
         self, current: TensorBoardSessionRecord, *, target: str, now: datetime,
     ) -> TensorBoardSessionRecord:
+        """单事务内以 CAS 迁移会话到目标状态，并吊销全部未撤销授权票据。"""
         with self.__data.transaction() as transaction:
             sessions = transaction.repository("TensorBoardSession")
             locked = self.get(current.id, repository=sessions)
@@ -281,6 +301,7 @@ class TensorBoardSessionRepository:
     def sweep_candidates(
         self, statuses: tuple[str, ...], *, limit: int = 500,
     ) -> tuple[TensorBoardSessionRecord, ...]:
+        """按状态集合返回待清扫的会话候选，按 id 排序。"""
         page = _page(self.__data.repository("TensorBoardSession").list(DataQuery(
             filters=(DataFilter("status", "in", statuses),),
             ordering=(DataSort("id"),), page_size=limit,
@@ -291,6 +312,7 @@ class TensorBoardSessionRepository:
     def archive_candidates(
         self, *, before: datetime, limit: int = 500,
     ) -> tuple[TensorBoardSessionRecord, ...]:
+        """返回更新时间早于 before 的 expired 会话归档候选。"""
         page = _page(self.__data.repository("TensorBoardSession").list(DataQuery(
             filters=(
                 DataFilter("status", "eq", "expired"),
@@ -301,6 +323,7 @@ class TensorBoardSessionRepository:
         return tuple(self._session(value) for value in page.records)
 
     def delete_expired_grants(self, *, now: datetime, limit: int = 500) -> int:
+        """删除已过期（expires_at 不晚于 now）的授权票据，返回删除数量。"""
         with self.__data.transaction() as transaction:
             grants = transaction.repository("TensorBoardProxyGrant")
             page = _page(grants.list(DataQuery(
@@ -316,6 +339,7 @@ class TensorBoardSessionRepository:
     def authorize_grant(
         self, session_id: str, *, token_hash: str, now: datetime,
     ) -> tuple[TensorBoardSessionRecord, TensorBoardProxyGrantRecord] | None:
+        """校验票据有效性与会话活跃状态；超过 60 秒未使用则滑动续期。"""
         with self.__data.transaction() as transaction:
             sessions = transaction.repository("TensorBoardSession")
             session = self.get(session_id, repository=sessions)
@@ -348,6 +372,7 @@ class TensorBoardSessionRepository:
             return session, grant
 
     def data_summary(self, session: TensorBoardSessionRecord) -> dict[str, int]:
+        """统计会话作用域内的事件文件、解析状态与已摄取指标数量。"""
         event_filters = [DataFilter("project_id", "eq", session.project_id)]
         if session.logdir_object_prefix:
             event_filters.append(DataFilter(
@@ -390,6 +415,7 @@ class TensorBoardSessionRepository:
         self, current: TensorBoardSessionRecord, *, user_id: int, token_hash: str,
         expires_at: datetime, now: datetime, idempotency_key: str,
     ) -> TensorBoardProxyGrantRecord:
+        """为活跃会话签发代理授权票据；会话不可签发票据时抛 Conflict。"""
         with self.__data.transaction() as transaction:
             sessions = transaction.repository("TensorBoardSession")
             locked = self.get(current.id, repository=sessions)
@@ -407,6 +433,7 @@ class TensorBoardSessionRepository:
     def claim_prepare(
         self, session_id: str, *, token: str, now: datetime, timeout: timedelta,
     ) -> tuple[str, TensorBoardSessionRecord]:
+        """认领 preparing 会话的准备锁；返回 terminal/busy/claimed 三种结果之一。"""
         with self.__data.transaction() as transaction:
             sessions = transaction.repository("TensorBoardSession")
             current = self.get(session_id, repository=sessions)
@@ -431,6 +458,7 @@ class TensorBoardSessionRepository:
     def complete_prepare(
         self, claim: TensorBoardSessionRecord, *, token: str, now: datetime,
     ) -> TensorBoardSessionRecord:
+        """校验准备锁令牌与版本后把会话置为 active。"""
         current = self.get(claim.id)
         if current is None:
             raise NotFound("TensorBoardSession 不存在")
@@ -444,6 +472,7 @@ class TensorBoardSessionRepository:
     def fail_prepare(
         self, claim: TensorBoardSessionRecord, *, token: str, message: str,
     ) -> bool:
+        """校验准备锁后把会话置为 failed 并记录错误；锁失效返回 False。"""
         current = self.get(claim.id)
         if (
             current is None or current.prepare_claim_token != token

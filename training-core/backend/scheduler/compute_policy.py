@@ -14,6 +14,7 @@ AUTO_MEMORY_BYTES = 8 * GIB
 
 
 def _positive(value: object, label: str) -> Decimal:
+    """把值解析为有限正 Decimal；无效或非正抛容量不可用。"""
     try:
         number = Decimal(str(value))
     except (InvalidOperation, ValueError) as exc:

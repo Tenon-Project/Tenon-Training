@@ -26,10 +26,12 @@ class RendezvousNamespaceStore:
     __slots__ = ("__cache",)
 
     def __init__(self, cache=None):
+        """默认绑定运行时逻辑缓存命名空间；测试可注入替身。"""
         self.__cache = get_context().cache if cache is None else cache
 
     @staticmethod
     def _identifier(value: str, *, field: str) -> str:
+        """校验并规范化标识符；空值或超长抛 ValueError。"""
         text = str(value).strip()
         if not text or len(text) > 128:
             raise ValueError(f"{field} 无效")
@@ -37,12 +39,14 @@ class RendezvousNamespaceStore:
 
     @staticmethod
     def _ttl(value: int | None, *, default: int, maximum: int) -> int:
+        """解析 TTL 并校验范围；bool 或越界抛 ValueError。"""
         ttl_seconds = default if value is None else int(value)
         if isinstance(value, bool) or not 1 <= ttl_seconds <= maximum:
             raise ValueError("rendezvous 缓存 TTL 无效")
         return ttl_seconds
 
     def store_gang_secret(self, gang_id: str, secret: str, *, ttl_seconds: int | None = None) -> None:
+        """存储 Gang rendezvous secret（32 位十六进制，规范化小写）。"""
         gang_text = self._identifier(gang_id, field="gang_id")
         secret_text = str(secret).strip().lower()
         if len(secret_text) != 32 or any(character not in _HEX_DIGITS for character in secret_text):
@@ -58,6 +62,7 @@ class RendezvousNamespaceStore:
         )
 
     def get_gang_secret(self, gang_id: str) -> str | None:
+        """读取 Gang rendezvous secret；缺失或格式非法返回 None。"""
         gang_text = self._identifier(gang_id, field="gang_id")
         value = self.__cache.namespace("gang_secret").get(
             key=CacheKey({"gang_id": gang_text}),
@@ -69,10 +74,12 @@ class RendezvousNamespaceStore:
         return secret_text if len(secret_text) == 32 and all(character in _HEX_DIGITS for character in secret_text) else None
 
     def delete_gang_secret(self, gang_id: str) -> None:
+        """删除 Gang rendezvous secret 缓存。"""
         gang_text = self._identifier(gang_id, field="gang_id")
         self.__cache.namespace("gang_secret").delete(key=CacheKey({"gang_id": gang_text}))
 
     def claim_port(self, port: int, *, ttl_seconds: int | None = None) -> bool:
+        """原子声明固定端口窗口内的端口；已占用返回 False。"""
         if isinstance(port, bool) or not _PORT_MIN <= int(port) <= _PORT_MAX:
             raise ValueError("rendezvous 端口无效")
         return self.__cache.namespace("port_claim").add(
@@ -93,6 +100,7 @@ class RendezvousNamespaceStore:
         raise RuntimeError("没有可用的 rendezvous 端口")
 
     def release_port(self, port: int) -> None:
+        """释放端口声明；端口越界抛 ValueError。"""
         if isinstance(port, bool) or not _PORT_MIN <= int(port) <= _PORT_MAX:
             raise ValueError("rendezvous 端口无效")
         self.__cache.namespace("port_claim").delete(key=CacheKey({"port": int(port)}))
@@ -104,6 +112,7 @@ class RendezvousNamespaceStore:
         *,
         ttl_seconds: int | None = None,
     ) -> bool:
+        """原子登记成员 ready 去重标记；已登记返回 False。"""
         gang_text = self._identifier(gang_id, field="gang_id")
         member_text = self._identifier(member_id, field="member_id")
         return self.__cache.namespace("member_ready").add(

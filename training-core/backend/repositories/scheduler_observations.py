@@ -1,4 +1,4 @@
-"""Declared outbox persistence for scheduler and runner hook observations."""
+"""调度器与 Runner Hook 观察事件的声明式 outbox 持久化。"""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ _MAX_PAYLOAD_BYTES = 64 * 1024
 
 
 def _canonical_payload(value: object) -> tuple[dict[str, object], bytes]:
+    """把 payload 规范化为键排序、紧凑分隔的 JSON；超限或非法抛错。"""
     if not isinstance(value, Mapping):
         raise TypeError("observation payload 必须是对象")
     payload = {str(key): item for key, item in value.items()}
@@ -30,6 +31,7 @@ def _canonical_payload(value: object) -> tuple[dict[str, object], bytes]:
 
 
 def _canonical_uuid(value: object) -> str | None:
+    """把值规范化为带连字符的 UUID 文本；原样不等于规范形式时返回 None。"""
     try:
         parsed = uuid.UUID(str(value))
     except (AttributeError, TypeError, ValueError):
@@ -40,6 +42,8 @@ def _canonical_uuid(value: object) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class SchedulerObservation:
+    """观察事件 outbox 记录结果：事件 id、聚合、类型与是否重放。"""
+
     event_id: str
     aggregate_id: str
     event_type: str
@@ -47,14 +51,18 @@ class SchedulerObservation:
 
 
 class SchedulerObservationRepository:
+    """观察事件 outbox 写入仓储：幂等键由事件类型与规范 JSON 摘要派生。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def record(self, event_name: str, payload: Mapping[str, object]) -> SchedulerObservation | None:
+        """登记一条调度/Runner 观察事件；聚合 id 缺失返回 None，重复登记返回重放标记。"""
         if type(event_name) is not str or not event_name or len(event_name) > 100:
             raise ValueError("event_name 无效")
         # training 域事件去掉 training. 段再拼观察前缀，观察事件名

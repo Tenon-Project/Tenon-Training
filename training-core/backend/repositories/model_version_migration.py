@@ -1,4 +1,4 @@
-"""Declared-data repository for the one-way legacy ModelVersion migration."""
+"""旧 ModelVersion 单向迁移到注册模型体系的声明式数据仓储。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from src.plugin_sdk.errors import PluginConflictError
 
 @dataclass(frozen=True, slots=True)
 class LegacyModelVersionRecord:
+    """旧 ModelVersion 的只读快照，供迁移使用。"""
+
     id: str
     project_id: str
     job_id: str
@@ -28,12 +30,15 @@ class LegacyModelVersionRecord:
 
 
 def _mapping(value: object, *, field: str) -> Mapping[str, object]:
+    """将 Host 返回的 JSON 对象字段拷贝为 dict；类型无效时抛错。"""
     if not isinstance(value, Mapping):
         raise ValueError(f"{field} Host 返回值无效")
     return dict(value)
 
 
 class ModelVersionMigrationRepository:
+    """旧模型版本迁移仓储：读取遗留记录并幂等写入注册模型体系。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
@@ -41,6 +46,7 @@ class ModelVersionMigrationRepository:
 
     @staticmethod
     def _legacy(value) -> LegacyModelVersionRecord:
+        """从 Host 返回的 RecordDTO 构造旧版本快照，校验数据集 ID 列表。"""
         fields = value.fields
         dataset_ids = fields.get("dataset_version_ids_json")
         if not isinstance(dataset_ids, (list, tuple)):
@@ -59,6 +65,7 @@ class ModelVersionMigrationRepository:
         )
 
     def list_legacy(self, *, project_id: str = "") -> tuple[LegacyModelVersionRecord, ...]:
+        """分页拉取全部（或指定项目的）旧 ModelVersion 记录。"""
         filters = (DataFilter("project_id", "eq", project_id),) if project_id else ()
         records: list[LegacyModelVersionRecord] = []
         page = 1
@@ -73,17 +80,24 @@ class ModelVersionMigrationRepository:
 
     @staticmethod
     def _existing_version(repository, legacy_id: str):
+        """按来源 ID 查询是否已存在迁移产物；无命中返回 None。"""
         result = repository.list(DataQuery(
             filters=(DataFilter("source_model_version_id", "eq", legacy_id),), page_size=1,
         ))
         return result.records[0] if result.records else None
 
     def is_migrated(self, legacy_id: str) -> bool:
+        """判断旧版本是否已迁移。"""
         return self._existing_version(
             self.__data.repository("RegisteredModelVersion"), legacy_id,
         ) is not None
 
     def _migrate_once(self, legacy: LegacyModelVersionRecord) -> str:
+        """单次迁移：复用或创建同名注册模型，登记版本与血缘快照。
+
+        Returns:
+            "migrated" 表示本次迁移，"skipped" 表示已存在。
+        """
         with self.__data.transaction() as transaction:
             versions = transaction.repository("RegisteredModelVersion")
             if self._existing_version(versions, legacy.id) is not None:
@@ -149,6 +163,7 @@ class ModelVersionMigrationRepository:
             return "migrated"
 
     def migrate(self, legacy: LegacyModelVersionRecord) -> str:
+        """迁移旧版本，冲突时重查是否已迁移并按幂等收敛。"""
         for attempt in range(3):
             try:
                 return self._migrate_once(legacy)

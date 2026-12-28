@@ -1,3 +1,5 @@
+"""托管代码快照来源（SnapshotSource）的声明式持久化与状态机。"""
+
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -14,6 +16,8 @@ _FIELDS = ('project_id', 'repository_id', 'actor_user_id', 'expires_at', 'state'
 
 @dataclass(frozen=True, slots=True)
 class SnapshotSource:
+    """快照来源记录：对象存储位置、认领令牌与就绪回执。"""
+
     id: str
     project_id: str
     repository_id: str
@@ -31,6 +35,7 @@ class SnapshotSource:
 
     @classmethod
     def parse(cls, dto):
+        """从 RecordDTO 解析并校验快照来源：字段集、状态机、认领与位置约束。"""
         values = dto.fields
         if set(values) != set(_FIELDS):
             raise ValueError('snapshot source fields are invalid')
@@ -54,15 +59,19 @@ class SnapshotSource:
 
 
 class ManagedSnapshotSources:
+    """快照来源仓储：准备、就绪、清理与过期回收的状态流转。"""
+
     def __init__(self, data):
         self.data = data
 
     def get(self, snapshot_id: str) -> SnapshotSource | None:
+        """按主键读取快照来源；不存在返回 None。"""
         row = self.data.repository('ManagedSnapshotSource').get(key=RecordKey(canonical_id(snapshot_id)), select=_FIELDS)
         return SnapshotSource.parse(row) if row is not None else None
 
     @staticmethod
     def _audit(transaction, source: SnapshotSource) -> None:
+        """写入来源变更审计 outbox 事件，幂等键含版本号与状态。"""
         transaction.repository('JobOutboxEvent').create(CreateRecord({
             'aggregate_id': source.id, 'project_id': source.project_id,
             'event_type': 'training.code_snapshot.source_changed', 'published': False,
@@ -71,6 +80,7 @@ class ManagedSnapshotSources:
         }), idempotency_key=f'snapshot-source:{source.id}:{source.version}:{source.state}')
 
     def prepare(self, snapshot, repository, *, now: datetime) -> SnapshotSource:
+        """准备快照来源：首次创建 preparing 行（5 分钟有效期），并校验归属一致。"""
         with self.data.transaction() as transaction:
             records = transaction.repository('ManagedSnapshotSource')
             row = records.get(key=RecordKey(snapshot.id), select=_FIELDS)
@@ -91,6 +101,7 @@ class ManagedSnapshotSources:
             return result
 
     def ready(self, source: SnapshotSource, accepted, *, grant_id: str, fingerprint: str) -> SnapshotSource:
+        """登记就绪回执：写入认领令牌、grant ID 与内容指纹并置 ready。"""
         with self.data.transaction() as transaction:
             records = transaction.repository('ManagedSnapshotSource')
             row = records.get(key=RecordKey(source.id), select=_FIELDS)
@@ -116,6 +127,7 @@ class ManagedSnapshotSources:
             return result
 
     def cleanup(self, snapshot_id: str, *, snapshot_version: int | None = None) -> SnapshotSource | None:
+        """进入 cleanup 状态；可选与 CodeSnapshot 版本联动校验并回写状态。"""
         snapshot_id = canonical_id(snapshot_id)
         if snapshot_version is not None:
             positive(snapshot_version)
@@ -140,6 +152,7 @@ class ManagedSnapshotSources:
             return result
 
     def update(self, source: SnapshotSource, *, state: str) -> SnapshotSource:
+        """把来源推进到 cleanup 或 completed 终态，并写审计事件。"""
         if state not in {'cleanup', 'completed'}:
             raise ValueError('snapshot cleanup state is invalid')
         if source.state == 'completed':
@@ -157,6 +170,7 @@ class ManagedSnapshotSources:
             return result
 
     def due(self, now: datetime, *, limit: int = 100) -> tuple[SnapshotSource, ...]:
+        """取待清理批次：cleanup 超 15 秒未推进，或 preparing/ready 已过期。"""
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('snapshot cleanup batch size is invalid')
         page = self.data.repository('ManagedSnapshotSource').list(DataQuery(

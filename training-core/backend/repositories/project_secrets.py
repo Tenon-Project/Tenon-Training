@@ -1,4 +1,4 @@
-"""Declared repository for project-scoped Secret metadata."""
+"""项目范围 Secret 元数据的声明式仓储（不含明文值）。"""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ _JOB_FIELDS = frozenset({
 
 
 def _identifier(value: object, *, field: str, maximum: int = 160) -> str:
+    """校验标识符字段：去空白、非空且长度受限。"""
     result = str(value or "").strip()
     if not result or len(result) > maximum:
         raise ValueError(f"{field} 无效")
@@ -43,6 +44,7 @@ def _identifier(value: object, *, field: str, maximum: int = 160) -> str:
 
 
 def _timestamp(value: object, *, field: str, nullable: bool = True) -> datetime | None:
+    """解析必须带时区的时间值；nullable=False 时缺失即抛错。"""
     result = parse_datetime_value(value)
     if result is None:
         if nullable:
@@ -54,6 +56,7 @@ def _timestamp(value: object, *, field: str, nullable: bool = True) -> datetime 
 
 
 def _metadata(value: object) -> Mapping[str, object]:
+    """把 metadata JSON 字段规范化为只读 Mapping。"""
     if type(value) is not dict:
         raise ValueError("Secret metadata_json 无效")
     try:
@@ -65,6 +68,8 @@ def _metadata(value: object) -> Mapping[str, object]:
 
 @dataclass(frozen=True, slots=True)
 class ProjectSecretRecord:
+    """项目 Secret 元数据记录：宿主引用、认领令牌与掩码值。"""
+
     id: str
     project_id: str
     name: str
@@ -87,6 +92,7 @@ class ProjectSecretRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "ProjectSecretRecord":
+        """从 Host 返回的 RecordDTO 构造 Secret 记录，严格校验字段集与并发版本。"""
         if type(value) is not RecordDTO or value.relations or set(value.fields) != _FIELDS:
             raise ValueError("TrainingProjectSecret Host 返回字段无效")
         fields = value.fields
@@ -122,6 +128,8 @@ class ProjectSecretRecord:
 
 @dataclass(frozen=True, slots=True)
 class ProjectSecretDraft:
+    """创建项目 Secret 时通过校验的草稿字段。"""
+
     project_id: str
     name: str
     description: str
@@ -138,6 +146,8 @@ class ProjectSecretDraft:
 
 @dataclass(frozen=True, slots=True)
 class JobSecretRecord:
+    """任务侧 Secret 引用与绑定记录。"""
+
     id: str
     project_id: str
     state: str
@@ -146,6 +156,7 @@ class JobSecretRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "JobSecretRecord":
+        """从 Host 返回的 RecordDTO 构造任务 Secret 记录，校验 JSON 列表类型。"""
         if type(value) is not RecordDTO or value.relations or set(value.fields) != _JOB_FIELDS:
             raise ValueError("TrainingJob Secret Host 返回字段无效")
         fields = value.fields
@@ -165,23 +176,29 @@ class JobSecretRecord:
 
 
 class ProjectSecretRepository:
+    """项目 Secret 元数据仓储：项目内查询、创建与 CAS 更新。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def _repository(self):
+        """返回 TrainingProjectSecret 数据仓储句柄。"""
         return self.__data.repository("TrainingProjectSecret")
 
     @staticmethod
     def _one(page: object) -> ProjectSecretRecord | None:
+        """校验单行响应形状并构造记录；无命中返回 None。"""
         if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
             raise ValueError("TrainingProjectSecret 单行响应无效")
         return ProjectSecretRecord.from_dto(page.records[0]) if page.records else None
 
     def get_for_project(self, project_id: object, secret_id: object) -> ProjectSecretRecord | None:
+        """在项目范围内按 ID 读取 Secret；不存在或越权返回 None。"""
         return self._one(self._repository().list(DataQuery(
             filters=(
                 DataFilter("project_id", "eq", _identifier(project_id, field="project_id", maximum=64)),
@@ -191,6 +208,7 @@ class ProjectSecretRepository:
         )))
 
     def get_by_name(self, project_id: object, name: object) -> ProjectSecretRecord | None:
+        """在项目范围内按名称读取 Secret；不存在返回 None。"""
         return self._one(self._repository().list(DataQuery(
             filters=(
                 DataFilter("project_id", "eq", _identifier(project_id, field="project_id", maximum=64)),
@@ -202,6 +220,7 @@ class ProjectSecretRepository:
     def get_by_host_ref(
         self, project_id: object, host_secret_ref: object,
     ) -> ProjectSecretRecord | None:
+        """按宿主 Secret 引用读取未撤销的 Secret；不存在返回 None。"""
         return self._one(self._repository().list(DataQuery(
             filters=(
                 DataFilter("project_id", "eq", _identifier(
@@ -218,6 +237,7 @@ class ProjectSecretRepository:
     def list_for_project(
         self, project_id: object, *, include_revoked: bool = False,
     ) -> tuple[ProjectSecretRecord, ...]:
+        """列出项目内 Secret，默认排除已撤销；超过 500 条抛错。"""
         filters = [DataFilter(
             "project_id", "eq", _identifier(project_id, field="project_id", maximum=64),
         )]
@@ -233,6 +253,7 @@ class ProjectSecretRepository:
     def active_by_names(
         self, project_id: object, names: tuple[str, ...], *, now: datetime,
     ) -> tuple[ProjectSecretRecord, ...]:
+        """按名称批量读取活动（未撤销且未过期）Secret。"""
         normalized_names = tuple(dict.fromkeys(_identifier(name, field="name") for name in names))
         if not normalized_names or len(normalized_names) > 64:
             raise ValueError("Secret 名称数量无效")
@@ -256,6 +277,7 @@ class ProjectSecretRepository:
         return tuple(ProjectSecretRecord.from_dto(record) for record in page.records)
 
     def create(self, draft: ProjectSecretDraft) -> ProjectSecretRecord:
+        """以草稿中的幂等键创建 Secret 元数据记录。"""
         if type(draft) is not ProjectSecretDraft:
             raise TypeError("draft 类型无效")
         record = self._repository().create(CreateRecord({
@@ -279,6 +301,7 @@ class ProjectSecretRepository:
     def update(
         self, current: ProjectSecretRecord, changes: Mapping[str, object],
     ) -> ProjectSecretRecord:
+        """以 CAS 更新 Secret 元数据，字段限定白名单。"""
         if type(current) is not ProjectSecretRecord:
             raise TypeError("current 类型无效")
         allowed = {
@@ -294,6 +317,7 @@ class ProjectSecretRepository:
         return ProjectSecretRecord.from_dto(record)
 
     def get_job(self, job_id: object) -> JobSecretRecord | None:
+        """读取任务的 Secret 引用与绑定记录；任务不存在返回 None。"""
         value = self.__data.repository("TrainingJob").get(
             key=RecordKey(_identifier(job_id, field="job_id", maximum=64)),
             select=tuple(sorted(_JOB_FIELDS)),

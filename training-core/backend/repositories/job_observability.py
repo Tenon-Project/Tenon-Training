@@ -1,4 +1,4 @@
-"""Declared persistence for job timeline and failure diagnosis read models."""
+"""任务时间线与失败诊断读模型的声明式持久化。"""
 
 from __future__ import annotations
 
@@ -37,6 +37,8 @@ _DIAG_FIELDS = (
 
 @dataclass(frozen=True, slots=True)
 class DiagnosisCount:
+    """按任务与严重级别聚合的未解决诊断计数。"""
+
     job_id: str
     project_id: str
     severity: str
@@ -44,6 +46,7 @@ class DiagnosisCount:
 
 
 def _time(value):
+    """将 Host 返回的时间值解析为 datetime；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -53,6 +56,8 @@ def _time(value):
 
 @dataclass(frozen=True, slots=True)
 class TimelineJob:
+    """时间线视图所需的最小任务字段集合。"""
+
     id: str
     experiment_id: str | None
     project_id: str
@@ -71,6 +76,7 @@ class TimelineJob:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造时间线任务视图。"""
         fields = value.fields
         return cls(
             id=str(value.key.id),
@@ -90,6 +96,8 @@ class TimelineJob:
 
 @dataclass(frozen=True, slots=True)
 class TimelineOutboxEvent:
+    """时间线展示用的 outbox 事件读模型。"""
+
     id: str
     event_type: str
     payload_json: Mapping[str, object]
@@ -100,6 +108,7 @@ class TimelineOutboxEvent:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造 outbox 事件读模型。"""
         return cls(
             id=str(value.key.id), event_type=str(value.fields["event_type"]),
             payload_json=dict(value.fields["payload_json"]),
@@ -111,6 +120,8 @@ class TimelineOutboxEvent:
 
 @dataclass(frozen=True, slots=True)
 class TimelineLogChunk:
+    """任务日志分块读模型，含对象 key 与行数字节数。"""
+
     id: str
     job_id: str
     seq: int
@@ -122,6 +133,7 @@ class TimelineLogChunk:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造日志分块读模型。"""
         fields = value.fields
         return cls(
             id=str(value.key.id), job_id=str(fields["job_id"]), seq=int(fields["seq"]),
@@ -133,6 +145,8 @@ class TimelineLogChunk:
 
 @dataclass(frozen=True, slots=True)
 class DiagnosisRecord:
+    """失败诊断记录，含检测时间、解决时间与审批标记。"""
+
     id: str
     job_id: str
     project_id: str
@@ -150,6 +164,7 @@ class DiagnosisRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造诊断记录。"""
         fields = value.fields
         return cls(
             id=str(value.key.id), job_id=str(fields["job_id"]), project_id=str(fields["project_id"]),
@@ -163,16 +178,20 @@ class DiagnosisRecord:
 
 
 class JobObservabilityRepository:
+    """任务可观测性仓储：时间线、日志、事件与失败诊断的读写。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
         self.__data = data
 
     def job(self, job_id: str) -> TimelineJob | None:
+        """按主键读取任务时间线视图；不存在返回 None。"""
         value = self.__data.repository("TrainingJob").get(key=RecordKey(job_id), select=_JOB_FIELDS)
         return None if value is None else TimelineJob.from_dto(value)
 
     def events(self, job_id: str, *, event_type: str | None = None, limit: int = 500):
+        """读取任务相关 outbox 事件；未指定类型时排除投影事件与常规技术事件。"""
         filters = [DataFilter("aggregate_id", "eq", job_id)]
         predicate = None
         if event_type:
@@ -195,6 +214,7 @@ class JobObservabilityRepository:
         return tuple(TimelineOutboxEvent.from_dto(item) for item in page.records)
 
     def event_page(self, job_id: str, project_id: str, *, technical: bool, limit: int, page: int = 1):
+        """分页读取任务事件：technical 决定只看技术事件还是只看业务事件。"""
         normal = ordinary_technical_outbox()
         predicate = normal if technical else DataPredicate.all_of(
             DataPredicate.negate(DataFilter("event_type", "in", PROJECTION_EVENT_TYPES)),
@@ -208,12 +228,14 @@ class JobObservabilityRepository:
         return tuple(TimelineOutboxEvent.from_dto(item) for item in reversed(result.records)), result.total
 
     def log_count(self, job_id: str) -> int:
+        """统计任务日志分块总数。"""
         page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),), page_size=1, select=("seq",),
         ))
         return page.total
 
     def logs(self, job_id: str, *, limit: int = 4):
+        """取最新若干日志分块，按时间正序返回。"""
         page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),),
             ordering=(DataSort("created_at", "desc"), DataSort("seq", "desc")), page_size=limit,
@@ -223,10 +245,12 @@ class JobObservabilityRepository:
 
     @staticmethod
     def _one(repository, filters, fields):
+        """读取满足过滤条件的第一条记录；无命中返回 None。"""
         page = repository.list(DataQuery(filters=tuple(filters), page_size=1, select=fields))
         return page.records[0] if page.records else None
 
     def persist_timeline(self, job: TimelineJob, items: tuple[dict[str, object], ...]):
+        """按 source_key 幂等落盘时间线事件：新建或仅更新有差异的字段。"""
         created = updated = 0
         repository = self.__data.repository("TrainingJobTimelineEvent")
         for values in items:
@@ -258,6 +282,17 @@ class JobObservabilityRepository:
         now: datetime,
         preserve_codes: frozenset[str] = frozenset(),
     ):
+        """事务内按 code 幂等落盘诊断，并把本轮未出现的旧诊断标记为已解决。
+
+        Args:
+            job: 目标任务的视图记录。
+            items: 本轮诊断条目。
+            now: 判定解决的时间。
+            preserve_codes: 需保留不解决的 code 集合。
+
+        Returns:
+            含 created/updated/resolved 计数与本轮 code 列表的字典。
+        """
         created = updated = resolved = 0
         codes = []
         with self.__data.transaction() as transaction:
@@ -367,6 +402,7 @@ class JobObservabilityRepository:
             )
 
     def diagnosis_counts(self, job_ids: tuple[str, ...]) -> tuple[DiagnosisCount, ...]:
+        """经命名聚合统计各任务未解决诊断数（按严重级别分组）。"""
         if not job_ids:
             return ()
         page = self.__data.repository("TrainingFailureDiagnosis").query_named(NamedQueryRequest(
@@ -396,6 +432,7 @@ class JobObservabilityRepository:
         code: str | None = None,
         include_resolved: bool = False,
     ):
+        """读取任务诊断列表，可按 code 过滤、可选包含已解决项。"""
         filters = [DataFilter("job_id", "eq", job_id)]
         if not include_resolved:
             filters.append(DataFilter("resolved_at", "is_null", True))
@@ -408,12 +445,21 @@ class JobObservabilityRepository:
         return tuple(DiagnosisRecord.from_dto(item) for item in page.records)
 
     def diagnosis(self, job_id: str, code: str) -> DiagnosisRecord | None:
+        """按任务与诊断 code 读取单条诊断；不存在返回 None。"""
         value = self._one(self.__data.repository("TrainingFailureDiagnosis"), (
             DataFilter("job_id", "eq", job_id), DataFilter("code", "eq", code),
         ), _DIAG_FIELDS)
         return None if value is None else DiagnosisRecord.from_dto(value)
 
     def resolve(self, job: TimelineJob, code: str, *, now: datetime, payload: dict[str, object]):
+        """标记诊断为已解决并写入解决事件 outbox。
+
+        Returns:
+            (诊断记录, 是否本次实际标记) 元组；已解决时返回 (原记录, False)。
+
+        Raises:
+            NotFound: 诊断不存在。
+        """
         with self.__data.transaction() as transaction:
             diagnoses = transaction.repository("TrainingFailureDiagnosis")
             value = self._one(diagnoses, (
@@ -435,6 +481,7 @@ class JobObservabilityRepository:
 
     @staticmethod
     def _create_outbox(data, job: TimelineJob, event_type: str, payload: dict[str, object]):
+        """写入可观测性 outbox 事件，幂等键由任务、事件类型与载荷摘要派生。"""
         return data.repository("JobOutboxEvent").create(CreateRecord({
             "aggregate_id": job.id, "project_id": job.project_id,
             "event_type": event_type, "payload_json": payload, "published": False,
@@ -448,6 +495,7 @@ class JobObservabilityRepository:
         ))
 
     def create_outbox(self, job: TimelineJob, event_type: str, payload: dict[str, object]):
+        """在非事务上下文中写入可观测性 outbox 事件。"""
         return self._create_outbox(self.__data, job, event_type, payload)
 
 

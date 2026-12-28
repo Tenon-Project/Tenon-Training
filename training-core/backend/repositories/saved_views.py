@@ -32,6 +32,7 @@ _COUNT_QUERY_NAME = "saved_views_by_project_count"
 
 
 def _required_text(value: object, *, field: str, maximum: int) -> str:
+    """校验必填文本：去空白、非空且长度受限。"""
     text = str(value or "").strip()
     if not text or len(text) > maximum:
         raise ValueError(f"{field} 无效")
@@ -39,6 +40,7 @@ def _required_text(value: object, *, field: str, maximum: int) -> str:
 
 
 def _optional_text(value: object, *, field: str, maximum: int) -> str:
+    """校验可选文本：允许空串但长度受限。"""
     text = str(value or "").strip()
     if len(text) > maximum:
         raise ValueError(f"{field} 过长")
@@ -46,6 +48,7 @@ def _optional_text(value: object, *, field: str, maximum: int) -> str:
 
 
 def _positive_user_id(value: object) -> int:
+    """校验用户 ID：拒绝 bool 与非正整数。"""
     if isinstance(value, bool):
         raise ValueError("owner_user_id 无效")
     try:
@@ -58,6 +61,7 @@ def _positive_user_id(value: object) -> int:
 
 
 def _json_mapping(value: Mapping[str, Any], *, field: str, maximum_bytes: int) -> Mapping[str, Any]:
+    """把 JSON 对象规范化为只读 Mapping 并校验累计字节数。"""
     if not isinstance(value, Mapping):
         raise TypeError(f"{field} 必须是对象")
     try:
@@ -70,6 +74,7 @@ def _json_mapping(value: Mapping[str, Any], *, field: str, maximum_bytes: int) -
 
 
 def _columns(value: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """校验列名数组：数量与非空长度受限。"""
     if isinstance(value, str) or not isinstance(value, (tuple, list)):
         raise TypeError("columns 必须是字符串数组")
     values = tuple(str(item or "") for item in value)
@@ -79,6 +84,7 @@ def _columns(value: tuple[str, ...] | list[str]) -> tuple[str, ...]:
 
 
 def _timestamp(value: object) -> str | None:
+    """把时间值规范化为 ISO 文本；空值返回 None。"""
     if value in (None, ""):
         return None
     return value.isoformat() if isinstance(value, datetime) else str(value)
@@ -86,6 +92,8 @@ def _timestamp(value: object) -> str | None:
 
 @dataclass(slots=True)
 class SavedViewDraft:
+    """创建保存视图的草稿字段，构造时即完成校验与规范化。"""
+
     project_id: str
     owner_user_id: int
     name: str
@@ -96,6 +104,7 @@ class SavedViewDraft:
     is_shared: bool = False
 
     def __post_init__(self):
+        """校验并规范化全部草稿字段。"""
         self.project_id = _required_text(self.project_id, field="project_id", maximum=_MAX_IDENTIFIER_LENGTH)
         self.owner_user_id = _positive_user_id(self.owner_user_id)
         self.name = _required_text(self.name, field="name", maximum=_MAX_NAME_LENGTH)
@@ -108,6 +117,8 @@ class SavedViewDraft:
 
 @dataclass(slots=True)
 class SavedViewUpdate:
+    """保存视图的增量更新字段；None 表示不修改。"""
+
     name: str | None = None
     query: Mapping[str, Any] | None = None
     columns: tuple[str, ...] | None = None
@@ -115,6 +126,7 @@ class SavedViewUpdate:
     is_shared: bool | None = None
 
     def __post_init__(self):
+        """校验并规范化非 None 的更新字段。"""
         if self.name is not None:
             self.name = _required_text(self.name, field="name", maximum=_MAX_NAME_LENGTH)
         if self.query is not None:
@@ -127,6 +139,7 @@ class SavedViewUpdate:
             self.is_shared = bool(self.is_shared)
 
     def values(self) -> dict[str, object]:
+        """把非 None 的更新字段映射为存储字段名键值。"""
         values: dict[str, object] = {}
         if self.name is not None:
             values["name"] = self.name
@@ -143,6 +156,8 @@ class SavedViewUpdate:
 
 @dataclass(frozen=True)
 class SavedViewRecord:
+    """保存视图只读记录：查询条件、列、图表配置与共享状态。"""
+
     id: str
     project_id: str
     experiment_id: str | None
@@ -159,6 +174,7 @@ class SavedViewRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "SavedViewRecord":
+        """从 Host 返回的 RecordDTO 构造视图记录，严格校验 JSON 与并发版本。"""
         if record.version is None:
             raise ValueError("保存视图缺少并发版本")
         fields = record.fields
@@ -187,6 +203,8 @@ class SavedViewRecord:
 
 @dataclass(frozen=True)
 class SavedViewPage:
+    """保存视图分页结果。"""
+
     records: tuple[SavedViewRecord, ...]
     total: int
     page: int
@@ -194,6 +212,7 @@ class SavedViewPage:
 
     @classmethod
     def from_dto(cls, page: PageDTO) -> "SavedViewPage":
+        """从 Host 分页响应构造视图分页结果。"""
         return cls(
             records=tuple(SavedViewRecord.from_dto(record) for record in page.records),
             total=int(page.total),
@@ -208,9 +227,11 @@ class SavedViewRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data):
+        """保存 DataClient 句柄。"""
         self.__data = data
 
     def _repository(self, transaction=None):
+        """返回 RunSavedView 数据仓储句柄；可指定事务上下文。"""
         data = transaction or self.__data
         return data.repository("RunSavedView")
 
@@ -223,6 +244,7 @@ class SavedViewRepository:
         name: str | None = None,
         shared_only: bool = False,
     ) -> tuple[DataFilter, ...]:
+        """构造项目作用域过滤条件，可选按所有者、ID、名称与共享状态过滤。"""
         filters = [DataFilter("project_id", "eq", _required_text(project_id, field="project_id", maximum=_MAX_IDENTIFIER_LENGTH))]
         if owner_user_id is not None:
             filters.append(DataFilter("owner_user_id", "eq", _positive_user_id(owner_user_id)))
@@ -236,12 +258,14 @@ class SavedViewRepository:
 
     @staticmethod
     def _visibility_predicate(viewer_user_id: int) -> DataPredicate:
+        """构造可见性判定：本人拥有或已共享的视图。"""
         return DataPredicate.any_of(
             DataFilter("owner_user_id", "eq", _positive_user_id(viewer_user_id)),
             DataFilter("is_shared", "eq", True),
         )
 
     def create(self, draft: SavedViewDraft, *, idempotency_key: str) -> SavedViewRecord:
+        """以幂等键创建保存视图；新建时校验项目内数量上限 200。"""
         if not isinstance(draft, SavedViewDraft):
             raise TypeError("draft 必须是 SavedViewDraft")
         key = _required_text(idempotency_key, field="idempotency_key", maximum=128)
@@ -275,6 +299,7 @@ class SavedViewRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> SavedViewPage:
+        """分页列出查看者可见的视图（本人拥有或已共享）。"""
         result_page_size = int(page_size)
         if not 1 <= result_page_size <= _MAX_PAGE_SIZE:
             raise ValueError("page_size 无效")
@@ -295,6 +320,7 @@ class SavedViewRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> SavedViewPage:
+        """分页列出项目内全部视图；分页参数严格校验。"""
         if type(shared_only) is not bool or type(page) is not int or type(page_size) is not int:
             raise TypeError("保存视图分页参数无效")
         if page < 1 or not 1 <= page_size <= _MAX_PAGE_SIZE:
@@ -308,6 +334,7 @@ class SavedViewRepository:
         return SavedViewPage.from_dto(result)
 
     def get_visible(self, project_id: str, *, viewer_user_id: int, view_id: str) -> SavedViewRecord | None:
+        """按查看者可见性读取指定视图；不可见或不存在返回 None。"""
         result = self._repository().list(DataQuery(
             filters=self._project_filters(project_id, view_id=view_id),
             predicate=self._visibility_predicate(viewer_user_id),
@@ -316,6 +343,7 @@ class SavedViewRepository:
         return SavedViewRecord.from_dto(result.records[0]) if result.records else None
 
     def get_owned(self, project_id: str, *, owner_user_id: int, view_id: str) -> SavedViewRecord | None:
+        """按所有者读取指定视图；非本人所有或不存在返回 None。"""
         result = self._repository().list(DataQuery(
             filters=self._project_filters(project_id, owner_user_id=owner_user_id, view_id=view_id),
             page_size=1,
@@ -323,6 +351,7 @@ class SavedViewRepository:
         return SavedViewRecord.from_dto(result.records[0]) if result.records else None
 
     def get_for_project(self, project_id: str, view_id: str) -> SavedViewRecord | None:
+        """在项目范围内读取指定视图；不存在返回 None。"""
         result = self._repository().list(DataQuery(
             filters=self._project_filters(project_id, view_id=view_id),
             page_size=1,
@@ -330,6 +359,7 @@ class SavedViewRepository:
         return SavedViewRecord.from_dto(result.records[0]) if result.records else None
 
     def get_owned_by_name(self, project_id: str, *, owner_user_id: int, name: str) -> SavedViewRecord | None:
+        """按所有者与名称读取视图；不存在返回 None。"""
         result = self._repository().list(DataQuery(
             filters=self._project_filters(project_id, owner_user_id=owner_user_id, name=name),
             page_size=1,
@@ -337,6 +367,7 @@ class SavedViewRepository:
         return SavedViewRecord.from_dto(result.records[0]) if result.records else None
 
     def _count_for_project(self, project_id: str, *, transaction=None) -> int:
+        """通过声明式计数查询统计项目内视图总数；响应形状无效抛错。"""
         result = self._repository(transaction).query_named(NamedQueryRequest(
             name=_COUNT_QUERY_NAME,
             filters=DataPredicate.all_of(DataFilter(
@@ -352,6 +383,7 @@ class SavedViewRepository:
         return result.value
 
     def count_for_project(self, project_id: str) -> int:
+        """统计项目内视图总数（不区分所有者与共享状态）。"""
         return self._count_for_project(project_id)
 
     def update_owned(
@@ -362,6 +394,7 @@ class SavedViewRepository:
         view_id: str,
         update: SavedViewUpdate,
     ) -> SavedViewRecord | None:
+        """以 CAS 更新本人拥有的视图；不存在返回 None，无变更返回原记录。"""
         if not isinstance(update, SavedViewUpdate):
             raise TypeError("update 必须是 SavedViewUpdate")
         current = self.get_owned(project_id, owner_user_id=owner_user_id, view_id=view_id)
@@ -386,6 +419,7 @@ class SavedViewRepository:
         view_id: str,
         update: SavedViewUpdate,
     ) -> SavedViewRecord | None:
+        """以 CAS 更新项目内视图（跨所有者场景）；不存在返回 None，无变更返回原记录。"""
         if not isinstance(update, SavedViewUpdate):
             raise TypeError("update 必须是 SavedViewUpdate")
         current = self.get_for_project(project_id, view_id)
@@ -401,6 +435,7 @@ class SavedViewRepository:
         return SavedViewRecord.from_dto(record)
 
     def delete_owned(self, project_id: str, *, owner_user_id: int, view_id: str) -> bool:
+        """以 CAS 删除本人拥有的视图；不存在返回 False。"""
         current = self.get_owned(project_id, owner_user_id=owner_user_id, view_id=view_id)
         if current is None:
             return False
@@ -410,6 +445,7 @@ class SavedViewRepository:
         return True
 
     def delete_for_project(self, project_id: str, view_id: str) -> bool:
+        """以 CAS 删除项目内视图（跨所有者场景）；不存在返回 False。"""
         current = self.get_for_project(project_id, view_id)
         if current is None:
             return False

@@ -35,6 +35,7 @@ _COUNT_QUERY_NAME = "reports_by_project_count"
 
 
 def _required_text(value: object, *, field: str, maximum: int) -> str:
+    """校验必填文本字段：去空白、非空且长度受限。"""
     text = str(value or "").strip()
     if not text or len(text) > maximum:
         raise ValueError(f"{field} 无效")
@@ -42,6 +43,7 @@ def _required_text(value: object, *, field: str, maximum: int) -> str:
 
 
 def _optional_text(value: object, *, field: str, maximum: int) -> str:
+    """校验可选文本字段：允许为空，但长度受限。"""
     text = str(value or "").strip()
     if len(text) > maximum:
         raise ValueError(f"{field} 过长")
@@ -49,6 +51,7 @@ def _optional_text(value: object, *, field: str, maximum: int) -> str:
 
 
 def _json_object(value: Mapping[str, Any]) -> dict[str, Any]:
+    """将 Mapping 深拷贝为规范 JSON 对象，非法内容抛 ValueError。"""
     if not isinstance(value, Mapping):
         raise TypeError("snapshot 必须是对象")
     try:
@@ -61,6 +64,7 @@ def _json_object(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _timestamp(value: object) -> str | None:
+    """将 Host 返回的时间值归一化为 ISO 字符串；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -81,6 +85,7 @@ class ExperimentReportDraft:
     report_format: str = "markdown"
 
     def __post_init__(self):
+        """对草稿字段做类型、长度与格式校验并归一化写回。"""
         project_id = _required_text(self.project_id, field="project_id", maximum=64)
         title = _required_text(self.title, field="title", maximum=_MAX_TITLE_LENGTH)
         experiment_id = _optional_text(self.experiment_id, field="experiment_id", maximum=64)
@@ -128,6 +133,7 @@ class ExperimentReportRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "ExperimentReportRecord":
+        """从 Host 返回的 RecordDTO 构造实验报告记录，校验快照与并发版本。"""
         if record.version is None:
             raise ValueError("实验报告缺少并发版本")
         fields = record.fields
@@ -154,6 +160,8 @@ class ExperimentReportRecord:
 
 @dataclass(frozen=True)
 class ExperimentReportPage:
+    """实验报告的分页结果。"""
+
     records: tuple[ExperimentReportRecord, ...]
     total: int
     page: int
@@ -161,6 +169,7 @@ class ExperimentReportPage:
 
     @classmethod
     def from_dto(cls, page: PageDTO) -> "ExperimentReportPage":
+        """从 Host 返回的 PageDTO 构造分页结果。"""
         return cls(
             records=tuple(ExperimentReportRecord.from_dto(record) for record in page.records),
             total=int(page.total),
@@ -171,6 +180,8 @@ class ExperimentReportPage:
 
 @dataclass(frozen=True)
 class ExperimentReportSummary:
+    """实验报告目录条目，不含快照正文。"""
+
     id: str
     project_id: str
     experiment_id: str | None
@@ -183,6 +194,7 @@ class ExperimentReportSummary:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "ExperimentReportSummary":
+        """从 Host 返回的 RecordDTO 构造目录条目。"""
         fields = record.fields
         experiment_id = fields.get("experiment_id")
         return cls(
@@ -196,6 +208,8 @@ class ExperimentReportSummary:
 
 @dataclass(frozen=True)
 class ExperimentReportCatalog:
+    """实验报告目录的分页结果。"""
+
     records: tuple[ExperimentReportSummary, ...]
     total: int
     page: int
@@ -211,11 +225,13 @@ class ExperimentReportRepository:
         self.__data = data
 
     def _repository(self, transaction=None):
+        """返回实验报告数据仓储句柄；传入事务时使用事务内仓储。"""
         data = transaction or self.__data
         return data.repository("ExperimentReport")
 
     @staticmethod
     def _project_filters(project_id: str, *, experiment_id: str | None = None, report_id: str | None = None):
+        """构造项目范围过滤条件，可选附加实验与报告 ID 过滤。"""
         filters = [DataFilter("project_id", "eq", _required_text(project_id, field="project_id", maximum=64))]
         if experiment_id is not None:
             filters.append(DataFilter("experiment_id", "eq", _required_text(experiment_id, field="experiment_id", maximum=64)))
@@ -224,7 +240,7 @@ class ExperimentReportRepository:
         return tuple(filters)
 
     def create(self, draft: ExperimentReportDraft, *, idempotency_key: str) -> ExperimentReportRecord:
-        """在同一数据事务中幂等创建并执行项目报告数量门禁。"""
+        """在同一数据事务中幂等创建实验报告，并执行项目报告数量门禁。"""
 
         if not isinstance(draft, ExperimentReportDraft):
             raise TypeError("draft 必须是 ExperimentReportDraft")
@@ -260,6 +276,20 @@ class ExperimentReportRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> ExperimentReportPage:
+        """按创建时间倒序分页列出项目内实验报告。
+
+        Args:
+            project_id: 项目 ID。
+            experiment_id: 可选，限定某实验下的报告。
+            page: 页码。
+            page_size: 每页大小，上限 200。
+
+        Returns:
+            分页的实验报告结果。
+
+        Raises:
+            ValueError: page_size 超出范围。
+        """
         result_page_size = int(page_size)
         if not 1 <= result_page_size <= _MAX_PAGE_SIZE:
             raise ValueError("page_size 无效")
@@ -272,6 +302,7 @@ class ExperimentReportRepository:
         return ExperimentReportPage.from_dto(result)
 
     def get_for_project(self, project_id: str, report_id: str) -> ExperimentReportRecord | None:
+        """在项目范围内读取单个实验报告；不存在或越权时返回 None。"""
         result = self._repository().list(DataQuery(
             filters=self._project_filters(project_id, report_id=report_id),
             page_size=1,
@@ -279,6 +310,7 @@ class ExperimentReportRepository:
         return ExperimentReportRecord.from_dto(result.records[0]) if result.records else None
 
     def catalog_for_project(self, project_id: str, *, experiment_id: str | None = None, page: int = 1, page_size: int = 200) -> ExperimentReportCatalog:
+        """分页返回项目内实验报告目录（不含快照正文的轻量摘要）。"""
         if not 1 <= page_size <= _MAX_PAGE_SIZE or not 1 <= page <= _MAX_REPORTS_PER_PROJECT:
             raise ValueError("报告目录分页无效")
         result = self._repository().list(DataQuery(
@@ -297,6 +329,7 @@ class ExperimentReportRepository:
         project_id: str,
         idempotency_key: str,
     ) -> ExperimentReportRecord | None:
+        """按幂等键在项目内查询已创建的实验报告，用于重放去重。"""
         key = _required_text(idempotency_key, field="idempotency_key", maximum=128)
         result = self._repository().list(DataQuery(
             filters=(
@@ -313,6 +346,7 @@ class ExperimentReportRepository:
         return ExperimentReportRecord.from_dto(result.records[0]) if result.records else None
 
     def _count_for_project(self, project_id: str, *, transaction=None) -> int:
+        """经命名聚合查询项目内报告数量，校验返回标量有效。"""
         filters = DataPredicate.all_of(
             DataFilter("project_id", "eq", _required_text(project_id, field="project_id", maximum=64)),
         )
@@ -327,9 +361,15 @@ class ExperimentReportRepository:
         return result.value
 
     def count_for_project(self, project_id: str) -> int:
+        """返回项目内实验报告总数。"""
         return self._count_for_project(project_id)
 
     def delete_for_project(self, project_id: str, report_id: str) -> bool:
+        """按并发版本号 CAS 删除项目内报告；报告不存在时返回 False。
+
+        Returns:
+            True 表示已删除，False 表示目标不存在。
+        """
         record = self.get_for_project(project_id, report_id)
         if record is None:
             return False

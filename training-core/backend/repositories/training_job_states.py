@@ -119,6 +119,7 @@ def _strict_identity(
     field_name: str,
     maximum: int = _MAX_IDENTIFIER_LENGTH,
 ) -> str:
+    """校验严格身份标识：非空、去首尾空白、长度受限且不含空白/控制字符。"""
     if (
         type(value) is not str
         or not value
@@ -142,12 +143,14 @@ def _strict_identity(
 
 
 def _strict_version(value: object, *, field_name: str) -> int:
+    """校验有界非负 exact int 版本号。"""
     if type(value) is not int or not 0 <= value <= _MAX_VERSION:
         raise ValueError(f"{field_name} 必须是有界非负 exact int")
     return value
 
 
 def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
+    """校验 UTC-aware 的 exact datetime 并归一为 UTC 时区。"""
     if type(value) is not datetime:
         raise ValueError(f"{field_name} 必须是 exact datetime")
     try:
@@ -160,6 +163,7 @@ def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
 
 
 def _strict_host_utc_datetime(value: object, *, field_name: str) -> datetime:
+    """校验 Host 返回的时间：exact datetime 或与规范 UTC ISO 字符串一致。"""
     if type(value) is datetime:
         return _strict_utc_datetime(value, field_name=field_name)
     if type(value) is not str or not value or value != value.strip():
@@ -174,6 +178,7 @@ def _strict_host_utc_datetime(value: object, *, field_name: str) -> datetime:
 
 
 def _strict_dispatch_id(value: object) -> str:
+    """校验 dispatch_id 为 64 位小写十六进制字符串。"""
     if (
         type(value) is not str
         or len(value) != _DISPATCH_ID_LENGTH
@@ -187,6 +192,7 @@ def _strict_runner_binding(
     runner_kind: object,
     runner_plugin_id: object,
 ) -> tuple[str, str]:
+    """校验 runner_kind 与其映射的 Runner 插件 id 严格配对。"""
     if type(runner_kind) is not str or runner_kind not in _RUNNER_PLUGIN_IDS:
         raise ValueError("runner_kind 无效")
     expected_plugin_id = _RUNNER_PLUGIN_IDS[runner_kind]
@@ -196,6 +202,7 @@ def _strict_runner_binding(
 
 
 def _strict_allocation_ids(value: object) -> tuple[str, ...]:
+    """校验 GPU 分配 id 元组：0..500 项、去重且身份合法。"""
     # CPU 任务派发不占用 GPU 设备，允许空 allocation tuple（调度器侧保证 GPU 任务
     # 的 allocation 数量与 gpu_request.count 一致）。
     if type(value) is not tuple or not 0 <= len(value) <= _MAX_ALLOCATIONS:
@@ -227,6 +234,7 @@ class SchedulerDispatchBinding(tuple):
         allocation_ids: tuple[str, ...],
         transitioned_at: datetime,
     ) -> "SchedulerDispatchBinding":
+        """构造并深校验派发绑定各字段；exec_handle_id 必须是 dispatch_id 的确定性派生。"""
         if cls is not SchedulerDispatchBinding:
             raise TypeError("SchedulerDispatchBinding 不允许子类")
         project = _strict_identity(
@@ -350,6 +358,7 @@ class TrainingJobDispatchProjection(tuple):
         state_changed_at: datetime,
         submitted_by_user_id: int = 1,
     ) -> "TrainingJobDispatchProjection":
+        """构造派发投影；state 必须是 ALLOCATING/DISPATCHING，句柄与 dispatch_id 一致。"""
         if cls is not TrainingJobDispatchProjection:
             raise TypeError("TrainingJobDispatchProjection 不允许子类")
         if type(state) is not str or state not in {
@@ -539,6 +548,7 @@ class _SchedulerJobEnsureDispatchOutcome(tuple):
 def _rebuild_dispatch_projection(
     value: object,
 ) -> TrainingJobDispatchProjection:
+    """深重建派发投影：拒绝子类、tuple shape 异常与重建不一致。"""
     if type(value) is not TrainingJobDispatchProjection:
         raise TypeError("result job 必须是精确 TrainingJobDispatchProjection")
     raw = tuple(value)
@@ -556,6 +566,7 @@ def rebuild_scheduler_job_dispatch_result(
     request: SchedulerDispatchBinding,
     expected_phase: str,
 ) -> SchedulerJobDispatchResult:
+    """深重建派发结果并核对 phase 与请求派发绑定的全部一致性。"""
     if type(value) is not SchedulerJobDispatchResult:
         raise TypeError("repository result 必须是精确 SchedulerJobDispatchResult")
     raw = tuple(value)
@@ -593,6 +604,7 @@ def rebuild_scheduler_job_ensure_dispatch_result(
     *,
     request: SchedulerDispatchBinding,
 ) -> SchedulerJobDispatchResult:
+    """把仓储内部 ensure 结果归一为公开派发结果，并按 mode 推导 phase 与版本。"""
     if type(value) is not _SchedulerJobEnsureDispatchOutcome:
         raise TypeError("repository ensure outcome 类型无效")
     raw = tuple(value)
@@ -691,6 +703,7 @@ def _strict_optional_text(
     field_name: str,
     maximum: int,
 ) -> str | None:
+    """校验可空文本字段：None 返回 None，空串保留，其余走严格身份校验。"""
     if value is None:
         return None
     if type(value) is not str:
@@ -706,6 +719,7 @@ def _strict_json_identity_list(
     field_name: str,
     maximum_items: int,
 ) -> tuple[str, ...]:
+    """校验有界 exact JSON 身份列表：不超限、去重且逐项严格校验。"""
     if type(value) is not list or len(value) > maximum_items:
         raise ValueError(f"{field_name} 必须是有界 exact JSON list")
     rebuilt = tuple(
@@ -725,6 +739,7 @@ def _strict_job_record(
     expected_version: int | None = None,
     expected_binding: bool = False,
 ) -> _TrainingJobRecord:
+    """严格校验 Host 返回的 TrainingJob DTO：字段集、身份、版本与可选期望条件。"""
     error_message = "TrainingJob Host 记录违反严格数据契约"
     if type(record) is not RecordDTO:
         raise TrainingJobDataContractViolation(error_message)
@@ -860,6 +875,7 @@ def _strict_job_page(
     *,
     request: SchedulerDispatchBinding,
 ) -> _TrainingJobRecord | None:
+    """校验单页 TrainingJob 查询响应形状；无命中返回 None。"""
     error_message = "TrainingJob Host 分页违反严格数据契约"
     if type(page) is not PageDTO:
         raise TrainingJobDataContractViolation(error_message)
@@ -958,6 +974,7 @@ def _strict_attempt_record(
     request: SchedulerDispatchBinding,
     experiment_id: str,
 ) -> _TrainingJobAttemptRecord:
+    """严格校验 Host 返回的 TrainingJobAttempt DTO，归属必须与请求绑定一致。"""
     error_message = "TrainingJobAttempt Host 记录违反严格数据契约"
     if type(record) is not RecordDTO:
         raise TrainingJobDataContractViolation(error_message)
@@ -1072,6 +1089,7 @@ def _strict_attempt_page(
     experiment_id: str,
     exact_handle_query: bool,
 ) -> _TrainingJobAttemptRecord | None:
+    """校验单页 TrainingJobAttempt 查询响应；精确句柄查询最多一条。"""
     error_message = "TrainingJobAttempt Host 分页违反严格数据契约"
     if type(page) is not PageDTO:
         raise TrainingJobDataContractViolation(error_message)
@@ -1111,6 +1129,7 @@ def _attempt_binding_matches(
     attempt: _TrainingJobAttemptRecord,
     request: SchedulerDispatchBinding,
 ) -> bool:
+    """判断 Attempt 的 Runner 绑定是否与派发请求完全一致。"""
     return (
         attempt.runner_kind == request.runner_kind
         and attempt.runner_exec_handle == request.exec_handle_id
@@ -1123,6 +1142,7 @@ def _attempt_binding_is_compatible(
     attempt: _TrainingJobAttemptRecord,
     request: SchedulerDispatchBinding,
 ) -> bool:
+    """判断 Attempt 绑定与请求兼容：各字段为 None/空（尚未写入）或完全一致。"""
     return (
         attempt.runner_kind in {None, "", request.runner_kind}
         and attempt.runner_exec_handle in {None, "", request.exec_handle_id}
@@ -1136,6 +1156,7 @@ def _attempt_query(
     *,
     runner_exec_handle: str | None,
 ) -> DataQuery:
+    """构造 Attempt 查询：按项目与任务过滤，可选精确句柄，取最新一次尝试。"""
     filters = [
         DataFilter("project_id", "eq", request.project_id),
         DataFilter("job_id", "eq", request.job_id),
@@ -1159,6 +1180,7 @@ def _synchronize_dispatch_attempt(
     request: SchedulerDispatchBinding,
     job: _TrainingJobRecord,
 ) -> _TrainingJobAttemptRecord:
+    """读取并同步当前 Runner Attempt 的派发绑定；缺失或不兼容抛冲突。"""
     try:
         attempt = _strict_attempt_page(
             repository.list(
@@ -1237,6 +1259,7 @@ def _dispatch_outbox_payload(
     job: _TrainingJobRecord,
     attempt: _TrainingJobAttemptRecord,
 ) -> dict[str, object]:
+    """构造派发提交 outbox 事件载荷；任务缺少迁移时间视为契约违规。"""
     if job.state_changed_at is None:
         raise TrainingJobDataContractViolation(
             "TrainingJob 缺少持久化派发迁移时间"
@@ -1266,6 +1289,7 @@ def _strict_dispatch_outbox_record(
     payload: dict[str, object],
     existing_conflict: bool = False,
 ) -> None:
+    """严格校验派发 outbox 记录：字段、载荷、幂等键与未发布状态。"""
     error_message = "JobOutboxEvent Host 记录违反严格数据契约"
     if type(record) is not RecordDTO:
         raise TrainingJobDataContractViolation(error_message)
@@ -1370,6 +1394,7 @@ def _strict_dispatch_outbox_page(
     request: SchedulerDispatchBinding,
     payload: dict[str, object],
 ) -> bool:
+    """校验派发 outbox 单页响应；有命中时严格比对既有记录并返回 True。"""
     error_message = "JobOutboxEvent Host 分页违反严格数据契约"
     if type(page) is not PageDTO:
         raise TrainingJobDataContractViolation(error_message)
@@ -1412,6 +1437,7 @@ def _resolve_dispatch_outbox_create_conflict(
     request: SchedulerDispatchBinding,
     payload: dict[str, object],
 ) -> None:
+    """复核幂等键冲突：既有事件与本次派发一致则收敛，否则视为数据访问失败。"""
     idempotency_key = f"scheduler-dispatch:{request.dispatch_id}"
     try:
         page = repository.list(DataQuery(
@@ -1441,6 +1467,7 @@ def _create_dispatch_outbox(
     job: _TrainingJobRecord,
     attempt: _TrainingJobAttemptRecord,
 ) -> None:
+    """以派发 id 为幂等键写入派发提交事件；冲突时复核既有事件收敛。"""
     payload = _dispatch_outbox_payload(
         request=request,
         job=job,
@@ -1484,6 +1511,7 @@ def _binding_matches(
     record: _TrainingJobRecord,
     request: SchedulerDispatchBinding,
 ) -> bool:
+    """判断任务行的 Runner 绑定是否与派发请求完全一致。"""
     return (
         record.runner_kind == request.runner_kind
         and record.runner_exec_handle == request.exec_handle_id
@@ -1517,6 +1545,7 @@ def _projection(
     *,
     prepared_replay: bool = False,
 ) -> TrainingJobDispatchProjection:
+    """构造派发投影；prepared 重放时回显本次绑定的时间戳（见函数内注释）。"""
     matches = (
         _prepared_binding_matches(record, request)
         if prepared_replay
@@ -1556,6 +1585,7 @@ def _require_transition_timestamp(
     record: _TrainingJobRecord,
     request: SchedulerDispatchBinding,
 ) -> None:
+    """要求任务行的迁移时间与请求绑定一致，否则视为契约违规。"""
     if record.state_changed_at != request.transitioned_at:
         raise TrainingJobDataContractViolation(
             "TrainingJob 首次迁移时间违反严格数据契约"
@@ -1563,17 +1593,19 @@ def _require_transition_timestamp(
 
 
 class TrainingJobDispatchStateRepository:
-    """提供固定派发 CAS 与原始 queued 版本的 crash-aware ensure。"""
+    """训练任务派发状态仓储：固定派发 CAS 与崩溃感知的 crash-aware ensure。"""
 
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _query(request: SchedulerDispatchBinding) -> DataQuery:
+        """构造按项目与任务 id 的单行查询。"""
         return DataQuery(
             filters=(
                 DataFilter("project_id", "eq", request.project_id),
@@ -1588,6 +1620,7 @@ class TrainingJobDispatchStateRepository:
         self,
         request: SchedulerDispatchBinding,
     ) -> SchedulerJobDispatchResult:
+        """派发第一阶段：queued 任务 CAS 迁移到 ALLOCATING 并写入派发绑定。"""
         binding = rebuild_scheduler_dispatch_binding(request)
         try:
             with self.__data.transaction() as transaction:
@@ -1672,6 +1705,7 @@ class TrainingJobDispatchStateRepository:
         self,
         request: SchedulerDispatchBinding,
     ) -> _SchedulerJobEnsureDispatchOutcome:
+        """崩溃感知的 ensure：按 prepared/committed 重放收敛或从 queued 首次迁移。"""
         binding = rebuild_scheduler_dispatch_binding(request)
         try:
             with self.__data.transaction() as transaction:
@@ -1783,6 +1817,7 @@ class TrainingJobDispatchStateRepository:
         self,
         request: SchedulerDispatchBinding,
     ) -> SchedulerJobDispatchResult:
+        """派发第二阶段：ALLOCATING CAS 迁移到 DISPATCHING，同步 Attempt 并写 outbox。"""
         binding = rebuild_scheduler_dispatch_binding(request)
         try:
             with self.__data.transaction() as transaction:

@@ -1,3 +1,5 @@
+"""托管代码仓库开通操作的声明式持久化与状态机。"""
+
 from __future__ import annotations
 
 import uuid
@@ -18,6 +20,7 @@ _ACTIVATABLE_STATUSES = ('provisioning', _PROVISIONING_FAILED_STATUS)
 
 
 def _one(repository, filters):
+    """读取至多一条记录；命中多条或响应形状无效时抛 ValidationError。"""
     page = repository.list(DataQuery(filters=tuple(filters), page_size=1))
     if type(page) is not PageDTO or page.total != len(page.records) or page.total > 1:
         raise ValidationError(code='training.repository.invalid_state')
@@ -25,13 +28,17 @@ def _one(repository, filters):
 
 
 class ManagedRepositoryRepository:
+    """托管代码仓库操作仓储：请求、认领、结果落库与失败收敛的状态机。"""
+
     def __init__(self, data: DataClient):
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError('managed repository data client is invalid')
         self._data = data
 
     @staticmethod
     def _project(transaction, project_id: str):
+        """事务内校验项目存在、未归档且无删除中意图。"""
         project = transaction.repository('Project').get(key=RecordKey(project_id), select=('archived', 'membership_version'))
         if project is None:
             raise NotFound(code='training.repository.project_not_found')
@@ -43,6 +50,7 @@ class ManagedRepositoryRepository:
 
     @staticmethod
     def _event(transaction, record: ManagedRepositoryOperation, event_type: str) -> None:
+        """在事务内写入审计 outbox 事件，事件类型必须在 AUDIT_EVENTS 白名单内。"""
         from ..managed_repository_contracts import AUDIT_EVENTS
 
         if event_type not in AUDIT_EVENTS:
@@ -54,10 +62,12 @@ class ManagedRepositoryRepository:
         }), idempotency_key=_key('managed-repository-audit', record.id, event_type, record.version))
 
     def get(self, operation_id: str) -> ManagedRepositoryOperation | None:
+        """按主键读取开通操作记录；不存在返回 None。"""
         row = self._data.repository('ManagedCodeRepositoryOperation').get(key=RecordKey(canonical_id(operation_id)))
         return ManagedRepositoryOperation.from_record(row) if row is not None else None
 
     def list(self, project_id: str, *, page: int) -> tuple[tuple[ManagedRepositoryOperation, ...], int]:
+        """分页列出项目内活跃（queued/running/syncing/failed）的开通操作。"""
         project_id = canonical_id(project_id)
         if type(page) is not int or not 1 <= page <= 10_000:
             raise ValidationError(code='training.repository.invalid_page')
@@ -74,6 +84,7 @@ class ManagedRepositoryRepository:
         return records, result.total
 
     def candidates(self, *, now: datetime) -> tuple[ManagedRepositoryOperation, ...]:
+        """取待处理候选：执行超 5 分钟的 running/syncing，或排队超 2 秒的 queued。"""
         now = instant(now)
         result = []
         repository = self._data.repository('ManagedCodeRepositoryOperation')
@@ -129,6 +140,17 @@ class ManagedRepositoryRepository:
         return ManagedRepositoryOperation.from_record(rows.records[0]) if rows.records else None
 
     def request(self, request: ManagedRepositoryCreate) -> tuple[ManagedRepositoryOperation, bool]:
+        """幂等请求开通：同幂等键同内容重放返回已有记录。
+
+        Args:
+            request: 开通请求。
+
+        Returns:
+            (操作记录, 是否本次新建) 元组。
+
+        Raises:
+            Conflict: 幂等键内容不一致、同 slug 重名或并发冲突。
+        """
         if type(request) is not ManagedRepositoryCreate:
             raise TypeError('managed repository request is invalid')
         try:
@@ -146,6 +168,7 @@ class ManagedRepositoryRepository:
             raise Conflict(code='training.repository.name_conflict' if duplicate is not None else 'training.repository.request_conflict') from error
 
     def _request_atomic(self, request: ManagedRepositoryCreate) -> tuple[ManagedRepositoryOperation, bool]:
+        """事务内原子创建 queued 操作记录并写请求审计事件。"""
         if type(request) is not ManagedRepositoryCreate:
             raise TypeError('managed repository request is invalid')
         key = _key('managed-repository-request', request.project_id, request.user_id, request.idempotency_key)
@@ -170,6 +193,7 @@ class ManagedRepositoryRepository:
             return result, True
 
     def claim(self, operation_id: str, *, generation: int, now: datetime) -> ManagedRepositoryOperation | None:
+        """认领操作进入 running/syncing；终态、代次不符或尝试耗尽时返回 None。"""
         now = instant(now)
         positive(generation)
         with self._data.transaction() as transaction:
@@ -193,6 +217,7 @@ class ManagedRepositoryRepository:
 
     @staticmethod
     def _current(repository, expected: ManagedRepositoryOperation):
+        """校验操作仍处于 running/syncing 且与调用方持有版本一致，返回当前行。"""
         if type(expected) is not ManagedRepositoryOperation:
             raise ValidationError(code='training.repository.invalid_state')
         row = repository.get(key=RecordKey(expected.id))
@@ -204,6 +229,7 @@ class ManagedRepositoryRepository:
         return row
 
     def record_remote(self, expected: ManagedRepositoryOperation, remote: ManagedRepositoryRemote) -> ManagedRepositoryOperation:
+        """记录远端仓库开通结果：登记 CodeRepository 行并置操作为 syncing。"""
         if type(expected) is not ManagedRepositoryOperation or type(remote) is not ManagedRepositoryRemote or (remote.project_id, remote.repository_id) != (expected.project_id, expected.repository_id):
             raise ValidationError(code='training.repository.invalid_remote')
         with self._data.transaction() as transaction:
@@ -230,6 +256,7 @@ class ManagedRepositoryRepository:
             return result
 
     def complete(self, expected: ManagedRepositoryOperation, *, membership_version: int) -> ManagedRepositoryOperation:
+        """完成开通：激活仓库行、写回成员版本号并置操作为 completed。"""
         if type(expected) is not ManagedRepositoryOperation or expected.remote is None:
             raise ValidationError(code='training.repository.invalid_state')
         positive(membership_version)
@@ -257,12 +284,14 @@ class ManagedRepositoryRepository:
             return result
 
     def requeue(self, expected: ManagedRepositoryOperation) -> ManagedRepositoryOperation:
+        """把 running/syncing 的操作重新排回 queued。"""
         with self._data.transaction() as transaction:
             repository = transaction.repository('ManagedCodeRepositoryOperation')
             row = self._current(repository, expected)
             return ManagedRepositoryOperation.from_record(repository.update(row.key, UpdateRecord({'state': 'queued'}), expected_version=row.version))
 
     def fail(self, expected: ManagedRepositoryOperation, *, code: str) -> ManagedRepositoryOperation:
+        """把操作置为 failed 并写失败审计事件；error code 限定白名单。"""
         if code not in {'permission_denied', 'provider_unavailable', 'provisioning_failed', 'retry_exhausted', 'project_unavailable', 'storage_limit'}:
             raise ValidationError(code='training.repository.invalid_state')
         with self._data.transaction() as transaction:
@@ -299,6 +328,7 @@ class ManagedRepositoryRepository:
         )
 
     def retry(self, operation_id: str, *, user_id: int, expected_version: int) -> ManagedRepositoryOperation:
+        """人工重试失败操作：递增代次、清零尝试次数并排回 queued。"""
         positive(user_id)
         positive(expected_version)
         with self._data.transaction() as transaction:

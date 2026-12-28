@@ -10,6 +10,7 @@ _ADMIN_ROLES = ("owner", "admin")
 
 
 def _project_id(value: object) -> str:
+    """校验项目 ID：去空白、非空且长度受限。"""
     project_id = str(value or "").strip()
     if not project_id or len(project_id) > _MAX_PROJECT_ID_LENGTH:
         raise ValueError("project_id 无效")
@@ -17,6 +18,7 @@ def _project_id(value: object) -> str:
 
 
 def _user_id(value: object) -> int:
+    """校验用户 ID：拒绝 bool 与非正整数。"""
     if isinstance(value, bool):
         raise ValueError("user_id 无效")
     try:
@@ -37,9 +39,11 @@ class ProjectAuthorizationRepository:
         self.__data = data
 
     def _repository(self, name: str):
+        """返回指定模型的数据仓储句柄。"""
         return self.__data.repository(name)
 
     def is_admin(self, project_id: object, *, user_id: object) -> bool:
+        """判断用户是否为项目 owner 或 admin 角色成员。"""
         normalized_project_id = _project_id(project_id)
         normalized_user_id = _user_id(user_id)
         owner = self._repository("Project").list(DataQuery(
@@ -62,6 +66,7 @@ class ProjectAuthorizationRepository:
         return bool(membership.records)
 
     def require_admin(self, project_id: object, *, user_id: object) -> None:
+        """要求项目管理员身份，否则抛 PermissionError。"""
         if not self.is_admin(project_id, user_id=user_id):
             raise PermissionError("需要项目管理员权限")
 

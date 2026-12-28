@@ -1,4 +1,4 @@
-"""Declared persistence for notification preferences, webhooks, and alerts."""
+"""通知偏好、Webhook 订阅与告警状态的声明式持久化。"""
 
 from __future__ import annotations
 
@@ -39,11 +39,13 @@ _JOB_SCAN_FIELDS = (
 
 
 def _key(prefix: str, *values: object) -> str:
+    """以 SHA-256 摘要派生稳定的幂等键。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
     return f"{prefix}:{digest}"
 
 
 def _time(value: object) -> datetime | None:
+    """将 Host 返回的时间值解析为 datetime；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -52,6 +54,7 @@ def _time(value: object) -> datetime | None:
 
 
 def _one(repository, filters, fields):
+    """读取满足过滤条件的第一条记录；无命中返回 None。"""
     page = repository.list(DataQuery(
         filters=tuple(filters), page_size=1, select=tuple(fields),
     ))
@@ -60,6 +63,8 @@ def _one(repository, filters, fields):
 
 @dataclass(frozen=True, slots=True)
 class PreferenceRecord:
+    """用户通知偏好记录：通道、告警类型、静默时段与限流。"""
+
     id: str
     project_id: str
     user_id: int
@@ -75,6 +80,7 @@ class PreferenceRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造通知偏好记录。"""
         fields = value.fields
         if set(fields) != set(_PREFERENCE_FIELDS) or fields["version"] != value.version:
             raise ValueError("TrainingNotificationPreference Host 返回字段无效")
@@ -89,6 +95,8 @@ class PreferenceRecord:
 
 @dataclass(frozen=True, slots=True)
 class WebhookRecord:
+    """Webhook 订阅记录，含投递状态与死信标记。"""
+
     id: str
     project_id: str
     name: str
@@ -107,6 +115,7 @@ class WebhookRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造 Webhook 订阅记录。"""
         fields = value.fields
         if set(fields) != set(_WEBHOOK_FIELDS) or fields["version"] != value.version:
             raise ValueError("TrainingWebhookSubscription Host 返回字段无效")
@@ -122,6 +131,8 @@ class WebhookRecord:
 
 @dataclass(frozen=True, slots=True)
 class AlertRecord:
+    """告警状态记录：首次/最近出现时间、解决时间与负载快照。"""
+
     id: str
     project_id: str
     job_id: str | None
@@ -139,6 +150,7 @@ class AlertRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造告警状态记录。"""
         fields = value.fields
         if set(fields) != set(_ALERT_FIELDS) or fields["version"] != value.version:
             raise ValueError("TrainingAlertState Host 返回字段无效")
@@ -155,6 +167,8 @@ class AlertRecord:
 
 @dataclass(frozen=True, slots=True)
 class JobScanRecord:
+    """通知扫描所需的最小任务字段集合。"""
+
     id: str
     project_id: str
     state: str
@@ -172,6 +186,7 @@ class JobScanRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造任务扫描记录。"""
         fields = value.fields
         if set(fields) != set(_JOB_SCAN_FIELDS) or fields["version"] != value.version:
             raise ValueError("TrainingJob 通知扫描 Host 返回字段无效")
@@ -189,18 +204,22 @@ class JobScanRecord:
 
 
 class NotificationRepository:
+    """通知仓储：偏好、Webhook、告警的读写与通知扫描查询。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
         self.__data = data
 
     def preference(self, project_id: str, user_id: int) -> PreferenceRecord | None:
+        """读取用户通知偏好；不存在返回 None。"""
         value = _one(self.__data.repository("TrainingNotificationPreference"), (
             DataFilter("project_id", "eq", project_id), DataFilter("user_id", "eq", user_id),
         ), _PREFERENCE_FIELDS)
         return None if value is None else PreferenceRecord.from_dto(value)
 
     def ensure_preference(self, project_id: str, user_id: int) -> PreferenceRecord:
+        """确保用户偏好存在：缺失时幂等创建默认偏好。"""
         current = self.preference(project_id, user_id)
         if current is not None:
             return current
@@ -216,6 +235,7 @@ class NotificationRepository:
         return PreferenceRecord.from_dto(value)
 
     def update_preference(self, current: PreferenceRecord, changes: dict) -> PreferenceRecord:
+        """以 CAS 更新用户通知偏好。"""
         value = self.__data.repository("TrainingNotificationPreference").update(
             RecordKey(current.id), UpdateRecord(changes), expected_version=current.version,
             select=_PREFERENCE_FIELDS,
@@ -223,6 +243,7 @@ class NotificationRepository:
         return PreferenceRecord.from_dto(value)
 
     def preferences(self, project_id: str) -> tuple[PreferenceRecord, ...]:
+        """列出项目内全部通知偏好，超过 500 条抛错。"""
         page = self.__data.repository("TrainingNotificationPreference").list(DataQuery(
             filters=(DataFilter("project_id", "eq", project_id),),
             ordering=(DataSort("user_id"), DataSort("id")), page_size=500,
@@ -233,6 +254,7 @@ class NotificationRepository:
         return tuple(PreferenceRecord.from_dto(value) for value in page.records)
 
     def webhooks(self, project_id: str, *, enabled: bool | None = None):
+        """列出项目内 Webhook 订阅，可按启用状态过滤。"""
         filters = [DataFilter("project_id", "eq", project_id)]
         if enabled is not None:
             filters.append(DataFilter("enabled", "eq", enabled))
@@ -246,12 +268,14 @@ class NotificationRepository:
         return tuple(WebhookRecord.from_dto(value) for value in page.records)
 
     def webhook(self, project_id: str, webhook_id: str) -> WebhookRecord | None:
+        """在项目范围内读取单个 Webhook；不存在或越权返回 None。"""
         value = _one(self.__data.repository("TrainingWebhookSubscription"), (
             DataFilter("id", "eq", webhook_id), DataFilter("project_id", "eq", project_id),
         ), _WEBHOOK_FIELDS)
         return None if value is None else WebhookRecord.from_dto(value)
 
     def create_webhook(self, values: dict, *, idempotency_key: str) -> WebhookRecord:
+        """创建 Webhook 订阅；新建成功时在同一事务写审计事件。"""
         with self.__data.transaction() as transaction:
             value = transaction.repository("TrainingWebhookSubscription").create(
                 CreateRecord(values), idempotency_key=idempotency_key, select=_WEBHOOK_FIELDS,
@@ -262,6 +286,7 @@ class NotificationRepository:
         return record
 
     def update_webhook(self, current: WebhookRecord, changes: dict, *, actor_id: int) -> WebhookRecord:
+        """以 CAS 更新 Webhook 订阅，并记录变更字段审计事件。"""
         with self.__data.transaction() as transaction:
             value = transaction.repository("TrainingWebhookSubscription").update(
                 RecordKey(current.id), UpdateRecord(changes), expected_version=current.version,
@@ -273,6 +298,7 @@ class NotificationRepository:
         return record
 
     def record_webhook_delivery(self, current: WebhookRecord, changes: dict) -> WebhookRecord:
+        """仅更新投递事实字段（成功时间、错误、失败计数、死信时间）。"""
         if type(changes) is not dict or not changes or set(changes) - _WEBHOOK_DELIVERY_FIELDS:
             raise ValueError("Webhook delivery facts contain unsupported fields")
         value = self.__data.repository("TrainingWebhookSubscription").update(
@@ -282,6 +308,7 @@ class NotificationRepository:
         return WebhookRecord.from_dto(value)
 
     def delete_webhook(self, current: WebhookRecord, *, actor_id: int) -> None:
+        """以 CAS 删除 Webhook 订阅，并在同一事务写删除审计事件。"""
         with self.__data.transaction() as transaction:
             transaction.repository("TrainingWebhookSubscription").delete(
                 RecordKey(current.id), expected_version=current.version,
@@ -290,6 +317,7 @@ class NotificationRepository:
 
     @staticmethod
     def _append_webhook_audit(transaction: DataTransaction, record: WebhookRecord, *, actor_id: int, action: str, changed_fields: tuple[str, ...], enabled: bool | None = None) -> None:
+        """把 Webhook 变更投影为项目审计事件并写入 outbox。"""
         from ..services.webhook_audit_event import ProjectWebhookAuditEvent
 
         event = ProjectWebhookAuditEvent.from_change(
@@ -302,6 +330,7 @@ class NotificationRepository:
         )
 
     def alert(self, project_id: str, alert_id: str) -> AlertRecord | None:
+        """在项目范围内读取单条告警；不存在或越权返回 None。"""
         value = _one(self.__data.repository("TrainingAlertState"), (
             DataFilter("id", "eq", alert_id), DataFilter("project_id", "eq", project_id),
         ), _ALERT_FIELDS)
@@ -310,6 +339,7 @@ class NotificationRepository:
     def alert_fact(
         self, project_id: str, alert_type: str, entity_id: str,
     ) -> AlertRecord | None:
+        """按告警类型与实体 ID 读取告警事实（去重键），不存在返回 None。"""
         value = _one(self.__data.repository("TrainingAlertState"), (
             DataFilter("project_id", "eq", project_id),
             DataFilter("alert_type", "eq", alert_type),
@@ -321,6 +351,7 @@ class NotificationRepository:
         self, project_id: str, *, status: str | None, alert_type: str | None,
         level: str | None, search: str, page: int, page_size: int,
     ):
+        """分页查询项目内告警，支持状态、类型、级别与标题/内容搜索。"""
         filters = [DataFilter("project_id", "eq", project_id)]
         for field, value in (("status", status), ("alert_type", alert_type), ("level", level)):
             if value:
@@ -339,12 +370,10 @@ class NotificationRepository:
         return tuple(AlertRecord.from_dto(value) for value in result.records), result.total
 
     def alert_counts(self, project_id: str) -> dict[str, int]:
-        """Return exact project-scoped counts without leaking alert records.
+        """返回项目范围的精确告警计数，不泄漏告警记录本体。
 
-        The declared data port returns an authoritative total for each bounded
-        query, so this does not depend on whichever page the user currently
-        has open.  It deliberately exposes only states and severities that the
-        alert model already persists.
+        声明式数据端口为每个有界查询返回权威 total，因此计数不依赖用户
+        当前打开的分页；且仅暴露告警模型已持久化的状态与级别。
         """
         def count(*, status: str | None = None, level: str | None = None) -> int:
             _rows, total = self.alerts_page(
@@ -366,12 +395,14 @@ class NotificationRepository:
         }
 
     def create_alert(self, values: dict, *, idempotency_key: str) -> AlertRecord:
+        """幂等创建告警状态记录。"""
         value = self.__data.repository("TrainingAlertState").create(
             CreateRecord(values), idempotency_key=idempotency_key, select=_ALERT_FIELDS,
         )
         return AlertRecord.from_dto(value)
 
     def update_alert(self, current: AlertRecord, changes: dict) -> AlertRecord:
+        """以 CAS 更新告警状态记录。"""
         value = self.__data.repository("TrainingAlertState").update(
             RecordKey(current.id), UpdateRecord(changes), expected_version=current.version,
             select=_ALERT_FIELDS,
@@ -379,6 +410,7 @@ class NotificationRepository:
         return AlertRecord.from_dto(value)
 
     def projects_for_budget_scan(self, limit: int) -> tuple[ProjectRecord, ...]:
+        """分页拉取未归档项目至多 limit 条，供预算扫描使用。"""
         rows = []
         page_number = 1
         while len(rows) < limit:
@@ -394,6 +426,7 @@ class NotificationRepository:
         return tuple(ProjectRecord.from_dto(value) for value in rows[:limit])
 
     def user_pools(self, user_ids: tuple[int, ...]) -> dict[int, UserPoolRecord]:
+        """批量读取用户资源池映射；空输入返回空字典。"""
         if not user_ids:
             return {}
         from .project_management import _POOL_FIELDS
@@ -407,6 +440,7 @@ class NotificationRepository:
         }
 
     def active_jobs_on_node(self, node_uuid: str):
+        """生成器：分页扫描活跃任务，yield (项目 ID, 任务 ID, 名称) 中命中节点者。"""
         jobs = self.__data.repository("TrainingJob")
         page = 1
         while True:
@@ -424,6 +458,7 @@ class NotificationRepository:
             page += 1
 
     def running_jobs(self, *, started_before: datetime, limit: int):
+        """拉取开始时间早于阈值且仍在 running 的任务，供超时告警扫描。"""
         rows = []
         page_number = 1
         while len(rows) < limit:
@@ -445,6 +480,7 @@ class NotificationRepository:
     def retry_exhausted_jobs(
         self, *, threshold: int, states: tuple[str, ...], limit: int,
     ):
+        """拉取重试次数达到阈值且处于指定状态的 retry 谱系任务。"""
         rows = []
         page_number = 1
         while len(rows) < limit:
@@ -470,6 +506,7 @@ class NotificationRepository:
     def latest_job_observations(
         self, job_ids: tuple[str, ...], *, model: str,
     ) -> dict[str, datetime]:
+        """经命名聚合读取各任务最新日志/指标观测时间。"""
         if not job_ids:
             return {}
         name = (
@@ -492,6 +529,7 @@ class NotificationRepository:
         return observations
 
     def job_entrypoint(self, job_id: str) -> str:
+        """读取任务入口命令；任务不存在返回空串。"""
         value = _one(
             self.__data.repository("TrainingJob"),
             (DataFilter("id", "eq", job_id),), ("entrypoint",),

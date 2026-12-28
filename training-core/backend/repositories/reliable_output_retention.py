@@ -1,8 +1,7 @@
-"""Transactional owned V8 log/archive metadata retirement and exact tombstones.
+"""受保护训练日志/归档元数据的事务化退役与精确墓碑销毁。
 
-All external guarded writes are immutable conditional PUTs. A persistent same-
-key host tombstone prevents a delayed writer (including a reclaimed worker)
-from resurrecting bytes after deletion. No ordinary S3 delete/put is allowed.
+所有外部受保护写入均为不可变条件 PUT；持久同键宿主墓碑可阻止延迟写入方
+（包括已被回收的 worker）在删除后复活字节。禁止任何普通 S3 删除/写入。
 """
 from __future__ import annotations
 import hashlib
@@ -29,10 +28,12 @@ _OUTBOX_FIELDS = ('aggregate_id','project_id','event_type','payload_json','publi
 
 
 def _key(prefix,*parts):
+    """以 SHA-256 摘要派生稳定的幂等键。"""
     return prefix+':'+hashlib.sha256('\0'.join(map(str,parts)).encode()).hexdigest()
 
 
 def _rows(repo,filters,fields,*,ordering=('id',),limit=_MAX_ROWS,page_size=500):
+    """分页读取回收范围内的全部记录；总数超限或范围并发变化时抛错拒绝截断。"""
     result=[]; expected=None; page=1
     while True:
         value=repo.list(DataQuery(filters=tuple(filters),select=fields,page=page,page_size=page_size,
@@ -54,7 +55,7 @@ def _rows(repo,filters,fields,*,ordering=('id',),limit=_MAX_ROWS,page_size=500):
 
 
 def assert_no_reliable_output(transaction, *, project_id: str | None = None,job_id: str | None = None) -> None:
-    """Fail closed for orphaned or unhandled dimensions after scoped purge."""
+    """按项目或任务作用域做安全删除前置校验；存在未归属可靠日志时失败关闭。"""
     if (project_id is None)==(job_id is None):
         raise ValueError('必须指定唯一的可靠日志删除作用域')
     key,value=('project_id',project_id) if project_id is not None else ('job_id',job_id)
@@ -64,8 +65,8 @@ def assert_no_reliable_output(transaction, *, project_id: str | None = None,job_
         if page.total or page.records:
             raise Conflict('存在未完成或无归属的可靠训练日志及持久化回执，无法安全删除')
     if project_id is not None:
-        # Known job children have been retired in this transaction; any prior
-        # orphaned protected write/push intent is an explicit scope blocker.
+        # 本事务已退役已知的任务子记录；任何此前遗留的孤儿受保护写入/推送意图
+        # 都构成显式的作用域阻断项。
         rows=_rows(transaction.repository('JobOutboxEvent'),(DataFilter('project_id','eq',str(project_id)),
             DataFilter('event_type','in',(LOG_FRAME_EVENT,ARCHIVE_INTENT_EVENT,PLATFORM_LOG_INTENT_EVENT,PLATFORM_LOG_PUSH_EVENT))),
             ('payload_json',),ordering=('id',))
@@ -74,6 +75,7 @@ def assert_no_reliable_output(transaction, *, project_id: str | None = None,job_
 
 
 def _validate_receipt(cursor,receipt,job,project):
+    """校验回执与游标归属一致、已提交且对象键匹配；返回待销毁对象描述。"""
     r=receipt.fields; c=cursor.fields
     if (str(r['cursor_id'])!=str(cursor.key.id) or str(r['job_id'])!=job or str(r['project_id'])!=project
             or r['state']!='committed' or type(r['log_sequence']) is not int or type(r['history_only']) is not bool
@@ -88,6 +90,7 @@ def _validate_receipt(cursor,receipt,job,project):
 
 
 def validate_archive_intent(payload, *, job, project, experiment=None):
+    """校验归档写入意图的对象清单：任务/项目/实验归属、摘要、分块完整性与清单唯一性。"""
     if (type(payload) is not dict or set(payload)!={'job_id','project_id','experiment_id','claim_id','claim_version',
             'bundle_sha256','bundle_size','objects'} or payload['job_id']!=job or payload['project_id']!=project
             or experiment is not None and payload['experiment_id']!=experiment):
@@ -118,6 +121,7 @@ def validate_archive_intent(payload, *, job, project, experiment=None):
 
 
 def _enqueue_tombstone(transaction, *, project,job,item):
+    """以幂等键登记保护对象销毁意图；已存在相同意图则跳过，不同意图抛错。"""
     payload={'job_id':job,'project_id':project,**item}
     repository=transaction.repository('JobOutboxEvent')
     identity=_key('guarded-purge',job,item['key'],item['digest'],item['size'])
@@ -129,17 +133,31 @@ def _enqueue_tombstone(transaction, *, project,job,item):
                 or existing.records[0].fields['event_type']!=GUARDED_PURGE_EVENT
                 or existing.records[0].fields['payload_json']!=payload):
             raise Conflict('保护对象已有不同销毁意图')
-        return  # a prior abandonment may already have installed the tombstone
+        return  # 此前一次放弃可能已安装墓碑，无需重复登记
     repository.create(CreateRecord({
         'aggregate_id':job,'project_id':project,'event_type':GUARDED_PURGE_EVENT,'payload_json':payload,'published':False,
     }),idempotency_key=identity,select=('event_type',))
 
 
 def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,version):
-    """Return the current exact job version for the caller's same-tx DELETE.
+    """校验任务终态并登记全部受保护对象的销毁墓碑，返回当前任务 CAS 版本。
 
-    This is an internal shared helper for approved owned-job/project/experiment
-    deletion, never a public standalone delete route.
+    仅供已通过审批的自有任务/项目/实验删除在同一事务内调用的共享助手，
+    绝不作为独立的公开删除路由暴露。
+
+    Args:
+        transaction: 调用方当前事务的数据客户端。
+        project_id: 任务所属项目 UUID。
+        job_id: 目标任务 UUID。
+        state: 任务终态，必须属于 _TERMINAL 集合。
+        version: 调用方已确认的任务并发版本。
+
+    Returns:
+        任务当前的并发版本号，供调用方在同一事务内继续 DELETE。
+
+    Raises:
+        Conflict: 任务未结束、游标/回执范围不完整或存在未发布事件。
+        IDORError: 任务或回执归属与声明作用域不匹配。
     """
     project,job=uuid_text(str(project_id)),uuid_text(str(job_id))
     if state not in _TERMINAL:
@@ -151,8 +169,8 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
     r0=receipts.list(DataQuery(filters=job_filter,page_size=1,select=('job_id',)))
     i0=outbox.list(DataQuery(filters=scope,page_size=1,select=('event_type',)))
     if not (c0.total or r0.total or i0.total):
-        return version  # first cursor/intent's shared job CAS fences this legacy path
-    # Lock/version-bump the real job before checking exact durable children.
+        return version  # 首个游标/意图的共享任务 CAS 围栏守住这条遗留路径
+    # 先锁定并提升真实任务版本，再检查精确的持久子记录。
     locked=transaction.repository('TrainingJob').update(RecordKey(job),UpdateRecord({'state':state}),
         expected_version=version,select=('project_id','state','experiment_id'))
     if str(locked.fields['project_id'])!=project or locked.fields['state']!=state:
@@ -174,8 +192,8 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
         if (str(c['job_id'])!=job or str(c['project_id'])!=project or type(final) is not int or final < -1
                 or type(ack) is not int or ack!=final or type(count) is not int or count!=final+1):
             raise Conflict('可靠日志采集尚未获得实际终态及节点最终确认，无法安全删除')
-        # Capture may have been explicitly incomplete. A proven closed final
-        # captured sequence fully ACKed still makes every captured byte purgeable.
+        # 采集可能已被显式标记为不完整。只要最终捕获序号已被证明闭合并被
+        # 节点完全确认，每个已捕获字节仍可安全销毁。
         group=sorted(grouped[str(cursor.key.id)],key=lambda r:r.fields['sequence'])
         if len(group)!=count or any(r.fields['sequence']!=index for index,r in enumerate(group)):
             raise Conflict('可靠日志回执序号不完整，无法安全删除')
@@ -220,7 +238,7 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
         raise Conflict('平台日志发布尚未全部完成，无法安全删除')
     for event in platform_push:
         retire.append((event,{'intent_id':event.fields['payload_json']['intent_id'],'retired':True}))
-    # Existing archive metadata must point to a captured guarded write intent.
+    # 既有归档元数据必须指向一次已捕获的受保护写入意图。
     archive=transaction.repository('ExperimentArchive').list(DataQuery(filters=job_filter,page_size=2,
         select=('job_id','project_id','experiment_id','bundle_object_key','bundle_sha256','bundle_size_bytes')))
     if archive.total>1: raise Conflict('归档身份不唯一')
@@ -229,8 +247,8 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
         if (str(a['job_id'])!=job or str(a['project_id'])!=project or str(a['experiment_id'])!=experiment
                 or manifests.get(a['bundle_object_key'])!=(a['bundle_sha256'],a['bundle_size_bytes'])):
             raise Conflict('历史归档缺少受保护写入凭证，无法安全删除')
-    # First archive intent and its completion participate in the same job CAS.
-    # A delayed authorized writer is harmless after a same-key host tombstone.
+    # 首个归档意图及其完成记录参与同一个任务 CAS；同键宿主墓碑安装后，
+    # 延迟到达的授权写入方已无危害。
     unique={}
     for item in purge:
         old=unique.setdefault(item['key'],item)
@@ -241,8 +259,8 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
         outbox.update(event.key,UpdateRecord({'payload_json':payload}),expected_version=event.version,select=('published',))
     for receipt in receipt_rows: receipts.delete(receipt.key,expected_version=receipt.version)
     for cursor in cursor_rows: cursors.delete(cursor.key,expected_version=cursor.version)
-    # Retire old archive claim metadata (no raw data), without a new broad model
-    # delete grant. Guarded completion rechecks a live job and exact claim version.
+    # 退役旧归档声明元数据（不含原始数据），且不新增宽泛的模型删除授权；
+    # 受保护的完成路径会复查存活的活任务与精确声明版本。
     claims=transaction.repository('ExperimentArchiveClaim')
     rows=claims.list(DataQuery(filters=job_filter,page_size=1,select=('job_id','project_id','state')))
     if rows.total>1: raise Conflict('归档写入声明不唯一')
@@ -256,7 +274,7 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
 
 def purge_guarded_owned_job_objects(transaction, *, project_id,job_id,state,version,
                                     deleting_job_ids: frozenset[str] = frozenset()):
-    """Shared project/experiment/single-job owned deletion ordering."""
+    """项目/实验/单任务自有删除的统一顺序：先回收可靠日志，再回收受保护产物。"""
     version=purge_reliable_output_for_job(transaction,project_id=project_id,job_id=job_id,state=state,version=version)
     from ..services.guarded_artifacts import purge_guarded_artifacts_for_job
     return purge_guarded_artifacts_for_job(transaction,project_id=project_id,job_id=job_id,state=state,version=version,
@@ -264,7 +282,7 @@ def purge_guarded_owned_job_objects(transaction, *, project_id,job_id,state,vers
 
 
 def consume_guarded_tombstone(record, tombstone):
-    """Only exact scoped durable intents can call the host guarded tombstone."""
+    """仅允许精确作用域的持久意图调用宿主墓碑；按对象类型校验键与摘要后执行销毁。"""
     payload=record.payload
     if (record.event_type!=GUARDED_PURGE_EVENT or not isinstance(payload,Mapping) or set(payload)!=
             {'job_id','project_id','key','digest','size','kind','source_id'}

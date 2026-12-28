@@ -3,11 +3,10 @@
 数据库模型通过 hooks.py 的 @model 装饰器声明式定义，服务代码只经
 SDK V3 ``ctx.data`` 仓储访问，不依赖 Django 模型或宿主模型注册表。
 
-Worker handler registration uses thin shim closures so that the heavy modules
-(which use ``@dataclass`` decorators rejected by the sandbox at on_load time)
-are only imported lazily when the worker first dispatches the task. 事件订阅由
-``hooks`` 中的 ``@event`` 装饰器声明，loader 直接绑定 callable，不再通过
-插件实例上的字符串 handler 名称解析。
+Worker handler 注册使用轻量 shim 闭包：重型模块（含沙箱在 on_load 阶段会
+拒绝的 ``@dataclass`` 装饰器）只在 worker 首次派发任务时才被延迟导入。
+事件订阅由 ``hooks`` 中的 ``@event`` 装饰器声明，loader 直接绑定 callable，
+不再通过插件实例上的字符串 handler 名称解析。
 
 合并后本包不再有独立插件身份：宿主端口（遥测、命令、runner 目录、事件发布）
 经 training-core 插件实例访问；对 core 域 API 的调用改为进程内直调
@@ -110,40 +109,47 @@ def publish_scheduler_event(event_name: str, data):
 
 
 def resolve_runner_plugin(kind: str) -> str | None:
-    """Resolve a runner through the narrow Host runner catalog capability."""
+    """经宿主窄 runner 目录能力解析 Runner 插件 id。"""
     return _require_plugin().host_resolve_runner(str(kind or ""))
 
 
 def _tick_shim(payload):
+    """延迟导入调度主循环模块并执行一次调度 tick。"""
     from .services.scheduler_live_v3 import run_scheduler_tick_v3
     return run_scheduler_tick_v3(_require_plugin(), payload)
 
 
 def _refresh_inventory_shim(payload):
+    """延迟导入清单刷新模块并执行节点清单刷新。"""
     from .services.inventory_live_v3 import refresh_inventory_handler_v3
     return refresh_inventory_handler_v3(_require_plugin(), payload)
 
 
 def _queue_wait_alerts_shim(payload):
+    """延迟导入 worker 扫描模块并执行队列等待告警扫描。"""
     from .services.workers_live_v3 import scan_queue_wait_alerts_handler_v3
     return scan_queue_wait_alerts_handler_v3(_require_plugin(), payload)
 
 
 def _low_gpu_utilization_shim(payload):
+    """延迟导入 worker 扫描模块并执行低 GPU 利用率扫描。"""
     from .services.workers_live_v3 import scan_low_gpu_utilization_handler_v3
     return scan_low_gpu_utilization_handler_v3(_require_plugin(), payload)
 
 
 def _allocation_leak_shim(payload):
+    """延迟导入 worker 扫描模块并执行分配泄漏扫描。"""
     from .services.workers_live_v3 import scan_allocation_leaks_handler_v3
     return scan_allocation_leaks_handler_v3(_require_plugin(), payload)
 
 
 def _queue_orphan_shim(payload):
+    """延迟导入 worker 扫描模块并执行队列孤儿扫描。"""
     from .services.workers_live_v3 import scan_queue_orphans_handler_v3
     return scan_queue_orphans_handler_v3(_require_plugin(), payload)
 
 
 def _apply_runner_running_shim(payload):
+    """延迟导入终态事件模块并应用 Runner 运行中事件。"""
     from .services.terminal_events_v3 import apply_runner_running_handler_v3
     return apply_runner_running_handler_v3(_require_plugin(), payload)

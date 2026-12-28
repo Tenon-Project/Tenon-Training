@@ -1,3 +1,5 @@
+"""流水线运行定义的载荷校验与冻结解析（步骤、依赖、条件与约束）。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -10,24 +12,28 @@ from .pipeline_records import ConditionalRecord, ContractRecord, EdgeRecord, Ste
 
 
 def _object(value, fields):
+    """校验字段集与给定集合完全一致的 dict，否则抛 ValidationError。"""
     if type(value) is not dict or set(value) != set(fields):
         raise ValidationError('流水线运行定义无效')
     return value
 
 
 def _text(value, maximum=500):
+    """校验有长度上限的文本字段。"""
     if type(value) is not str or len(value) > maximum:
         raise ValidationError('流水线运行定义文本无效')
     return value
 
 
 def _integer(value, minimum=0):
+    """校验 32 位有符号整数且不小于最小值。"""
     if type(value) is not int or not minimum <= value <= 2**31 - 1:
         raise ValidationError('流水线运行定义数值无效')
     return value
 
 
 def _identity(value):
+    """校验规范化 UUID 文本形式的标识符。"""
     value = _text(value, 128)
     try:
         if str(UUID(value)) != value:
@@ -38,6 +44,7 @@ def _identity(value):
 
 
 def _rows(value):
+    """校验至多 500 项的列表。"""
     if type(value) is not list or len(value) > 500:
         raise ValidationError('流水线运行定义列表无效')
     return value
@@ -45,6 +52,8 @@ def _rows(value):
 
 @dataclass(frozen=True, slots=True)
 class PipelineDefinition:
+    """流水线运行定义：步骤、依赖边、条件分支与输入输出约束。"""
+
     pipeline_id: str
     project_id: str
     name: str
@@ -55,6 +64,7 @@ class PipelineDefinition:
     contracts: tuple[ContractRecord, ...]
 
     def to_payload(self) -> dict:
+        """序列化为 format_version=1 的载荷 dict。"""
         return {
             'format_version': 1, 'pipeline_id': self.pipeline_id, 'project_id': self.project_id,
             'name': self.name, 'version': self.version,
@@ -74,6 +84,22 @@ class PipelineDefinition:
 
     @classmethod
     def from_payload(cls, value: object, *, pipeline_id: str, project_id: str) -> PipelineDefinition:
+        """从载荷解析并全面校验流水线定义。
+
+        校验步骤唯一性与 job_spec、依赖无环无自引用、条件引用有效、
+        约束类型与 schema 合法。
+
+        Args:
+            value: 待解析的载荷 dict。
+            pipeline_id: 期望的流水线 ID。
+            project_id: 期望的项目 ID。
+
+        Returns:
+            解析成功的冻结定义。
+
+        Raises:
+            ValidationError: 任一字段或结构校验失败。
+        """
         value = _object(value, ('format_version', 'pipeline_id', 'project_id', 'name', 'version',
             'steps', 'edges', 'conditionals', 'contracts'))
         if (type(value['format_version']) is not int or value['format_version'] != 1

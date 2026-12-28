@@ -1,4 +1,4 @@
-"""Declared persistence for environment presets and immutable versions."""
+"""声明环境预设及其不可变版本的持久化仓储。"""
 
 from __future__ import annotations
 
@@ -37,11 +37,13 @@ _JOB_COUNT_BATCH_SIZE = 400
 
 
 def _batches(values: tuple[str, ...], *, size: int = _LATEST_VERSION_BATCH_SIZE):
+    """按固定大小切分元组，用于分批查询避免单次请求超限。"""
     for start in range(0, len(values), size):
         yield values[start:start + size]
 
 
 def _datetime(value: object) -> datetime | None:
+    """将 Host 返回的时间值解析为 datetime；空值返回 None，ISO 字符串按 UTC 处理。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -51,6 +53,8 @@ def _datetime(value: object) -> datetime | None:
 
 @dataclass(frozen=True, slots=True)
 class EnvPresetRecord:
+    """环境预设记录，含 Host 分配的并发版本号与幂等创建标记。"""
+
     id: str
     project_id: str
     name: str
@@ -62,6 +66,7 @@ class EnvPresetRecord:
 
     @classmethod
     def from_dto(cls, value: RecordDTO) -> "EnvPresetRecord":
+        """从 Host 返回的 RecordDTO 构造记录，并校验 Host 并发版本号有效。"""
         fields = value.fields
         if type(value.version) is not int or int(fields["version"]) != value.version:
             raise ValueError("EnvPreset Host 并发版本无效")
@@ -75,6 +80,8 @@ class EnvPresetRecord:
 
 @dataclass(frozen=True, slots=True)
 class EnvPresetVersionRecord:
+    """环境预设的不可变版本记录，含 spec 快照与行级并发版本号。"""
+
     id: str
     preset_id: str
     project_id: str
@@ -89,6 +96,7 @@ class EnvPresetVersionRecord:
 
     @classmethod
     def from_dto(cls, value: RecordDTO) -> "EnvPresetVersionRecord":
+        """从 Host 返回的 RecordDTO 构造版本记录，校验 spec 快照与并发版本号。"""
         fields = value.fields
         spec = fields.get("spec_json")
         if not isinstance(spec, Mapping):
@@ -107,6 +115,8 @@ class EnvPresetVersionRecord:
 
 @dataclass(frozen=True, slots=True)
 class EnvPresetPage:
+    """环境预设分页结果，可附带最新版本、版本数、任务引用数与展示状态。"""
+
     records: tuple[EnvPresetRecord, ...]
     total: int
     page: int
@@ -120,6 +130,8 @@ class EnvPresetPage:
 
 @dataclass(frozen=True, slots=True)
 class EnvPresetVersionPage:
+    """环境预设版本的分页结果。"""
+
     records: tuple[EnvPresetVersionRecord, ...]
     total: int
     page: int
@@ -127,17 +139,21 @@ class EnvPresetVersionPage:
 
 
 class EnvPresetRepository:
+    """环境预设仓储：经插件数据端口读写预设与版本，写入走事务与幂等键。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
         self.__data = data
 
     def get_preset(self, preset_id: str, *, repository=None) -> EnvPresetRecord | None:
+        """按主键读取单个环境预设；不存在时返回 None。"""
         target = repository or self.__data.repository("EnvPreset")
         value = target.get(key=RecordKey(preset_id), select=_PRESET_FIELDS)
         return None if value is None else EnvPresetRecord.from_dto(value)
 
     def get_version(self, version_id: str, *, repository=None) -> EnvPresetVersionRecord | None:
+        """按主键读取单个环境预设版本；不存在时返回 None。"""
         target = repository or self.__data.repository("EnvPresetVersion")
         value = target.get(key=RecordKey(version_id), select=_VERSION_FIELDS)
         return None if value is None else EnvPresetVersionRecord.from_dto(value)
@@ -153,6 +169,20 @@ class EnvPresetRepository:
         archived: bool | None = None,
         status: str = "",
     ) -> EnvPresetPage:
+        """分页查询项目内环境预设，支持搜索、框架与运行时状态筛选。
+
+        Args:
+            project_id: 项目 ID。
+            page: 页码。
+            page_size: 每页大小。
+            search: 名称模糊搜索词。
+            framework: 框架筛选词，按最新版本 spec 匹配。
+            archived: 归档状态过滤；None 表示不过滤。
+            status: 运行时状态筛选，走扫描分支。
+
+        Returns:
+            过滤并分页后的环境预设页。
+        """
         filters = [DataFilter("project_id", "eq", project_id)]
         if search:
             filters.append(DataFilter("name", "contains", search))
@@ -240,11 +270,10 @@ class EnvPresetRepository:
         )
 
     def preset_ids_for_framework(self, project_id: str, framework: str) -> set[str]:
-        """Resolve framework filters from immutable version snapshots.
+        """按框架筛选环境预设 ID 集合。
 
-        EnvPreset intentionally has no mutable framework column. Scan the
-        project-scoped version snapshots through the plugin data port, then
-        let the EnvPreset query handle name/status filtering and pagination.
+        EnvPreset 本身不存可变的 framework 列。这里经插件数据端口扫描项目
+        范围内的版本快照，再交给 EnvPreset 查询处理名称/状态过滤与分页。
         """
         target_framework = str(framework or "").strip().casefold()
         if not target_framework:
@@ -324,6 +353,7 @@ class EnvPresetRepository:
     def latest_versions_for_presets(
         self, preset_ids: Sequence[str],
     ) -> dict[str, EnvPresetVersionRecord]:
+        """批量解析各预设的最新版本记录，返回预设 ID 到版本记录的映射。"""
         ids = tuple(dict.fromkeys(str(item) for item in preset_ids if str(item)))
         if not ids:
             return {}
@@ -447,6 +477,7 @@ class EnvPresetRepository:
         return counts
 
     def list_versions(self, preset_id: str, *, page: int, page_size: int) -> EnvPresetVersionPage:
+        """分页列出指定预设的不可变版本。"""
         result = self.__data.repository("EnvPresetVersion").list(DataQuery(
             filters=(DataFilter("preset_id", "eq", preset_id),),
             # 版本详情按最新发布版本优先，避免首屏落到旧版本；版本号是单调递增的业务事实。
@@ -461,6 +492,7 @@ class EnvPresetRepository:
 
     @staticmethod
     def _create_outbox(repository, record: EnvPresetVersionRecord, event_key: str) -> None:
+        """在事务内写入版本创建 outbox 事件，由发布器异步投递。"""
         repository.create(CreateRecord({
             "aggregate_id": record.id, "project_id": record.project_id,
             "event_type": "training.envpreset.version.created",
@@ -476,6 +508,19 @@ class EnvPresetRepository:
         self, *, project_id: str, name: str, kind: str, spec_json: Mapping[str, object],
         created_by_id: int, idempotency_key: str,
     ) -> EnvPresetVersionRecord:
+        """在同一事务内创建预设及其第 1 个版本，并写入版本创建 outbox 事件。
+
+        Args:
+            project_id: 项目 ID。
+            name: 预设名称。
+            kind: 版本类型。
+            spec_json: 环境 spec 快照。
+            created_by_id: 创建者用户 ID。
+            idempotency_key: 幂等键。
+
+        Returns:
+            新建的版本记录。
+        """
         with self.__data.transaction() as transaction:
             preset_value = transaction.repository("EnvPreset").create(CreateRecord({
                 "project_id": project_id, "name": name, "archived": False,
@@ -493,6 +538,7 @@ class EnvPresetRepository:
             return version
 
     def _find_idempotent_version(self, idempotency_key: str) -> EnvPresetVersionRecord | None:
+        """按幂等键查找已创建的版本，用于重放去重。"""
         result = self.__data.repository("EnvPresetVersion").list(DataQuery(
             filters=(DataFilter("idempotency_key", "eq", f"env-version:{idempotency_key}"),),
             page_size=1, select=_VERSION_FIELDS,
@@ -503,6 +549,7 @@ class EnvPresetRepository:
         self, preset: EnvPresetRecord, *, kind: str, spec_json: Mapping[str, object],
         created_by_id: int, idempotency_key: str,
     ) -> EnvPresetVersionRecord:
+        """单次尝试：事务内递增版本号创建版本并写 outbox，冲突时由调用方重试。"""
         with self.__data.transaction() as transaction:
             presets = transaction.repository("EnvPreset")
             current = self.get_preset(preset.id, repository=presets)
@@ -535,6 +582,21 @@ class EnvPresetRepository:
         self, preset: EnvPresetRecord, *, kind: str, spec_json: Mapping[str, object],
         created_by_id: int, idempotency_key: str,
     ) -> EnvPresetVersionRecord:
+        """为既有预设创建新不可变版本，带幂等重放与版本冲突重试。
+
+        Args:
+            preset: 目标预设记录。
+            kind: 版本类型。
+            spec_json: 环境 spec 快照。
+            created_by_id: 创建者用户 ID。
+            idempotency_key: 幂等键。
+
+        Returns:
+            新建的版本记录。
+
+        Raises:
+            Conflict: 连续三次版本冲突仍无法收敛时抛出。
+        """
         replay = self._find_idempotent_version(idempotency_key)
         if replay is not None:
             return replay
@@ -554,6 +616,7 @@ class EnvPresetRepository:
 
     @staticmethod
     def _job_uses_version(repository, version_ids: tuple[str, ...]) -> bool:
+        """判断给定版本中是否有任一个仍被训练任务引用。"""
         if not version_ids:
             return False
         result = repository.list(DataQuery(
@@ -599,6 +662,17 @@ class EnvPresetRepository:
     def delete_preset(
         self, preset: EnvPresetRecord, *, approval_id: str, actor_user_id: int,
     ) -> None:
+        """物理删除预设及其全部不可变版本，并写入删除 outbox 事件。
+
+        Args:
+            preset: 目标预设记录。
+            approval_id: 关联审批 ID，写入 outbox 载荷。
+            actor_user_id: 操作者用户 ID，写入 outbox 载荷。
+
+        Raises:
+            NotFound: 预设不存在。
+            Conflict: 版本数超单次安全上限，或仍被任务引用。
+        """
         with self.__data.transaction() as transaction:
             presets = transaction.repository("EnvPreset")
             current = self.get_preset(preset.id, repository=presets)
@@ -633,6 +707,17 @@ class EnvPresetRepository:
     def delete_version(
         self, version: EnvPresetVersionRecord, *, approval_id: str, actor_user_id: int,
     ) -> None:
+        """物理删除单个版本，写入删除 outbox 事件；被任务引用时拒绝。
+
+        Args:
+            version: 目标版本记录。
+            approval_id: 关联审批 ID，写入 outbox 载荷。
+            actor_user_id: 操作者用户 ID，写入 outbox 载荷。
+
+        Raises:
+            NotFound: 版本不存在。
+            Conflict: 版本仍被任务引用。
+        """
         with self.__data.transaction() as transaction:
             versions = transaction.repository("EnvPresetVersion")
             current = self.get_version(version.id, repository=versions)

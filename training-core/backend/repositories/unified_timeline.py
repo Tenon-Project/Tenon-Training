@@ -1,4 +1,4 @@
-"""Declared-data repository for unified training timeline events."""
+"""统一训练时间线事件的声明式数据仓储。"""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ from ..exceptions import IDORError
 
 @dataclass(frozen=True)
 class UnifiedTimelineRecord:
+    """统一时间线事件记录：来源、类型、状态与负载。"""
+
     id: str
     run_id: str | None
     job_id: str | None
@@ -48,6 +50,7 @@ class UnifiedTimelineRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "UnifiedTimelineRecord":
+        """从 Host 返回的 RecordDTO 构造时间线记录；payload 必须是对象。"""
         fields = record.fields
         payload = fields.get("payload_json")
         if not isinstance(payload, Mapping):
@@ -70,12 +73,16 @@ class UnifiedTimelineRecord:
 
 @dataclass(frozen=True)
 class TimelinePage:
+    """统一时间线分页结果。"""
+
     records: tuple[UnifiedTimelineRecord, ...]
     total: int
 
 
 @dataclass(frozen=True)
 class TimelineSummary:
+    """统一时间线摘要：总数、按来源/状态分组、节点与秩及时间范围。"""
+
     total: int
     by_source: Mapping[str, int]
     by_status: Mapping[str, int]
@@ -87,6 +94,8 @@ class TimelineSummary:
 
 @dataclass(frozen=True)
 class OutboxTimelineRecord:
+    """Outbox 事件投影记录：用于任务级时间线的领域事件。"""
+
     id: str
     event_type: str
     payload: Mapping[str, object]
@@ -97,14 +106,17 @@ class OutboxTimelineRecord:
 
 
 def _optional_id(value: object) -> str | None:
+    """把空值（None 或空串）规范化为 None，其余转为字符串。"""
     return None if value in (None, "") else str(value)
 
 
 def _optional_int(value: object) -> int | None:
+    """把 None 规范化为 None，其余转为 int。"""
     return None if value is None else int(value)
 
 
 def _datetime(value: object) -> datetime | None:
+    """把时间值解析为 datetime；空值返回 None，字符串支持 Z 后缀。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -113,6 +125,7 @@ def _datetime(value: object) -> datetime | None:
 
 
 def _grouped(page: PageDTO, field: str) -> dict[object, int]:
+    """把分组计数分页响应聚合为 键到计数 的映射；计数类型非法抛错。"""
     result: dict[object, int] = {}
     for record in page.records:
         key = record.fields.get(field)
@@ -126,12 +139,16 @@ def _grouped(page: PageDTO, field: str) -> dict[object, int]:
 
 
 class UnifiedTimelineRepository:
+    """统一时间线仓储：幂等创建、按来源键读取、作用域判定与摘要统计。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data):
+        """保存 DataClient 句柄。"""
         self.__data = data
 
     def create(self, values: Mapping[str, object], *, source_key: str) -> UnifiedTimelineRecord:
+        """以 source_key 幂等创建时间线事件；已存在或冲突时返回既有记录。"""
         existing = self.get_by_source_key(source_key)
         if existing is not None:
             return existing
@@ -149,6 +166,7 @@ class UnifiedTimelineRepository:
         return UnifiedTimelineRecord.from_dto(record)
 
     def get_by_source_key(self, source_key: str) -> UnifiedTimelineRecord | None:
+        """按来源键读取时间线事件；不存在返回 None。"""
         page = self.__data.repository("TrainingUnifiedTimelineEvent").list(DataQuery(
             filters=(DataFilter("source_key", "eq", source_key),), page_size=1,
         ))
@@ -156,6 +174,7 @@ class UnifiedTimelineRepository:
 
     def run_scope(self, project_id: str, run_id: str, *, job_id: str | None = None,
                   experiment_id: str | None = None) -> DataPredicate:
+        """构造运行级时间线可见性谓词：校验 run/job/attempt 归属并限定作用域。"""
         run = self.__data.repository('TrackingRun').get(key=RecordKey(run_id),
             select=('project_id', 'experiment_id', 'job_id', 'attempt_id'))
         if run is None or str(run.fields['project_id']) != project_id:
@@ -185,8 +204,8 @@ class UnifiedTimelineRepository:
                 raise IDORError('运行记录关联尝试身份不匹配')
         attempts = attempt_repo.list(DataQuery(filters=(DataFilter('job_id', 'eq', run_job),),
             page_size=2, select=('job_id', 'project_id', 'experiment_id')))
-        # A job-level event without run/attempt identity is attributable only
-        # when the job has one genuine attempt (or is a legacy no-attempt job).
+        # 没有 run/attempt 身份的任务级事件，仅当任务只有一次真实尝试
+        # （或是无尝试的历史任务）时才可归属到本运行。
         if attempts.total > 1:
             return exact
         if attempts.total == 1:
@@ -209,6 +228,7 @@ class UnifiedTimelineRepository:
         node_uuid: str | None = None, rank: int | None = None,
         cursor_wall_time: datetime | None = None,
     ) -> tuple[DataFilter, ...]:
+        """构造时间线过滤条件；wall_time 游标按大于比较实现增量拉取。"""
         result = [DataFilter("project_id", "eq", project_id)]
         for field, value in (
             ("run_id", run_id), ("job_id", job_id), ("experiment_id", experiment_id),
@@ -223,6 +243,7 @@ class UnifiedTimelineRepository:
 
     def list(self, filters: tuple[DataFilter, ...], *, limit: int,
              scope: DataPredicate | None = None, after: DataPredicate | None = None) -> TimelinePage:
+        """按过滤与可见性谓词读取时间线事件页，按挂钟时间升序。"""
         visible = DataPredicate.negate(ordinary_technical_unified())
         predicate = DataPredicate.all_of(*(item for item in (visible, scope, after) if item is not None))
         page = self.__data.repository("TrainingUnifiedTimelineEvent").list(DataQuery(
@@ -234,6 +255,7 @@ class UnifiedTimelineRepository:
         return TimelinePage(tuple(UnifiedTimelineRecord.from_dto(item) for item in page.records), page.total)
 
     def summary(self, filters: tuple[DataFilter, ...], *, scope: DataPredicate | None = None) -> TimelineSummary:
+        """聚合时间线摘要：总数、来源/状态/节点/秩分组与挂钟时间范围。"""
         repository = self.__data.repository("TrainingUnifiedTimelineEvent")
         predicate = DataPredicate.all_of(*filters, DataPredicate.negate(ordinary_technical_unified()),
                                          *((scope,) if scope is not None else ()))
@@ -267,6 +289,7 @@ class UnifiedTimelineRepository:
         self, *, job_id: str, project_id: str, event_id: str | None, limit: int,
         excluded_event_types: tuple[str, ...],
     ) -> tuple[OutboxTimelineRecord, ...]:
+        """读取任务级 outbox 事件投影；排除指定类型与技术性事件。"""
         filters = [
             DataFilter("aggregate_id", "eq", job_id),
             DataFilter("project_id", "eq", project_id),

@@ -23,6 +23,7 @@ _MAX_PARAM_TOTAL_BYTES = 512 * 1024
 
 
 def _identifier(value: object, *, field: str) -> str:
+    """校验标识符并统一为规范 UUID 文本形式，保证与记录 DTO 比较一致。"""
     text = str(value or "").strip()
     if not text or len(text) > _MAX_IDENTIFIER_LENGTH:
         raise ValueError(f"{field} 无效")
@@ -32,6 +33,7 @@ def _identifier(value: object, *, field: str) -> str:
 
 
 def _run_ids(values: tuple[object, ...] | list[object]) -> tuple[str, ...]:
+    """校验并去重 run_id 数组；数量必须为正且不超过对比上限。"""
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
         raise TypeError("run_ids 必须是数组")
     normalized: list[str] = []
@@ -52,6 +54,7 @@ def _names(
     field: str,
     maximum_items: int,
 ) -> tuple[str, ...] | None:
+    """校验并去重名称数组；None 表示不过滤，空结果返回 None。"""
     if values is None:
         return None
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
@@ -71,12 +74,14 @@ def _names(
 
 
 def _page_size(value: object) -> int:
+    """校验页大小为 1 到 500 的整数。"""
     if type(value) is not int or not 1 <= value <= _MAX_PAGE_SIZE:
         raise ValueError("page_size 必须在 1 到 500 之间")
     return value
 
 
 def _timestamp(value: object) -> str | None:
+    """把时间值规范化为 ISO 文本；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -86,6 +91,8 @@ def _timestamp(value: object) -> str | None:
 
 @dataclass(frozen=True)
 class MetricSampleReadRecord:
+    """指标样本只读记录：数值以 Decimal 文本保留精度。"""
+
     id: str
     run_id: str
     name: str
@@ -96,6 +103,7 @@ class MetricSampleReadRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "MetricSampleReadRecord":
+        """从 RecordDTO 构造指标样本；缺少数值或创建时间抛错。"""
         fields = record.fields
         value = fields.get("value_decimal")
         if value is None:
@@ -116,12 +124,15 @@ class MetricSampleReadRecord:
 
 @dataclass(frozen=True)
 class ParamReadRecord:
+    """训练参数只读记录：值限制单条 UTF-8 字节数。"""
+
     run_id: str
     key: str
     value: str
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "ParamReadRecord":
+        """从 RecordDTO 构造参数记录；值字节超限抛错。"""
         fields = record.fields
         value = str(fields.get("value_text") or "")
         value_bytes = len(value.encode("utf-8"))
@@ -136,12 +147,15 @@ class ParamReadRecord:
 
 @dataclass(frozen=True)
 class TagReadRecord:
+    """训练标签只读记录。"""
+
     run_id: str
     key: str
     value: str
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "TagReadRecord":
+        """从 RecordDTO 构造标签记录。"""
         fields = record.fields
         return cls(
             run_id=str(fields["run_id"]),
@@ -159,6 +173,7 @@ class RunComparisonReadRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data):
+        """保存 DataClient 句柄。"""
         self.__data = data
 
     def _list_all(
@@ -175,6 +190,27 @@ class RunComparisonReadRepository:
         maximum_payload_bytes: int | None = None,
         payload_quota_label: str | None = None,
     ) -> tuple[_Record, ...]:
+        """按固定过滤与排序分页读取全部记录，带行数/字节配额与去重校验。
+
+        Args:
+            repository_name: 数据仓储模型名。
+            filters: 过滤条件。
+            ordering: 排序条件。
+            page_size: 每页大小。
+            maximum_rows: 行数配额上限。
+            quota_label: 配额标签，用于错误信息。
+            convert: RecordDTO 到只读记录的转换器。
+            payload_bytes: 可选的记录字节计数函数。
+            maximum_payload_bytes: 可选的累计字节配额上限。
+            payload_quota_label: 字节配额错误标签。
+
+        Returns:
+            全部记录的只读元组。
+
+        Raises:
+            ValueError: 行数或累计字节超过配额。
+            RuntimeError: 分页期间总数变化、出现重复记录或提前结束。
+        """
         bounded_page_size = _page_size(page_size)
         repository = self.__data.repository(repository_name)
         page_number = 1
@@ -227,6 +263,7 @@ class RunComparisonReadRepository:
         metric_names: tuple[object, ...] | list[object] | None = None,
         page_size: int = _MAX_PAGE_SIZE,
     ) -> tuple[MetricSampleReadRecord, ...]:
+        """读取运行指标样本，可按指标名过滤，只返回带数值的样本。"""
         normalized_names = _names(metric_names, field="metric_names", maximum_items=30)
         filters = [
             DataFilter("project_id", "eq", _identifier(project_id, field="project_id")),
@@ -259,6 +296,7 @@ class RunComparisonReadRepository:
         param_keys: tuple[object, ...] | list[object] | None = None,
         page_size: int = _MAX_PAGE_SIZE,
     ) -> tuple[ParamReadRecord, ...]:
+        """读取运行参数，可按键过滤，附带参数值累计字节配额。"""
         normalized_keys = _names(param_keys, field="param_keys", maximum_items=50)
         filters = [
             DataFilter("project_id", "eq", _identifier(project_id, field="project_id")),
@@ -286,6 +324,7 @@ class RunComparisonReadRepository:
         *,
         page_size: int = _MAX_PAGE_SIZE,
     ) -> tuple[TagReadRecord, ...]:
+        """读取运行标签，按运行与键排序。"""
         return self._list_all(
             "TrackingTag",
             filters=(

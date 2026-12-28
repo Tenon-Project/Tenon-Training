@@ -1,4 +1,4 @@
-"""Bounded declared-data reads for run search evaluation."""
+"""运行搜索求值用的有界声明式数据读取。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ MAX_READ_PAGE_SIZE = 200
 
 
 def _datetime(value: object) -> datetime | None:
+    """把时间值解析为 datetime；空值返回 None，字符串支持 Z 后缀。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -32,6 +33,8 @@ def _uuid_text(value: object) -> str:
 
 @dataclass(frozen=True, slots=True)
 class SearchRunRecord:
+    """搜索用的运行记录：状态已对账到真实任务终态，并携带展示标签。"""
+
     id: str
     project_id: str
     experiment_id: str
@@ -62,15 +65,19 @@ class SearchRunPresentation:
 
 
 class RunSearchRepository:
+    """运行搜索仓储：有界分页读取运行、实验、数据集、环境与指标事实。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """保存 DataClient 句柄。"""
         self.__data = data
 
     def _all(
         self, model: str, *, filters: tuple[DataFilter, ...], ordering: tuple[DataSort, ...],
         select: tuple[str, ...], cap: int = MAX_SEARCH_FACTS,
     ) -> tuple[tuple[str, Mapping[str, object]], ...]:
+        """分页读取指定模型的全部事实行；总数超过安全上限抛错。"""
         repository = self.__data.repository(model)
         output: list[tuple[str, Mapping[str, object]]] = []
         page = 1
@@ -89,6 +96,7 @@ class RunSearchRepository:
             page += 1
 
     def runs(self, project_id: str) -> tuple[SearchRunRecord, ...]:
+        """读取项目内全部搜索运行；running 状态对账到真实任务终态并补齐展示名。"""
         fields = (
             "project_id", "experiment_id", "job_id", "attempt_id", "name", "status", "source", "framework",
             "created_by_user_id", "tags_json", "started_at", "ended_at", "created_at",
@@ -231,6 +239,7 @@ class RunSearchRepository:
     def _by_id(
         self, model: str, project_id: str, identifiers: tuple[str, ...], *, select: tuple[str, ...],
     ) -> dict[str, Mapping[str, object]]:
+        """按项目作用域与 ID 集合读取行映射；ID 集合为空返回空映射。"""
         if not identifiers:
             return {}
         rows = self._all(
@@ -248,6 +257,7 @@ class RunSearchRepository:
     def _latest_metrics(
         self, project_id: str, run_ids: tuple[str, ...],
     ) -> dict[str, tuple[str, Decimal]]:
+        """按运行选出最新的有限数值指标（wall_time/step/name 字典序最大）。"""
         if not run_ids:
             return {}
         rows = self._all(
@@ -282,6 +292,7 @@ class RunSearchRepository:
         return {run_id: (item[2], item[3]) for run_id, item in result.items() if item[2]}
 
     def params(self, project_id: str, keys: tuple[str, ...]):
+        """按项目与键集合读取参数行；键集合为空返回空元组。"""
         if not keys:
             return ()
         return self._all(
@@ -292,6 +303,7 @@ class RunSearchRepository:
         )
 
     def tags(self, project_id: str, keys: tuple[str, ...]):
+        """按项目与键集合读取标签行；键集合为空返回空元组。"""
         if not keys:
             return ()
         return self._all(
@@ -302,6 +314,7 @@ class RunSearchRepository:
         )
 
     def metrics(self, project_id: str, names: tuple[str, ...]):
+        """按项目与指标名集合读取带数值的指标样本；名称集合为空返回空元组。"""
         if not names:
             return ()
         return self._all(
@@ -315,6 +328,7 @@ class RunSearchRepository:
         )
 
     def datasets(self, project_id: str):
+        """读取项目内运行输入数据集关联行。"""
         return self._all(
             "TrackingInputDataset", filters=(DataFilter("project_id", "eq", project_id),),
             ordering=(DataSort("run_id"), DataSort("id")),
@@ -322,12 +336,14 @@ class RunSearchRepository:
         )
 
     def legacy_models(self, project_id: str):
+        """读取项目内旧版 ModelVersion 行（用于历史血缘）。"""
         return self._all(
             "ModelVersion", filters=(DataFilter("project_id", "eq", project_id),),
             ordering=(DataSort("id"),), select=("project_id", "job_id"),
         )
 
     def registry_versions(self, project_id: str):
+        """读取项目内注册模型版本行，按版本号排序。"""
         return self._all(
             "RegisteredModelVersion", filters=(DataFilter("project_id", "eq", project_id),),
             ordering=(DataSort("version"), DataSort("id")),

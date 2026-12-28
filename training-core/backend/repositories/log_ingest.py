@@ -1,4 +1,4 @@
-"""Declared-data persistence and history queries for TrainingJob logs."""
+"""TrainingJob 日志的声明式数据持久化与历史查询。"""
 
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ _HISTORY_FIELDS = frozenset({
 
 @dataclass(frozen=True, slots=True)
 class LogMetricDraft:
+    """从日志提取的单条框架指标草稿。"""
+
     step: int
     name: str
     value: Decimal
@@ -37,6 +39,8 @@ class LogMetricDraft:
 
 @dataclass(frozen=True, slots=True)
 class LogIngestResult:
+    """日志分块摄取结果，含幂等新建标记与派生指标计数。"""
+
     job_id: str
     project_id: str
     owner_user_id: int
@@ -48,6 +52,8 @@ class LogIngestResult:
 
 @dataclass(frozen=True, slots=True)
 class LogHistoryChunk:
+    """日志历史分块读模型，可内嵌小体积日志正文。"""
+
     seq: int
     object_key: str
     byte_size: int
@@ -57,14 +63,23 @@ class LogHistoryChunk:
 
 
 class LogIngestRepository:
+    """日志摄取仓储：幂等落盘日志分块、派生指标与历史查询。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def runner_identity(self, job_id: str, *, runner_kind: str, exec_handle_id: str) -> tuple[str, int]:
+        """校验执行句柄归属并返回 (项目 ID, 提交者用户 ID)。
+
+        Raises:
+            NotFound: 任务不存在。
+            IDORError: 执行句柄与日志任务不匹配。
+        """
         fields = _JOB_FIELDS | {'runner_kind', 'runner_exec_handle'}
         record = self.__data.repository('TrainingJob').get(key=RecordKey(job_id), select=tuple(sorted(fields)))
         if record is None:
@@ -77,6 +92,7 @@ class LogIngestRepository:
 
     @staticmethod
     def _job(repository, job_id: str) -> RecordDTO:
+        """读取任务基础字段；不存在或返回形状无效时抛错。"""
         record = repository.get(key=RecordKey(job_id), select=tuple(sorted(_JOB_FIELDS)))
         if record is None:
             raise NotFound("训练任务不存在")
@@ -86,6 +102,7 @@ class LogIngestRepository:
 
     @staticmethod
     def _chunk_key(job_id: str, object_key: str) -> str:
+        """由任务与对象 key 派生稳定的幂等键；可靠日志 key 需校验任务归属。"""
         if is_guarded_key(object_key):
             job,handle,source,stream,_digest,offset = parse_guarded_log_key(object_key)
             if job != job_id:
@@ -101,6 +118,7 @@ class LogIngestRepository:
 
     @staticmethod
     def _existing(repository, idempotency_key: str) -> RecordDTO | None:
+        """按幂等键查询已存在的日志分块；无命中返回 None。"""
         page = repository.list(DataQuery(
             filters=(DataFilter("idempotency_key", "eq", idempotency_key),),
             page_size=1, select=tuple(sorted(_CHUNK_FIELDS)),
@@ -113,6 +131,7 @@ class LogIngestRepository:
     def _result(
         chunk: RecordDTO, job: RecordDTO, *, job_id: str, metrics_created: int,
     ) -> LogIngestResult:
+        """校验分块返回字段形状并组装统一摄取结果。"""
         if set(chunk.fields) != _CHUNK_FIELDS:
             raise ValueError("TrainingJobLogChunk Host 返回字段无效")
         return LogIngestResult(
@@ -128,6 +147,25 @@ class LogIngestRepository:
         level: str, metrics: tuple[LogMetricDraft, ...], content_text: str | None = None,
         retries: int = 3,
     ) -> LogIngestResult:
+        """摄取日志分块：冲突时按幂等键重放校验，重试至多 retries 次。
+
+        Args:
+            job_id: 目标任务 ID。
+            object_key: 日志对象存储 key。
+            byte_size: 字节数。
+            lines_count: 行数。
+            level: 日志级别（stdout/stderr 等）。
+            metrics: 随日志提取的框架指标。
+            content_text: 可选内嵌正文（小日志）。
+            retries: 冲突重试次数。
+
+        Returns:
+            摄取结果（含重放时 created=False）。
+
+        Raises:
+            PluginConflictError: 重试耗尽仍冲突。
+            Conflict: 同一偏移重放内容不一致。
+        """
         key = self._chunk_key(job_id, object_key)
         last_conflict: Exception | None = None
         for _attempt in range(retries):
@@ -164,6 +202,7 @@ class LogIngestRepository:
         level: str, metrics: tuple[LogMetricDraft, ...], key: str,
         content_text: str | None = None,
     ) -> LogIngestResult:
+        """开启事务执行一次摄取。"""
         with self.__data.transaction() as transaction:
             return self.ingest_in_transaction(transaction, job_id=job_id, object_key=object_key,
                 byte_size=byte_size, lines_count=lines_count, level=level, metrics=metrics,
@@ -174,6 +213,10 @@ class LogIngestRepository:
         lines_count: int, level: str, metrics: tuple[LogMetricDraft, ...],
         content_text: str | None = None, key: str | None = None,
     ) -> LogIngestResult:
+        """在既有事务内幂等写入日志分块及其派生指标。
+
+        经命名聚合取当前最大 seq 递增编号；同幂等键重放时校验内容一致。
+        """
         key = key or self._chunk_key(job_id, object_key)
         jobs = transaction.repository("TrainingJob")
         job = self._job(jobs, job_id)
@@ -231,7 +274,7 @@ class LogIngestRepository:
     def record_framework_metrics(
         self, job_id: str, exec_handle_id: str, metrics: tuple[LogMetricDraft, ...],
     ) -> int:
-        """Replay-safe framework observations from one accepted execution's logs."""
+        """从一次已接受执行的日志中重放安全的框架指标观测。"""
         if not metrics:
             return 0
         with self.__data.transaction() as transaction:
@@ -240,7 +283,7 @@ class LogIngestRepository:
     def record_framework_metrics_in_transaction(
         self, transaction, job_id: str, exec_handle_id: str, metrics: tuple[LogMetricDraft, ...],
     ) -> int:
-        """Atomic projection alongside an exact durable log receipt."""
+        """在精确持久化日志回执的事务内原子投影框架指标。"""
         if not metrics:
             return 0
         job = self._job(transaction.repository("TrainingJob"), job_id)
@@ -265,6 +308,7 @@ class LogIngestRepository:
         return count
 
     def job_identity(self, job_id: str) -> tuple[str, int]:
+        """返回 (项目 ID, 提交者用户 ID)。"""
         job = self._job(self.__data.repository("TrainingJob"), job_id)
         return str(job.fields["project_id"]), int(job.fields["submitted_by_user_id"])
 
@@ -272,6 +316,23 @@ class LogIngestRepository:
         self, job_id: str, *, level: str, limit: int, exec_handle_id: str = '',
         before_seq: int | None = None, after_seq: int | None = None, project_id: str | None = None,
     ) -> tuple[tuple[LogHistoryChunk, ...], int]:
+        """按 seq 游标分页查询日志历史，返回 (分块列表, 总数)。
+
+        Args:
+            job_id: 目标任务 ID。
+            level: 级别过滤；"all" 表示 stdout+stderr。
+            limit: 目标条数。
+            exec_handle_id: 可选执行句柄，限定该次执行的日志前缀。
+            before_seq: 取该 seq 之前的记录。
+            after_seq: 取该 seq 之后的记录（升序）。
+            project_id: 可选项目 ID，用于归属校验。
+
+        Returns:
+            (LogHistoryChunk 元组, 匹配总数) 元组。
+
+        Raises:
+            IDORError: 记录归属与请求不符。
+        """
         filters = (DataFilter("job_id", "eq", job_id),
             DataFilter("level", "in", ('stdout', 'stderr')) if level == 'all' else DataFilter("level", "eq", level))
         if before_seq is not None:
@@ -280,8 +341,8 @@ class LogIngestRepository:
             filters += (DataFilter("seq", "gt", after_seq),)
         predicate = None
         if exec_handle_id:
-            # Formal framework data only; legacy and guarded namespaces are
-            # separately reassembled by the service. Never select prep/collection.
+            # 仅取正式框架数据；legacy 与 guarded 命名空间由 service 单独重组。
+            # 绝不选取 prep/collection 前缀。
             predicate = DataPredicate.any_of(
                 DataFilter("object_key", "startswith", f"jobs/{job_id}/executions/{exec_handle_id}/logs/{level}/"),
                 DataFilter("object_key", "startswith", reliable_log_prefix(job_id,exec_handle_id,level)),

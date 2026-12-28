@@ -1,4 +1,4 @@
-"""Declared state machine for external Dataset tree imports."""
+"""外部数据集树形导入的声明式状态机：lease 状态流转与版本落库。"""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ _BLOB_FIELDS = ("size_bytes", "ref_count", "last_referenced_at", "version", "ide
 
 
 def _time(value: object, field: str) -> datetime:
+    """解析带时区的时间值；非 datetime 字符串按 ISO 格式解析。"""
     if isinstance(value, datetime) and value.tzinfo is not None:
         return value
     if isinstance(value, str):
@@ -43,6 +44,8 @@ def _time(value: object, field: str) -> datetime:
 
 @dataclass(frozen=True, slots=True)
 class ExternalImportLeaseRecord:
+    """外部导入 lease 记录，承载从发起到完成的状态机字段。"""
+
     id: str
     project_id: str
     dataset_name: str
@@ -65,6 +68,7 @@ class ExternalImportLeaseRecord:
 
     @classmethod
     def from_dto(cls, value) -> "ExternalImportLeaseRecord":
+        """从 Host 返回的 RecordDTO 构造 lease 记录，严格校验字段集与并发版本。"""
         fields = value.fields
         if set(fields) != set(_LEASE_FIELDS):
             raise ValueError("DatasetExternalImportLease Host 返回字段无效")
@@ -95,6 +99,7 @@ class ExternalImportLeaseRecord:
 
 
 def version_dto(value) -> DatasetVersionDTO:
+    """将 DatasetVersion 的 RecordDTO 转换为只读 DTO，校验字段集完整。"""
     fields = value.fields
     if set(fields) != set(_VERSION_FIELDS):
         raise ValueError("DatasetVersion Host 返回字段无效")
@@ -113,6 +118,8 @@ def version_dto(value) -> DatasetVersionDTO:
 
 
 class ExternalTreeImportRepository:
+    """外部数据集树形导入仓储：lease 状态机推进与最终版本提交。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
@@ -120,15 +127,27 @@ class ExternalTreeImportRepository:
 
     @staticmethod
     def _lease(repository, lease_id: str) -> ExternalImportLeaseRecord | None:
+        """按主键读取 lease 记录；不存在时返回 None。"""
         value = repository.get(key=RecordKey(lease_id), select=_LEASE_FIELDS)
         return None if value is None else ExternalImportLeaseRecord.from_dto(value)
 
     def get_lease(self, lease_id: str) -> ExternalImportLeaseRecord | None:
+        """按主键读取 lease 记录；不存在时返回 None。"""
         return self._lease(self.__data.repository("DatasetExternalImportLease"), lease_id)
 
     def create_lease(
         self, request: ExternalTreeImportStart, *, placeholder_hash: str, expires_at: datetime,
     ) -> ExternalImportLeaseRecord:
+        """以占位哈希幂等创建 issuing 状态的导入 lease。
+
+        Args:
+            request: 外部导入启动请求。
+            placeholder_hash: 占位哈希，用作幂等键与初始 token 哈希。
+            expires_at: lease 过期时间。
+
+        Returns:
+            新建的 lease 记录。
+        """
         from ..services.job_deletion import touch_project_scope
         with self.__data.transaction() as transaction:
             touch_project_scope(transaction, project_id=str(request.project_id))
@@ -149,6 +168,7 @@ class ExternalTreeImportRepository:
     def update_lease(
         self, lease: ExternalImportLeaseRecord, changes: dict[str, object],
     ) -> ExternalImportLeaseRecord:
+        """以 CAS 更新 lease 字段；版本不匹配时抛冲突。"""
         value = self.__data.repository("DatasetExternalImportLease").update(
             RecordKey(lease.id), UpdateRecord(changes), expected_version=lease.version,
             select=_LEASE_FIELDS,
@@ -156,7 +176,7 @@ class ExternalTreeImportRepository:
         return ExternalImportLeaseRecord.from_dto(value)
 
     def expire_lease_if_due(self, lease_id: str, *, now: datetime) -> ExternalImportLeaseRecord:
-        """Return only a durable expired state; CAS loss means re-read the actual winner."""
+        """将到期的 lease 置为 expired 并持久化；CAS 失败时重读真正的胜出者。"""
         for _ in range(3):
             try:
                 with self.__data.transaction() as transaction:
@@ -176,6 +196,20 @@ class ExternalTreeImportRepository:
     def claim_finalize(
         self, lease: ExternalImportLeaseRecord, hashes: tuple[str, ...], *, clock=None,
     ) -> ExternalImportLeaseRecord:
+        """认领 lease 进入 finalizing：登记候选 blob 哈希集并做时效校验。
+
+        Args:
+            lease: 调用方持有的 lease 记录，用于版本比对。
+            hashes: 本次导入的候选 blob 哈希集合。
+            clock: 可注入时钟，默认 UTC 当前时间。
+
+        Returns:
+            进入 finalizing 后的 lease 记录。
+
+        Raises:
+            NotFound: lease 不存在。
+            Conflict: 状态不允许、已过期、版本变化或已在提交其他文件集合。
+        """
         clock = clock or (lambda: datetime.now(timezone.utc))
         with self.__data.transaction() as transaction:
             leases = transaction.repository("DatasetExternalImportLease")
@@ -186,8 +220,8 @@ class ExternalTreeImportRepository:
                 return current
             if current.status not in {"issued", "finalizing"}:
                 raise Conflict(f"lease 状态不允许 finalize: {current.status}")
-            # Do not trust the earlier receipt validation time: derived file I/O
-            # may take long enough for the lease to expire or be claimed elsewhere.
+            # 不复用此前回执校验的时间：派生的文件 IO 可能耗时很久，
+            # 足以让 lease 过期或被别处认领。
             if current.expires_at <= clock():
                 raise Conflict("外部导入 lease 已过期")
             if current.version != lease.version:
@@ -203,10 +237,12 @@ class ExternalTreeImportRepository:
 
     @staticmethod
     def _find(repository, filters, select):
+        """读取满足过滤条件的第一条记录；无命中返回 None。"""
         page = repository.list(DataQuery(filters=tuple(filters), page_size=1, select=select))
         return page.records[0] if page.records else None
 
     def version(self, version_id: str) -> DatasetVersionDTO | None:
+        """按主键读取数据集版本 DTO；不存在时返回 None。"""
         value = self.__data.repository("DatasetVersion").get(
             key=RecordKey(version_id), select=_VERSION_FIELDS,
         )
@@ -214,6 +250,11 @@ class ExternalTreeImportRepository:
 
     @classmethod
     def verified_source(cls, data, *, project_id, dataset_id, version_id, source_uri, caller_plugin_id):
+        """核验外部导入来源：数据集、版本、source_uri 与已完成 lease 必须全部一致。
+
+        Returns:
+            (Dataset 记录, DatasetVersionDTO) 元组；任一校验失败返回 None。
+        """
         dataset = data.repository("Dataset").get(key=RecordKey(dataset_id), select=("project_id", "name", "archived", "version"))
         version = data.repository("DatasetVersion").get(key=RecordKey(version_id), select=_VERSION_FIELDS)
         if not dataset or not version or str(dataset.fields["project_id"]) != project_id or str(version.fields["project_id"]) != project_id or str(version.fields["dataset_id"]) != dataset_id:
@@ -231,6 +272,25 @@ class ExternalTreeImportRepository:
 
     @classmethod
     def update_target(cls, data, *, project_id, dataset_id, branch_id, source_version_id, source_uri, caller_plugin_id, bootstrap_main=False):
+        """核验并锁定外部导入的更新目标：来源、分支锁定与分支头版本一致性。
+
+        Args:
+            data: 插件数据端口。
+            project_id: 项目 ID。
+            dataset_id: 目标数据集 ID。
+            branch_id: 目标分支 ID。
+            source_version_id: 来源版本 ID。
+            source_uri: 来源 URI，用于核验。
+            caller_plugin_id: 调用方插件 ID。
+            bootstrap_main: 是否走默认 main 分支引导路径。
+
+        Returns:
+            (Dataset 记录, 分支记录或 None, 来源版本 DTO) 元组。
+
+        Raises:
+            Conflict: 来源未核验、归档数据集、分支冲突等。
+            NotFound: 指定的数据集分支不存在。
+        """
         info = cls.verified_source(data, project_id=project_id, dataset_id=dataset_id,
             version_id=source_version_id, source_uri=source_uri, caller_plugin_id=caller_plugin_id)
         if not info:
@@ -268,6 +328,23 @@ class ExternalTreeImportRepository:
         content_hash: str, manifest_object_key: str, total_size_bytes: int,
         actor_user_id: int,
     ) -> DatasetVersionDTO:
+        """提交 finalizing lease：落库数据集版本、文件与 blob 引用，并写创建事件。
+
+        Args:
+            lease: 处于 finalizing 的 lease 记录。
+            entries: 导入的文件条目列表。
+            content_hash: 数据集内容哈希，用于去重判断。
+            manifest_object_key: manifest 对象存储 key。
+            total_size_bytes: 数据集总大小。
+            actor_user_id: 操作者用户 ID。
+
+        Returns:
+            提交完成（或重放命中）的数据集版本 DTO。
+
+        Raises:
+            NotFound: lease 不存在。
+            Conflict: 状态不允许、版本冲突或同名数据集冲突。
+        """
         with self.__data.transaction() as transaction:
             leases = transaction.repository("DatasetExternalImportLease")
             current = self._lease(leases, lease.id)
@@ -290,7 +367,7 @@ class ExternalTreeImportRepository:
                     source_version_id=current.source_version_id, source_uri=current.source_uri,
                     caller_plugin_id=current.caller_plugin_id, bootstrap_main=current.bootstrap_main)
                 if current.bootstrap_main:
-                    # Serialize with the ordinary branch-creation path, which also CASes Dataset.
+                    # 与普通建分支路径串行化：该路径同样对 Dataset 做 CAS。
                     datasets.update(dataset.key, UpdateRecord({"archived": False}),
                         expected_version=dataset.version, select=("project_id", "name", "archived", "version"))
                     dataset, branch, _ = self.update_target(transaction, project_id=current.project_id,
@@ -408,6 +485,7 @@ class ExternalTreeImportRepository:
             return version
 
     def mark_aborted(self, lease_id: str, hashes: tuple[str, ...]) -> ExternalImportLeaseRecord | None:
+        """将 lease 标记为 aborted 并登记候选 blob 哈希，供后续 GC 回收。"""
         lease = self.get_lease(lease_id)
         if lease is None:
             return None
@@ -418,6 +496,7 @@ class ExternalTreeImportRepository:
         })
 
     def gc_leases(self, *, lease_id: str, now: datetime) -> tuple[ExternalImportLeaseRecord, ...]:
+        """GC 入口：先到期未决 lease，再返回 aborted/expired 供上层清理。"""
         repository = self.__data.repository("DatasetExternalImportLease")
         for status in ("issuing", "issued"):
             page = repository.list(DataQuery(
@@ -437,6 +516,7 @@ class ExternalTreeImportRepository:
         return tuple(ExternalImportLeaseRecord.from_dto(item) for item in page.records)
 
     def blob_referenced(self, blob_hash: str) -> bool:
+        """判断 blob 是否仍被引用：引用计数大于 0 或存在文件记录。"""
         blob = self.__data.repository("DatasetBlobReference").get(
             key=RecordKey(blob_hash), select=_BLOB_FIELDS,
         )

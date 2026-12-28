@@ -1,4 +1,4 @@
-"""At-least-once outbox publisher state machine over declared data."""
+"""声明式数据之上的至少一次（at-least-once）outbox 发布状态机。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ _FIELDS = frozenset({
 
 
 def _time(value: object, *, field: str, nullable: bool = True) -> datetime | None:
+    """解析带时区的时间值；nullable=False 时缺失或无时区均抛错。"""
     parsed = parse_datetime_value(value)
     if parsed is None:
         if nullable:
@@ -35,6 +36,8 @@ def _time(value: object, *, field: str, nullable: bool = True) -> datetime | Non
 
 @dataclass(frozen=True, slots=True)
 class OutboxPublishRecord:
+    """outbox 发布记录：发布状态、claim 令牌、失败计数与死信时间。"""
+
     id: str
     aggregate_id: str
     project_id: str | None
@@ -53,6 +56,7 @@ class OutboxPublishRecord:
 
     @classmethod
     def from_dto(cls, value: object) -> "OutboxPublishRecord":
+        """从 Host 返回的 RecordDTO 构造发布记录，严格校验字段集与状态类型。"""
         if type(value) is not RecordDTO or value.relations or set(value.fields) != _FIELDS:
             raise ValueError("JobOutboxEvent publisher Host 返回字段无效")
         fields = value.fields
@@ -84,15 +88,19 @@ class OutboxPublishRecord:
 
 
 class OutboxPublisherRepository:
+    """outbox 发布仓储：claim、确认、失败计数与死信重放的 CAS 状态机。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _query(*, now: datetime, claim_timeout_seconds: int, limit: int) -> DataQuery:
+        """构造待发布查询：未发布、未死信、且无活跃 claim 或 claim 已超时。"""
         if type(now) is not datetime or now.tzinfo is None:
             raise ValueError("now 必须包含时区")
         if type(claim_timeout_seconds) is not int or not 30 <= claim_timeout_seconds <= 3600:
@@ -120,6 +128,7 @@ class OutboxPublisherRepository:
     def pending(
         self, *, now: datetime, claim_timeout_seconds: int = 120, limit: int = 100,
     ) -> tuple[OutboxPublishRecord, ...]:
+        """拉取待发布事件批次，含 claim 超时后可重新抢占的记录。"""
         page = self.__data.repository("JobOutboxEvent").list(self._query(
             now=now, claim_timeout_seconds=claim_timeout_seconds, limit=limit,
         ))
@@ -128,6 +137,7 @@ class OutboxPublisherRepository:
         return tuple(OutboxPublishRecord.from_dto(record) for record in page.records)
 
     def get(self, event_id: object) -> OutboxPublishRecord | None:
+        """按主键读取发布记录；不存在返回 None。"""
         value = self.__data.repository("JobOutboxEvent").get(
             key=RecordKey(str(event_id)), select=tuple(sorted(_FIELDS)),
         )
@@ -136,6 +146,7 @@ class OutboxPublisherRepository:
     def _update(
         self, current: OutboxPublishRecord, changes: Mapping[str, object],
     ) -> OutboxPublishRecord:
+        """以 CAS 更新发布记录字段；版本不匹配时抛冲突。"""
         value = self.__data.repository("JobOutboxEvent").update(
             RecordKey(current.id), UpdateRecord(dict(changes)),
             expected_version=current.version, select=tuple(sorted(_FIELDS)),
@@ -145,6 +156,7 @@ class OutboxPublisherRepository:
     def claim(
         self, current: OutboxPublishRecord, *, token: str, now: datetime,
     ) -> OutboxPublishRecord:
+        """写入 claim 令牌抢占发布权；令牌必须为 64 位十六进制串。"""
         if type(token) is not str or len(token) != 64:
             raise ValueError("claim token 无效")
         claimed = self._update(current, {
@@ -158,6 +170,7 @@ class OutboxPublisherRepository:
     def succeed(
         self, claimed: OutboxPublishRecord, *, token: str, now: datetime,
     ) -> OutboxPublishRecord:
+        """确认发布成功：置 published 并清空 claim 与错误信息。"""
         if claimed.claim_token != token:
             raise ValueError("claim token 不匹配")
         result = self._update(claimed, {
@@ -172,6 +185,7 @@ class OutboxPublisherRepository:
         self, claimed: OutboxPublishRecord, *, token: str, now: datetime,
         error: str, max_attempts: int,
     ) -> OutboxPublishRecord:
+        """记录发布失败：递增失败计数，达到 max_attempts 时进死信。"""
         if claimed.claim_token != token or not 1 <= max_attempts <= 20:
             raise ValueError("JobOutboxEvent failure 参数无效")
         failure_count = claimed.failure_count + 1
@@ -183,6 +197,11 @@ class OutboxPublisherRepository:
         })
 
     def replay(self, current: OutboxPublishRecord) -> OutboxPublishRecord:
+        """重置记录的全部失败痕迹，重新进入待发布队列。
+
+        Raises:
+            ValueError: 事件已发布时不允许重放。
+        """
         if current.published:
             raise ValueError("已发布事件不能重放")
         return self._update(current, {

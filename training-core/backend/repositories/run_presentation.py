@@ -1,4 +1,4 @@
-"""Resolve human-readable run labels from exact project-owned associations."""
+"""从精确的项目归属关联中解析人类可读的运行标签。"""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -9,6 +9,7 @@ from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
 
 
 def _uuid(value: object) -> str:
+    """把值规范化为 UUID 字符串；无法解析时返回空串。"""
     try:
         return str(UUID(str(value)))
     except (TypeError, ValueError, AttributeError):
@@ -16,15 +17,18 @@ def _uuid(value: object) -> str:
 
 
 def _name(value: object) -> str:
+    """规范化名称：字符串去空白，其余返回空串。"""
     return value.strip() if isinstance(value, str) else ""
 
 
 def _automatic_name(name: str, source: str) -> bool:
+    """判断名称是否为 Runner 自动生成的 venv/docker 标识（形如 venv:<uuid>）。"""
     kind, separator, identifier = name.partition(":")
     return source == "runner" and bool(separator and kind in {"venv", "docker"} and _uuid(identifier))
 
 
 def _scoped_rows(data, model: str, project_id: str, ids: Sequence[str], fields: tuple[str, ...]):
+    """按项目作用域分批（每批 200）读取指定模型的行；返回 id 到字段的映射。"""
     result = {}
     identifiers = tuple(dict.fromkeys(identifier for value in ids if (identifier := _uuid(value))))
     if not identifiers:
@@ -44,7 +48,19 @@ def _scoped_rows(data, model: str, project_id: str, ids: Sequence[str], fields: 
 
 
 def project_run_presentations(data, rows: Sequence[Mapping[str, object]], *, include_attempts: bool = True) -> dict[str, dict[str, object]]:
-    """Resolve only stored foreign keys; an automatic label never identifies a job."""
+    """按项目分组解析运行的展示名、任务名与重试序号。
+
+    只解析已存储的外键关联；自动生成的名称绝不标识任务。运行名缺失时
+    依次回退到任务名、实验名，最后保持为空。
+
+    Args:
+        data: DataClient 数据客户端。
+        rows: 运行投影行，含 id/project_id/job_id/experiment_id/attempt_id/name/source。
+        include_attempts: 是否解析重试序号。
+
+    Returns:
+        运行 id 到展示信息的映射，值为 display_name/job_name/attempt_no。
+    """
     grouped = defaultdict(list)
     for row in rows:
         grouped[_uuid(row.get("project_id"))].append(row)
@@ -94,7 +110,7 @@ def project_run_presentations(data, rows: Sequence[Mapping[str, object]], *, inc
 
 
 def format_run_name(row: Mapping[str, object]) -> str:
-    """Format a projected name for generated Chinese reports and chart exports."""
+    """格式化投影后的运行名称，供中文报表与图表导出使用；无名称时用短 id 兜底。"""
     name = _name(row.get("display_name"))
     if not name:
         raw = _name(row.get("name"))

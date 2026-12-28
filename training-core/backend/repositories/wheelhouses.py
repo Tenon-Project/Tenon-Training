@@ -1,4 +1,4 @@
-"""Declared persistence for EnvPreset wheelhouse build state."""
+"""环境预设 wheelhouse 构建状态的声明式数据持久化。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ _ENV_FIELDS = ("preset_id", "project_id", "kind", "spec_json")
 
 
 def _datetime(value: object, field: str) -> datetime:
+    """解析必须带时区的时间值；无效抛 ValueError。"""
     if isinstance(value, datetime) and value.tzinfo is not None:
         return value
     if isinstance(value, str):
@@ -36,6 +37,8 @@ def _datetime(value: object, field: str) -> datetime:
 
 @dataclass(frozen=True, slots=True)
 class WheelhouseBuildRecord:
+    """wheelhouse 构建记录：构建目标、产物对象键与状态。"""
+
     id: str
     env_preset_version_id: str
     preset_id: str
@@ -63,6 +66,7 @@ class WheelhouseBuildRecord:
 
     @classmethod
     def from_dto(cls, value) -> "WheelhouseBuildRecord":
+        """从 Host 返回的 RecordDTO 构造构建记录；严格校验字段集与并发版本。"""
         fields = value.fields
         if set(fields) != set(_BUILD_FIELDS):
             raise ValueError("EnvWheelhouseBuild Host 返回字段无效")
@@ -92,6 +96,8 @@ class WheelhouseBuildRecord:
 
 @dataclass(frozen=True, slots=True)
 class WheelhouseEnvRecord:
+    """wheelhouse 构建所需的环境预设版本信息。"""
+
     id: str
     preset_id: str
     project_id: str
@@ -100,6 +106,7 @@ class WheelhouseEnvRecord:
 
     @classmethod
     def from_dto(cls, value) -> "WheelhouseEnvRecord":
+        """从 Host 返回的 RecordDTO 构造环境版本记录；spec_json 必须是对象。"""
         fields = value.fields
         if set(fields) != set(_ENV_FIELDS) or not isinstance(fields["spec_json"], Mapping):
             raise ValueError("EnvPresetVersion Host 返回字段无效")
@@ -112,6 +119,8 @@ class WheelhouseEnvRecord:
 
 @dataclass(frozen=True, slots=True)
 class WheelhouseRequestResult:
+    """构建请求结果：构建记录、事件 id 与是否新请求。"""
+
     build: WheelhouseBuildRecord
     event_id: str
     requested: bool
@@ -119,17 +128,23 @@ class WheelhouseRequestResult:
 
 @dataclass(frozen=True, slots=True)
 class WheelhouseClaim:
+    """构建认领结果：构建记录与是否成功认领。"""
+
     build: WheelhouseBuildRecord | None
     claimed: bool
 
 
 class WheelhouseRepository:
+    """wheelhouse 构建仓储：请求、认领、完成、失败与状态聚合。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """保存 DataClient 句柄。"""
         self.__data = data
 
     def env_version(self, version_id: str) -> WheelhouseEnvRecord | None:
+        """按主键读取环境预设版本记录；不存在返回 None。"""
         value = self.__data.repository("EnvPresetVersion").get(
             key=RecordKey(version_id), select=_ENV_FIELDS,
         )
@@ -137,15 +152,18 @@ class WheelhouseRepository:
 
     @staticmethod
     def _get(repository, build_id: str) -> WheelhouseBuildRecord | None:
+        """按主键读取构建记录；不存在返回 None。"""
         value = repository.get(key=RecordKey(build_id), select=_BUILD_FIELDS)
         return None if value is None else WheelhouseBuildRecord.from_dto(value)
 
     def get(self, build_id: str) -> WheelhouseBuildRecord | None:
+        """按主键读取构建记录；不存在返回 None。"""
         return self._get(self.__data.repository("EnvWheelhouseBuild"), build_id)
 
     def list_for_version(
         self, version_id: str, *, status: str | None = None, newest_field: str = "created_at",
     ) -> tuple[WheelhouseBuildRecord, ...]:
+        """列出环境版本的构建记录，可选按状态过滤，按指定字段倒序。"""
         filters = [DataFilter("env_preset_version_id", "eq", version_id)]
         if status is not None:
             filters.append(DataFilter("status", "eq", status))
@@ -202,6 +220,7 @@ class WheelhouseRepository:
 
     @staticmethod
     def _find(repository, version_id: str, cache_key: str) -> WheelhouseBuildRecord | None:
+        """按环境版本与缓存键查找构建记录；不存在返回 None。"""
         result = repository.list(DataQuery(
             filters=(
                 DataFilter("env_preset_version_id", "eq", version_id),
@@ -215,6 +234,7 @@ class WheelhouseRepository:
         requirements_sha: str, python_version: str, platform: str, architecture: str,
         cuda_version: str, actor_user_id: int, force: bool, now: datetime,
     ) -> WheelhouseRequestResult:
+        """请求 wheelhouse 构建：复用未过期记录或重置为 pending，并写请求事件。"""
         with self.__data.transaction() as transaction:
             builds = transaction.repository("EnvWheelhouseBuild")
             existing = self._find(builds, env.id, cache_key)
@@ -270,6 +290,7 @@ class WheelhouseRepository:
             return WheelhouseRequestResult(build, str(event.key.id), True)
 
     def latest_request_event_id(self, build_id: str) -> str:
+        """读取构建最新一次请求事件 id；无事件（历史数据）返回 legacy。"""
         result = self.__data.repository("JobOutboxEvent").list(DataQuery(
             filters=(
                 DataFilter("aggregate_id", "eq", build_id),
@@ -280,6 +301,7 @@ class WheelhouseRepository:
         return str(result.records[0].key.id) if result.records else "legacy"
 
     def set_task_id(self, build: WheelhouseBuildRecord, task_id: str) -> WheelhouseBuildRecord:
+        """以 CAS 把构建任务 id 写入构建记录。"""
         value = self.__data.repository("EnvWheelhouseBuild").update(
             RecordKey(build.id), UpdateRecord({"build_task_id": task_id}),
             expected_version=build.version, select=_BUILD_FIELDS,
@@ -287,6 +309,7 @@ class WheelhouseRepository:
         return WheelhouseBuildRecord.from_dto(value)
 
     def claim(self, build_id: str, *, stale_before: datetime) -> WheelhouseClaim:
+        """认领待构建记录：ready 或新鲜 building 不认领，pending/超时 building 认领。"""
         with self.__data.transaction() as transaction:
             builds = transaction.repository("EnvWheelhouseBuild")
             build = self._get(builds, build_id)
@@ -308,6 +331,7 @@ class WheelhouseRepository:
         self, build: WheelhouseBuildRecord, *, object_key: str, digest: str,
         wheel_count: int, size_bytes: int,
     ) -> WheelhouseBuildRecord:
+        """以 CAS 标记构建完成为 ready，并写入产物信息与就绪事件。"""
         with self.__data.transaction() as transaction:
             builds = transaction.repository("EnvWheelhouseBuild")
             current = self._get(builds, build.id)
@@ -337,6 +361,7 @@ class WheelhouseRepository:
             return updated
 
     def fail(self, build_id: str, *, message: str) -> WheelhouseBuildRecord | None:
+        """标记构建失败为 failed 并写失败事件；ready 或不存在时不修改。"""
         with self.__data.transaction() as transaction:
             builds = transaction.repository("EnvWheelhouseBuild")
             current = self._get(builds, build_id)

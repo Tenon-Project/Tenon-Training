@@ -1,4 +1,4 @@
-"""Declared persistence and concurrency boundaries for HPO studies and trials."""
+"""HPO 研究（Study）与试验（Trial）的声明式持久化与并发边界。"""
 
 from __future__ import annotations
 
@@ -36,11 +36,13 @@ _ADMISSION_FIELDS = ("project_id", "touched_at", "version", "idempotency_key")
 
 
 def _key(prefix: str, *values: object) -> str:
+    """以 SHA-256 摘要派生稳定的幂等键。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
     return f"{prefix}:{digest}"
 
 
 def _time(value: object) -> datetime | None:
+    """将 Host 返回的时间值解析为 datetime；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -49,6 +51,7 @@ def _time(value: object) -> datetime | None:
 
 
 def _one(repository, filters, fields, *, ordering=()):
+    """读取满足过滤条件的第一条记录；无命中返回 None。"""
     page = repository.list(DataQuery(
         filters=tuple(filters), ordering=tuple(ordering), page_size=1, select=tuple(fields),
     ))
@@ -56,6 +59,7 @@ def _one(repository, filters, fields, *, ordering=()):
 
 
 def _all(repository, *, filters=(), ordering=(), fields=(), max_rows=10_000):
+    """分页拉取全部匹配记录，行数超过 max_rows 上限时抛错。"""
     rows = []
     page_no = 1
     while True:
@@ -73,6 +77,8 @@ def _all(repository, *, filters=(), ordering=(), fields=(), max_rows=10_000):
 
 @dataclass(frozen=True, slots=True)
 class HpoStudyRecord:
+    """HPO 研究记录，含搜索空间、任务模板与控制器 claim 字段。"""
+
     id: str
     project_id: str
     experiment_id: str
@@ -99,6 +105,7 @@ class HpoStudyRecord:
 
     @classmethod
     def from_dto(cls, value) -> "HpoStudyRecord":
+        """从 Host 返回的 RecordDTO 构造研究记录，校验字段集与并发版本。"""
         fields = value.fields
         if set(fields) != set(_STUDY_FIELDS) or fields["version"] != value.version:
             raise ValueError("HpoStudy Host 返回字段无效")
@@ -122,6 +129,8 @@ class HpoStudyRecord:
 
 @dataclass(frozen=True, slots=True)
 class HpoTrialRecord:
+    """HPO 试验记录，含参数采样、目标值与早停剪枝字段。"""
+
     id: str
     study_id: str
     project_id: str
@@ -141,6 +150,7 @@ class HpoTrialRecord:
 
     @classmethod
     def from_dto(cls, value) -> "HpoTrialRecord":
+        """从 Host 返回的 RecordDTO 构造试验记录，校验字段集与类型。"""
         fields = value.fields
         if set(fields) != set(_TRIAL_FIELDS) or fields["version"] != value.version:
             raise ValueError("HpoTrial Host 返回字段无效")
@@ -161,6 +171,8 @@ class HpoTrialRecord:
 
 @dataclass(frozen=True, slots=True)
 class HpoSnapshotRecord:
+    """HPO 搜索器状态快照记录，供控制器断点续跑。"""
+
     id: str
     study_id: str
     project_id: str
@@ -170,6 +182,7 @@ class HpoSnapshotRecord:
 
     @classmethod
     def from_dto(cls, value) -> "HpoSnapshotRecord":
+        """从 Host 返回的 RecordDTO 构造快照记录。"""
         fields = value.fields
         if set(fields) != set(_SNAPSHOT_FIELDS) or not isinstance(fields["snapshot_json"], dict):
             raise ValueError("HpoSearcherSnapshot Host 返回字段无效")
@@ -181,6 +194,8 @@ class HpoSnapshotRecord:
 
 
 class HpoRepository:
+    """HPO 仓储：Study/Trial 读写、控制器 claim、快照与预算核算。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
@@ -188,9 +203,11 @@ class HpoRepository:
 
     @property
     def data(self):
+        """返回底层插件数据端口。"""
         return self.__data
 
     def experiment_exists(self, project_id: str, experiment_id: str) -> bool:
+        """判断指定实验是否存在于项目内。"""
         value = _one(
             self.__data.repository("Experiment"),
             (DataFilter("id", "eq", experiment_id), DataFilter("project_id", "eq", project_id)),
@@ -199,6 +216,7 @@ class HpoRepository:
         return value is not None
 
     def project_approval_threshold(self, project_id: str) -> Decimal | None:
+        """读取项目的 Agent 自动审批 GPU 小时阈值；未配置返回 None。"""
         value = _one(
             self.__data.repository("Project"), (DataFilter("id", "eq", project_id),),
             ("agent_auto_approve_threshold_gpu_hours",),
@@ -209,6 +227,7 @@ class HpoRepository:
         return None if threshold is None else Decimal(str(threshold))
 
     def study(self, project_id: str, study_id: str) -> HpoStudyRecord | None:
+        """在项目范围内读取单个 Study；越权或不存在返回 None。"""
         value = _one(
             self.__data.repository("HpoStudy"),
             (DataFilter("id", "eq", study_id), DataFilter("project_id", "eq", project_id)),
@@ -217,12 +236,14 @@ class HpoRepository:
         return None if value is None else HpoStudyRecord.from_dto(value)
 
     def study_by_id(self, study_id: str) -> HpoStudyRecord | None:
+        """按主键读取单个 Study；不存在返回 None。"""
         value = self.__data.repository("HpoStudy").get(
             key=RecordKey(study_id), select=_STUDY_FIELDS,
         )
         return None if value is None else HpoStudyRecord.from_dto(value)
 
     def studies(self, project_id: str) -> tuple[HpoStudyRecord, ...]:
+        """列出项目内全部 Study，按更新时间倒序。"""
         values = _all(
             self.__data.repository("HpoStudy"),
             filters=(DataFilter("project_id", "eq", project_id),),
@@ -232,6 +253,7 @@ class HpoRepository:
         return tuple(HpoStudyRecord.from_dto(value) for value in values)
 
     def running_studies(self) -> tuple[HpoStudyRecord, ...]:
+        """跨项目列出全部 running 状态 Study，供控制器轮询。"""
         values = _all(
             self.__data.repository("HpoStudy"),
             filters=(DataFilter("state", "eq", "running"),),
@@ -240,6 +262,18 @@ class HpoRepository:
         return tuple(HpoStudyRecord.from_dto(value) for value in values)
 
     def create_study(self, values: dict) -> HpoStudyRecord:
+        """创建 Study：先确保项目准入门禁存在，再在事务内执行数量与同名门禁。
+
+        Args:
+            values: 已组装好的 CreateRecord 字段。
+
+        Returns:
+            新建的 Study 记录。
+
+        Raises:
+            ValueError: Study 数达到上限或同名 Study 已存在。
+            PluginConflictError: 门禁缺失或并发创建持续冲突。
+        """
         project_id = str(values["project_id"])
         gates = self.__data.repository("HpoProjectAdmissionGate")
         gate = _one(gates, (DataFilter("project_id", "eq", project_id),), _ADMISSION_FIELDS)
@@ -296,6 +330,7 @@ class HpoRepository:
         job_template: dict[str, object] | None = None,
         claim_id: str | None = None, claimed_at: datetime | None = None,
     ) -> HpoStudyRecord:
+        """以 CAS 更新 Study 状态、审批、任务模板与控制器 claim 字段。"""
         changes: dict[str, object] = {"state": state, "approval_id": approval_id}
         if job_template is not None:
             changes["job_template_json"] = job_template
@@ -311,6 +346,7 @@ class HpoRepository:
     def claim_study(
         self, study_id: str, *, claim_id: str, now: datetime, stale_before: datetime,
     ) -> HpoStudyRecord | None:
+        """控制器抢占 Study：仅 running 且 claim 过期的可抢占，CAS 重试至多 4 次。"""
         for _attempt in range(4):
             study = self.study_by_id(study_id)
             if study is None or study.state != "running":
@@ -330,6 +366,7 @@ class HpoRepository:
         raise PluginConflictError("HPO Study 控制器 claim 并发冲突")
 
     def trials(self, study_id: str, *, states: tuple[str, ...] = ()) -> tuple[HpoTrialRecord, ...]:
+        """列出 Study 的全部试验，可按状态过滤，按 trial_no 排序。"""
         filters = [DataFilter("study_id", "eq", study_id)]
         if states:
             filters.append(DataFilter("state", "in", states))
@@ -340,6 +377,7 @@ class HpoRepository:
         return tuple(HpoTrialRecord.from_dto(value) for value in values)
 
     def trial(self, trial_id: str) -> HpoTrialRecord | None:
+        """按主键读取单个试验；不存在返回 None。"""
         value = self.__data.repository("HpoTrial").get(
             key=RecordKey(trial_id), select=_TRIAL_FIELDS,
         )
@@ -348,6 +386,11 @@ class HpoRepository:
     def create_trial(
         self, study: HpoStudyRecord, params: dict, trial_no: int,
     ) -> tuple[HpoTrialRecord, bool]:
+        """幂等创建试验：同 Study 同 trial_no 命中已有记录时返回 (已有, False)。
+
+        Returns:
+            (试验记录, 是否本次新建) 元组。
+        """
         business_key = f"hpo-trial-{study.id}-{trial_no}"
         trials = self.__data.repository("HpoTrial")
         existing = _one(trials, (
@@ -369,6 +412,7 @@ class HpoRepository:
         return HpoTrialRecord.from_dto(value), True
 
     def update_trial(self, trial: HpoTrialRecord, **changes: object) -> HpoTrialRecord:
+        """以 CAS 更新试验字段；版本不匹配时抛冲突。"""
         value = self.__data.repository("HpoTrial").update(
             RecordKey(trial.id), UpdateRecord(changes), expected_version=trial.version,
             select=_TRIAL_FIELDS,
@@ -376,11 +420,13 @@ class HpoRepository:
         return HpoTrialRecord.from_dto(value)
 
     def delete_trial(self, trial: HpoTrialRecord) -> None:
+        """以 CAS 删除试验记录。"""
         self.__data.repository("HpoTrial").delete(
             RecordKey(trial.id), expected_version=trial.version,
         )
 
     def submit_and_link_trial(self, trial: HpoTrialRecord, prepared):
+        """在同一事务内提交任务并把 trial 置为 submitted，保证原子关联。"""
         from ..repositories.submission import SubmissionUnitOfWork
 
         with self.__data.transaction() as transaction:
@@ -400,6 +446,7 @@ class HpoRepository:
             return HpoTrialRecord.from_dto(updated), submitted
 
     def latest_snapshot(self, study_id: str) -> HpoSnapshotRecord | None:
+        """读取 Study 的最新搜索器快照；无快照返回 None。"""
         value = _one(
             self.__data.repository("HpoSearcherSnapshot"),
             (DataFilter("study_id", "eq", study_id),), _SNAPSHOT_FIELDS,
@@ -411,6 +458,7 @@ class HpoRepository:
         self, *, study_id: str, claim_id: str, tick_id: str, result: dict,
         snapshot: dict | None, state: str | None = None,
     ) -> HpoStudyRecord | None:
+        """结束一次控制器 tick：校验 claim、落快照与 tick 记录，并释放 claim。"""
         with self.__data.transaction() as transaction:
             studies = transaction.repository("HpoStudy")
             value = studies.get(key=RecordKey(study_id), select=_STUDY_FIELDS)
@@ -454,18 +502,21 @@ class HpoRepository:
             return HpoStudyRecord.from_dto(updated)
 
     def job_failure_type(self, job_id: str) -> str:
+        """读取任务失败类型；任务不存在返回空串。"""
         value = self.__data.repository("TrainingJob").get(
             key=RecordKey(job_id), select=("failure_type",),
         )
         return "" if value is None else str(value.fields["failure_type"] or "")
 
     def job_state(self, job_id: str) -> str | None:
+        """读取任务状态；任务不存在返回 None。"""
         value = self.__data.repository("TrainingJob").get(
             key=RecordKey(job_id), select=_JOB_FIELDS,
         )
         return None if value is None else str(value.fields["state"])
 
     def budget_exceeded(self, study: HpoStudyRecord) -> bool:
+        """判断 Study 是否超出总 GPU 小时预算（累计各试验任务的估算时长）。"""
         if study.max_total_gpu_hours <= 0:
             return False
         total = Decimal("0")
@@ -482,6 +533,7 @@ class HpoRepository:
     def latest_observation(
         self, study: HpoStudyRecord, trial: HpoTrialRecord,
     ) -> tuple[Decimal, int] | None:
+        """读取试验任务目标指标的最新观测值（按 step 与时间倒序取首条）。"""
         if not trial.job_id:
             return None
         runs = _all(

@@ -13,6 +13,7 @@ _MAX_PAGE_SIZE = 200
 
 
 def _identifier(value: object, *, field: str) -> str:
+    """校验标识符字段：去空白、非空且长度受限，返回规范化文本。"""
     text = str(value or "").strip()
     if not text or len(text) > _MAX_IDENTIFIER_LENGTH:
         raise ValueError(f"{field} 无效")
@@ -20,6 +21,7 @@ def _identifier(value: object, *, field: str) -> str:
 
 
 def _timestamp(value: object) -> str | None:
+    """将 Host 返回的时间值归一化为 ISO 字符串；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -29,6 +31,8 @@ def _timestamp(value: object) -> str | None:
 
 @dataclass(frozen=True)
 class ExperimentReadRecord:
+    """训练实验的只读记录，含代码仓库与提交 SHA 溯源字段。"""
+
     id: str
     project_id: str
     name: str
@@ -41,6 +45,7 @@ class ExperimentReadRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "ExperimentReadRecord":
+        """从 Host 返回的 RecordDTO 构造只读实验记录。"""
         fields = record.fields
         commit = fields.get("git_commit_sha")
         return cls(
@@ -58,6 +63,8 @@ class ExperimentReadRecord:
 
 @dataclass(frozen=True)
 class ExperimentReadPage:
+    """训练实验的分页只读结果。"""
+
     records: tuple[ExperimentReadRecord, ...]
     total: int
     page: int
@@ -65,6 +72,7 @@ class ExperimentReadPage:
 
     @classmethod
     def from_dto(cls, page: PageDTO) -> "ExperimentReadPage":
+        """从 Host 返回的 PageDTO 构造分页结果。"""
         return cls(
             records=tuple(ExperimentReadRecord.from_dto(record) for record in page.records),
             total=int(page.total),
@@ -82,10 +90,12 @@ class ExperimentReadRepository:
         self.__data = data
 
     def _repository(self):
+        """返回底层 Experiment 数据仓储句柄。"""
         return self.__data.repository("Experiment")
 
     @staticmethod
     def _filters(project_id: object, *, experiment_id: object | None = None):
+        """构造项目范围过滤条件，可选附加实验 ID 过滤。"""
         filters = [DataFilter("project_id", "eq", _identifier(project_id, field="project_id"))]
         if experiment_id is not None:
             filters.append(DataFilter("id", "eq", _identifier(experiment_id, field="experiment_id")))
@@ -98,6 +108,19 @@ class ExperimentReadRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> ExperimentReadPage:
+        """按创建时间倒序分页列出项目内实验。
+
+        Args:
+            project_id: 项目 ID。
+            page: 页码。
+            page_size: 每页大小，上限 200。
+
+        Returns:
+            分页的实验只读结果。
+
+        Raises:
+            ValueError: page_size 超出范围或标识符无效。
+        """
         normalized_page_size = int(page_size)
         if not 1 <= normalized_page_size <= _MAX_PAGE_SIZE:
             raise ValueError("page_size 无效")
@@ -110,6 +133,7 @@ class ExperimentReadRepository:
         return ExperimentReadPage.from_dto(result)
 
     def get_for_project(self, project_id: object, experiment_id: object) -> ExperimentReadRecord | None:
+        """在项目范围内读取单个实验；不存在或越权时返回 None。"""
         result = self._repository().list(DataQuery(
             filters=self._filters(project_id, experiment_id=experiment_id),
             page_size=1,

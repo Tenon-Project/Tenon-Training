@@ -1,4 +1,4 @@
-"""Declared-data candidate queries and CAS transitions for job reconciliation."""
+"""任务对账（reconcile）的声明式数据候选查询与 CAS 状态迁移。"""
 
 from __future__ import annotations
 
@@ -22,12 +22,14 @@ _ENV_FIELDS = frozenset({"project_id", "kind"})
 
 
 def _page(value: object, *, label: str) -> tuple[RecordDTO, ...]:
+    """校验 Host 分页响应形状并返回记录；超限或形状异常抛错。"""
     if type(value) is not PageDTO or len(value.records) > 200 or value.total < len(value.records):
         raise ValueError(f"{label} Host 响应无效")
     return value.records
 
 
 def _job(value: object, *, label: str) -> RecordDTO:
+    """校验任务返回的字段集与并发版本一致。"""
     if (
         type(value) is not RecordDTO or value.relations or set(value.fields) != _JOB_FIELDS
         or type(value.version) is not int or value.fields["version"] != value.version
@@ -38,6 +40,8 @@ def _job(value: object, *, label: str) -> RecordDTO:
 
 @dataclass(frozen=True, slots=True)
 class ReconcileCandidate:
+    """对账候选任务：状态、时间与调度约束的只读快照。"""
+
     id: str
     project_id: str
     env_preset_version_id: str
@@ -55,6 +59,7 @@ class ReconcileCandidate:
 
     @classmethod
     def from_dto(cls, value: object) -> "ReconcileCandidate":
+        """从 Host 返回的 RecordDTO 构造对账候选。"""
         record = _job(value, label="TrainingJob reconcile")
         fields = record.fields
         raw_handle = fields["runner_exec_handle"]
@@ -72,19 +77,24 @@ class ReconcileCandidate:
 
 
 class JobReconcilerRepository:
+    """任务对账仓储：候选查询、CAS 状态回退与提交恢复补偿事件。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def _candidates(self, query: DataQuery, *, label: str) -> tuple[ReconcileCandidate, ...]:
+        """执行查询并构造候选列表。"""
         page = self.__data.repository("TrainingJob").list(query)
         return tuple(ReconcileCandidate.from_dto(item) for item in _page(page, label=label))
 
     @staticmethod
     def _query(*, filters=(), predicate=None) -> DataQuery:
+        """构造候选查询：单页至多 200 条，按提交时间排序。"""
         return DataQuery(
             filters=tuple(filters), predicate=predicate,
             ordering=(DataSort("submitted_at"), DataSort("id")), page_size=200,
@@ -92,12 +102,14 @@ class JobReconcilerRepository:
         )
 
     def queued_before(self, cutoff: datetime) -> tuple[ReconcileCandidate, ...]:
+        """返回排队超时（提交时间早于 cutoff）的候选任务。"""
         return self._candidates(self._query(filters=(
             DataFilter("state", "eq", JobState.QUEUED),
             DataFilter("submitted_at", "lt", cutoff),
         )), label="queued reconcile")
 
     def blocked(self) -> tuple[ReconcileCandidate, ...]:
+        """返回处于无可用 Runner 阻塞状态的候选任务。"""
         return self._candidates(self._query(filters=(
             DataFilter("state", "eq", JobState.BLOCKED_NO_RUNNER),
         )), label="blocked reconcile")
@@ -128,6 +140,7 @@ class JobReconcilerRepository:
         )
 
     def unsettled_terminal(self, cutoff: datetime) -> tuple[ReconcileCandidate, ...]:
+        """返回已结束但未结算（GPU 时长缺失且完成时间早于 cutoff）的候选任务。"""
         return self._candidates(self._query(filters=(
             DataFilter("state", "in", tuple(sorted(JobState.TERMINAL))),
             DataFilter("actual_gpu_hours", "is_null", True),
@@ -135,6 +148,7 @@ class JobReconcilerRepository:
         )), label="unsettled reconcile")
 
     def env_kind(self, candidate: ReconcileCandidate) -> str | None:
+        """读取候选任务绑定环境预置版本的种类；版本缺失或跨项目返回 None。"""
         page = self.__data.repository("EnvPresetVersion").list(DataQuery(
             filters=(DataFilter("id", "eq", candidate.env_preset_version_id),),
             page_size=1, select=tuple(sorted(_ENV_FIELDS)),
@@ -155,6 +169,17 @@ class JobReconcilerRepository:
     def transition(
         self, candidate: ReconcileCandidate, *, target: str, reason: str, now: datetime,
     ) -> bool:
+        """以 CAS 把候选任务回退到目标状态，并在同一事务写入状态变更 outbox。
+
+        Args:
+            candidate: 候选任务快照，其版本号与状态必须与当前行一致。
+            target: 目标状态值。
+            reason: 状态迁移原因，写入事件 payload。
+            now: 状态变更时间。
+
+        Returns:
+            迁移成功返回 True；任务不存在、版本或状态已被其他写入改变时返回 False。
+        """
         with self.__data.transaction() as transaction:
             jobs = transaction.repository("TrainingJob")
             current = jobs.get(key=RecordKey(candidate.id), select=tuple(sorted(_JOB_FIELDS)))

@@ -1,3 +1,5 @@
+"""TensorBoard 扫描任务仓储：运行中任务读取与外部上传预留登记。"""
+
 from __future__ import annotations
 
 import uuid
@@ -26,6 +28,8 @@ def _uuid(value: object, field: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardScanJob:
+    """TensorBoard 扫描任务记录：运行中任务的派发节点与 Runner 信息。"""
+
     id: str
     submitted_by_user_id: int
     assigned_node_uuids: tuple[str, ...]
@@ -35,6 +39,7 @@ class TensorBoardScanJob:
 
     @classmethod
     def from_dto(cls, value: RecordDTO) -> "TensorBoardScanJob":
+        """从 Host 返回的 RecordDTO 构造扫描任务；字段、状态与节点合法性严格校验。"""
         if type(value) is not RecordDTO or value.relations:
             raise ValueError("TensorBoard scan job response is invalid")
         fields: Mapping[str, object] = value.fields
@@ -62,14 +67,18 @@ class TensorBoardScanJob:
 
 
 class TensorBoardScanRepository:
+    """TensorBoard 扫描仓储：运行中任务查询与外部上传预占登记。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data must be exact DataClient")
         self.__data = data
 
     def start_upload(self, job: TensorBoardScanJob, key: str) -> str:
+        """预留外部 TensorBoard 上传写入并返回登记标识。"""
         from ..services.job_deletion import reserve_external_write, begin_external_write
         identifier = reserve_external_write(self.__data, job_id=job.id, project_id=job.project_id,
                                             object_key=key, kind='tensorboard_presign')
@@ -77,11 +86,13 @@ class TensorBoardScanRepository:
         return identifier
 
     def record_upload_url(self, job: TensorBoardScanJob, identifier: str) -> None:
+        """把上传预占登记标记为已签发预签名 URL。"""
         from ..services.job_deletion import close_external_write
         with self.__data.transaction() as transaction:
             close_external_write(transaction, identifier, job_id=job.id, project_id=job.project_id, issued=True)
 
     def list_running(self, *, limit: int = 500) -> tuple[TensorBoardScanJob, ...]:
+        """读取运行中任务（至多 limit 条）；单条脏数据跳过并告警，不中断整轮扫描。"""
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("TensorBoard scan limit must be between 1 and 500")
         page = self.__data.repository("TrainingJob").list(DataQuery(

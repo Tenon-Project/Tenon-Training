@@ -17,6 +17,7 @@ _MAX_PAGE_SIZE = 200
 
 
 def _identifier(value: object, *, field: str) -> str:
+    """校验标识符并归一为规范 UUID 文本形式。"""
     text = str(value or "").strip()
     if not text or len(text) > _MAX_IDENTIFIER_LENGTH:
         raise ValueError(f"{field} 无效")
@@ -26,6 +27,7 @@ def _identifier(value: object, *, field: str) -> str:
 
 
 def _identifiers(values: tuple[object, ...] | list[object]) -> tuple[str, ...]:
+    """校验并去重 run_id 数组；数量必须为正且不超过批量上限。"""
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
         raise TypeError("run_ids 必须是数组")
     result: list[str] = []
@@ -41,6 +43,7 @@ def _identifiers(values: tuple[object, ...] | list[object]) -> tuple[str, ...]:
 
 
 def _timestamp(value: object) -> str | None:
+    """把时间值规范化为 ISO 文本；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -50,6 +53,8 @@ def _timestamp(value: object) -> str | None:
 
 @dataclass(frozen=True)
 class TrackingRunReadRecord:
+    """TrackingRun 只读记录：核心字段加可选的展示标签。"""
+
     id: str
     project_id: str
     experiment_id: str
@@ -69,6 +74,7 @@ class TrackingRunReadRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "TrackingRunReadRecord":
+        """从 Host 返回的 RecordDTO 构造运行记录；空 job/attempt 归一为 None。"""
         fields = record.fields
         job_id = fields.get("job_id")
         attempt_id = fields.get("attempt_id")
@@ -91,6 +97,8 @@ class TrackingRunReadRecord:
 
 @dataclass(frozen=True)
 class TrackingRunReadPage:
+    """TrackingRun 只读分页结果。"""
+
     records: tuple[TrackingRunReadRecord, ...]
     total: int
     page: int
@@ -98,6 +106,7 @@ class TrackingRunReadPage:
 
     @classmethod
     def from_dto(cls, page: PageDTO) -> "TrackingRunReadPage":
+        """从 Host 分页响应构造只读分页结果。"""
         return cls(
             records=tuple(TrackingRunReadRecord.from_dto(record) for record in page.records),
             total=int(page.total),
@@ -112,9 +121,11 @@ class TrackingRunReadRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data):
+        """保存 DataClient 句柄。"""
         self.__data = data
 
     def _present(self, records: tuple[TrackingRunReadRecord, ...]) -> tuple[TrackingRunReadRecord, ...]:
+        """为运行记录回填展示名、任务名与重试序号标签。"""
         labels = project_run_presentations(self.__data, [asdict(record) for record in records])
         return tuple(replace(record, **labels[record.id]) for record in records)
 
@@ -125,6 +136,7 @@ class TrackingRunReadRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> TrackingRunReadPage:
+        """分页读取项目内运行列表，按创建时间倒序并回填展示标签。"""
         normalized_project_id = _identifier(project_id, field="project_id")
         normalized_page = int(page)
         normalized_page_size = int(page_size)
@@ -144,6 +156,7 @@ class TrackingRunReadRepository:
         project_id: object,
         run_id: object,
     ) -> TrackingRunReadRecord | None:
+        """在项目范围内按 ID 读取运行记录；不存在返回 None。"""
         result = self.__data.repository("TrackingRun").list(DataQuery(
             filters=(
                 DataFilter("project_id", "eq", _identifier(project_id, field="project_id")),
@@ -158,6 +171,7 @@ class TrackingRunReadRepository:
         project_id: object,
         run_ids: tuple[object, ...] | list[object],
     ) -> tuple[TrackingRunReadRecord, ...]:
+        """批量校验 run_ids 全部属于项目；任一缺失或不匹配抛 PermissionError。"""
         normalized_project_id = _identifier(project_id, field="project_id")
         normalized_run_ids = _identifiers(run_ids)
         page = self.__data.repository("TrackingRun").list(DataQuery(

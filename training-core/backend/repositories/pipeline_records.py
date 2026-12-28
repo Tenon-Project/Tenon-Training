@@ -1,3 +1,5 @@
+"""流水线各实体的 Host 字段契约与只读记录解析。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -46,6 +48,8 @@ FIELDS = {
 
 @dataclass(frozen=True, slots=True)
 class StepRunRecord:
+    """流水线步骤运行记录：任务关联、重试次数与起止时间。"""
+
     id: str
     pipeline_run_id: str
     pipeline_step_id: str
@@ -61,6 +65,7 @@ class StepRunRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造步骤运行记录。"""
         f = verify(value, "PipelineStepRun")
         return cls(
             str(value.key.id), str(f["pipeline_run_id"]), str(f["pipeline_step_id"]),
@@ -72,6 +77,7 @@ class StepRunRecord:
 
 
 def time_value(value: object) -> datetime | None:
+    """将 Host 返回的时间值解析为 datetime；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -80,6 +86,7 @@ def time_value(value: object) -> datetime | None:
 
 
 def verify(value, model: str):
+    """校验 Host 返回字段集与行版本一致，返回字段映射。"""
     fields = value.fields
     if set(fields) != set(FIELDS[model]) or fields["row_version"] != value.version:
         raise ValueError(f"{model} Host 返回字段无效")
@@ -88,6 +95,8 @@ def verify(value, model: str):
 
 @dataclass(frozen=True, slots=True)
 class PipelineRecord:
+    """流水线定义记录，含结构校验结论。"""
+
     id: str
     project_id: str
     name: str
@@ -102,6 +111,7 @@ class PipelineRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造流水线记录。"""
         f = verify(value, "Pipeline")
         return cls(
             str(value.key.id), str(f["project_id"]), str(f["name"]),
@@ -114,6 +124,8 @@ class PipelineRecord:
 
 @dataclass(frozen=True, slots=True)
 class StepRecord:
+    """流水线步骤定义记录，含任务 spec 与排序。"""
+
     id: str
     pipeline_id: str
     name: str
@@ -127,6 +139,7 @@ class StepRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造步骤记录。"""
         f = verify(value, "PipelineStep")
         return cls(
             str(value.key.id), str(f["pipeline_id"]), str(f["name"]), str(f["step_key"]),
@@ -138,6 +151,8 @@ class StepRecord:
 
 @dataclass(frozen=True, slots=True)
 class EdgeRecord:
+    """流水线依赖边记录：from/to 步骤对。"""
+
     id: str
     pipeline_id: str
     from_step_id: str
@@ -147,6 +162,7 @@ class EdgeRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造依赖边记录。"""
         f = verify(value, "PipelineEdge")
         return cls(
             str(value.key.id), str(f["pipeline_id"]), str(f["from_step_id"]),
@@ -156,6 +172,8 @@ class EdgeRecord:
 
 @dataclass(frozen=True, slots=True)
 class RunRecord:
+    """流水线运行记录：触发者、状态与起止时间。"""
+
     id: str
     pipeline_id: str
     project_id: str
@@ -172,6 +190,7 @@ class RunRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造流水线运行记录。"""
         f = verify(value, "PipelineRun")
         return cls(
             str(value.key.id), str(f["pipeline_id"]), str(f["project_id"]),
@@ -185,6 +204,8 @@ class RunRecord:
 
 @dataclass(frozen=True, slots=True)
 class CacheRecord:
+    """步骤级缓存条目记录：缓存键、产物 URI 与过期时间。"""
+
     id: str
     pipeline_id: str
     project_id: str
@@ -199,6 +220,7 @@ class CacheRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造缓存条目记录。"""
         f = verify(value, "PipelineCacheEntry")
         return cls(
             str(value.key.id), str(f["pipeline_id"]), str(f["project_id"]),
@@ -210,6 +232,8 @@ class CacheRecord:
 
 @dataclass(frozen=True, slots=True)
 class ContractRecord:
+    """步骤输入/输出约束记录：schema 与产物 URI 模式。"""
+
     id: str
     pipeline_step_id: str
     pipeline_id: str
@@ -224,6 +248,7 @@ class ContractRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造步骤约束记录。"""
         f = verify(value, "PipelineStepContract")
         return cls(
             str(value.key.id), str(f["pipeline_step_id"]), str(f["pipeline_id"]),
@@ -235,6 +260,8 @@ class ContractRecord:
 
 @dataclass(frozen=True, slots=True)
 class ConditionalRecord:
+    """条件分支记录：条件表达式、类型与优先级。"""
+
     id: str
     pipeline_id: str
     from_step_id: str
@@ -247,6 +274,7 @@ class ConditionalRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """从 Host 返回的 RecordDTO 构造条件分支记录。"""
         f = verify(value, "PipelineConditional")
         return cls(
             str(value.key.id), str(f["pipeline_id"]), str(f["from_step_id"]),

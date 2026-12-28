@@ -1,4 +1,4 @@
-"""Declared source snapshot used to retry or clone a training job."""
+"""用于重试或克隆训练任务的声明式源任务快照。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ _FIELDS = frozenset({
 
 
 def _json(value: object, expected: type, *, field: str):
+    """校验并深拷贝指定类型的 JSON 字段，序列化往返保证不可变。"""
     if type(value) is not expected:
         raise ValueError(f"{field} Host JSON 类型无效")
     try:
@@ -34,11 +35,14 @@ def _json(value: object, expected: type, *, field: str):
 
 
 def _optional_id(value: object) -> str | None:
+    """把空值（None 或空串）规范化为 None，其余转为字符串。"""
     return None if value in (None, "") else str(value)
 
 
 @dataclass(frozen=True, slots=True)
 class ResubmissionSource:
+    """可重试/克隆的源任务声明：启动参数、资源、Secret 引用与自动重试配置。"""
+
     id: str
     project_id: str
     experiment_id: str
@@ -70,6 +74,7 @@ class ResubmissionSource:
 
     @classmethod
     def from_dto(cls, value: object) -> "ResubmissionSource":
+        """从 Host 返回的 RecordDTO 构造源任务快照，严格校验 JSON 与整数类型。"""
         if type(value) is not RecordDTO or value.relations or set(value.fields) != _FIELDS:
             raise ValueError("TrainingJob resubmit Host 返回字段无效")
         fields = value.fields
@@ -136,14 +141,18 @@ class ResubmissionSource:
 
 
 class ResubmissionRepository:
+    """重试/克隆源任务读取仓储。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def get(self, job_id: object) -> ResubmissionSource | None:
+        """按任务 ID 读取重试/克隆源快照；任务不存在返回 None。"""
         record = self.__data.repository("TrainingJob").get(
             key=RecordKey(str(job_id)), select=tuple(sorted(_FIELDS)),
         )

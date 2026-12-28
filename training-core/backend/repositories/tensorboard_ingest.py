@@ -1,4 +1,4 @@
-"""Declared-data persistence for incremental TensorBoard event ingestion."""
+"""TensorBoard 事件增量摄取过程的声明式数据持久化。"""
 
 from __future__ import annotations
 
@@ -26,12 +26,14 @@ _RUN_FIELDS = frozenset({"experiment_id"})
 
 
 def _one(page: object, *, label: str) -> RecordDTO | None:
+    """校验单行响应形状并返回记录；无命中返回 None。"""
     if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
         raise ValueError(f"{label} Host 响应无效")
     return page.records[0] if page.records else None
 
 
 def _event(value: object) -> RecordDTO:
+    """校验事件文件记录的字段集与并发版本一致。"""
     if (
         type(value) is not RecordDTO or value.relations or set(value.fields) != _EVENT_FIELDS
         or type(value.version) is not int or value.fields["version"] != value.version
@@ -41,24 +43,30 @@ def _event(value: object) -> RecordDTO:
 
 
 def _key(prefix: str, *values: object) -> str:
+    """以 SHA-256 摘要派生稳定的幂等键。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
     return f"{prefix}:{digest}"
 
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardEventRecord:
+    """TensorBoard 事件文件记录：字段映射与并发版本。"""
+
     id: str
     fields: dict[str, object]
     version: int
 
     @classmethod
     def from_dto(cls, value: object) -> "TensorBoardEventRecord":
+        """从 Host 返回的 RecordDTO 构造事件记录。"""
         record = _event(value)
         return cls(str(record.key.id), dict(record.fields), record.version)
 
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardScalarDraft:
+    """标量指标草稿：tag、步数、挂钟时间与数值。"""
+
     tag: str
     step: int
     wall_time: datetime
@@ -67,12 +75,16 @@ class TensorBoardScalarDraft:
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardHParamDraft:
+    """超参数草稿：种类（文本/数值）与原始 tag。"""
+
     kind: str
     tag: str
 
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardProfilerDraft:
+    """Profiler 轨迹草稿：tag、文件路径、步数与挂钟时间。"""
+
     tag: str
     file_path: str
     step: int
@@ -81,6 +93,8 @@ class TensorBoardProfilerDraft:
 
 @dataclass(frozen=True, slots=True)
 class TensorBoardPersistResult:
+    """摄取持久化结果：状态、各类新建计数与是否重放。"""
+
     status: str
     metrics_created: int
     hparams_created: int
@@ -89,19 +103,24 @@ class TensorBoardPersistResult:
 
 
 class TensorBoardIngestRepository:
+    """TensorBoard 摄取仓储：事件文件登记、解析持久化与失败标记。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """要求传入精确类型的 DataClient，防止误用鸭子类型对象。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def get(self, event_file_id: str, *, repository=None) -> TensorBoardEventRecord | None:
+        """按主键读取事件文件记录；可指定事务内仓储，不存在返回 None。"""
         target = repository or self.__data.repository("TensorBoardEventFile")
         value = target.get(key=RecordKey(event_file_id), select=tuple(sorted(_EVENT_FIELDS)))
         return None if value is None else TensorBoardEventRecord.from_dto(value)
 
     def resolve_run(self, event: TensorBoardEventRecord) -> tuple[str, str] | None:
+        """解析事件归属的 TrackingRun；优先 run_id，缺失时按任务取最新。"""
         run_id = str(event.fields["run_id"] or "")
         repository = self.__data.repository("TrackingRun")
         if run_id:
@@ -119,6 +138,7 @@ class TensorBoardIngestRepository:
         return str(value.key.id), str(value.fields["experiment_id"] or "")
 
     def pending_ids(self, *, limit: int) -> tuple[str, ...]:
+        """按上传时间顺序返回待解析（pending/parsed）的事件文件 id，至多 limit 条。"""
         page = self.__data.repository("TensorBoardEventFile").list(DataQuery(
             filters=(DataFilter("status", "in", ("pending", "parsed")),),
             ordering=(DataSort("uploaded_at"), DataSort("created_at"), DataSort("id")),
@@ -136,6 +156,7 @@ class TensorBoardIngestRepository:
         hparams: tuple[TensorBoardHParamDraft, ...],
         profilers: tuple[TensorBoardProfilerDraft, ...], now: datetime,
     ) -> TensorBoardPersistResult:
+        """持久化解析结果；CAS 冲突时若游标已推进则按重放返回，否则抛错。"""
         try:
             return self._persist_once(
                 event, run_id=run_id, experiment_id=experiment_id, cursor=cursor,
@@ -150,6 +171,7 @@ class TensorBoardIngestRepository:
             raise
 
     def _persist_once(self, event: TensorBoardEventRecord, **values) -> TensorBoardPersistResult:
+        """单事务持久化：幂等写入指标/超参/Profiler，CAS 推进事件文件游标。"""
         with self.__data.transaction() as transaction:
             files = transaction.repository("TensorBoardEventFile")
             current = self.get(event.id, repository=files)
@@ -241,12 +263,14 @@ class TensorBoardIngestRepository:
             )
 
     def fail(self, event: TensorBoardEventRecord, *, error: str) -> None:
+        """以 CAS 把事件文件标记为解析失败并记录截断后的错误信息。"""
         self.__data.repository("TensorBoardEventFile").update(
             RecordKey(event.id), UpdateRecord({"status": "failed", "error": str(error)[:500]}),
             expected_version=event.version, select=tuple(sorted(_EVENT_FIELDS)),
         )
 
     def register(self, values: dict[str, object], *, idempotency_key: str) -> tuple[str, bool]:
+        """登记上传完成的事件文件（自开事务，先 touch 项目与任务范围）。"""
         from ..services.job_deletion import touch_job, touch_project_scope
         with self.__data.transaction() as transaction:
             touch_project_scope(transaction, project_id=str(values['project_id']))
@@ -254,6 +278,7 @@ class TensorBoardIngestRepository:
             return self._register(transaction, values, idempotency_key=idempotency_key)
 
     def _register(self, data, values: dict[str, object], *, idempotency_key: str) -> tuple[str, bool]:
+        """幂等登记事件文件：同任务同对象键已存在时合并元数据，返回 id 与是否新建。"""
         repository = data.repository("TensorBoardEventFile")
         page = repository.list(DataQuery(
             filters=(

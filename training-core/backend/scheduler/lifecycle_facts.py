@@ -1,4 +1,4 @@
-"""Durable scheduler milestones tied to one committed queue claim generation."""
+"""绑定到一次已提交队列声明（claim）代次的持久调度器里程碑。"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -13,6 +13,7 @@ STAGES = {"queued": "进入队列", "scheduling": "开始调度", "initializing"
 
 
 def fact_key(job_id: str, queue_entry_id: str, stage: str) -> str:
+    """由任务、队列条目与阶段派生生命周期事实的幂等键。"""
     if stage not in STAGES:
         raise ValueError("invalid queue lifecycle identity")
     digest = sha256(f"{job_id}\0{queue_entry_id}\0{stage}".encode()).hexdigest()
@@ -20,6 +21,7 @@ def fact_key(job_id: str, queue_entry_id: str, stage: str) -> str:
 
 
 def _version(fields) -> int | None:
+    """从 actor 标记解析队列 CAS 版本号；非版本标记返回 None。"""
     actor = str(fields.get("actor") or "")
     prefix = "scheduler:queue-version:"
     number = actor[len(prefix):] if actor.startswith(prefix) else ""
@@ -27,11 +29,11 @@ def _version(fields) -> int | None:
 
 
 def persist_queue_lifecycle(transaction, before, entry, initialized_at: datetime) -> None:
-    """Update current execution milestone pointers in the allocation transaction.
+    """更新分配事务中的当前执行里程碑指针。
 
-    QueueEntry.attempts may reset on manual requeue; only monotone CAS version
-    identifies the generation. Replay does not call this function. The previous
-    waiting row also provides the exact current queue entry time.
+    QueueEntry.attempts 在手动重新入队时可能重置；只有单调 CAS 版本
+    能标识代次。重放不会调用本函数。之前的 waiting 行还提供精确的
+    当前队列条目时间。
     """
     if (before.state != "waiting" or entry.state != "allocating" or entry.state_changed_at is None
             or entry.id != before.id or entry.job_id != before.job_id or entry.version != before.version + 1):
@@ -45,8 +47,8 @@ def persist_queue_lifecycle(transaction, before, entry, initialized_at: datetime
             key=RecordKey(str(entry.job_id)), select=("project_id", "experiment_id"),
         )
     except PluginPermissionError:
-        # A legacy scheduler-only caller cannot bind a Core project. This
-        # does not invent a milestone or grant cross-plugin access.
+        # 旧版仅调度器的调用方无法绑定 Core 项目；不臆造里程碑，
+        # 也不授予跨插件访问。
         return
     if job is None:
         return
@@ -90,7 +92,7 @@ def persist_queue_lifecycle(transaction, before, entry, initialized_at: datetime
 
 
 def read_queue_lifecycle(data, job, entry) -> dict[str, datetime]:
-    """Only current queue generation, exact task/project, no unrelated events."""
+    """仅返回当前队列代次、精确任务/项目的里程碑；无关事件不计入。"""
     if entry is None or str(entry.job_id) != str(job.id) or entry.state == "waiting":
         return {}
     result = {}
@@ -113,8 +115,8 @@ def read_queue_lifecycle(data, job, entry) -> dict[str, datetime]:
             return {}
         generations.add(generation)
         result[stage] = parse_datetime_value(fields["started_at"])
-    # All three stages are written in one atomic generation. A still-allocating
-    # entry can prove that it owns that generation using its current claim time.
+    # 三个阶段在一个原子代次内写入；仍处于 allocating 的条目
+    # 可用当前声明时间证明其拥有该代次。
     if not all(result.values()) or len(generations) != 1 or (entry.state == "allocating" and result["scheduling"] != entry.state_changed_at):
         return {}
     return result
