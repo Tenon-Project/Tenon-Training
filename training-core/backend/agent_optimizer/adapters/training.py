@@ -65,16 +65,11 @@ def execute_operation(
 ) -> dict[str, object]:
     """通过 training-core plugin_api 执行只读训练操作。
 
-    Parameters
-    ----------
-    operation_id:
-        PHASE_1A_READONLY_OPERATIONS 中的一个。
-    args:
-        来自 Agent 工具调用的已校验参数。
-    actor_context:
-        来自宿主的冻结上下文（仅 user_id/username/is_superuser）。
-    plugin:
-        training-core 插件实例（保留以兼容调用约定）。
+    Args:
+        operation_id: PHASE_1A_READONLY_OPERATIONS 中的一个。
+        args: 来自 Agent 工具调用的已校验参数。
+        actor_context: 来自宿主的冻结上下文（仅 user_id/username/is_superuser）。
+        plugin: training-core 插件实例（保留以兼容调用约定）。
     """
     actor = _resolve_actor(actor_context)
 
