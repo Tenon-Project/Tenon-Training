@@ -183,24 +183,23 @@ def enforce_user_pool_resource_limits(
 
 
 def _emit_pool_audit(action: str, actor: ActorContext, content: str) -> None:
-    """写入宿主审计日志（plugin.training-core.audit.write）。
+    """写入已注册的项目或用户资源池审计动作。
 
-    module 固定为 ``TrainingPools``（与 plugin.yaml ``audit_actions`` 注册一致）。
-    失败不阻断主流程：审计为旁路记录，业务事务不应因审计失败回滚。
+    项目资源池和额度属于 TrainingProjects，用户池重置属于 TrainingPools。
+    这些调用在业务提交之后：旁路写入失败须记录完整异常，不伪造审计、
+    也不能向调用方误报已提交的业务操作失败。
     """
+    from .. import _require_plugin
+
+    module = {
+        'training.project.resource_pool.update': 'TrainingProjects',
+        'training.project.pool.update': 'TrainingProjects',
+        'training.user_pool.cycle_reset': 'TrainingPools',
+    }[action]
     try:
-        plugin = _C._get_plugin()
-        if plugin is None:
-            try:
-                from .. import _get_plugin
-                plugin = _get_plugin()
-            except Exception:
-                plugin = None
-        if plugin is None:
-            return
-        plugin.write_audit(int(actor.user_id), action, 'TrainingPools', content)
-    except Exception as exc:  # pragma: no cover - 旁路审计，失败仅记日志
-        Log.warning(f'[training-core] 写入用户池审计失败 action={action}: {exc}')
+        _require_plugin().write_audit(int(actor.user_id), action, module, content)
+    except Exception as exc:
+        Log.exception(f'[training-core] 写入资源池审计失败 action={action} module={module}: {exc}')
 
 
 def _username_for_user_id(user_id: int) -> str:
