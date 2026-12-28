@@ -21,7 +21,7 @@ def test_job_submit_rejects_workspace_provenance_from_other_plugin(
 
     profile = CurrentUserProfile(user_id=81025, username='workspace-owner', real_name='', email='', avatar='', role_id=None, is_superuser=False)
     monkeypatch.setattr(backend, '_get_plugin', lambda: SimpleNamespace(
-        ctx=SimpleNamespace(users=SimpleNamespace(get_current_profile=lambda: profile))))
+        ctx=SimpleNamespace(users=SimpleNamespace(get_current_profile=lambda *, identity_only=False: profile))))
     monkeypatch.setattr(
         job_query.SubmissionService,
         'submit',

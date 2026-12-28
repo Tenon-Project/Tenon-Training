@@ -19,7 +19,7 @@ def _identity(monkeypatch: pytest.MonkeyPatch, *, user_id: int | None,
 
     profile = CurrentUserProfile(user_id=profile_id, username='trusted-user', real_name='',
         email='', avatar='', role_id=None, is_superuser=superuser)
-    plugin = SimpleNamespace(ctx=SimpleNamespace(users=SimpleNamespace(get_current_profile=lambda: profile)))
+    plugin = SimpleNamespace(ctx=SimpleNamespace(users=SimpleNamespace(get_current_profile=lambda *, identity_only: profile)))
     monkeypatch.setattr(backend, '_get_plugin', lambda: plugin)
     monkeypatch.setattr(runtime, 'get_actor_user_id', lambda default=None: user_id)
     monkeypatch.setattr(_auth, '_current_caller_plugin_id', lambda: caller)

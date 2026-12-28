@@ -18,6 +18,21 @@ def declared_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
     F.bind_declared_worker_plugin(monkeypatch)
 
 
+def test_subscriber_membership_queries_are_batched_by_project():
+    import backend
+    from backend.repositories.project_access import ProjectAccessRepository
+
+    project = F.make_project(owner_user_id=7, pool_total="0")
+    other = F.make_project(owner_user_id=8, pool_total="0")
+    F.add_member(project.id, 150, role="viewer")
+    F.add_member(other.id, 151, role="viewer")
+    access = ProjectAccessRepository(backend._get_plugin().ctx.data)
+    with CaptureQueriesContext(connection) as queries:
+        assert access.member_ids(project.id, tuple(range(1, 202))) == {7, 150}
+    selects = [q["sql"] for q in queries if q["sql"].startswith("SELECT") and "project_member" in q["sql"].lower()]
+    assert 0 < len(selects) <= 6
+
+
 def test_list_identity_queries_do_not_grow_per_project() -> None:
     """同一所有者的多项目列表不重复读取用户，并保持身份字段一致。"""
     owner, token = bootstrap_super_admin('catalog-batch-owner')

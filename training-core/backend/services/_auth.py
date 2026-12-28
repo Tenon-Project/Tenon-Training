@@ -79,7 +79,7 @@ def _trusted_actor(user_id: int) -> ActorContext:
     if plugin is None:
         raise IDORError('无法核对最终用户身份')
     try:
-        profile = plugin.ctx.users.get_current_profile()
+        profile = plugin.ctx.users.get_current_profile(identity_only=True)
     except Exception:
         raise IDORError('无法核对最终用户身份') from None
     if (type(profile) is not CurrentUserProfile or type(profile.user_id) is not int

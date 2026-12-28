@@ -30,8 +30,8 @@ def test_queue_fanout_opaque_only_current_members_and_removed_target():
 def test_queue_stream_authorization_rechecks_permission_actor_and_current_admin():
     from backend.services import queue_realtime_stream as q
     allowed=True; superuser=False
-    plugin=SimpleNamespace(ctx=SimpleNamespace(users=SimpleNamespace(check_permission=lambda **kw: SimpleNamespace(allowed=allowed))))
-    with patch.object(q,'_plugin',return_value=plugin), patch.object(q,'_current_caller_plugin_id',return_value='system'), patch.object(q,'get_actor_user_id',return_value=10), patch.object(q,'_trusted_actor',side_effect=lambda uid:SimpleNamespace(is_superuser=superuser)):
+    plugin=SimpleNamespace(ctx=SimpleNamespace(users=SimpleNamespace(check_permission=lambda **kw: SimpleNamespace(allowed=allowed, self_is_superuser=superuser))))
+    with patch.object(q,'_plugin',return_value=plugin), patch.object(q,'_current_caller_plugin_id',return_value='system'), patch.object(q,'get_actor_user_id',return_value=10):
         assert q.authorize_queue_user_subscription(10)=={'allowed':True}
         assert q.authorize_queue_user_subscription(20)=={'allowed':False}
         assert q.authorize_queue_admin_subscription()=={'allowed':False}

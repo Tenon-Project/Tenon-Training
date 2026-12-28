@@ -25,7 +25,7 @@ def plugin(host, user_id, *, active=True, permission=True, superuser=False):
     return SimpleNamespace(ctx=SimpleNamespace(data=host.context().data, users=SimpleNamespace(
         get_account_status=lambda **_kwargs: UserAccountStatusResponse(user_id=user_id, is_active=active),
         check_permission=lambda **_kwargs: UserPermissionCheckResponse(allowed=permission),
-        get_current_profile=lambda: CurrentUserProfile(user_id, 'actor', '', '', '', None, superuser))))
+        get_current_profile=lambda *, identity_only=False: CurrentUserProfile(user_id, 'actor', '', '', '', None, superuser))))
 
 
 def test_manage_uses_current_permissions_not_claimed_superuser(monkeypatch):

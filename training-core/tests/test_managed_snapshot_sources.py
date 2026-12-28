@@ -260,7 +260,7 @@ def test_nonmember_system_admin_cannot_inherit_a_private_snapshot_key(monkeypatc
 
     service, _, plugin, snapshot, _, _, _ = environment(monkeypatch, actor_user_id=8)
     profile = replace(plugin.ctx.users.get_current_profile(), is_superuser=True)
-    plugin.ctx.users.get_current_profile = lambda: profile
+    plugin.ctx.users.get_current_profile = lambda *, identity_only=False: profile
     with pytest.raises(PluginPermissionError):
         service.api_source_spec({'snapshot_id': snapshot.id, 'snapshot_version': snapshot.version, 'cleanup': False})
 

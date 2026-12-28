@@ -8,7 +8,7 @@ from ..dtos import ActorContext
 from ..exceptions import IDORError
 from ..repositories.job_queries import JobQueryRepository
 from ..repositories.project_management import ProjectManagementRepository
-from ._auth import _assert_actor_authorized, _current_caller_plugin_id, _trusted_actor
+from ._auth import _assert_actor_authorized, _current_caller_plugin_id
 from .view_realtime_stream import _canonical_uuid, _ensure_stream, _plugin
 
 QUEUE_READ = 'plugin.training-core.training.scheduler.read'
@@ -47,10 +47,8 @@ def _authorize(*, user_id: int | None, admin: bool) -> dict[str, bool]:
     if type(current) is not int or current <= 0 or (not admin and (type(user_id) is not int or user_id != current)):
         return {'allowed': False}
     try:
-        actor = _trusted_actor(current)
-        if admin and not actor.is_superuser:
-            return {'allowed': False}
-        allowed = _plugin().ctx.users.check_permission(user_id=current, permissions=(QUEUE_READ,)).allowed is True
+        result = _plugin().ctx.users.check_permission(user_id=current, permissions=(QUEUE_READ,))
+        allowed = result.allowed is True and (not admin or result.self_is_superuser is True)
         return {'allowed': allowed}
     except Exception:
         return {'allowed': False}

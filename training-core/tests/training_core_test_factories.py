@@ -296,7 +296,7 @@ def sdk_call_context(
             except AttributeError:
                 original_users = _MISSING_PORT
             runtime_context.users = SimpleNamespace(
-                get_current_profile=lambda: current_user_profile
+                get_current_profile=lambda *, identity_only=False: current_user_profile
             )
         invocation = create_invocation_context(
             caller_plugin_id=caller_plugin_id,
@@ -332,12 +332,12 @@ def _declared_permissions(plugin_id: str) -> frozenset[str]:
 
 
 def bind_sdk_context(plugin):
-    def current_profile():
+    def current_profile(*, identity_only=False):
         """经真实宿主用户端口读取测试调用上下文中的最终用户。"""
         from src.apps.plugin.core.manager import plugin_manager
 
         adapter = plugin_manager.registry.get_plugin('training-core')
-        return adapter._bound_sdk_context().users.get_current_profile()
+        return adapter._bound_sdk_context().users.get_current_profile(identity_only=identity_only)
 
     ctx = SimpleNamespace(
         object_storage=_ObjectStorageAdapter(plugin),

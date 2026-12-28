@@ -63,6 +63,29 @@ class ProjectAccessRepository:
         ))
         return bool(membership.records)
 
+    def member_ids(self, project_id: object, user_ids: tuple[int, ...]) -> set[int]:
+        project = _project_id(project_id)
+        candidates = tuple(dict.fromkeys(_user_id(uid) for uid in user_ids))
+        if not candidates:
+            return set()
+        owners = self._repository("Project").list(DataQuery(
+            filters=(DataFilter("id", "eq", project),),
+            select=("owner_user_id",), page_size=1,
+        ))
+        if not owners.records:
+            return set()
+        owner = _user_id(owners.records[0].fields["owner_user_id"])
+        members = {owner} if owner in candidates else set()
+        repository = self._repository("ProjectMember")
+        for start in range(0, len(candidates), 100):
+            batch = candidates[start:start + 100]
+            page = repository.list(DataQuery(
+                filters=(DataFilter("project_id", "eq", project), DataFilter("user_id", "in", batch)),
+                select=("user_id",), page_size=len(batch),
+            ))
+            members.update(_user_id(row.fields["user_id"]) for row in page.records)
+        return members.intersection(candidates)
+
     def exists(self, project_id: object) -> bool:
         """判断项目是否存在。"""
         normalized_project_id = _project_id(project_id)

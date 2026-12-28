@@ -108,7 +108,7 @@ def running_log_stream(monkeypatch, settings):
     context = SimpleNamespace(manifest=manifest, permissions=permissions)
     monkeypatch.setattr(registry, "get_context", lambda name: context if name == "training-core" else None)
     monkeypatch.setattr(registry, "get_stream_authorization", lambda name: pinned if name == "training-core" else None)
-    monkeypatch.setattr(registry, "get_all_plugin_apis", lambda: {"training-core": dict.fromkeys(apis)})
+    monkeypatch.setattr(registry, "get_plugin_api_names", lambda owner: apis if owner == "training-core" else frozenset())
     from src.apps.plugin import startup
     monkeypatch.setattr(startup, "_plugins_loaded", False)
 

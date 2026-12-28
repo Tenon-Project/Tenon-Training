@@ -140,6 +140,33 @@ def test_projects_list_live_acl_rejects_cross_user_subscription_and_non_system_c
         assert _VIEW_STREAM.authorize_projects_list_telemetry_subscription(7) == {"allowed": False}
 
 
+@pytest.mark.parametrize("admin", [True, False])
+def test_live_acl_uses_one_permission_read_and_rechecks_membership(admin):
+    from unittest.mock import Mock
+    from src.plugin_sdk.system.users import UserPermissionCheckResponse
+
+    check = Mock(return_value=UserPermissionCheckResponse(True, admin))
+    plugin = SimpleNamespace(ctx=SimpleNamespace(users=SimpleNamespace(check_permission=check), data=None))
+    repo = Mock()
+    repo.exists.return_value = True
+    repo.require_member.side_effect = PermissionError
+    with (
+        patch.object(_VIEW_STREAM, "_current_caller_plugin_id", return_value="system"),
+        patch("src.plugin_sdk.runtime.get_actor_user_id", return_value=7),
+        patch.object(_VIEW_STREAM, "_plugin", return_value=plugin),
+        patch.object(_VIEW_STREAM, "ProjectAccessRepository", return_value=repo),
+        patch.object(_VIEW_STREAM, "_register_list_subscriber") as register,
+    ):
+        assert _VIEW_STREAM.authorize_projects_list_telemetry_subscription(7) == {"allowed": True}
+        register.assert_called_once_with(7, is_superuser=admin)
+        check.assert_called_once_with(user_id=7, permissions=("plugin.training-core.project.read",))
+        assert _VIEW_STREAM.authorize_project_telemetry_subscription(PROJ_ID) == {"allowed": admin}
+        assert repo.require_member.call_count == int(not admin)
+        check.return_value = UserPermissionCheckResponse(False)
+        assert _VIEW_STREAM.authorize_projects_list_telemetry_subscription(7) == {"allowed": False}
+        assert register.call_count == 1
+
+
 def test_outbox_view_fanout_isolates_non_member_project_list_subscribers():
     pushed: list[tuple[str, str, dict[str, object]]] = []
     shared_store: dict[str, object] = {}
@@ -165,8 +192,8 @@ def test_outbox_view_fanout_isolates_non_member_project_list_subscribers():
         def __init__(self, _data):
             pass
 
-        def is_member(self, _pid, *, user_id):
-            return user_id == 10
+        def member_ids(self, _pid, user_ids):
+            return {10}.intersection(user_ids)
 
     _VIEW_STREAM._LOCAL_PROJECT_LIST_SUBSCRIBERS.clear()
 
@@ -237,9 +264,8 @@ def test_member_removed_outbox_still_notifies_removed_user_list_stream():
         def __init__(self, _data):
             pass
 
-        def is_member(self, _pid, *, user_id):
-            # 用户 20 已被移除，不再是成员
-            return user_id == 10
+        def member_ids(self, _pid, user_ids):
+            return {10}.intersection(user_ids)
 
     _VIEW_STREAM._LOCAL_PROJECT_LIST_SUBSCRIBERS.clear()
     try:
@@ -269,11 +295,13 @@ def test_member_removed_outbox_still_notifies_removed_user_list_stream():
 
 def test_repopulate_on_sse_subscribe_after_shared_cache_loss():
     shared_store = {}
+    writes = []
     class Namespace:
         def get(self, *, key):
             return shared_store.get(key.fields["scope"])
         def set(self, *, key, value, ttl_seconds):
             assert 0 < ttl_seconds <= 1800
+            writes.append(key)
             shared_store[key.fields["scope"]] = value
 
     plugin = SimpleNamespace(ctx=SimpleNamespace(cache=SimpleNamespace(namespace=lambda name: Namespace())))
@@ -283,6 +311,12 @@ def test_repopulate_on_sse_subscribe_after_shared_cache_loss():
             _VIEW_STREAM._register_list_subscriber(10, is_superuser=True)
             _VIEW_STREAM._register_list_subscriber(20, is_superuser=False)
             assert set(_VIEW_STREAM._active_list_subscribers()) == {(10, True), (20, False)}
+            for _ in range(10):
+                _VIEW_STREAM._register_list_subscriber(10, is_superuser=True)
+            assert len(writes) == 2
+            _VIEW_STREAM._register_list_subscriber(10, is_superuser=False)
+            assert len(writes) == 3
+            assert set(_VIEW_STREAM._active_list_subscribers()) == {(10, False), (20, False)}
             shared_store.clear()
             assert _VIEW_STREAM._active_list_subscribers() == []
             # A subsequent subscription repopulates only its current identity.

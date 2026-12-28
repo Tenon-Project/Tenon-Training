@@ -18,7 +18,7 @@ from ..repositories.experiments import ExperimentRepository
 from ..repositories.job_queries import JobQueryRepository
 from ..repositories.project_access import ProjectAccessRepository
 from ..timeline_visibility import TECHNICAL_EVENT_TYPES
-from ._auth import _assert_actor_authorized, _current_caller_plugin_id, _trusted_actor
+from ._auth import _assert_actor_authorized, _current_caller_plugin_id
 
 ExperimentStreamKind = Literal["jobs", "runs", "reports", "experiment"]
 ProjectStreamKind = Literal[
@@ -129,8 +129,8 @@ def _parse_subscriber_map(raw: object, now: float) -> dict[int, tuple[float, boo
             continue
         exp = value.get("exp")
         is_super = value.get("super")
-        if isinstance(exp, (int, float)) and exp > now:
-            result[uid] = (float(exp), bool(is_super))
+        if type(exp) in (int, float) and now < exp <= now + _SUBSCRIBER_TTL_SECONDS and type(is_super) is bool:
+            result[uid] = (float(exp), is_super)
     return result
 
 
@@ -148,6 +148,9 @@ def _register_list_subscriber(user_id: int, *, is_superuser: bool) -> None:
         try:
             key = _bucket_key(user_id % _SUBSCRIBER_BUCKETS)
             current = _parse_subscriber_map(cache.get(key=key), now)
+            previous = current.get(user_id)
+            if previous and previous[1] is is_superuser and previous[0] > now + _SUBSCRIBER_TTL_SECONDS / 2:
+                return
             if len(current) >= _MAX_SUBSCRIBERS_PER_BUCKET and user_id not in current:
                 oldest_uid = min(current, key=lambda k: current[k][0])
                 current.pop(oldest_uid, None)
@@ -346,7 +349,6 @@ def authorize_experiment_telemetry_subscription(experiment_id: str) -> dict[str,
     if not canonical_id:
         return {"allowed": False}
     try:
-        actor = _trusted_actor(user_id)
         plugin = _plugin()
         permissions = plugin.ctx.users.check_permission(
             user_id=user_id,
@@ -357,7 +359,7 @@ def authorize_experiment_telemetry_subscription(experiment_id: str) -> dict[str,
         exp = ExperimentRepository(plugin.ctx.data).get(canonical_id)
         if exp is None:
             return {"allowed": False}
-        if not actor.is_superuser:
+        if permissions.self_is_superuser is not True:
             ProjectAccessRepository(plugin.ctx.data).require_member(exp.project_id, user_id=user_id)
     except Exception:
         return {"allowed": False}
@@ -377,7 +379,6 @@ def authorize_project_telemetry_subscription(project_id: str) -> dict[str, bool]
     if not canonical_id:
         return {"allowed": False}
     try:
-        actor = _trusted_actor(user_id)
         plugin = _plugin()
         permissions = plugin.ctx.users.check_permission(
             user_id=user_id,
@@ -388,7 +389,7 @@ def authorize_project_telemetry_subscription(project_id: str) -> dict[str, bool]
         access_repo = ProjectAccessRepository(plugin.ctx.data)
         if not access_repo.exists(canonical_id):
             return {"allowed": False}
-        if not actor.is_superuser:
+        if permissions.self_is_superuser is not True:
             access_repo.require_member(canonical_id, user_id=user_id)
     except Exception:
         return {"allowed": False}
@@ -407,7 +408,6 @@ def authorize_projects_list_telemetry_subscription(user_id: int) -> dict[str, bo
     if type(user_id) is not int or actor_user_id != user_id:
         return {"allowed": False}
     try:
-        actor = _trusted_actor(actor_user_id)
         plugin = _plugin()
         permissions = plugin.ctx.users.check_permission(
             user_id=actor_user_id,
@@ -415,7 +415,7 @@ def authorize_projects_list_telemetry_subscription(user_id: int) -> dict[str, bo
         )
         if permissions.allowed is not True:
             return {"allowed": False}
-        _register_list_subscriber(actor_user_id, is_superuser=bool(actor.is_superuser))
+        _register_list_subscriber(actor_user_id, is_superuser=permissions.self_is_superuser is True)
     except Exception:
         return {"allowed": False}
     return {"allowed": True}
@@ -503,10 +503,15 @@ def publish_project_update(
     if not subscribers:
         return
     extra_set = {int(uid) for uid in extra_user_ids if isinstance(uid, int) and uid > 0}
-    access_repo = ProjectAccessRepository(plugin.ctx.data)
+    candidates = tuple(uid for uid, is_super in subscribers if not is_super and uid not in extra_set)
+    try:
+        members = ProjectAccessRepository(plugin.ctx.data).member_ids(canonical_proj, candidates) if candidates else set()
+    except Exception as exc:
+        Log.warning(f"[training-core/view-sse] 项目成员查询失败: {type(exc).__name__}")
+        members = set()
     for uid, is_super in subscribers:
         try:
-            allowed = is_super or (uid in extra_set) or access_repo.is_member(canonical_proj, user_id=uid)
+            allowed = is_super or uid in extra_set or uid in members
             if not allowed:
                 continue
             plugin.host_push_realtime_event(

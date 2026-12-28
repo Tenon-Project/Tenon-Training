@@ -78,7 +78,7 @@ def test_nonmember_system_admin_and_archived_project_cannot_use_private_continua
     from src.plugin_sdk.system.users import CurrentUserProfile
 
     service, host, project_id, plugin = setup(monkeypatch, user_id=8)
-    plugin.ctx.users.get_current_profile = lambda: CurrentUserProfile(8, 'admin', '', '', '', None, True)
+    plugin.ctx.users.get_current_profile = lambda *, identity_only=False: CurrentUserProfile(8, 'admin', '', '', '', None, True)
     with pytest.raises(PluginPermissionError):
         service.require_workspace_continuation(ActorContext(user_id=8), project_id, write=False)
     service, host, project_id, _ = setup(monkeypatch)

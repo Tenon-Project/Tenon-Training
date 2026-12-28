@@ -57,7 +57,7 @@ def captured_spec(monkeypatch):
 
     monkeypatch.setattr(backend, "_get_plugin", lambda: SimpleNamespace(
         ctx=SimpleNamespace(users=SimpleNamespace(
-            get_current_profile=lambda: _profile(7001)))))
+            get_current_profile=lambda *, identity_only=False: _profile(7001)))))
     monkeypatch.setattr(job_query.SubmissionService, "submit", _fake_submit)
     return spec_holder
 

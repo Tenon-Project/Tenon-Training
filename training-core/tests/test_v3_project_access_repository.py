@@ -31,7 +31,7 @@ def _project_host() -> FakeHost:
         operations=("list", "create"),
         readable_fields=("project_id", "user_id", "role"),
         writable_fields=("project_id", "user_id", "role"),
-        filters={"project_id": ("eq",), "user_id": ("eq",)},
+        filters={"project_id": ("eq",), "user_id": ("eq", "in")},
         ordering=("id",),
     )
 
@@ -55,3 +55,10 @@ def test_v3_project_access_repository_allows_only_owner_or_declared_member():
     assert access.is_member(str(project.key.id), user_id=9) is False
     with pytest.raises(PermissionError):
         access.require_member(str(project.key.id), user_id=9)
+    members.create(
+        CreateRecord({"project_id": "other", "user_id": 9, "role": "developer"}),
+        idempotency_key="member-b-9",
+    )
+    host.gateway.calls.clear()
+    assert access.member_ids(project.key.id, tuple(range(1, 202))) == {7, 8}
+    assert len(host.gateway.calls) == 4

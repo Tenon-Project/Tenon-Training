@@ -341,7 +341,7 @@ def test_workspace_managed_registration_has_no_claimed_admin_or_read_only_bypass
         F.get_model('ProjectMember').objects.create(project_id=project.id, user_id=82102, role='viewer')
     profile = CurrentUserProfile(user_id=claimed_user, username='current-user', real_name='', email='', avatar='',
         role_id=None, is_superuser=mode in {'superuser_owner', 'superuser_nonmember'})
-    monkeypatch.setattr(_declared_plugin.ctx.users, 'get_current_profile', lambda: profile)
+    monkeypatch.setattr(_declared_plugin.ctx.users, 'get_current_profile', lambda *, identity_only=False: profile)
     repository_id = str(uuid.uuid4())
     with F.sdk_call_context(caller_plugin_id='training-workspace', actor_user_id=82103 if mode == 'actor_mismatch' else claimed_user,
                            project_ids=(str(project.id),)):
@@ -365,7 +365,7 @@ def test_workspace_managed_registration_rejects_service_actor(monkeypatch, _decl
 
     project = F.make_project(owner_user_id=82101, pool_total='100')
     monkeypatch.setattr(_declared_plugin.ctx.users, 'get_current_profile',
-        lambda: CurrentUserProfile(user_id=82101, username='owner', real_name='', email='', avatar='',
+        lambda *, identity_only=False: CurrentUserProfile(user_id=82101, username='owner', real_name='', email='', avatar='',
                                    role_id=None, is_superuser=False))
     with F.sdk_call_context(caller_plugin_id='training-workspace', actor_user_id=82101,
                            project_ids=(str(project.id),)):

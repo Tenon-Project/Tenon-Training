@@ -13,7 +13,7 @@ from ..dtos import ActorContext
 from ..exceptions import IDORError, NotFound, ValidationError
 from ..repositories.job_queries import JobQueryRepository
 from ..repositories.project_access import ProjectAccessRepository
-from ._auth import _assert_actor_authorized, _trusted_actor, _current_caller_plugin_id
+from ._auth import _assert_actor_authorized, _current_caller_plugin_id
 from ..timeline_visibility import TECHNICAL_EVENT_TYPES
 
 TelemetryKind = Literal["resource", "job_metric", "run_metric", "state", "timeline", "artifact"]
@@ -133,7 +133,6 @@ def authorize_live_telemetry_subscription(job_id: str) -> dict[str, bool]:
     if type(user_id) is not int or user_id <= 0:
         return {"allowed": False}
     try:
-        actor = _trusted_actor(user_id)
         plugin = _plugin()
         permissions = plugin.ctx.users.check_permission(
             user_id=user_id, permissions=("plugin.training-core.job.read",))
@@ -142,7 +141,7 @@ def authorize_live_telemetry_subscription(job_id: str) -> dict[str, bool]:
         job = JobQueryRepository(plugin.ctx.data).get(_canonical_job_id(job_id))
         if job is None:
             return {"allowed": False}
-        if not actor.is_superuser:
+        if permissions.self_is_superuser is not True:
             ProjectAccessRepository(plugin.ctx.data).require_member(job.project_id, user_id=user_id)
     except Exception:
         return {"allowed": False}

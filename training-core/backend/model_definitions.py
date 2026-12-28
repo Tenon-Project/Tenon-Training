@@ -2035,7 +2035,7 @@ DATABASE_MODELS_BY_NAME["ProjectMember"]["access"] = _plugin_access(
     ),
     writable_fields=("project_id", "user_id", "role"),
     filters={
-        "project_id": ["eq", "in"], "user_id": ["eq"], "role": ["in"],
+        "project_id": ["eq", "in"], "user_id": ["eq", "in"], "role": ["in"],
         "idempotency_key": ["eq"],
     }, max_page_size=500,
     ordering=("user_id", "id"),
