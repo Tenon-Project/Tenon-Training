@@ -18,6 +18,12 @@ function style(file: string): string {
 }
 
 describe('project overview proportions', () => {
+  it('uses the same opaque theme surface for project quota and the adjacent overview cards', () => {
+    const css = style('components/ProjectOverview.vue')
+    expect(css).toMatch(/\.project-overview__quota\[data-v-project-layout\][^{]*\{[^}]*background: rgb\(var\(--v-theme-surface\)\)/)
+    expect(css).toMatch(/\.project-overview__design-card\[data-v-project-layout\][^{]*\{[^}]*background: rgb\(var\(--v-theme-surface\)\)/)
+  })
+
   it('给项目表格统一主题表面并为异步内容保留高度', () => {
     expect(style('TrainingProjectsList.vue')).toMatch(/\.training-projects__table-surface[^{]*\{[^}]*background: rgb\(var\(--v-theme-surface\)\)/)
     expect(style('components/ProjectPanelPlaceholder.vue')).toMatch(/\.project-panel-placeholder[^{]*\{[^}]*min-height: 320px/)

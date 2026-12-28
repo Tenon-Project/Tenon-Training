@@ -759,7 +759,7 @@ function relativeTime(value: string | null | undefined): string {
 </script>
 
 <style scoped>
-.project-overview__quota { border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, .14)); border-radius: 12px; padding: 16px; }
+.project-overview__quota { border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, .14)); border-radius: 12px; padding: 16px; background: rgb(var(--v-theme-surface)); color: rgb(var(--v-theme-on-surface)); }
 .project-overview__quota h2 { font-size: 15px; font-weight: 650; margin: 0 0 12px; }
 .project-overview__quota dl { margin: 0; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
 .project-overview__quota dl > div { min-width: 0; padding: 8px 12px; border-radius: 8px; background: rgba(var(--v-theme-on-surface), .035); }
