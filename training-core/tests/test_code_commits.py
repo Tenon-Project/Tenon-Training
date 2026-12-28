@@ -86,6 +86,7 @@ def _bind_provider(monkeypatch, *, branches, commits_by_ref):
         commits_by_ref: 引用到提交列表的映射。
     """
     def _list_branches(actor, *, project_id, repository_id, page=None, limit=None):
+        """桩：返回固定分支列表与默认分支。"""
         return {
             'list': [{'name': name} for name in branches],
             'page': 1,
@@ -95,6 +96,7 @@ def _bind_provider(monkeypatch, *, branches, commits_by_ref):
         }
 
     def _list_commits(actor, *, project_id, repository_id, ref=None, page=None, limit=None):
+        """桩：按引用返回预置提交列表。"""
         return {
             'list': list(commits_by_ref.get(str(ref), ())),
             'ref': str(ref),
@@ -385,6 +387,7 @@ def test_list_commits_falls_back_to_provider_when_sync_fails(monkeypatch, reposi
     )
 
     def _boom(*args, **kwargs):
+        """注入投影写入失败。"""
         raise RuntimeError('projection write failed')
 
     monkeypatch.setattr(code_commits, 'sync_repository', _boom)

@@ -34,7 +34,7 @@
     <div class="dataset-resource-explorer__workspace">
       <v-card variant="outlined" class="resource-panel resource-panel--tree">
         <div class="resource-panel__heading"><span>{{ t('training_core.datasetResourceExplorer.sections.tree', '目录') }}</span><v-btn icon="mdi-refresh" size="small" variant="text" :loading="filesLoading" :aria-label="t('training_core.datasetResourceExplorer.actions.refresh', '刷新')" :title="t('training_core.datasetResourceExplorer.actions.refresh', '刷新')" @click="loadFiles" /></div>
-        <DatasetFileTree ref="fileTreeRef" :project-id="projectId" :dataset-id="datasetId" :version-id="selectedVersionId" :initial-prefix="prefix" :initial-path="selectedFile?.path" @select-file="selectFile" @prefix-change="onTreePrefixChange" @files-change="onFilesChange" @load-error="onFileIndexError" />
+        <DatasetFileTree ref="fileTreeRef" :search="fileSearch || ''" :project-id="projectId" :dataset-id="datasetId" :version-id="selectedVersionId" :initial-prefix="prefix" :initial-path="selectedFile?.path" @select-file="selectFile" @prefix-change="onTreePrefixChange" @files-change="onFilesChange" @load-error="onFileIndexError" />
       </v-card>
 
       <v-card variant="outlined" class="resource-panel resource-panel--list">
@@ -92,6 +92,7 @@
           </button>
         </div>
         <div v-else-if="!loadError" class="resource-empty"><v-icon size="42" class="mb-2">mdi-file-search-outline</v-icon><div>{{ filesLoading ? t('training_core.datasetResourceExplorer.loading', '正在加载文件...') : t('training_core.datasetResourceExplorer.empty.files', '当前版本暂无可浏览文件') }}</div></div>
+        <v-btn v-if="files.length < folderTotal" block variant="text" @click="fileTreeRef?.loadMore()">{{ t('training_core.datasetFileTree.more', '加载更多') }}</v-btn>
       </v-card>
 
     </div>
@@ -177,6 +178,7 @@ import { useDisplay } from 'vuetify'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
+import { parseExactDatasetFile } from './utils/datasetFileList.ts'
 import { loadDatasetVersions } from './composables/loadDatasetVersions.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
@@ -192,7 +194,7 @@ interface DatasetVersionItem { id: string; version?: string; name?: string; bran
 interface FileItem { path: string; type: 'file' | 'dir'; size_bytes: number; blob_hash: string; mime_type: string; created_at?: string | null; is_symlink: boolean; link_target: string }
 interface ListResponse<T> { list?: T[] }
 interface ViewerExpose { canAccessFile: boolean; doDownload: () => void; openInNewWindow: () => void; copyPath: () => Promise<void> }
-interface FileTreeExpose { refresh: () => void }
+interface FileTreeExpose { refresh: () => void; loadMore: () => void }
 
 const route = useRoute()
 const router = useRouter()
@@ -215,6 +217,7 @@ const loadError = ref('')
 const versionCatalogError = ref('')
 const versionsLoading = ref(false)
 let versionCatalogSerial = 0
+let targetSerial = 0
 const viewerRef = ref<ViewerExpose | null>(null)
 const canAccessFile = computed(() => Boolean(selectedFile.value && viewerRef.value?.canAccessFile))
 const fileTreeRef = ref<FileTreeExpose | null>(null)
@@ -305,13 +308,14 @@ const currentFolderEntries = computed(() => {
     return left.path.localeCompare(right.path)
   })
 })
+const folderTotal = ref(0)
 const fileCountLabel = computed(() => loadError.value ? t('training_core.common.empty') : t(
   'training_core.datasetResourceExplorer.entryCount',
   '共 {count} 项',
-  { count: currentFolderEntries.value.length },
+  { count: folderTotal.value },
 ))
 const visibleFiles = computed(() => {
-  const q = fileSearch.value.trim().toLowerCase()
+  const q = (fileSearch.value || '').trim().toLowerCase()
   return currentFolderEntries.value
     .filter(item => !q || item.path.toLowerCase().includes(q))
 })
@@ -396,7 +400,8 @@ async function retryVersions(): Promise<void> { await loadVersions(); if (!versi
 function loadFiles(): void {
   fileTreeRef.value?.refresh()
 }
-function onFilesChange(items: FileItem[]): void {
+function onFilesChange(items: FileItem[], total = items.length): void {
+  folderTotal.value = total
   files.value = items
   const path = String(route.query.path || '')
   const found = files.value.find(file => file.type === 'file' && file.path === path)
@@ -412,12 +417,14 @@ function onFileIndexError(message: string): void {
 }
 function selectFile(item: FileItem): void {
   if (item.type !== 'file') return
+  ++targetSerial
   selectedFile.value = item
   if (isNarrowPhone.value) mobilePreviewOpen.value = true
   else desktopPreviewOpen.value = true
   syncQuery(item.path)
 }
 function openPrefix(path: string): void {
+  ++targetSerial
   prefix.value = path.endsWith('/') ? path : `${path}/`
   selectedFile.value = null
   desktopPreviewOpen.value = false
@@ -426,6 +433,7 @@ function openPrefix(path: string): void {
 }
 function onTreePrefixChange(nextPrefix: string): void {
   if (nextPrefix === prefix.value) return
+  ++targetSerial
   prefix.value = nextPrefix
   selectedFile.value = null
   desktopPreviewOpen.value = false
@@ -472,16 +480,30 @@ function prefixForFilePath(path: string): string {
   const separator = normalized.lastIndexOf('/')
   return separator >= 0 ? normalized.slice(0, separator + 1) : ''
 }
-watch(() => route.query.path, path => {
-  const value = String(path || '')
+watch(() => [projectId.value, datasetId.value, selectedVersionId.value, route.query.path, scopedVersions.value], async () => {
+  const value = String(route.query.path || '')
+  const serial = ++targetSerial
   prefix.value = prefixForFilePath(value)
   const nextFile = files.value.find(file => file.path === value && file.type === 'file') || null
   selectedFile.value = nextFile
   if (!nextFile) {
     desktopPreviewOpen.value = false
     mobilePreviewOpen.value = false
+  } else return
+  if (!value || value.endsWith('/') || !projectId.value || !datasetId.value || !selectedVersionId.value
+      || !scopedVersions.value.some(version => sameId(version.id, selectedVersionId.value))) return
+  const identity = [projectId.value, datasetId.value, selectedVersionId.value]
+  const current = () => serial === targetSerial && value === String(route.query.path || '')
+    && identity.every((id, index) => id === [projectId.value, datasetId.value, selectedVersionId.value][index])
+  try {
+    const response = await apiCall<unknown>(c => c.get(trainingEndpoints.datasets.versionTree(identity[0], identity[1], identity[2]), {
+      params: { path: value, recursive: true, page: 1, page_size: 1 },
+    }), { silent: true })
+    if (current()) selectedFile.value = parseExactDatasetFile(response, value)
+  } catch {
+    if (current()) selectedFile.value = null
   }
-})
+}, { immediate: true })
 watch(selectedFile, file => {
   if (!file) return
   if (isNarrowPhone.value) mobilePreviewOpen.value = true
@@ -511,7 +533,7 @@ watch(() => route.query.versionId, versionId => {
   mobilePreviewOpen.value = false
   prefix.value = prefixForFilePath(String(route.query.path || ''))
 })
-watch(() => selectedVersionId.value, () => { if (selectedVersionId.value) void loadFiles() })
+
 onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     narrowPhoneMediaQuery = window.matchMedia('(max-width: 700px)')
@@ -531,6 +553,7 @@ watch(isNarrowPhone, isMobile => {
   }
 })
 onBeforeUnmount(() => {
+  ++targetSerial
   copyDisposed = true
   ++versionCatalogSerial
   narrowPhoneMediaQuery?.removeEventListener('change', updateResponsiveMode)
@@ -541,7 +564,6 @@ onMounted(async () => {
   try { await loadDataset() } catch { /* 保留路由参数作为只读浏览回退 */ }
   try { await loadBranches() } catch { /* 无分支时仍可按当前版本浏览 */ }
   await loadVersions()
-  loadFiles()
 })
 </script>
 

@@ -58,6 +58,7 @@
             <div class="env-preset-dialog__field">
               <label>{{ t('training_core.envPresetEdit.fields.kind', '运行环境类型') }}</label>
               <v-btn-toggle
+                v-if="availableRunnerKinds.length"
                 v-model="form.kind"
                 mandatory
                 color="primary"
@@ -68,9 +69,12 @@
                 class="env-preset-dialog__kind-toggle"
                 :disabled="saving"
               >
-                <v-btn value="docker" size="small" :disabled="saving"><v-icon start size="16">mdi-docker</v-icon>{{ t('training_core.envPresetEdit.kinds.docker', 'Docker 容器') }}</v-btn>
-                <v-btn value="venv" size="small" :disabled="saving"><v-icon start size="16">mdi-language-python</v-icon>{{ t('training_core.envPresetEdit.kinds.venv', 'Python venv') }}</v-btn>
+                <v-btn v-if="availableRunnerKinds.includes('docker')" value="docker" size="small" :disabled="saving"><v-icon start size="16">mdi-docker</v-icon>{{ t('training_core.envPresetEdit.kinds.docker', 'Docker 容器') }}</v-btn>
+                <v-btn v-if="availableRunnerKinds.includes('venv')" value="venv" size="small" :disabled="saving"><v-icon start size="16">mdi-language-python</v-icon>{{ t('training_core.envPresetEdit.kinds.venv', 'Python venv') }}</v-btn>
               </v-btn-toggle>
+              <div v-else class="env-preset-dialog__readonly" role="status" data-test="env-preset-runner-state">
+                {{ loadingRunnerKinds ? t('training_core.envPresetEdit.runnerLoading', '正在读取运行环境…') : runnerKindsLoadError ? t('training_core.envPresetEdit.runnerLoadFailed', '无法读取运行环境，请重新打开对话框重试') : t('training_core.envPresetEdit.noRunners', '暂无可用运行环境，请先启用运行器插件') }}
+              </div>
             </div>
           </div>
 
@@ -105,7 +109,7 @@
                 data-test="env-preset-docker-runtime"
               />
             </div>
-            <div v-else class="env-preset-dialog__field">
+            <div v-else-if="form.kind === 'venv'" class="env-preset-dialog__field">
               <div class="env-preset-dialog__label-row">
                 <label for="env-preset-python-version">{{ t('training_core.envPresetEdit.fields.pythonVersion', 'Python 版本') }} <span aria-hidden="true">*</span></label>
                 <div class="env-preset-dialog__quick-chips">
@@ -220,7 +224,7 @@
           </div>
         </section>
 
-        <section v-else class="env-preset-dialog__section env-preset-dialog__surface-block" :aria-label="t('training_core.envPresetEdit.sections.venvAria', 'Python venv 配置')">
+        <section v-else-if="form.kind === 'venv'" class="env-preset-dialog__section env-preset-dialog__surface-block" :aria-label="t('training_core.envPresetEdit.sections.venvAria', 'Python venv 配置')">
           <div class="env-preset-dialog__field">
             <label for="env-preset-architecture">{{ t('training_core.envPresetEdit.fields.architecture', '目标架构') }} <span aria-hidden="true">*</span></label>
             <v-text-field
@@ -535,7 +539,7 @@ type EnvPresetSpecJson = DockerEnvPresetSpec | VenvEnvPresetSpec
 
 interface EnvPresetForm {
   name: string
-  kind: EnvPresetKind
+  kind: EnvPresetKind | null
   metadata: {
     framework: string
     description: string
@@ -593,7 +597,7 @@ const { t } = useTrainingI18n()
 
 const form = ref<EnvPresetForm>({
   name: '',
-  kind: 'docker' as EnvPresetKind,
+  kind: null,
   metadata: { framework: '', description: '', environment_variable_names: '' },
   docker: {
     image: '', image_digest: '', runtime: '', image_source_type: '', image_name: '', image_tag: '',
@@ -619,6 +623,10 @@ const allowlistErrors = computed(() => {
     : []
 })
 const saving = ref(false)
+const availableRunnerKinds = ref<EnvPresetKind[]>([])
+const loadingRunnerKinds = ref(false)
+const runnerKindsLoadError = ref(false)
+let runnerKindsRequest = 0
 const loadingContainerImages = ref(false)
 const selectedContainerImageId = ref<string | null>(null)
 const requirementsFile = ref<File | File[] | null>(null)
@@ -689,6 +697,7 @@ const selectedContainerImage = computed(() => containerImages.value.find(
 ) || null)
 
 const canSave = computed(() => {
+  if (loadingRunnerKinds.value || !form.value.kind || !availableRunnerKinds.value.includes(form.value.kind)) return false
   if (props.mode === 'create' && !form.value.name?.trim()) return false
   if (form.value.kind === 'docker' && (!selectedContainerImage.value || !form.value.docker.image?.trim())) return false
   if (form.value.kind === 'venv') {
@@ -731,8 +740,9 @@ const requirementsErrorMessages = computed(() =>
 
 watch(() => props.modelValue, (show) => {
   if (show) {
-    const inheritKind = props.preset?.kind === 'venv' ? 'venv' : 'docker'
-    form.value = createInitialForm(inheritKind, asSpecRecord(props.initialSpec))
+    availableRunnerKinds.value = []
+    runnerKindsLoadError.value = false
+    form.value = createInitialForm(null, asSpecRecord(props.initialSpec))
     selectedContainerImageId.value = null
     requirementsFile.value = null
     containerImageLoadError.value = false
@@ -743,10 +753,46 @@ watch(() => props.modelValue, (show) => {
     requirementsTouched.value = false
     submitAttempted.value = false
     advancedOpen.value = configuredOptionalCount.value > 0
-    if (inheritKind === 'docker') void loadContainerImages()
+    containerImages.value = []
+    void loadRunnerKinds()
     void loadProjectSecrets()
+  } else {
+    runnerKindsRequest += 1
+    loadingRunnerKinds.value = false
+    availableRunnerKinds.value = []
   }
 }, { immediate: true })
+
+async function loadRunnerKinds(): Promise<void> {
+  const request = ++runnerKindsRequest
+  loadingRunnerKinds.value = true
+  try {
+    const resp = await apiCall<{ available_runner_kinds?: unknown }>(c =>
+      c.get<{ available_runner_kinds?: unknown }>(
+        trainingEndpoints.projects.envPresets(props.projectId, { page: 1, pageSize: 1 }),
+      ), { silent: true },
+    )
+    if (request !== runnerKindsRequest || !props.modelValue) return
+    if (!Array.isArray(resp?.available_runner_kinds)) {
+      runnerKindsLoadError.value = true
+      return
+    }
+    availableRunnerKinds.value = (['docker', 'venv'] as const).filter(kind =>
+      (resp.available_runner_kinds as unknown[]).includes(kind),
+    )
+    const previous = props.preset?.kind
+    if (props.mode === 'new-version' && (previous === 'docker' || previous === 'venv')) {
+      form.value.kind = availableRunnerKinds.value.includes(previous) ? previous : null
+    } else {
+      form.value.kind = availableRunnerKinds.value[0] || null
+    }
+  } catch {
+    if (request === runnerKindsRequest) runnerKindsLoadError.value = true
+  } finally {
+    if (request === runnerKindsRequest) loadingRunnerKinds.value = false
+  }
+}
+
 
 function onNameInput(value: string): void {
   nameTouched.value = true
@@ -835,7 +881,7 @@ function openContainerImageBuild(): void {
   emit('openContainerImageBuild')
 }
 
-function createInitialForm(kind: EnvPresetKind, spec: Record<string, unknown>): EnvPresetForm {
+function createInitialForm(kind: EnvPresetKind | null, spec: Record<string, unknown>): EnvPresetForm {
   const isolation = spec.isolation
   const isolationRecord = isolation && typeof isolation === 'object' && !Array.isArray(isolation)
     ? isolation as Record<string, unknown>

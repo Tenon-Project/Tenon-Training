@@ -8,6 +8,7 @@ from test_v3_submission_uow import _facts, _host, _write
 
 @pytest.mark.parametrize('changed_scope', ('user', 'project'))
 def test_terminal_submission_key_cannot_cross_owner_or_project(changed_scope):
+    """验证终态提交的幂等键不能跨用户或跨项目重放（越权提交被拒绝且无副作用）。"""
     from backend.exceptions import IDORError
     from backend.repositories.submission import SubmissionUnitOfWork
 

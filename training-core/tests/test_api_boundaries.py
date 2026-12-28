@@ -1,3 +1,4 @@
+"""API 边界契约：分页参数、父子资源 id 匹配、未知字段与统一错误包络。"""
 from __future__ import annotations
 
 import json
@@ -10,6 +11,7 @@ import training_core_test_factories as F
 
 
 def _principal(user_id: int, *, is_superuser: bool = False):
+    """构造 SimpleNamespace 形式的请求主体。"""
     return SimpleNamespace(
         user_id=user_id,
         username=f'user{user_id}',
@@ -19,6 +21,7 @@ def _principal(user_id: int, *, is_superuser: bool = False):
 
 
 def _request(method: str, path: str, *, user_id: int, is_superuser: bool = False, data=None):
+    """构造带 principal 上下文的 RequestFactory 请求。"""
     factory = RequestFactory()
     if method == 'post':
         req = factory.post(path, data=json.dumps(data or {}), content_type='application/json')
@@ -30,6 +33,7 @@ def _request(method: str, path: str, *, user_id: int, is_superuser: bool = False
 
 @pytest.mark.django_db
 def test_list_datasets_rejects_invalid_page_instead_of_500():
+    """验证非法分页参数 page 返回 400 校验错误而非 500。"""
     F.make_user_pool(user_id=701, total=None)
     project = F.make_project(owner_user_id=701)
 
@@ -45,6 +49,7 @@ def test_list_datasets_rejects_invalid_page_instead_of_500():
 
 @pytest.mark.django_db
 def test_get_dataset_version_rejects_cross_parent_dataset_id():
+    """验证数据集版本 id 与父数据集不匹配时返回 400。"""
     F.make_user_pool(user_id=702, total=None)
     project = F.make_project(owner_user_id=702)
     version_a = F.make_dataset_version(project_id=project.id, version='v1')
@@ -65,6 +70,7 @@ def test_get_dataset_version_rejects_cross_parent_dataset_id():
 
 @pytest.mark.django_db
 def test_get_env_preset_version_rejects_cross_parent_preset_id():
+    """验证环境预设版本 id 与父预设不匹配时返回 400。"""
     F.make_user_pool(user_id=703, total=None)
     project = F.make_project(owner_user_id=703)
     version_a = F.make_env_preset_version(project_id=project.id)
@@ -85,6 +91,7 @@ def test_get_env_preset_version_rejects_cross_parent_preset_id():
 
 @pytest.mark.django_db
 def test_delete_env_preset_version_rejects_cross_parent_preset_id():
+    """验证删除预设版本时父子 id 不匹配返回 400。"""
     F.make_user_pool(user_id=704, total=None)
     project = F.make_project(owner_user_id=704)
     version_a = F.make_env_preset_version(project_id=project.id)
@@ -105,6 +112,7 @@ def test_delete_env_preset_version_rejects_cross_parent_preset_id():
 
 @pytest.mark.django_db
 def test_job_log_history_rejects_unknown_query_field():
+    """验证作业日志历史端点拒绝未知查询字段。"""
     from backend.api.jobs import get_job_log_history
 
     resp = get_job_log_history(
@@ -119,6 +127,7 @@ def test_job_log_history_rejects_unknown_query_field():
 
 @pytest.mark.django_db
 def test_job_log_history_rejects_invalid_limit():
+    """验证非法 limit 参数返回 400 校验错误。"""
     from backend.api.jobs import get_job_log_history
 
     resp = get_job_log_history(

@@ -1,3 +1,4 @@
+"""作业提交必须拒绝来自其他插件的工作区来源声明。"""
 from __future__ import annotations
 
 import uuid
@@ -14,6 +15,7 @@ import training_core_test_factories as F
 def test_job_submit_rejects_workspace_provenance_from_other_plugin(
     monkeypatch: pytest.MonkeyPatch, with_workspace: bool,
 ) -> None:
+    """验证 agent-core 调用 training.job.submit 时伪造 training-workspace 来源被 CrossPluginAuthzError 拒绝。"""
     import backend
     from src.plugin_sdk.system.users import CurrentUserProfile
 

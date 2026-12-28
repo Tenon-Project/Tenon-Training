@@ -1,3 +1,4 @@
+"""作业自动重试：失败类型门控、退避、幂等扫描与耗尽标记。"""
 from __future__ import annotations
 
 import uuid
@@ -12,10 +13,12 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_worker(monkeypatch):
+    """绑定已声明的 worker 插件并返回其上下文。"""
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _make_policy_job(*, user_id: int, failure_type='infrastructure', failure_reason='node offline', backoff=0, max_attempts=2):
+    """构造已结算失败且带自动重试策略的作业，返回 (项目, 作业)。"""
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
     exp = F.make_experiment(project_id=project.id)
@@ -58,6 +61,7 @@ def _make_policy_job(*, user_id: int, failure_type='infrastructure', failure_rea
 
 @pytest.mark.django_db(transaction=True)
 def test_auto_retry_retries_infrastructure_failure_after_settlement(_declared_worker):
+    """验证基础设施失败在结算后自动重试：派生子任务继承谱系与工作区，GPU 池计数正确。"""
     project, source = _make_policy_job(user_id=301, failure_type='node_offline', backoff=0)
     source_workspace_id = uuid.uuid4()
     TrainingJob = F.get_model('TrainingJob')
@@ -84,6 +88,7 @@ def test_auto_retry_retries_infrastructure_failure_after_settlement(_declared_wo
 
 @pytest.mark.django_db(transaction=True)
 def test_auto_retry_skips_user_code_failure_by_default(_declared_worker):
+    """验证用户代码失败默认不自动重试，不产生派生任务。"""
     _, source = _make_policy_job(user_id=302, failure_type='user_code', failure_reason='Traceback: boom', backoff=0)
 
     from backend.services.auto_retry import attempt_auto_retry
@@ -98,6 +103,7 @@ def test_auto_retry_skips_user_code_failure_by_default(_declared_worker):
 
 @pytest.mark.django_db(transaction=True)
 def test_auto_retry_respects_backoff(_declared_worker):
+    """验证退避窗口未到期的作业被跳过（backoff_not_due）。"""
     _, source = _make_policy_job(user_id=303, failure_type='infrastructure', backoff=300)
 
     from backend.services.auto_retry import attempt_auto_retry
@@ -110,6 +116,7 @@ def test_auto_retry_respects_backoff(_declared_worker):
 
 @pytest.mark.django_db(transaction=True)
 def test_auto_retry_scan_is_idempotent(_declared_worker):
+    """验证自动重试扫描幂等：重复扫描不产生第二个派生任务。"""
     _, source = _make_policy_job(user_id=304, failure_type='image_pull_failed', failure_reason='image pull failed', backoff=0)
 
     from backend.services.auto_retry import scan_auto_retries
@@ -125,6 +132,7 @@ def test_auto_retry_scan_is_idempotent(_declared_worker):
 
 @pytest.mark.django_db(transaction=True)
 def test_auto_retry_marks_exhausted_after_max_attempts(_declared_worker):
+    """验证达到最大重试次数后标记耗尽并发出 auto_retry_exhausted 事件。"""
     _, source = _make_policy_job(user_id=305, failure_type='infrastructure', backoff=0, max_attempts=1)
     TrainingJob = F.get_model('TrainingJob')
     TrainingJob.objects.filter(id=source.id).update(retry_attempt=1)
@@ -142,6 +150,7 @@ def test_auto_retry_marks_exhausted_after_max_attempts(_declared_worker):
 
 @pytest.mark.django_db(transaction=True)
 def test_auto_retry_skips_unsettled_terminal_job(_declared_worker):
+    """验证未结算的终态作业不被自动重试（not_settled）。"""
     F.make_user_pool(user_id=306, total=None)
     project = F.make_project(owner_user_id=306, pool_total='100')
     exp = F.make_experiment(project_id=project.id)

@@ -5,6 +5,8 @@ import pytest
 import uuid
 from unittest.mock import patch
 
+pytestmark = pytest.mark.usefixtures("enabled_env_preset_runners")
+
 import training_core_test_factories as F
 
 

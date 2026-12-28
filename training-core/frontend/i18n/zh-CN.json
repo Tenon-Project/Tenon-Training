@@ -120,6 +120,7 @@
       }
     },
     "common": {
+      "retry": "重试",
       "empty": "-",
       "unset": "未设置",
       "loading": "加载中...",
@@ -1953,6 +1954,7 @@
         "cpuUnavailable": "没有可调度 CPU 任务的在线节点",
         "entrypointTooLong": "规范化后的入口命令不能超过 500 个字符",
         "datasetRequired": "已选数据消费模板，请同时选择数据集版本",
+        "runtimeInvalid": "请输入有效的运行时长（0.01 至允许的最大值）",
         "capacityLoading": "正在读取集群资源，请稍候",
         "capacityError": "无法读取集群资源，请稍后重试",
         "blockedTitle": "还不能提交，请先完成："
@@ -2013,6 +2015,8 @@
         "manualNodes": "指定节点",
         "nodes": "参与训练的节点",
         "cpuModel": "CPU 型号",
+        "cpuArchitecture": "CPU 架构",
+        "cpuModelUnknown": "未采集",
         "cpuCount": "vCPU",
         "ram": "内存",
         "nodeGpuCount": "GPU 卡数",
@@ -2879,6 +2883,7 @@
       "defaultHead": "默认主线"
     },
     "datasetFileTree": {
+      "more": "加载更多",
       "parentDirectory": "上一级",
       "loading": "加载文件列表...",
       "summary": "{count} 个文件，共 {size}",
@@ -3148,6 +3153,9 @@
         "newVersion": "为当前环境预设追加新的运行环境版本"
       },
       "currentPreset": "当前环境预设",
+      "runnerLoading": "正在读取运行环境…",
+      "runnerLoadFailed": "无法读取运行环境，请重新打开对话框重试",
+      "noRunners": "暂无可用运行环境，请先启用运行器插件",
       "fields": {
         "name": "预设名称",
         "preset": "环境预设",
@@ -5682,7 +5690,6 @@
       "state": {
         "loading": "正在读取仓库内容…",
         "openingEditor": "正在准备编辑环境…",
-        "openingEditorHint": "编辑器就绪后将自动打开，无需重复点击。",
         "emptyDirectory": "该目录没有文件",
         "binary": "该文件不是可读文本，页面不展示内容。",
         "truncated": "文件较大，仅展示部分内容。"

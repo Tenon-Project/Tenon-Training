@@ -120,6 +120,7 @@
       }
     },
     "common": {
+      "retry": "再試行",
       "empty": "-",
       "unset": "未設定",
       "loading": "読み込み中...",
@@ -1953,6 +1954,7 @@
         "cpuUnavailable": "CPU ジョブをスケジュールできるオンラインノードがありません",
         "entrypointTooLong": "正規化後のエントリポイントコマンドは 500 文字以内にしてください",
         "datasetRequired": "データ利用プロファイルが選択されている場合、データセットバージョンの選択が必須です",
+        "runtimeInvalid": "有効な実行時間（0.01 以上、許可された最大値以下）を入力してください。",
         "capacityLoading": "クラスターリソースを読み込み中です。しばらくお待ちください",
         "capacityError": "クラスターリソースを読み込めませんでした。しばらくしてから再試行してください",
         "blockedTitle": "まだ送信できません。先に以下を完了してください："
@@ -2013,6 +2015,8 @@
         "manualNodes": "ノードを指定",
         "nodes": "トレーニングノード",
         "cpuModel": "CPU モデル",
+        "cpuArchitecture": "CPUアーキテクチャ",
+        "cpuModelUnknown": "未収集",
         "cpuCount": "vCPU",
         "ram": "メモリ",
         "nodeGpuCount": "GPU 基数",
@@ -2879,6 +2883,7 @@
       "defaultHead": "デフォルトブランチ"
     },
     "datasetFileTree": {
+      "more": "さらに読み込む",
       "parentDirectory": "上の階層へ",
       "loading": "ファイル一覧を読み込み中...",
       "summary": "{count} ファイル、合計 {size}",
@@ -3148,6 +3153,9 @@
         "newVersion": "現在の環境プリセットに新しい実行環境バージョンを追加します"
       },
       "currentPreset": "現在の環境プリセット",
+      "runnerLoading": "実行環境を読み込み中…",
+      "runnerLoadFailed": "実行環境を読み込めません。ダイアログを開き直してください。",
+      "noRunners": "利用可能な実行環境がありません。先にランナープラグインを有効にしてください。",
       "fields": {
         "name": "プリセット名",
         "preset": "環境プリセット",
@@ -5682,7 +5690,6 @@
       "state": {
         "loading": "リポジトリの内容を読み込み中…",
         "openingEditor": "エディターを準備しています…",
-        "openingEditorHint": "準備ができると自動的に開きます。",
         "emptyDirectory": "このディレクトリにファイルはありません",
         "binary": "このファイルは読み取り可能なテキストではないため表示されません。",
         "truncated": "ファイルサイズが大きいため、一部のみを表示しています。"

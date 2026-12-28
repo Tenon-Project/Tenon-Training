@@ -420,7 +420,9 @@ DATABASE_MODELS = [{'name': 'UserResourcePool',
              'is_symlink': {'type': 'bool', 'default': False},
              'link_target': {'type': 'str', 'max_length': 500, 'default': ''},
              'created_at': {'type': 'datetime', 'auto_now_add': True}},
-  'unique_together': [['version_id', 'path']]},
+  'unique_together': [['version_id', 'path']],
+  'indexes': [{'fields': ['version_id', 'path'], 'name': 'dataset_file_version_path_pattern_idx',
+               'opclasses': ['uuid_ops', 'varchar_pattern_ops']}]},
  {'name': 'DatasetConsumptionProfile',
   'table': 'dataset_consumption_profile',
   'fields': {'id': {'type': 'uuid', 'primary_key': True},
@@ -2618,7 +2620,7 @@ DATABASE_MODELS_BY_NAME["Dataset"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["DatasetFile"]["access"] = _plugin_access(
-    operations=("list", "create", "delete"),
+    operations=("list", "create", "create_many", "delete"),
     readable_fields=(
         "id", "version_id", "path", "blob_hash", "size_bytes", "mime_type",
         "is_symlink", "link_target", "created_at", "idempotency_key",
@@ -2628,13 +2630,17 @@ DATABASE_MODELS_BY_NAME["DatasetFile"]["access"] = _plugin_access(
         "is_symlink", "link_target",
     ),
     filters={
-        "id": ["eq"], "version_id": ["eq", "in"], "path": ["eq", "in"],
+        "id": ["eq"], "version_id": ["eq", "in"], "path": ["eq", "in", "startswith", "contains"],
+        "mime_type": ["startswith"],
         "blob_hash": ["eq", "in"], "is_symlink": ["eq"], "idempotency_key": ["eq"],
     }, ordering=("path", "created_at", "id"), max_page_size=500,
     idempotency_field="idempotency_key",
     named_queries=[{'name': 'project_blob_sizes', 'result': 'scalar', 'aggregate': 'count',
         'field': 'id', 'group_fields': ['blob_hash', 'size_bytes'], 'max_groups': 500,
-        'filters': {'blob_hash': ['in'], 'is_symlink': ['eq']}}],
+        'filters': {'blob_hash': ['in'], 'is_symlink': ['eq']}},
+        {'name': 'version_file_counts', 'result': 'scalar', 'aggregate': 'count',
+         'field': 'id', 'group_fields': ['version_id'], 'max_groups': 200,
+         'filters': {'version_id': ['in'], 'is_symlink': ['eq'], 'mime_type': ['startswith']}}],
 )
 DATABASE_MODELS_BY_NAME['DatasetFile']['relations'] = [{
     'name': 'version', 'target': 'DatasetVersion', 'direction': 'forward',
@@ -2643,7 +2649,7 @@ DATABASE_MODELS_BY_NAME['DatasetFile']['relations'] = [{
     'ordering': [], 'max_page_size': 1,
 }]
 DATABASE_MODELS_BY_NAME['DatasetBlobGrant']['access'] = _plugin_access(
-    operations=('list', 'create'),
+    operations=('list', 'create', 'create_many'),
     readable_fields=('id', 'project_id', 'blob_hash', 'size_bytes'),
     writable_fields=('project_id', 'blob_hash', 'size_bytes'),
     filters={'project_id': ['eq'], 'blob_hash': ['in']},

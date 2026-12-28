@@ -17,6 +17,7 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_plugin(monkeypatch):
+    """绑定已声明的 worker 插件。"""
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
@@ -24,6 +25,7 @@ class _StoragePlugin:
     """提供代码包测试所需的受控对象存储桩。"""
 
     def __init__(self) -> None:
+        """初始化对象表、任务记录与委托接收记录。"""
         self.enqueued: list[tuple[str, str, dict[str, object], str]] = []
         self.objects: dict[str, dict[str, object]] = {}
         self.deleted_objects: list[str] = []
@@ -79,6 +81,7 @@ class _StoragePlugin:
         return 'task-code-snapshot'
 
     def host_accept_secret_delegation(self, token: str, **expectations) -> SecretDelegationAcceptance:
+        """校验委托期望并返回受控的委托接受结果。"""
         self.accepted_delegations.append(token)
         assert expectations == {
             'expected_target_namespace': self.delegation_namespace,
@@ -103,6 +106,7 @@ class _StoragePlugin:
 
 
 def _bind_data(plugin: _StoragePlugin) -> None:
+    """绑定声明式数据上下文。"""
     F.bind_declared_data_context(plugin)
 
 
@@ -264,6 +268,7 @@ def test_repository_rejects_credential_in_url() -> None:
     ),
 )
 def test_git_url_rejects_non_deploy_key_ssh_userinfo(url: str) -> None:
+    """非部署密钥用户的 SSH userinfo 必须拒绝。"""
     with pytest.raises(_service().ValidationError):
         _service()._validate_git_url(url)
 
@@ -293,6 +298,7 @@ def test_git_url_allows_http_only_for_loopback_hosts(url: str, accepted: bool) -
 
 @pytest.mark.django_db(transaction=True)
 def test_register_managed_repository_is_idempotent_with_caller_selected_id() -> None:
+    """调用方自选仓库 ID 的登记必须幂等且外部标识与内部主键分离。"""
     project = F.make_project(owner_user_id=81021, pool_total='100')
     repository_id = str(uuid.uuid4())
     actor = F.actor(81021)
@@ -324,6 +330,7 @@ def test_register_managed_repository_is_idempotent_with_caller_selected_id() -> 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize('mode', ['superuser_owner', 'owner_claim', 'superuser_nonmember', 'viewer', 'actor_mismatch'])
 def test_workspace_managed_registration_has_no_claimed_admin_or_read_only_bypass(monkeypatch, mode, _declared_plugin):
+    """工作区托管仓库登记无超管/只读角色旁路，越权身份全部拒绝。"""
     from backend.exceptions import IDORError
     from src.plugin_sdk.system.users import CurrentUserProfile
 
@@ -372,6 +379,7 @@ def test_workspace_managed_registration_rejects_service_actor(monkeypatch, _decl
 
 @pytest.mark.django_db(transaction=True)
 def test_register_managed_repository_migrates_url_for_same_managed_identity() -> None:
+    """同一托管身份的重复登记迁移克隆地址且不产生新行。"""
     project = F.make_project(owner_user_id=81026, pool_total='100')
     repository_id = str(uuid.uuid4())
     actor = F.actor(81026)
@@ -400,6 +408,7 @@ def test_register_managed_repository_migrates_url_for_same_managed_identity() ->
 
 @pytest.mark.django_db(transaction=True)
 def test_local_repository_without_external_id_keeps_internal_public_id() -> None:
+    """无外部标识的本地仓库使用内部主键作为公开 ID。"""
     project = F.make_project(owner_user_id=81025, pool_total='100')
     row = F.get_model('CodeRepository').objects.create(
         project_id=project.id, url='https://git.panel.example.com/local/history.git',
@@ -414,6 +423,7 @@ def test_local_repository_without_external_id_keeps_internal_public_id() -> None
 
 @pytest.mark.django_db(transaction=True)
 def test_register_managed_repository_rejects_idempotency_conflict() -> None:
+    """同 ID 换项目重登记被幂等冲突拒绝。"""
     project = F.make_project(owner_user_id=81022, pool_total='100')
     repository_id = str(uuid.uuid4())
     actor = F.actor(81022)
@@ -439,6 +449,7 @@ def test_register_managed_repository_rejects_idempotency_conflict() -> None:
 def test_code_snapshot_plugin_apis_create_and_read_only_actor_project(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """快照插件 API 创建幂等且仅允许归属项目成员读取。"""
     project = F.make_project(owner_user_id=81023, pool_total='100')
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     monkeypatch.setattr(_service(), '_get_plugin', lambda: plugin)
@@ -479,6 +490,7 @@ def test_code_snapshot_plugin_apis_create_and_read_only_actor_project(
 def test_managed_snapshot_accepts_target_bound_secret_delegation_before_queue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """托管快照在排队前接受目标绑定的凭据委托并落库引用。"""
     project = F.make_project(owner_user_id=81025, pool_total='100')
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     plugin.delegation_namespace = f'project-{project.id}'
@@ -525,6 +537,7 @@ def test_managed_snapshot_accepts_target_bound_secret_delegation_before_queue(
 def test_job_submit_plugin_api_maps_workspace_snapshot_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """作业提交插件 API 映射工作区快照来源与项目归属。"""
     from backend.services import job_query
     from src.plugin_sdk.system.users import UserAccountStatusResponse, UserPermissionCheckResponse
 
@@ -653,6 +666,7 @@ def test_upload_package_requires_complete_before_snapshot(monkeypatch: pytest.Mo
 
 @pytest.mark.django_db(transaction=True)
 def test_failed_enqueue_is_reported_and_cannot_return_a_stale_pending_upload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """入队失败可见为 failed 且脱敏，重放不重复建快照行。"""
     project = F.make_project(owner_user_id=81101)
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     monkeypatch.setattr(_service(), '_get_plugin', lambda: plugin)
@@ -662,6 +676,7 @@ def test_failed_enqueue_is_reported_and_cannot_return_a_stale_pending_upload(mon
     attempts = []
 
     def unavailable(*args, **kwargs):
+        """注入入队失败并断言不在事务内。"""
         from django.db import connection
         assert not connection.in_atomic_block
         attempts.append(args)
@@ -686,6 +701,7 @@ def test_failed_enqueue_is_reported_and_cannot_return_a_stale_pending_upload(mon
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize('result', ['ready', 'failed', 'ready_ack_lost'])
 def test_completion_reads_worker_result_committed_before_enqueue_returns(monkeypatch: pytest.MonkeyPatch, result: str) -> None:
+    """完成接口读取入队前已提交的 Worker 结果并处理确认丢失。"""
     project = F.make_project(owner_user_id=81102)
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     monkeypatch.setattr(_service(), '_get_plugin', lambda: plugin)
@@ -699,6 +715,7 @@ def test_completion_reads_worker_result_committed_before_enqueue_returns(monkeyp
     monkeypatch.setattr(code_snapshot_worker, '_get_plugin', lambda: plugin)
 
     def consume(*args, **kwargs):
+        """同步消费队列并按参数模拟 Worker 结果与确认丢失。"""
         from django.db import connection
         assert not connection.in_atomic_block
         completed = code_snapshot_worker.materialize_code_snapshot(args[2])
@@ -724,6 +741,7 @@ def test_completion_reads_worker_result_committed_before_enqueue_returns(monkeyp
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize('keeps_changing', [False, True])
 def test_completion_version_recheck_handles_a_worker_commit_between_reads(monkeypatch: pytest.MonkeyPatch, keeps_changing: bool) -> None:
+    """完成接口对版本复检处理读取间隙的 Worker 提交。"""
     from src.plugin_sdk.data import RepositoryClient
 
     project = F.make_project(owner_user_id=81103)
@@ -740,6 +758,7 @@ def test_completion_version_recheck_handles_a_worker_commit_between_reads(monkey
     digest = hashlib.sha256(b'archive').hexdigest()
 
     def interleaved(client, *, key, **kwargs):
+        """在读取间隙注入版本或状态变更模拟竞态。"""
         if str(key.id) == snapshot_id:
             reads.append(key.id)
             if keeps_changing or len(reads) == 1:
@@ -773,6 +792,7 @@ def test_completion_version_recheck_handles_a_worker_commit_between_reads(monkey
 
 @pytest.mark.django_db(transaction=True)
 def test_ready_upload_rejects_non_ready_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """快照非 ready 时完成接口拒绝且不改状态。"""
     project = F.make_project(owner_user_id=81038, pool_total='100')
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     monkeypatch.setattr(_service(), '_get_plugin', lambda: plugin)
@@ -795,6 +815,7 @@ def test_ready_upload_rejects_non_ready_snapshot(monkeypatch: pytest.MonkeyPatch
 def test_list_snapshots_maps_managed_repository_ids_in_one_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """快照列表把托管仓库公开 ID 映射收敛为一次批量查询。"""
     project = F.make_project(owner_user_id=81039, pool_total='100')
     F.make_host_actor_user(81039)
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
@@ -822,6 +843,7 @@ def test_list_snapshots_maps_managed_repository_ids_in_one_batch(
     original_public_ids = CodeDeliveryRepository.repository_public_ids
 
     def capture_public_ids(self, repository_ids: tuple[str, ...]) -> dict[str, str]:
+        """记录批量调用参数并透传原实现。"""
         batch_calls.append(repository_ids)
         return original_public_ids(self, repository_ids)
 
@@ -838,6 +860,7 @@ def test_list_snapshots_maps_managed_repository_ids_in_one_batch(
 
 @pytest.mark.django_db(transaction=True)
 def test_snapshot_upload_public_ids_are_batched_and_project_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """快照上传包公开 ID 批量映射且跨项目记录被过滤。"""
     project = F.make_project(owner_user_id=81040)
     foreign_project = F.make_project(owner_user_id=81041)
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
@@ -862,6 +885,7 @@ def test_snapshot_upload_public_ids_are_batched_and_project_scoped(monkeypatch: 
     original = CodeDeliveryRepository.upload_public_ids
 
     def capture(self, project_id: str, upload_ids: tuple[str, ...]) -> dict[str, str]:
+        """记录批量调用参数并透传原实现。"""
         calls.append((project_id, upload_ids))
         return original(self, project_id, upload_ids)
 
@@ -877,12 +901,14 @@ def test_snapshot_upload_public_ids_are_batched_and_project_scoped(monkeypatch: 
 
 @pytest.mark.django_db(transaction=True)
 def test_upload_public_ids_respect_host_filter_batch_limit(monkeypatch):
+    """上传包公开 ID 映射遵守宿主过滤器批量上限并分批。"""
     from backend.repositories import code_delivery
 
     calls = []
     identifiers = tuple(str(uuid.uuid4()) for _ in range(201))
 
     def read(repository, *, filters, fields):
+        """桩：断言项目过滤与批量上限并返回映射。"""
         assert filters[0].field == 'project_id' and filters[0].value == 'project-a'
         ids = filters[1].value
         assert 0 < len(ids) <= 200
@@ -906,6 +932,7 @@ def test_repository_public_ids_respect_host_filter_batch_limit(monkeypatch):
     batches = []
 
     def read(repository, *, filters, fields):
+        """桩：断言批量上限并按 ID 伪造仓库行。"""
         ids = filters[0].value
         assert 0 < len(ids) <= 200
         batches.append(ids)
@@ -928,6 +955,7 @@ def test_repository_public_ids_respect_host_filter_batch_limit(monkeypatch):
 def test_upload_package_limits_inflight_reservations_per_user_and_project(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """在途上传预约受用户与项目双上限约束。"""
     project = F.make_project(owner_user_id=81032, pool_total='100')
     actor = F.actor(81032)
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
@@ -956,6 +984,7 @@ def test_upload_package_limits_inflight_reservations_per_user_and_project(
 def test_failed_uploads_do_not_consume_inflight_admission_slot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """失败上传不占用在途准入名额。"""
     project = F.make_project(owner_user_id=81035, pool_total='100')
     actor = F.actor(81035)
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
@@ -987,6 +1016,7 @@ def test_failed_uploads_do_not_consume_inflight_admission_slot(
 def test_expired_pending_uploads_are_released_during_admission(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """准入时释放过期待上传预约并转入清理状态。"""
     project = F.make_project(owner_user_id=81036, pool_total='100')
     actor = F.actor(81036)
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
@@ -1024,6 +1054,7 @@ def test_expired_pending_uploads_are_released_during_admission(
 
 @pytest.mark.django_db(transaction=True)
 def test_concurrent_upload_admission_allows_only_one_at_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """并发上传准入在限额下仅放行一个预约。"""
     project = F.make_project(owner_user_id=81037, pool_total='100')
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     monkeypatch.setattr(_service(), '_get_plugin', lambda: plugin)
@@ -1032,6 +1063,7 @@ def test_concurrent_upload_admission_allows_only_one_at_limit(monkeypatch: pytes
     barrier = threading.Barrier(2)
 
     def submit(index: int) -> str:
+        """并发提交上传包并归一返回结果。"""
         barrier.wait(timeout=5)
         try:
             result = _service().prepare_upload_package(
@@ -1056,6 +1088,7 @@ def test_concurrent_upload_admission_allows_only_one_at_limit(monkeypatch: pytes
 def test_stale_code_upload_cleanup_deletes_object_before_releasing_reservation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """过期上传清理先删对象再释放预约并标记 expired。"""
     project = F.make_project(owner_user_id=81033, pool_total='100')
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     monkeypatch.setattr(_service(), '_get_plugin', lambda: plugin)
@@ -1086,6 +1119,7 @@ def test_stale_code_upload_cleanup_deletes_object_before_releasing_reservation(
 def test_code_upload_plugin_api_is_project_bound_and_returns_direct_put(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """上传包插件 API 绑定项目归属并返回直传地址。"""
     project = F.make_project(owner_user_id=81035, pool_total='100')
     other = F.make_project(owner_user_id=81035, pool_total='100')
     actor = F.actor(81035)

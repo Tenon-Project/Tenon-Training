@@ -1,6 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 import JobResourceSelector from '@plugin/components/JobResourceSelector.vue'
+import { nodeCpuArchitecture, nodeCpuModel, matchesComputeTotal } from '@plugin/composables/matchingGpuCapacity.ts'
 
 const stubs = {
   VAlert: { template: '<aside><slot /></aside>' },
@@ -43,6 +44,18 @@ describe('JobResourceSelector', () => {
     expect(wrapper.get('[data-test="gpu-count-select"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.text()).toContain('提交后将排队等待')
     expect(wrapper.text()).not.toContain('当前没有可调度的 GPU')
+  })
+
+  it('keeps architecture separate from CPU branding for current and legacy snapshots', () => {
+    const current = { cpu_architecture: 'x86_64', cpu_model: 'AMD EPYC 7543' }
+    const legacy = { cpu_model: 'aarch64' }
+    expect(nodeCpuArchitecture(current)).toBe('x86_64')
+    expect(nodeCpuModel(current)).toBe('AMD EPYC 7543')
+    expect(nodeCpuArchitecture(legacy)).toBe('aarch64')
+    expect(nodeCpuModel(legacy)).toBe('')
+    const selector = { kind: 'gpu' as const, vendor: 'nvidia', gpuCount: 1, minMemoryGb: 0, cpuArchitecture: 'amd64', cpuModel: 'AMD EPYC 7543' }
+    expect(matchesComputeTotal(current, selector)).toBe(true)
+    expect(matchesComputeTotal(legacy, selector)).toBe(false)
   })
 
   it('disables GPU selection when the scheduler has no available inventory', () => {

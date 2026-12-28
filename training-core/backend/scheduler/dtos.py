@@ -64,6 +64,7 @@ class NodeCapacityDTO:
     memory_bytes: int = 0
     free_cpu_count: int = 0
     free_memory_bytes: int = 0
+    cpu_architecture: str = ""
 
 
 @dataclass(frozen=True)

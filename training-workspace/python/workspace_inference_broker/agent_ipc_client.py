@@ -9,8 +9,11 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 
+# 允许向 Agent 申请准入的推理协议族。
 _PROTOCOLS = frozenset({"openai_chat", "openai_responses", "anthropic_messages"})
+# 结算允许的结果枚举，覆盖正常完成与各类中止场景。
 _SETTLEMENT_OUTCOMES = frozenset({"completed", "timeout", "client_disconnect", "upstream_error", "response_limit", "usage_invalid"})
+# 单条 IPC 消息的字节上限，请求与响应同口径限制。
 _MAXIMUM_MESSAGE_BYTES = 16 * 1024
 
 
@@ -19,6 +22,8 @@ class AgentBrokerControlError(RuntimeError):
 
 
 class AgentBrokerControlClient:
+    """Broker 侧调用 Agent admission socket 的客户端，负责绑定校验与响应复核。"""
+
     def __init__(
         self,
         *,
@@ -28,6 +33,18 @@ class AgentBrokerControlClient:
         fencing_epoch: int,
         timeout_seconds: int = 15,
     ) -> None:
+        """保存工作区绑定参数并校验其合法性。
+
+        Args:
+            socket_path: Agent admission socket 的绝对路径。
+            workspace_id: 工作区 UUID 字符串。
+            lease_id: 租约 UUID 字符串。
+            fencing_epoch:  fencing 纪元，必须为正整数。
+            timeout_seconds: 单次交互超时秒数，取值 1 到 30。
+
+        Raises:
+            AgentBrokerControlError: socket 路径、绑定标识、纪元或超时不合法。
+        """
         if not isinstance(socket_path, Path) or not socket_path.is_absolute():
             raise AgentBrokerControlError("Broker control socket is invalid")
         self._socket = socket_path
@@ -49,6 +66,21 @@ class AgentBrokerControlClient:
         request_sha256: str,
         stream: bool,
     ) -> dict[str, object]:
+        """向 Agent 申请一次推理准入，换取短期凭据与 run_id。
+
+        Args:
+            capability: Agent 下发的不透明 capability 令牌。
+            protocol: 推理协议族，须属于 _PROTOCOLS。
+            model_id: 目标模型标识。
+            request_sha256: 请求体的 SHA-256 十六进制摘要。
+            stream: 是否流式请求。
+
+        Returns:
+            Agent 返回的准入数据字典。
+
+        Raises:
+            AgentBrokerControlError: 请求字段非法、控制通道不可用，或准入被拒。
+        """
         if (
             not isinstance(capability, str)
             or not 43 <= len(capability) <= 256
@@ -80,6 +112,19 @@ class AgentBrokerControlClient:
         usage: Mapping[str, int],
         outcome: str,
     ) -> dict[str, object]:
+        """向 Agent 上报一次运行的用量结算结果。
+
+        Args:
+            run_id: 准入返回的运行 ID。
+            usage: 输入/输出/总 token 数，总和必须等于输入加输出。
+            outcome: 结算结果枚举，须属于 _SETTLEMENT_OUTCOMES。
+
+        Returns:
+            Agent 返回的结算数据字典。
+
+        Raises:
+            AgentBrokerControlError: 结算字段非法、控制通道不可用，或结算被拒。
+        """
         if (
             outcome not in _SETTLEMENT_OUTCOMES
             or not isinstance(usage, Mapping)
@@ -95,6 +140,15 @@ class AgentBrokerControlClient:
         }))
 
     def _request(self, message_type: str, payload: Mapping[str, object]) -> dict[str, object]:
+        """组装带绑定标识、nonce 与截止时间的 IPC 请求信封。
+
+        Args:
+            message_type: 消息类型，admit 或 settle。
+            payload: 业务载荷。
+
+        Returns:
+            可直接序列化的请求字典。
+        """
         deadline = int(time.time() * 1000) + self._timeout * 1000
         return {
             "workspace_id": self._workspace_id,
@@ -107,6 +161,18 @@ class AgentBrokerControlClient:
         }
 
     async def _exchange(self, request: Mapping[str, object]) -> dict[str, object]:
+        """完成一次请求/响应交换，并逐项复核响应与请求的绑定一致性。
+
+        Args:
+            request: 已组装好的请求信封。
+
+        Returns:
+            响应中的 data 字段内容。
+
+        Raises:
+            AgentBrokerControlError: 请求超限或不可序列化、socket 不可用、响应超限或
+                非 JSON、字段集合不符、绑定标识/nonce/ok 不一致，或 ok 非 True。
+        """
         try:
             encoded = json.dumps(request, separators=(",", ":")).encode("utf-8")
         except (TypeError, ValueError, UnicodeError):
@@ -157,6 +223,18 @@ class AgentBrokerControlClient:
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验取值是规范书写的 UUID 字符串并原样返回。
+
+    Args:
+        value: 待校验取值。
+        field: 字段名，仅用于错误信息定位。
+
+    Returns:
+        规范形式的小写 UUID 字符串。
+
+    Raises:
+        AgentBrokerControlError: 取值非字符串、无法解析或不是规范写法。
+    """
     if type(value) is not str:
         raise AgentBrokerControlError(f"Broker control {field} is invalid")
     try:

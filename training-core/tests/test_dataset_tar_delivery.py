@@ -186,6 +186,7 @@ def test_blob_stream_reader_reads_in_chunks():
     original = storage.read_range
 
     def _spy(key_, *, offset, length):
+        """记录区间读取调用并透传到内存存储。"""
         calls.append((offset, length))
         return original(key_, offset=offset, length=length)
 

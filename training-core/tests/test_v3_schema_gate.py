@@ -30,8 +30,15 @@ def _previous_migration_stem(migrations: list[Path], migration: Path) -> str:
     return migrations[index - 1].stem
 
 
+def _remove_dataset_prefix_index(by_name: dict[str, dict[str, object]]) -> None:
+    model = by_name['DatasetFile']
+    model['indexes'] = [i for i in model['indexes'] if i.get('name') != 'dataset_file_version_path_pattern_idx']
+
+
 def _remove_after_0068_additions(by_name: dict[str, dict[str, object]]) -> None:
     """Reverse explicit, later additive migrations for the historical schema tests."""
+    # 0083: version-scoped path prefix index.
+    _remove_dataset_prefix_index(by_name)
     # 0082: nullable multi-pool binding. 0080: native SSH synchronization.
     by_name['Project']['fields'].pop('default_resource_pools_json')
     if 'GitSshKey' in by_name:
@@ -2197,6 +2204,14 @@ def test_project_multiple_resource_pool_migration_is_exact_and_generator_is_idem
     old = _migration_assignments(prior)['PLUGIN_MODEL_STATE']
     migration = _migration_assignments(current)
     expected = _safe_model_state(DATABASE_MODELS + SCHEDULER_DATABASE_MODELS)
+    expected_by_name = {model['name']: model for model in expected}
+    _remove_dataset_prefix_index(expected_by_name)
+    # DatasetFile paging grants were introduced after 0082. This migration
+    # changed the Project resource pool field and its access, not DatasetFile.
+    previous_dataset_file = next(model for model in old if model['name'] == 'DatasetFile')
+    expected_by_name['DatasetFile']['access'] = previous_dataset_file['access']
+    previous_blob_grant = next(model for model in old if model['name'] == 'DatasetBlobGrant')
+    expected_by_name['DatasetBlobGrant']['access'] = previous_blob_grant['access']
     assert normalize_database_models(migration['PLUGIN_MODEL_STATE']) == normalize_database_models(expected)
     assert migration['DEPENDENCIES'] == [prior.stem]
     assert migration['OPERATIONS'] == [{'operation': 'add_field', 'model': 'Project', 'field': 'default_resource_pools_json'}]
@@ -2208,6 +2223,34 @@ def test_project_multiple_resource_pool_migration_is_exact_and_generator_is_idem
     target.mkdir(parents=True)
     shutil.copy2(current, target / current.name)
     assert generate_plugin_model_migration('training-core', tmp_path, expected) == ''
+    assert list(target.iterdir()) == [target / current.name]
+
+
+def test_dataset_path_prefix_migration_is_exact_and_generator_is_idempotent(tmp_path):
+    from src.apps.plugin.core.database import normalize_database_models
+    from src.apps.plugin.core.migrations import build_model_migration_operations, generate_plugin_model_migration
+    from backend.model_definitions import DATABASE_MODELS
+    from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS
+
+    directory = Path(__file__).resolve().parents[1] / 'backend' / 'plugin_migrations'
+    previous = next(directory.glob('0082_auto_*.py'))
+    current = next(directory.glob('0083_auto_*.py'))
+    prior_state = _migration_assignments(previous)['PLUGIN_MODEL_STATE']
+    migration = _migration_assignments(current)
+    expected = copy.deepcopy(prior_state)
+    model = next(item for item in expected if item['name'] == 'DatasetFile')
+    model['indexes'].append({'fields': ['version_id', 'path'], 'name': 'dataset_file_version_path_pattern_idx',
+                             'opclasses': ['uuid_ops', 'varchar_pattern_ops']})
+    assert migration['DEPENDENCIES'] == [previous.stem]
+    assert migration['OPERATIONS'] == [{'operation': 'alter_indexes', 'model': 'DatasetFile'}]
+    assert migration['PLUGIN_MODEL_STATE'] == expected
+    assert build_model_migration_operations(prior_state, expected) == migration['OPERATIONS']
+    declared = normalize_database_models(DATABASE_MODELS + SCHEDULER_DATABASE_MODELS)
+    assert sorted(normalize_database_models(expected), key=lambda m: m['name']) == sorted(declared, key=lambda m: m['name'])
+    target = tmp_path / 'backend' / 'plugin_migrations'
+    target.mkdir(parents=True)
+    shutil.copy2(current, target / current.name)
+    assert generate_plugin_model_migration('training-core', tmp_path, DATABASE_MODELS + SCHEDULER_DATABASE_MODELS) == ''
     assert list(target.iterdir()) == [target / current.name]
 
 

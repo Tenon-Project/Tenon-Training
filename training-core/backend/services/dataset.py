@@ -655,6 +655,31 @@ def _summary_status(value: object, *, default: str) -> str:
     return normalized or default
 
 
+def _dataset_file_counts(
+    version_ids: tuple[str, ...], *, images_only: bool = False, non_symlinks: bool = False,
+) -> dict[str, int]:
+    """只聚合已授权版本的文件数量；每批最多 200 组，不读取文件明细。"""
+    ids = tuple(dict.fromkeys(str(value) for value in version_ids if value))
+    result: dict[str, int] = {}
+    for offset in range(0, len(ids), 200):
+        batch = ids[offset:offset + 200]
+        filters = [DataFilter('version_id', 'in', batch)]
+        if non_symlinks or images_only:
+            filters.append(DataFilter('is_symlink', 'eq', False))
+        if images_only:
+            filters.append(DataFilter('mime_type', 'startswith', 'image/'))
+        grouped = _data().repository('DatasetFile').query_named(NamedQueryRequest(
+            'version_file_counts', filters=DataPredicate.all_of(*filters),
+        ))
+        for row in grouped.records:
+            version_id = str(row.fields.get('version_id', ''))
+            count = row.fields.get('value')
+            if version_id not in batch or version_id in result or type(count) is not int or count < 0:
+                raise ValidationError('数据集文件聚合结果无效')
+            result[version_id] = count
+    return result
+
+
 def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[DatasetListSummaryDTO, ...]:
     """返回 P08 列表所需的项目内真实数据摘要。
 
@@ -672,14 +697,7 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
         ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
     )
     version_ids = tuple(str(row.id) for row in versions)
-    files = tuple(
-        file_row
-        for offset in range(0, len(version_ids), 200)
-        for file_row in repository.all(
-            'DatasetFile', (DataFilter('version_id', 'in', version_ids[offset:offset + 200]),),
-            ordering=(DataSort('path'), DataSort('id')),
-        )
-    )
+    files_by_version = _dataset_file_counts(version_ids)
     branches = tuple(
         branch
         for offset in range(0, len(dataset_ids), 200)
@@ -717,10 +735,6 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
         dataset_id = str(version.dataset_id)
         versions_by_dataset.setdefault(dataset_id, []).append(version)
         version_to_dataset[str(version.id)] = dataset_id
-    files_by_version: dict[str, int] = {}
-    for file_row in files:
-        version_id = str(file_row.version_id)
-        files_by_version[version_id] = files_by_version.get(version_id, 0) + 1
     branches_by_dataset: dict[str, list] = {dataset_id: [] for dataset_id in dataset_ids}
     for branch in branches:
         branches_by_dataset.setdefault(str(branch.dataset_id), []).append(branch)
@@ -1534,6 +1548,26 @@ def _sdk_file_storage(plugin):
     return storage
 
 
+def _prepare_entries(plugin, *, project_id, dataset_id, version, files):
+    authorized_hashes = _authorized_cas_hashes(project_id, files)
+    file_entries = []
+    for item in files:
+        skip_upload = _cas_hit_for_file(plugin, item, authorized_hashes=authorized_hashes)
+        file_entries.append({
+            'path': item.path,
+            'size_bytes': item.size_bytes,
+            'content_type': item.content_type,
+            'sha256': item.sha256,
+            'chunk_count': max(1, (item.size_bytes + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE),
+            'object_key': _directory_final_object_key(project_id, dataset_id, version, item.path),
+            'file_id': _directory_file_id(item.path),
+            'skip_upload': skip_upload,
+            'upload_required': not skip_upload,
+            'dedupe_object_key': _cas_object_key(item.sha256) if skip_upload else '',
+        })
+    return {'files': file_entries}
+
+
 def prepare_directory_upload(
     actor: ActorContext,
     *,
@@ -1559,25 +1593,8 @@ def prepare_directory_upload(
     expires_at = int(time.time()) + 3600
     total_size = sum(item.size_bytes for item in normalized)
     plugin = _storage_plugin()
-    authorized_hashes = _authorized_cas_hashes(project_id, normalized)
-    file_entries = []
-    upload_required_bytes = 0
-    for item in normalized:
-        skip_upload = _cas_hit_for_file(plugin, item, authorized_hashes=authorized_hashes)
-        if not skip_upload:
-            upload_required_bytes += item.size_bytes
-        file_entries.append({
-            'path': item.path,
-            'size_bytes': item.size_bytes,
-            'content_type': item.content_type,
-            'sha256': item.sha256,
-            'chunk_count': max(1, (item.size_bytes + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE),
-            'object_key': _directory_final_object_key(project_id, dataset_id, version, item.path),
-            'file_id': _directory_file_id(item.path),
-            'skip_upload': skip_upload,
-            'upload_required': not skip_upload,
-            'dedupe_object_key': _cas_object_key(item.sha256) if skip_upload else '',
-        })
+    file_entries = _prepare_entries(plugin, project_id=project_id, dataset_id=dataset_id, version=version, files=normalized)['files']
+    upload_required_bytes = sum(item['size_bytes'] for item in file_entries if item['upload_required'])
     # 配额按「本次实际新写入字节」校验：CAS 命中的文件在新版本里只增加索引行，
     # 不占额外对象存储，因此不能计入配额，否则增量上传 50G 数据集的第 2 版
     # 会被误判为超出限额。
@@ -1660,21 +1677,36 @@ def _read_directory_pack(plugin, *, prefix, identity, group):
     return entries
 
 
-def _materialize_packed_file(plugin, item, *, project_id, data=None, cached=False):
+def _flush_packed_files(plugin, project_id, pending, *, authorized_hashes=frozenset()):
+    if not pending:
+        return
+    _sdk_storage(plugin).write_verified_many(tuple(
+        (_cas_object_key(item.sha256), data, item.sha256) for item, data in pending))
+    repository = _data().repository('DatasetBlobGrant')
+    rebuilding = {item.sha256 for item, _ in pending if item.sha256 in authorized_hashes}
+    existing = set()
+    if rebuilding:
+        page = repository.list(DataQuery(filters=(DataFilter('project_id', 'eq', project_id),
+            DataFilter('blob_hash', 'in', tuple(sorted(rebuilding)))), page=1, page_size=500,
+            select=('blob_hash', 'size_bytes')))
+        existing = {(row.fields['blob_hash'], row.fields['size_bytes']) for row in page.records}
+    entries = tuple(
+        (stable_key('dataset-blob-grant', project_id, item.sha256, item.size_bytes),
+         CreateRecord({'project_id': project_id, 'blob_hash': item.sha256, 'size_bytes': item.size_bytes}))
+        for item, _ in pending if (item.sha256, item.size_bytes) not in existing)
+    if entries:
+        repository.create_many(entries)
+
+
+def _materialize_packed_file(plugin, item, *, project_id, data=None, cached=False, pending=None):
     key = _cas_object_key(item.sha256)
     if not cached:
         if data is None or len(data) != item.size_bytes or hashlib.sha256(data).hexdigest() != item.sha256:
             raise ValidationError('上传文件包内容校验失败')
-        storage = _sdk_storage(plugin)
-        # The untrusted staging object is never copied directly: these are the bytes
-        # already validated in memory. Existing CAS content remains immutable by convention.
-        existing = storage.head(key)
-        if existing is None:
-            storage.write(key, data, content_type='application/octet-stream')
-        elif (_metadata_size_value(existing) != item.size_bytes
-                or storage.sha256(key) != item.sha256):
-            raise ValidationError('已有文件对象内容不匹配')
-        _record_verified_blob(project_id, item.sha256, item.size_bytes)
+        if pending is None:
+            _flush_packed_files(plugin, project_id, [(item, data)])
+        else:
+            pending.append((item, data))
     return {'path': item.path, 'size_bytes': item.size_bytes,
         'mime_type': mimetypes.guess_type(item.path)[0] or item.content_type or '',
         'content_type': item.content_type, 'blob_hash': item.sha256, 'object_key': key}
@@ -3003,14 +3035,21 @@ def _hash_and_upload_blob(plugin, file_obj, declared_size: int) -> Tuple[str, in
 
 
 def _batch_upsert_files(version_id, entries: list) -> int:
-    """批量 upsert DatasetFile 行，避免 N+1 的 update_or_create。
-
-    策略：先 delete 该 version_id 下与 entries.path 重叠的行，再 bulk_create。
-    幂等性：同一条目被多次索引时不会产生重复。
-    """
+    """Upsert the declared file index without changing identical historical rows."""
     if not entries:
         return 0
-    paths = tuple(str(entry['path']) for entry in entries)
+    by_path = {}
+    for entry in entries:
+        path = str(entry['path'])
+        values = {'version_id': str(version_id), 'path': path,
+            'blob_hash': entry.get('blob_hash', ''), 'size_bytes': int(entry.get('size_bytes', 0)),
+            'mime_type': entry.get('mime_type', ''), 'is_symlink': bool(entry.get('is_symlink', False)),
+            'link_target': entry.get('link_target', '')}
+        if path in by_path and by_path[path] != values:
+            raise ValidationError('文件索引包含冲突的重复路径')
+        by_path[path] = values
+    paths = tuple(by_path)
+    unchanged = set()
     with _data().transaction() as transaction_data:
         repository = _repository(transaction_data)
         for offset in range(0, len(paths), 200):
@@ -3019,18 +3058,19 @@ def _batch_upsert_files(version_id, entries: list) -> int:
                 DataFilter('path', 'in', paths[offset:offset + 200]),
             ), maximum=200)
             for row in existing:
-                repository.delete(row)
-        for entry in entries:
-            path = str(entry['path'])
-            repository.create('DatasetFile', {
-                'version_id': str(version_id), 'path': path,
-                'blob_hash': entry.get('blob_hash', ''),
-                'size_bytes': int(entry.get('size_bytes', 0)),
-                'mime_type': entry.get('mime_type', ''),
-                'is_symlink': bool(entry.get('is_symlink', False)),
-                'link_target': entry.get('link_target', ''),
-            }, write_key=stable_key('dataset-file', version_id, path))
-    return len(entries)
+                values = by_path[row.path]
+                if (row.blob_hash == values['blob_hash'] and row.size_bytes == values['size_bytes']
+                        and row.mime_type == values['mime_type'] and row.is_symlink == values['is_symlink']
+                        and row.link_target == values['link_target']):
+                    unchanged.add(row.path)
+                else:
+                    repository.delete(row)
+        target = transaction_data.repository('DatasetFile')
+        pending = tuple((stable_key('dataset-file', version_id, path), CreateRecord(by_path[path]))
+                        for path in paths if path not in unchanged)
+        for offset in range(0, len(pending), 200):
+            target.create_many(pending[offset:offset + 200])
+    return len(paths)
 
 
 def _index_tar_archive(plugin, version_id, local_path: str, deadline: float) -> int:
@@ -3269,7 +3309,7 @@ def _enqueue_dataset_index(version_id, manifest_object_key: str) -> str:
                 'version_id': _C.to_uuid_str(version_id),
                 'manifest_object_key': str(manifest_object_key),
             },
-            idempotency_key=f'dataset-index:{_C.to_uuid_str(version_id)}:{manifest_object_key}',
+            idempotency_key=stable_key(f'dataset-index:{_C.to_uuid_str(version_id)}', manifest_object_key),
         )
     except Exception as exc:
         Log.warning(f'[training-core/dataset] enqueue index failed for version {version_id}: {exc}')
@@ -3349,12 +3389,12 @@ def _index_single_file(plugin, version_id, local_path: str, manifest_object_key:
     }])
 
 
-def list_version_tree(actor: ActorContext, version_id: str, *, prefix: str = '', recursive: bool = False, expected_project_id: Optional[str] = None, expected_dataset_id: Optional[str] = None) -> List[dict]:
+def list_version_tree(actor: ActorContext, version_id: str, *, page=1, page_size=200, summary=False, overview=False, search='', file_path='', metadata=None, prefix: str = '', recursive: bool = False, expected_project_id: Optional[str] = None, expected_dataset_id: Optional[str] = None) -> List[dict]:
     """列出某版本的文件树。
 
     - prefix=''       → 返回根目录的直接子项
     - prefix='data/'  → 返回 data/ 下的直接子项
-    - recursive=True  → 返回扁平全量文件列表（不聚合目录）
+    - recursive=True  → 返回扁平分页文件列表（不聚合目录）
     """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
@@ -3367,15 +3407,20 @@ def list_version_tree(actor: ActorContext, version_id: str, *, prefix: str = '',
     if expected_dataset_id is not None and not _same_uuid_text(version.dataset_id, expected_dataset_id):
         raise ValidationError('版本不属于指定数据集')
     norm_prefix = (prefix or '').lstrip('/').rstrip('/')
-    rows = _repository().all(
-        'DatasetFile', (DataFilter('version_id', 'eq', version_id),),
-        ordering=(DataSort('path'), DataSort('id')),
-    )
-    if norm_prefix:
-        rows = tuple(row for row in rows if row.path.startswith(norm_prefix + '/'))
-
-    if recursive:
-        return [
+    filters = (DataFilter('version_id', 'eq', version_id),)
+    if file_path:
+        if not recursive or norm_prefix or search or summary or overview:
+            raise ValidationError('精确文件路径查询不可与目录或统计查询混用')
+        filters += (DataFilter('path', 'eq', file_path.lstrip('/')),)
+    directories, records, total, stats = _data().repository('DatasetFile').path_page(
+        DataQuery(filters=filters, page=page, page_size=page_size),
+        field='path', size_field='size_bytes', prefix=norm_prefix + '/' if norm_prefix else '',
+        recursive=recursive, summary=summary, search=search, extensions=overview,
+        mime_field='mime_type' if overview else '')
+    items = [dict(path=path, type='dir', size_bytes=0, blob_hash='', mime_type='',
+                  created_at=None, is_symlink=False, link_target='') for path in directories]
+    rows = (DatasetRecord.from_dto('DatasetFile', record) for record in records)
+    items.extend([
             {
                 'path': f.path,
                 'type': 'file',
@@ -3387,42 +3432,15 @@ def list_version_tree(actor: ActorContext, version_id: str, *, prefix: str = '',
                 'link_target': f.link_target or '',
             }
             for f in rows
-        ]
-
-    # 非递归：聚合目录
-    seen_dirs: set = set()
-    items: List[dict] = []
-    base_len = len(norm_prefix) + 1 if norm_prefix else 0
-    for f in rows:
-        rest = f.path[base_len:]
-        if '/' in rest:
-            top = rest.split('/', 1)[0]
-            if top in seen_dirs:
-                continue
-            seen_dirs.add(top)
-            full = (norm_prefix + '/' if norm_prefix else '') + top
-            items.append({
-                'path': full,
-                'type': 'dir',
-                'size_bytes': 0,
-                'blob_hash': '',
-                'mime_type': '',
-                'created_at': None,
-                'is_symlink': False,
-                'link_target': '',
-            })
-        else:
-            items.append({
-                'path': f.path,
-                'type': 'file',
-                'size_bytes': int(f.size_bytes or 0),
-                'blob_hash': f.blob_hash or '',
-                'mime_type': f.mime_type or '',
-                'created_at': f.created_at.isoformat() if f.created_at else None,
-                'is_symlink': bool(f.is_symlink),
-                'link_target': f.link_target or '',
-            })
-    items.sort(key=lambda x: (0 if x['type'] == 'dir' else 1, x['path']))
+        ])
+    if metadata is not None:
+        metadata.update(total=total, page=page, page_size=page_size, **stats)
+        if overview:
+            samples = _data().repository('DatasetFile').list(DataQuery(
+                filters=(DataFilter('version_id', 'eq', version_id), DataFilter('is_symlink', 'eq', False),
+                         DataFilter('mime_type', 'startswith', 'image/')),
+                ordering=(DataSort('path'),), page_size=5, select=('path', 'size_bytes', 'mime_type')))
+            metadata['images'] = [dict(row.fields, type='file') for row in samples.records]
     return items
 
 
@@ -4226,23 +4244,17 @@ def _sample_counts_for_versions(
         if sample_count is not None:
             counts[version_id] = sample_count
 
-    files = repository.all(
-        'DatasetFile', (DataFilter('version_id', 'in', normalized_ids),),
-        ordering=(DataSort('path'), DataSort('id')),
-    )
-    image_counts: dict[str, int] = {}
-    for file_row in files:
-        version_id = str(file_row.version_id)
-        if file_counts is not None:
-            file_counts[version_id] = file_counts.get(version_id, 0) + 1
-        if bool(file_row.is_symlink):
-            continue
-        mime_type = str(file_row.mime_type or '').strip().lower()
-        if mime_type.startswith('image/'):
-            version_id = str(file_row.version_id)
-            image_counts[version_id] = image_counts.get(version_id, 0) + 1
-    for version_id, image_count in image_counts.items():
-        counts.setdefault(version_id, image_count)
+    if file_counts is not None:
+        file_counts.update(_dataset_file_counts(normalized_ids))
+    # 混合格式的目录可能只有预览图片，不能把预览图当作训练样本。
+    # 无已完成画像时仅在非软链接文件均为图片时才有可证明的样本数。
+    remaining_ids = tuple(version_id for version_id in normalized_ids if version_id not in counts)
+    if remaining_ids:
+        image_counts = _dataset_file_counts(remaining_ids, images_only=True)
+        real_counts = _dataset_file_counts(remaining_ids, non_symlinks=True)
+        for version_id, image_count in image_counts.items():
+            if image_count > 0 and image_count == real_counts.get(version_id):
+                counts[version_id] = image_count
     return counts
 
 

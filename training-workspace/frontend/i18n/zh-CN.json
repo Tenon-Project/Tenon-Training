@@ -514,7 +514,6 @@
         "readyTitle": "工作区已就绪",
         "readyText": "工作区已就绪。若浏览器阻止了自动打开，请点击打开编辑器。",
         "openEditor": "打开编辑器",
-        "reservedHint": "工作区正在原页面准备，就绪后将自动打开编辑器。",
         "stoppingText": "正在等待当前工作区安全停止…",
         "checkingText": "正在检查权限、工作区状态和运行环境…",
         "initializingText": "正在创建或恢复工作区，等待运行环境就绪…",

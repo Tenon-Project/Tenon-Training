@@ -12,6 +12,7 @@ import sys
 
 
 def test_plugin_test_paths_do_not_shadow_root_test_package() -> None:
+    """验证插件测试路径不会遮蔽主仓测试包，同名测试模块可并行收集。"""
     environment = os.environ.copy()
     environment.update({
         "DEBUG": "True",

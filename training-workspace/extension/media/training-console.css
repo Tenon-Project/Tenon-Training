@@ -5,7 +5,7 @@
 .form-grid .check{white-space:normal;overflow-wrap:anywhere}.form-grid .check input{flex-shrink:0}
 .resources{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;container-type:inline-size}
 .resource-modes,.resource-fields{display:grid;gap:14px;grid-template-columns:repeat(2,minmax(0,1fr))}
-.resource-fields{grid-template-columns:repeat(3,minmax(0,1fr))}
+.resource-fields{grid-template-columns:repeat(4,minmax(0,1fr))}
 .resource-fields.automatic{grid-template-columns:repeat(4,minmax(0,1fr))}
 .resource-mode{display:grid;grid-template-columns:1fr auto;align-items:center;gap:10px;text-align:left;border:1px solid var(--vscode-panel-border);background:var(--vscode-editor-background);color:inherit;padding:14px;border-radius:8px}
 .resource-mode:hover,.resource-mode[aria-pressed=true]{border-color:var(--vscode-focusBorder);background:color-mix(in srgb,var(--vscode-focusBorder) 8%,var(--vscode-editor-background))}

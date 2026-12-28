@@ -506,6 +506,7 @@ def cluster_capacity(request: HttpRequest) -> JsonResponse:
                 "devices": devices,
                 **({
                     "cpu_model": str(_mapping_get(item, "cpu_model", "") or ""),
+                    "cpu_architecture": str(_mapping_get(item, "cpu_architecture", "") or ""),
                     "cpu_count": int(_mapping_get(item, "cpu_count", 0) or 0),
                     "memory_bytes": int(_mapping_get(item, "memory_bytes", 0) or 0),
                     "free_cpu_count": int(_mapping_get(item, "free_cpu_count", 0) or 0),

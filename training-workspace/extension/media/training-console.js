@@ -284,13 +284,14 @@
     }
     const gpuCard=modeCard('gpu',t('按厂商、卡数与显存约束自动调度空闲 GPU 设备','Schedule available GPUs by vendor, count and memory'));
     const cpuCard=modeCard('cpu',t('CPU 任务 · 单节点执行槽（不占用 GPU 设备）','Single-node CPU job without GPUs'));
-    const vendor=makeSelect(),model=makeSelect(),cpu=makeSelect(),count=makeSelect();
+    const vendor=makeSelect(),model=makeSelect(),arch=makeSelect(),cpu=makeSelect(),count=makeSelect();
     const memory=makeInput('number','',0,4096),cores=makeInput('number','',1,65536),ram=makeInput('number','',1,1048576);
     for(const input of [memory,cores,ram])input.placeholder=t('不限','Any');
     field(gpuFields,t('GPU 厂商','GPU vendor'),vendor);vendor.required=true;
     field(gpuFields,t('GPU 型号','GPU model'),model);
     const countF=field(gpuFields,t('GPU 数量','GPU count'),count);
     field(gpuFields,t('最低显存 GiB（可选）','Minimum VRAM GiB (optional)'),memory);
+    field(cpuFields,t('CPU 架构','CPU architecture'),arch);
     field(cpuFields,t('CPU 型号','CPU model'),cpu);
     field(cpuFields,'vCPU',cores);field(cpuFields,t('内存','Memory'),ram);
     function table(container,labels){
@@ -345,13 +346,13 @@
       count.disabled=!gpu||manual;count.required=!count.disabled;
       const kind=version.selectedOptions[0]?.dataset.kind;
       cores.max=kind==='venv'?'32':'65536';ram.max=kind==='venv'?'1024':'1048576';
-      cores.setCustomValidity(kind&&!['venv','docker'].includes(kind)&&(cpu.value||cores.value||ram.value)
+      cores.setCustomValidity(kind&&!['venv','docker'].includes(kind)&&(arch.value||cpu.value||cores.value||ram.value)
         ?t('当前环境不支持 CPU 和内存限额','This environment does not support compute limits'):'');
-      cores.required=ram.required=!!(cpu.value||cores.value||ram.value);
+      cores.required=ram.required=!!(cores.value||ram.value);
       const devices=inventory.flatMap(n=>n.devices);
       choices(model,unique(devices.filter(d=>d.vendor===vendor.value).map(d=>d.model)),any);
       const rows=inventory.map(n=>{
-        const fits=(!cpu.value||cpu.value===n.cpu_model)&&n.free_cpu_count>=Number(cores.value)&&n.free_memory_bytes>=Number(ram.value)*1024**3;
+        const fits=(!arch.value||arch.value===n.cpu_architecture)&&(!cpu.value||cpu.value===n.cpu_model)&&n.free_cpu_count>=Number(cores.value)&&n.free_memory_bytes>=Number(ram.value)*1024**3;
         const matching=fits?n.devices.filter(d=>d.vendor===vendor.value&&(!model.value||model.value===d.model)&&d.memory_gb>=Number(memory.value)):[];
         const free=matching.filter(d=>!d.busy).length;
         return {...n,matching,free,available:gpu?free>0:fits};
@@ -362,12 +363,13 @@
       const old=new Map(selectedNodes.map(n=>[n.node_uuid,n.amount.value]));
       nodes.replaceChildren();nodes.hidden=!manual;
       if(manual){
-        const body=table(nodes,[t('节点','Node'),t('CPU 型号','CPU model'),'vCPU',t('内存','Memory'),...(gpu?[t('GPU 型号','GPU model'),t('GPU 卡数','GPU count')]:[])]);
+        const body=table(nodes,[t('节点','Node'),t('CPU 架构','CPU architecture'),t('CPU 型号','CPU model'),'vCPU',t('内存','Memory'),...(gpu?[t('GPU 型号','GPU model'),t('GPU 卡数','GPU count')]:[])]);
         for(const n of rows){
           const row=body.insertRow(),label=el('label','check'),check=el('input'),name=n.node_name||n.node_uuid;
           check.type=gpu?'checkbox':'radio';check.name='nodes';check.disabled=!n.available;check.checked=n.available&&old.has(n.node_uuid);
           label.append(check,name);row.insertCell().append(label);
-          row.insertCell().textContent=n.cpu_model||'—';
+          row.insertCell().textContent=n.cpu_architecture||'—';
+          row.insertCell().textContent=n.cpu_model||t('未采集','Not collected');
           row.insertCell().textContent=n.free_cpu_count+(n.cpu_count?' / '+n.cpu_count:'');
           const gib=bytes=>(bytes/1024**3).toFixed(1);
           row.insertCell().textContent=gib(n.free_memory_bytes)+(n.memory_bytes?' / '+gib(n.memory_bytes):'')+' GiB';
@@ -412,13 +414,14 @@
       updateReady();
     }
     nodes.addEventListener('input',updateSelection);
-    for(const control of [placement,vendor,model,cpu,cores,ram,memory])control.addEventListener('input',renderCapacity);
+    for(const control of [placement,vendor,model,arch,cpu,cores,ram,memory])control.addEventListener('input',renderCapacity);
     async function loadCapacity(){
       ready=false;status.hidden=reload.hidden=false;reload.disabled=true;updateReady();availability.textContent=t('正在加载资源…','Loading resources…');
       try{
         const result=await read('capacity',1);if(epoch!==life)return;
         inventory=result.by_node;
         renderInventory(inventory.flatMap(n=>n.devices));
+        choices(arch,unique(inventory.map(n=>n.cpu_architecture)),any);
         choices(cpu,unique(inventory.map(n=>n.cpu_model)),any);
         if(!inventory.some(n=>n.devices.some(d=>!d.busy)))compute='cpu';
         if(!inventory.some(n=>n.devices.some(d=>!d.busy&&d.vendor===vendor.value))){
@@ -454,7 +457,7 @@
       const constraint={};
       if(ids.length)constraint.node_uuids=ids;
       if(gpu&&ids.length>1)constraint.gpu_counts=Object.fromEntries(selectedNodes.map(n=>[n.node_uuid,Number(n.amount.value)]));
-      if(cores.value)constraint.compute={cpu_cores:Number(cores.value),memory_gib:Number(ram.value),...(cpu.value?{cpu_model:cpu.value}:{})};
+      if(cores.value||arch.value||cpu.value)constraint.compute={...(cores.value&&ram.value?{cpu_cores:Number(cores.value),memory_gib:Number(ram.value)}:{}),...(arch.value?{cpu_architecture:arch.value}:{}),...(cpu.value?{cpu_model:cpu.value}:{})};
       return {experiment_id:exp.value,name:name.value.trim(),priority:Number(priority.value),config:{
         env_preset_version_id:version.value,dataset_version_ids:[...dataSelections.keys()],entrypoint:command(),args:[],
         gpu_request:gpu?{kind:'gpu',vendor:vendor.value,...(model.value?{model:model.value}:{}),
@@ -465,7 +468,7 @@
       }};
     }
     function review(){if(submit.disabled||state.operation||!form.reportValidity())return;if(!name.value.trim()||!command()){notice(feedback,t('任务名称和运行命令不能为空。','Job name and entrypoint cannot be blank.'),null,true);return;}const value=options(), dialog=el('dialog','review'),h=el('h2','',t('确认训练任务','Review training submission')),dl=el('dl');dialog.append(h,el('p','muted',t('确认后将保存文件，并由 Tenon 处理代码快照和训练调度。','Confirm to save files and let Tenon handle the code snapshot and training scheduling.')));
-      for(const [k,v] of [[t('名称','Name'),value.name],[t('实验','Experiment'),exp.selectedOptions[0].textContent],[t('环境','Environment'),env.selectedOptions[0].textContent+' · '+version.selectedOptions[0].textContent],[t('训练数据','Datasets'),[...dataSelections.values()].join('\n')||t('不使用','None')],[t('算力','Compute'),[compute.toUpperCase(),compute==='gpu'?[vendor.value,model.value,'×',selectedNodes.length?selectedNodes.reduce((sum,n)=>sum+Number(n.amount.value),0):count.value].join(' '):'',cpu.value,cores.value&&cores.value+' vCPU / '+ram.value+' GiB'].filter(Boolean).join(' · ')],[t('节点','Nodes'),selectedNodes.map(n=>(n.node_name||n.node_uuid)+(compute==='gpu'?' × '+n.amount.value:'')).join('\n')||t('自动调度','Automatic')],[t('最大运行时长','Maximum runtime'),(runtime.disabled?'':runtime.value+' ')+unit.selectedOptions[0].textContent],[t('运行命令','Run command'),value.config.entrypoint]])dl.append(el('dt','',k),el('dd','',v));
+      for(const [k,v] of [[t('名称','Name'),value.name],[t('实验','Experiment'),exp.selectedOptions[0].textContent],[t('环境','Environment'),env.selectedOptions[0].textContent+' · '+version.selectedOptions[0].textContent],[t('训练数据','Datasets'),[...dataSelections.values()].join('\n')||t('不使用','None')],[t('算力','Compute'),[compute.toUpperCase(),compute==='gpu'?[vendor.value,model.value,'×',selectedNodes.length?selectedNodes.reduce((sum,n)=>sum+Number(n.amount.value),0):count.value].join(' '):'',arch.value,cpu.value,cores.value&&cores.value+' vCPU / '+ram.value+' GiB'].filter(Boolean).join(' · ')],[t('节点','Nodes'),selectedNodes.map(n=>(n.node_name||n.node_uuid)+(compute==='gpu'?' × '+n.amount.value:'')).join('\n')||t('自动调度','Automatic')],[t('最大运行时长','Maximum runtime'),(runtime.disabled?'':runtime.value+' ')+unit.selectedOptions[0].textContent],[t('运行命令','Run command'),value.config.entrypoint]])dl.append(el('dt','',k),el('dd','',v));
       dialog.append(dl);const controls=el('div','actions');controls.append(button(t('返回修改','Back to editing'),()=>dialog.close(),'secondary'),button(t('确认提交','Confirm submission'),()=>{dialog.close();void send(value);}));dialog.append(controls);form.append(dialog);dialog.addEventListener('close',()=>dialog.remove(),{once:true});dialog.showModal();}
     async function send(value){submit.disabled=true;for(const control of form.querySelectorAll('input,select,textarea,button'))control.disabled=true;notice(feedback,t('正在保存文件并提交训练。生成代码快照可能需要一些时间，请勿重复提交。','Saving files and submitting training. Snapshot creation may take time; do not submit twice.'));
       try{const result=await rpc('submit',value);state.operation=result.operation_id;persist();if(epoch===life)void track();}

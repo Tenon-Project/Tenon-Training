@@ -125,7 +125,7 @@
           <v-tab :rounded="0" :ripple="false" value="files">
             <v-icon start size="16">mdi-folder-outline</v-icon>
             {{ t('training_core.datasetDetail.tabs.files', '文件与预览') }}
-            <span v-if="latestVersion" class="dataset-detail__tab-count">{{ overviewFiles.length }}</span>
+            <span v-if="latestVersion" class="dataset-detail__tab-count">{{ overviewFileCount }}</span>
           </v-tab>
           <v-tab :rounded="0" :ripple="false" value="versions">
             <v-icon start size="16">mdi-history</v-icon>
@@ -200,7 +200,7 @@
                   </div>
                   <div class="dataset-detail__commit-meta">
                     <span>{{ formatDateTime(latestVersion.created_at) }}</span>
-                    <span>· {{ overviewFiles.length }} {{ t('training_core.datasetDetail.overview.fileUnit', '个已索引文件') }}</span>
+                    <span>· {{ overviewFileCount }} {{ t('training_core.datasetDetail.overview.fileUnit', '个已索引文件') }}</span>
                   </div>
                 </div>
 
@@ -327,7 +327,7 @@
                     </div>
                     <div>
                       <dt>{{ t('training_core.datasetDetail.stats.fileCount', '文件数') }}</dt>
-                      <dd>{{ selectedVersionFileCount ?? overviewFiles.length }}</dd>
+                      <dd>{{ selectedVersionFileCount ?? overviewFileCount }}</dd>
                     </div>
                     <div>
                       <dt>{{ t('training_core.datasetDetail.stats.totalSize', '版本总大小') }}</dt>
@@ -415,6 +415,7 @@
             :active-version="activeBrowserVersion"
             :version-options="versionOptions"
             :files="activeBrowserFiles"
+            :root-total="usingCustomBrowserVersion ? customRootTotal : overviewRootTotal"
             :files-loading="activeBrowserFilesLoading"
             :files-error="activeBrowserFilesError"
             :versions-count="dataset.counts?.versions ?? versions.length"
@@ -671,6 +672,10 @@ interface ConsumptionProfileItem {
 }
 
 interface ListResponse<TItem> {
+  total?: number
+  files?: number
+  formats?: Array<{ extension: string; mime_type?: string; count: number }>
+  images?: OverviewFileItem[]
   list?: TItem[]
 }
 
@@ -742,7 +747,12 @@ let versionLoadSerial = 0
 let detailLoadSerial = 0
 let overviewFilesSerial = 0
 let consumptionProfilesSerial = 0
+const overviewFileCount = ref(0)
+const overviewRootTotal = ref(0)
+const customRootTotal = ref(0)
 const overviewFiles = ref<OverviewFileItem[]>([])
+const overviewFormats = ref<ListResponse<OverviewFileItem>['formats']>()
+const overviewImages = ref<OverviewFileItem[]>()
 const overviewFilesLoading = ref(false)
 const thumbnails = ref<ThumbnailItem[]>([])
 const thumbnailLoadToken = ref(0)
@@ -876,7 +886,7 @@ const rootTreePreviewEntries = computed(() => {
   const dirs = new Map<string, { path: string; name: string; type: 'dir'; size_bytes: number; mime_type: string }>()
   const files: Array<{ path: string; name: string; type: 'file'; size_bytes: number; mime_type: string }> = []
   for (const item of overviewFiles.value) {
-    const clean = item.path.replace(/^\/+/, '')
+    const clean = item.path.replace(/^\/+/, '') + (item.type === 'dir' && !item.path.endsWith('/') ? '/' : '')
     if (!clean) continue
     const slash = clean.indexOf('/')
     if (slash > 0) {
@@ -902,13 +912,23 @@ const rootTreePreviewEntries = computed(() => {
 
 const formatDistribution = computed(() => {
   const counts = new Map<string, number>()
-  for (const item of overviewFiles.value) {
-    const label = presentDatasetFile(item.path, item.mime_type, false).formatLabel
-    counts.set(label, (counts.get(label) || 0) + 1)
+  if (overviewFormats.value !== undefined) {
+    for (const item of overviewFormats.value) {
+      if (!Number.isInteger(item.count) || item.count < 0) continue
+      const label = presentDatasetFile(item.extension ? 'file.' + item.extension : '', item.mime_type || '', false).formatLabel
+      counts.set(label, (counts.get(label) || 0) + item.count)
+    }
+  } else {
+    // Compatibility with older servers: never infer a whole-version distribution from a partial root page.
+    if (overviewFiles.value.some(item => item.type === 'dir') || overviewRootTotal.value > overviewFiles.value.length) return []
+    for (const item of overviewFiles.value) {
+      const label = presentDatasetFile(item.path, item.mime_type, false).formatLabel
+      counts.set(label, (counts.get(label) || 0) + 1)
+    }
   }
   return [...counts.entries()]
     .map(([label, count]) => ({ label, count }))
-    .sort((a, b) => b.count - a.count)
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
     .slice(0, 6)
 })
 
@@ -1000,6 +1020,9 @@ async function load(): Promise<void> {
     versions.value = []
     selectedVersionId.value = ''
     overviewFiles.value = []
+    overviewFormats.value = undefined
+    overviewImages.value = undefined
+    overviewRootTotal.value = overviewFileCount.value = 0
     thumbnails.value = []
     overviewReadmeText.value = null
     consumptionProfiles.value = []
@@ -1028,6 +1051,9 @@ async function loadOverviewFiles(): Promise<void> {
     && latestVersion.value?.id === versionId
   if (!targetProjectId || !targetDatasetId || !versionId) {
     overviewFiles.value = []
+    overviewFormats.value = undefined
+    overviewImages.value = undefined
+    overviewRootTotal.value = overviewFileCount.value = 0
     overviewFilesLoading.value = false
     return
   }
@@ -1037,15 +1063,22 @@ async function loadOverviewFiles(): Promise<void> {
     const response = await apiCall<ListResponse<OverviewFileItem>>(
       c => c.get<ListResponse<OverviewFileItem>>(
         trainingEndpoints.datasets.versionTree(targetProjectId, targetDatasetId, versionId),
-        { params: { prefix: '', recursive: true } },
+        { params: { prefix: '', recursive: false, page: 1, page_size: 200, summary: true, overview: true } },
       ),
       { silent: true },
     )
     if (!current()) return
-    overviewFiles.value = (response?.list || []).filter((item) => item.type === 'file')
+    overviewFiles.value = response?.list || []
+    overviewFormats.value = Array.isArray(response?.formats) ? response.formats : undefined
+    overviewImages.value = Array.isArray(response?.images) ? response.images : undefined
+    overviewRootTotal.value = response?.total ?? overviewFiles.value.length
+    overviewFileCount.value = response?.files ?? overviewFiles.value.length
   } catch {
     if (!current()) return
     overviewFiles.value = []
+    overviewFormats.value = undefined
+    overviewImages.value = undefined
+    overviewRootTotal.value = overviewFileCount.value = 0
     overviewFilesError.value = t('training_core.datasetDetail.errors.filesLoadFailed', '文件索引加载失败，请重试')
   } finally {
     if (current()) overviewFilesLoading.value = false
@@ -1119,12 +1152,13 @@ async function loadCustomBrowserFiles(versionId: string): Promise<void> {
     const response = await apiCall<ListResponse<RepoFileEntry>>(
       c => c.get<ListResponse<RepoFileEntry>>(
         trainingEndpoints.datasets.versionTree(targetProjectId, targetDatasetId, versionId),
-        { params: { prefix: '', recursive: true } },
+        { params: { prefix: '', recursive: false, page: 1, page_size: 200 } },
       ),
       { silent: true },
     )
     if (token !== customBrowserToken || datasetId.value !== targetDatasetId) return
     customBrowserFiles.value = response?.list || []
+    customRootTotal.value = response?.total ?? customBrowserFiles.value.length
     customBrowserLoadedVersionId.value = versionId
   } catch {
     if (token === customBrowserToken && datasetId.value === targetDatasetId) {
@@ -1247,8 +1281,8 @@ function formatSelectedVersionSize(): string {
 async function loadThumbnails(): Promise<void> {
   const token = ++thumbnailLoadToken.value
   const versionId = latestVersion.value?.id
-  const images = overviewFiles.value
-    .filter((file) => (file.mime_type || '').startsWith('image/'))
+  const images = (overviewImages.value ?? overviewFiles.value)
+    .filter((file) => file.type === 'file' && (file.mime_type || '').startsWith('image/'))
     .slice(0, 5)
   const staleUrls = thumbnails.value.map((item) => item.url).filter(Boolean)
   thumbnails.value = images.map((file) => ({
@@ -1425,6 +1459,9 @@ watch(datasetId, (nextId, prevId) => {
   selectedVersionId.value = ''
   versions.value = []
   overviewFiles.value = []
+  overviewFormats.value = undefined
+  overviewImages.value = undefined
+  overviewRootTotal.value = overviewFileCount.value = 0
   customBrowserVersionId.value = ''
   customBrowserLoadedVersionId.value = ''
   customBrowserFiles.value = []
@@ -1446,6 +1483,9 @@ watch(selectedBranchId, async (branchId, previousBranchId) => {
   ++thumbnailLoadToken.value
   ++consumptionProfilesSerial
   overviewFiles.value = []
+  overviewFormats.value = undefined
+  overviewImages.value = undefined
+  overviewRootTotal.value = overviewFileCount.value = 0
   overviewReadmeText.value = null
   overviewReadmeLoading.value = false
   revokeThumbnailUrls()

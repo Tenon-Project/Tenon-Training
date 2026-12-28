@@ -1,3 +1,4 @@
+"""SCM 成员快照契约：真实项目角色、跨项目隔离、版本推进与回滚。"""
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def host():
+    """构建声明了删除意图、项目、成员、代码仓库与 Outbox 模型的 FakeHost。"""
     from backend.model_definitions import DATABASE_MODELS_BY_NAME
     common = {'id': 'uuid', 'version': 'int', 'idempotency_key': 'str', 'created_at': 'datetime', 'updated_at': 'datetime'}
     result = FakeHost(plugin_id='training-core')
@@ -37,6 +39,7 @@ def host():
 
 @pytest.fixture
 def source(monkeypatch):
+    """夹具：绑定数据客户端与 training-workspace 调用方身份，返回 (模块, 客户端, 项目 id)。"""
     from backend.services import _auth, scm_membership
     client = host().context().data
     row = client.repository('Project').create(CreateRecord({'owner_user_id': 7, 'membership_version': 1}), idempotency_key='project')
@@ -48,6 +51,7 @@ def source(monkeypatch):
 
 @pytest.mark.parametrize('role,expected', [('viewer', 'read'), ('developer', 'write'), ('admin', 'admin')])
 def test_snapshot_uses_real_project_role_without_granting_admin_by_default(source, role, expected):
+    """验证成员快照映射真实项目角色，非成员与缺失者被标记为移除，默认不授管理员。"""
     module, client, project = source
     client.repository('ProjectMember').create(CreateRecord({'project_id': project, 'user_id': 42, 'role': role}), idempotency_key='member')
     assert module.scm_membership_snapshot({'project_id': project, 'user_id': 42}) == {'project_id': project, 'user_id': 42, 'desired_role': expected, 'membership_version': 1}
@@ -56,6 +60,7 @@ def test_snapshot_uses_real_project_role_without_granting_admin_by_default(sourc
 
 
 def test_snapshot_does_not_read_or_modify_another_project_membership(source):
+    """验证快照不读取也不修改其他项目的成员关系。"""
     module, client, project = source
     other = client.repository('Project').create(CreateRecord({'owner_user_id': 99, 'membership_version': 1}), idempotency_key='other')
     client.repository('ProjectMember').create(CreateRecord({'project_id': str(other.key.id), 'user_id': 42, 'role': 'admin'}), idempotency_key='other-member')
@@ -63,6 +68,7 @@ def test_snapshot_does_not_read_or_modify_another_project_membership(source):
 
 
 def test_snapshot_requires_the_trusted_adapter_caller(source, monkeypatch):
+    """验证快照接口只接受可信适配器调用方（training-workspace）。"""
     module, _, project = source
     from backend.services import _auth
     from backend.exceptions import CrossPluginAuthzError
@@ -72,6 +78,7 @@ def test_snapshot_requires_the_trusted_adapter_caller(source, monkeypatch):
 
 
 def test_snapshot_rejects_projects_without_a_managed_repository(source):
+    """验证没有托管代码仓库的项目请求快照时返回 NotFound。"""
     from backend.exceptions import NotFound
     module, client, _ = source
     other = client.repository('Project').create(CreateRecord({'owner_user_id': 99, 'membership_version': 1}), idempotency_key='unmanaged')
@@ -80,6 +87,7 @@ def test_snapshot_rejects_projects_without_a_managed_repository(source):
 
 
 def test_editor_access_is_available_before_repository_provisioning_and_respects_roles(source):
+    """验证仓库尚未开通时编辑器访问按角色判定：所有者可编辑，成员/他人不可。"""
     module, client, _ = source
     project = client.repository('Project').create(CreateRecord({'owner_user_id': 99, 'membership_version': 1}), idempotency_key='new-code-project')
     project_id = str(project.key.id)
@@ -90,6 +98,7 @@ def test_editor_access_is_available_before_repository_provisioning_and_respects_
 
 
 def test_member_mutations_advance_one_project_version_with_their_outbox(source):
+    """验证成员变更每次推进恰好一次项目版本，并产生对应 Outbox 事件。"""
     _, client, project = source
     from backend.repositories.project_management import ProjectManagementRepository
     repository = ProjectManagementRepository(client)
@@ -105,6 +114,7 @@ def test_member_mutations_advance_one_project_version_with_their_outbox(source):
 
 
 def test_membership_change_rolls_back_when_project_fencing_fails(source, monkeypatch):
+    """验证项目版本推进失败时成员变更与 Outbox 事件全部回滚。"""
     _, client, project = source
     from backend.repositories.project_management import ProjectManagementRepository
     def failure(*_args):
@@ -117,6 +127,7 @@ def test_membership_change_rolls_back_when_project_fencing_fails(source, monkeyp
 
 
 def test_repository_rejects_owner_mutations_without_membership_event(source):
+    """验证仓库拒绝变更所有者角色的成员操作且不产生成员事件。"""
     _, client, project = source
     from backend.repositories.project_management import ProjectManagementRepository
     from src.plugin_sdk.errors import PluginConflictError

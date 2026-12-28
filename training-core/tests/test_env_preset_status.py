@@ -6,6 +6,8 @@ import uuid
 import pytest
 from django.test import Client
 
+pytestmark = pytest.mark.usefixtures("enabled_env_preset_runners")
+
 import training_core_test_factories as F
 from training_core_test_security import (
     bootstrap_super_admin,

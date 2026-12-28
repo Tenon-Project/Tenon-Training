@@ -1,3 +1,4 @@
+"""Agent 启动期的状态与资源对齐（reconcile）。"""
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +10,8 @@ from .state import AgentRuntimeRecord
 
 @dataclass(frozen=True)
 class AgentStartupReconcileReport:
+    """一次启动对齐的结论快照，供日志与上报使用。"""
+
     recovered_runtime_records: tuple[AgentRuntimeRecord, ...]
     removed_runtime_workspace_ids: tuple[str, ...]
     released_writer_workspace_ids: tuple[str, ...]
@@ -21,6 +24,7 @@ class AgentStartupReconcileReport:
     failed_state_workspace_ids: tuple[str, ...]
 
     def to_dict(self) -> dict[str, object]:
+        """转为可序列化的上报字典，恢复记录按 workspace_id 汇总。"""
         return {
             "recovered_runtime_workspace_ids": tuple(
                 record.workspace_id for record in self.recovered_runtime_records
@@ -38,6 +42,8 @@ class AgentStartupReconcileReport:
 
 
 class AgentStartupReconciler:
+    """把宿主上的真实容器与残留资源，对齐到 Agent 的持久化状态记录。"""
+
     def __init__(
         self,
         *,
@@ -49,6 +55,20 @@ class AgentStartupReconciler:
         broker_ipcs,
         clock,
     ) -> None:
+        """保存对齐所需的各子系统依赖与时间回调。
+
+        Args:
+            state: 运行时状态存储。
+            runtime: 容器运行时适配器。
+            volumes: 卷管理器。
+            secrets: secret 纪元管理器。
+            ipcs: IPC 纪元管理器。
+            broker_ipcs: Broker IPC 纪元管理器。
+            clock: 时间回调，返回秒级时间戳。
+
+        Raises:
+            TypeError: 任一依赖为 None，或 clock 不可调用。
+        """
         for dependency in (state, runtime, volumes, secrets, ipcs, broker_ipcs):
             if dependency is None:
                 raise TypeError("Agent startup reconciler dependency is unavailable")
@@ -63,6 +83,17 @@ class AgentStartupReconciler:
         self._clock = clock
 
     async def run(self) -> AgentStartupReconcileReport:
+        """执行一次启动对齐：筛出可恢复运行时，清理孤儿卷/secret/IPC 纪元并回写状态。
+
+        流程分两步收敛：先按候选绑定做一次 reconcile，再对真实观察匹配上的记录重算
+        绑定并二次 reconcile，避免把已消失的容器计入恢复集合。
+
+        Returns:
+            本次对齐的结论快照。
+
+        Raises:
+            RuntimeError: 时间戳非法、卷对齐结果结构不符，或计数值非法。
+        """
         now = int(self._clock())
         if now < 1:
             raise RuntimeError("Agent startup reconcile timestamp is invalid")
@@ -172,6 +203,20 @@ class AgentStartupReconciler:
         record: AgentRuntimeRecord,
         observation: RuntimeObservation | None,
     ) -> bool:
+        """判断持久化记录能否被本次启动安全恢复。
+
+        要求观察到的容器身份、fencing 纪元、placement 版本、spec 摘要全部与记录一致，
+        且容器由本 Agent 托管、正在运行、健康；同时要求不依赖推理 Broker——Broker
+        sidecar 在 Agent 进程内持有 AF_UNIX admission 绑定，Agent 重启后无法为仍在
+        运行的 sidecar 安全重建该绑定，只能通过 fencing 让控制面启动新一代。
+
+        Args:
+            record: 持久化的运行时记录。
+            observation: 实际探测到的运行时观察；探测失败时为 None。
+
+        Returns:
+            可安全恢复返回 True。
+        """
         return (
             isinstance(observation, RuntimeObservation)
             and observation.workspace_id == record.workspace_id
@@ -183,10 +228,9 @@ class AgentStartupReconciler:
             and observation.managed is True
             and observation.running is True
             and observation.healthy is True
-            # A broker sidecar owns an AF_UNIX admission binding in the Agent
-            # process.  After an Agent restart that binding cannot be safely
-            # reconstructed for a still-running sidecar, so recover it by
-            # fencing and letting the control plane start a fresh generation.
+            # Broker sidecar 在 Agent 进程内持有 AF_UNIX admission 绑定。Agent 重启
+            # 后无法为仍在运行的 sidecar 安全重建该绑定，因此这里选择不恢复它，
+            # 改由 fencing 让控制面启动一个全新的世代。
             and observation.inference_broker_required is False
             and isinstance(observation.container_port, int)
             and 1 <= observation.container_port <= 65535
@@ -196,6 +240,18 @@ class AgentStartupReconciler:
 
     @staticmethod
     def _count(value: object, label: str) -> int:
+        """校验对齐计数是非负整数（显式排除 bool）。
+
+        Args:
+            value: 待校验计数。
+            label: 计数名称，仅用于错误信息定位。
+
+        Returns:
+            原样返回的整数计数。
+
+        Raises:
+            RuntimeError: 计数是布尔、非整数或为负数。
+        """
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise RuntimeError(f"Agent reconciled {label} count is invalid")
         return value

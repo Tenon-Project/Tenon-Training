@@ -177,7 +177,8 @@ def enforce_user_pool_resource_limits(
 
     cpu_model_limit = str(user_pool.cpu_model or '').strip().lower()
     requested_cpu_model = _constraint_text(constraints, ('cpu_model', 'processor_model')).lower()
-    if cpu_model_limit and requested_cpu_model and requested_cpu_model != cpu_model_limit:
+    from ..cpu_identity import cpu_pool_constraints_match
+    if not cpu_pool_constraints_match(cpu_model_limit, requested_cpu_model, constraints.get("cpu_architecture")):
         raise ValidationError(f'处理器型号请求 {requested_cpu_model} 不符合用户资源池限制 {cpu_model_limit}')
 
 

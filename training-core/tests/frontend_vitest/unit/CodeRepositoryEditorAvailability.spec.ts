@@ -106,6 +106,7 @@ it('reserves one tab synchronously before asynchronous component loading and tra
   expect(tab.opener).toBeNull()
   expect(tab.document.documentElement.dataset.tenonEditorReservation).toBe('true')
   expect(tab.document.querySelector('main h1')?.textContent).toBeTruthy()
+  expect(tab.document.querySelector('main p')).toBeNull()
   expect(tab.document.querySelector('img.mark')?.getAttribute('src')).toContain('/favicon.svg')
   expect(tab.document.querySelector('main[role="status"] progress')).not.toBeNull()
   expect(tab.document.querySelector('style[data-tenon-editor-opening]')).not.toBeNull()

@@ -73,7 +73,7 @@ function cancelIfReservationClosed(): boolean {
 }
 
 function reserveNavigationWindow(): Window | null {
-  return reserveEditorPreparationTab(t('training_workspace.editor.progress.title', '正在打开编辑器'), t('training_workspace.editor.progress.reservedHint', '工作区正在原页面准备，就绪后将自动打开编辑器。'))
+  return reserveEditorPreparationTab(t('training_workspace.editor.progress.title', '正在打开编辑器'), '')
 }
 // 启动锁按 (run, workspace) 作用域：同一 run 内会话可能经历
 // failed→删除→重建，新会话必须能独立提交一次启动；仅当同一 run 针对

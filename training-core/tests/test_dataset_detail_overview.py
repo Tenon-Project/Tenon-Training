@@ -25,10 +25,12 @@ from training_core_test_security import (
 
 @pytest.fixture(autouse=True)
 def _declared_plugin(monkeypatch):
+    """绑定已声明的 worker 插件。"""
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _make_files(version, paths):
+    """为指定版本批量创建 DatasetFile 行。"""
     DatasetFile = F.get_model('DatasetFile')
     for path in paths:
         DatasetFile.objects.create(
@@ -55,6 +57,7 @@ def _require_http_auth_backend(resp):
 
 @pytest.mark.django_db(transaction=True)
 def test_detail_latest_fields_follow_default_branch_head():
+    """验证详情 latest_* 字段跟随最新版本（文件数/创建者/总大小）。"""
     F.make_user_pool(user_id=410, total=None)
     project = F.make_project(owner_user_id=410, pool_total='100')
 
@@ -87,6 +90,7 @@ def test_detail_latest_fields_follow_default_branch_head():
 
 @pytest.mark.django_db(transaction=True)
 def test_detail_latest_prefers_main_head_over_newest_created():
+    """验证概览 latest 字段优先取 main 分支 head，而非 created_at 最新的版本。"""
     F.make_user_pool(user_id=411, total=None)
     project = F.make_project(owner_user_id=411, pool_total='100')
 
@@ -133,6 +137,7 @@ def test_create_first_branch_with_non_main_name_is_renamed_to_main():
 
 @pytest.mark.django_db(transaction=True)
 def test_detail_without_versions_returns_empty_latest_fields():
+    """验证无版本数据集的 latest_* 字段返回空值而非报错。"""
     F.make_user_pool(user_id=412, total=None)
     project = F.make_project(owner_user_id=412, pool_total='100')
 
@@ -153,6 +158,7 @@ def test_detail_without_versions_returns_empty_latest_fields():
 
 @pytest.mark.django_db(transaction=True)
 def test_detail_denies_non_member():
+    """验证非项目成员读取数据集详情被 IDORError 拒绝。"""
     F.make_user_pool(user_id=413, total=None)
     F.make_user_pool(user_id=414, total=None)
     project = F.make_project(owner_user_id=413, pool_total='100')
@@ -170,6 +176,7 @@ def test_detail_denies_non_member():
 
 @pytest.mark.django_db(transaction=True)
 def test_user_display_name_resolution():
+    """验证用户显示名解析：有效 id 返回 username，空值/0 返回空串。"""
     from backend.services import dataset as ds_svc
 
     assert ds_svc.user_display_name(7) == 'user-7'
@@ -187,6 +194,7 @@ def test_user_display_names_uses_one_host_batch(monkeypatch):
     calls = []
 
     def get_summaries(user_ids):
+        """返回按 username/real_name 优先的显示名映射。"""
         calls.append(tuple(user_ids))
         return {
             7: {'username': 'creator-7'},
@@ -204,6 +212,7 @@ def test_user_display_names_uses_one_host_batch(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_detail_http_exposes_latest_fields():
+    """验证详情 HTTP 端点透出 latest_* 概览字段。"""
     user, token = bootstrap_super_admin(username='sb-p09-detail')
     F.make_user_pool(user_id=user.id, total=None)
     project = F.make_project(owner_user_id=user.id, pool_total='100')
@@ -237,6 +246,7 @@ def test_detail_http_exposes_latest_fields():
 
 @pytest.mark.django_db(transaction=True)
 def test_versions_http_rows_include_created_by_name():
+    """验证版本列表 HTTP 行包含创建者名称与文件计数。"""
     user, token = bootstrap_super_admin(username='sb-p09-versions')
     F.make_user_pool(user_id=user.id, total=None)
     project = F.make_project(owner_user_id=user.id, pool_total='100')
@@ -267,6 +277,7 @@ def test_versions_http_rows_include_created_by_name():
 
 @pytest.mark.django_db(transaction=True)
 def test_detail_http_denies_non_member_even_with_plugin_permission():
+    """验证持有插件权限但非项目成员的用户仍被 403 拒绝（对象级授权优先）。"""
     owner, _ = bootstrap_super_admin(username='sb-p09-detail-owner')
     F.make_user_pool(user_id=owner.id, total=None)
     project = F.make_project(owner_user_id=owner.id, pool_total='100')

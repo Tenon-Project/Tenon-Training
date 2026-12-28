@@ -86,6 +86,7 @@ def workspace_read(actor, *, project_id, workspace_id, query, runtime_binding=No
         return {"by_node": [
             {
                 "node_uuid": node.node_uuid, "node_name": node.node_name, "cpu_model": node.cpu_model,
+                "cpu_architecture": node.cpu_architecture,
                 "cpu_count": node.cpu_count, "memory_bytes": node.memory_bytes,
                 "free_cpu_count": node.free_cpu_count, "free_memory_bytes": node.free_memory_bytes,
                 "devices": [

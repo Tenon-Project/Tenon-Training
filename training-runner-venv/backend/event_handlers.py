@@ -230,8 +230,8 @@ def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
                     _delete_secret_redactions(plugin, handle)
                 except Exception:
                     plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
-                        {"exec_handle_id": handle, "retain_artifacts": False},
-                        idempotency_key="venv-cleanup-" + handle)
+                        {"exec_handle_id": handle, "redactions_only": True},
+                        idempotency_key="redaction-cleanup:" + handle)
         Log.error(f"[{plugin.plugin_id}] launch failed job_id={job_spec.job_id} error={type(exc).__name__}")
         _publish_failure(plugin, job_spec.job_id, "任务启动失败")
         return
@@ -334,6 +334,13 @@ def _timeout_seconds(exec_state: Mapping[str, object]) -> int:
     return 0
 
 
+def _enqueue_terminal_cleanup(plugin, state_cache, handle):
+    plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
+        {"exec_handle_id": handle, "retain_artifacts": False},
+        idempotency_key="venv-cleanup-" + handle)
+    state_cache.remove_active_exec(handle)
+
+
 def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> dict:
     """worker tick：轮询全部活跃执行并推进状态机与日志流转。
 
@@ -376,6 +383,13 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             _drop_secret_redactions(handle_id)
             discard_bufs(handle_id)
             remove_active_exec(handle_id)
+            continue
+        if exec_state.get("cleanup_enqueue_pending") is True:
+            try:
+                _enqueue_terminal_cleanup(plugin, state_cache, handle_id)
+            except Exception as exc:
+                stats["errors"] += 1
+                Log.warning(f"清理投递失败 handle={handle_id} error={type(exc).__name__}")
             continue
         job_id = str(exec_state.get("job_id") or "")
         node_uuid = str(exec_state.get("node_uuid") or "")
@@ -507,7 +521,10 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             results = []
             for buf in (stdout_buf, stderr_buf):
                 while buf.pending_bytes:
+                    before = buf.pending_bytes
                     result = buf.force_flush()
+                    if buf.pending_bytes >= before:
+                        raise RuntimeError("终态日志未写入")
                     if result:
                         state_cache.save_log_offset(_handle, result["stream"], result["new_offset"])
                         results.append(result)
@@ -542,7 +559,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             if name == "runner.exec.state_changed" and data.get("state") in TERMINAL_STATES:
                 if exec_state.get("stdout_skipped_bytes") or exec_state.get("stderr_skipped_bytes"):
                     data = {**data, "logs_incomplete": True}
-                state_cache.update_exec_state(_handle, terminal_delivery_pending=True)
+                state_cache.update_exec_state(_handle, terminal_delivery_pending=True, terminal_flush_pending=True)
             return plugin.publish_event_strict(name, data)
 
         def request_termination(signal, _handle=handle_id, _deps=deps_local):
@@ -620,26 +637,17 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                         handle_id, reliable_output_ack_pending=True,
                         reliable_output_final_seq=outcome.get("reliable_output_final_seq"),
                     )
-                # A1 修复：进程进入终态时强制刷出缓冲区里的尾部日志。
-                # B6 修复：buffer 现在跨 tick 持久化，低速日志运行期间已能刷盘，
-                # 终态时仍需 force_flush 残余尾部，并从 registry 移除避免残留。
-                for buf in (stdout_buf, stderr_buf):
-                    try:
-                        r = buf.force_flush()
-                    except Exception as exc:
-                        Log.warning(
-                            f"[training-runner-venv] terminal force_flush failed "
-                            f"handle={handle_id}: {exc}"
-                        )
-                        continue
-                    if r:
-                        state_cache.save_log_offset(handle_id, r["stream"], r["new_offset"])
-                _drop_secret_redactions(handle_id)
+                if not outcome.get("logs_incomplete"):
+                    flush_terminal_buffers()
                 drop_bufs(handle_id)
-                plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
-                    {"exec_handle_id": handle_id, "retain_artifacts": False},
-                    idempotency_key="venv-cleanup-" + handle_id)
-                remove_active_exec(handle_id)
+                saved = state_cache.update_exec_state(
+                    handle_id, last_known_state=outcome["state"], terminal_delivery_pending=False,
+                    terminal_flush_pending=False, cleanup_enqueue_pending=True,
+                )
+                if saved is None:
+                    raise RuntimeError("执行状态不可用")
+                _drop_secret_redactions(handle_id)
+                _enqueue_terminal_cleanup(plugin, state_cache, handle_id)
         except Exception as exc:
             Log.error(f"[training-runner-venv] poll error handle={handle_id} error={type(exc).__name__}")
             stats["errors"] += 1
@@ -737,7 +745,8 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
             if pending_handle not in handles:
                 pending_state = state_cache.load_exec_state(pending_handle)
                 if (pending_state is not None and pending_state.get("handle_id") == pending_handle
-                        and pending_state.get("terminal_delivery_pending") is True):
+                        and (pending_state.get("terminal_delivery_pending") is True
+                             or pending_state.get("cleanup_enqueue_pending") is True)):
                     handles.append(pending_handle)
         state_cache.replace_active_execs(handles)
     except Exception as exc:
@@ -795,6 +804,12 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
 
     deps = _build_lifecycle_deps(plugin, {})
     execution = state_cache.load_exec_state(handle)
+    from .services.monitor import TERMINAL_STATES
+    if execution and (
+        execution.get("terminal_flush_pending") or execution.get("terminal_delivery_pending")
+        or execution.get("last_known_state") not in TERMINAL_STATES
+    ):
+        return {"cleaned": False, "exec_handle_id": handle, "delivery_pending": True}
     collection_error = ""
     collection_failed = False
     epoch = data.get("publication_epoch", 0)
@@ -889,6 +904,9 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
             # 重新拉起这个持久的进程终态尝试。
             return {"cleaned": False, "exec_handle_id": handle}
     cleaned = do_cleanup(handle, retain, deps)
+    if not cleaned:
+        from src.plugin_sdk.errors import PluginUnavailableError
+        raise PluginUnavailableError("节点清理尚未确认", retry_after=5)
     if cleaned and execution and execution.get("collect_artifacts") is True and (
         not retain or collection_failed
     ):
@@ -926,13 +944,19 @@ def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
     for item in result["items"]:
         handle = item["exec_handle_id"]
         cached = state_cache.load_exec_state(handle)
+        if not item.get("process_terminal"):
+            continue
         if cached is not None:
-            if not item.get("process_terminal") or int(time()) - int(cached.get("collection_activity_at") or 0) < 90:
+            if cached.get("terminal_flush_pending") or int(time()) - int(cached.get("collection_activity_at") or 0) < 90:
+                continue
+            if any(cached.get(field) and cached[field] != item.get(field) for field in (
+                "job_id", "node_uuid", "attempt_generation",
+            )):
                 continue
             if cached.get("last_known_state") != "completed" and not cached.get("terminal_delivery_pending"):
                 continue
         state_cache.save_exec_state(handle, {
-            **(cached or {}), "collection_activity_at": int(time()),
+            **(cached or {}), "collection_activity_at": int(time()), "terminal_delivery_pending": False,
             "handle_id": handle, "job_id": item["job_id"], "project_id": item["project_id"],
             "node_uuid": item["node_uuid"], "process_id": item["resource_id"],
             "last_known_state": item["state"], "actor_context": item["actor_context"], "collect_artifacts": True,

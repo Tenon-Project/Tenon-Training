@@ -24,6 +24,7 @@ _MODELS = ('Project', 'ProjectMember', 'CodeRepository', 'JobOutboxEvent')
 
 @pytest.fixture()
 def source(monkeypatch):
+    """夹具：按模型声明构建 FakeHost 并绑定 training-workspace 调用方身份。"""
     from backend.services import _auth, scm_membership
 
     host = FakeHost(plugin_id='training-core')
@@ -58,6 +59,7 @@ def source(monkeypatch):
 
 
 def _project(data, *, slug: str = 'demo'):
+    """在指定数据客户端上创建一个成员版本为 3 的演示项目。"""
     return data.repository('Project').create(CreateRecord({
         'name': 'Demo', 'slug': slug, 'owner_user_id': OWNER_ID,
         'budget_source_user_id': OWNER_ID, 'created_by_id': OWNER_ID,

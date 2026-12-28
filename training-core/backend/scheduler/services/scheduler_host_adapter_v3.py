@@ -11,6 +11,7 @@ from src.plugin_sdk.workload import (
 )
 
 from ..compute_policy import apply_compute_limits, resolve_compute
+from ...cpu_identity import legacy_cpu_architecture, normalize_cpu_architecture
 from ..compute_resources import ComputeCapacityUnavailable, ComputePlacement, ComputeResources
 from ..repositories import SchedulerDataRepository
 from .fair_share_v3 import JobFairShareIdentity
@@ -240,33 +241,31 @@ class SchedulerHostAdapterV3:
         )
 
     @staticmethod
-    def _compute_request(payload: Mapping[str, object]) -> tuple[ComputeResources, str] | None:
+    def _compute_request(payload: Mapping[str, object]) -> tuple[ComputeResources | None, str, str] | None:
         constraint = payload.get("node_constraint_json", payload.get("node_constraint", {}))
         if type(constraint) is not dict:
             raise TypeError("node_constraint 必须是精确 dict")
         if "compute" not in constraint:
             return None
         compute = constraint["compute"]
-        if type(compute) is not dict or set(compute) - {"cpu_cores", "memory_gib", "cpu_model"}:
+        if type(compute) is not dict or set(compute) - {"cpu_cores", "memory_gib", "cpu_model", "cpu_architecture"}:
             raise TypeError("compute 资源规格无效")
+        model = _text(compute.get("cpu_model", ""), field_name="cpu_model", maximum=256, allow_empty=True)
+        arch = normalize_cpu_architecture(_text(compute.get("cpu_architecture", ""), field_name="cpu_architecture", maximum=64, allow_empty=True))
+        if "cpu_cores" not in compute and "memory_gib" not in compute and (model or arch):
+            return None, model, arch
         return (
             ComputeResources(
                 _exact_int(compute.get("cpu_cores"), field_name="cpu_cores", minimum=1, maximum=65536),
                 _exact_int(compute.get("memory_gib"), field_name="memory_gib", minimum=1, maximum=1048576) * 1024**3,
             ),
-            _text(compute.get("cpu_model", ""), field_name="cpu_model", maximum=256, allow_empty=True),
+            model,
+            arch,
         )
 
     @staticmethod
     def _normalize_arch(value: object) -> str:
-        raw = str(value or "").strip().lower()
-        return {
-            "amd64": "x86_64",
-            "x64": "x86_64",
-            "x86-64": "x86_64",
-            "arm64": "aarch64",
-            "arm64v8": "aarch64",
-        }.get(raw, raw)
+        return normalize_cpu_architecture(value)
 
     @staticmethod
     def _normalize_platform(value: object) -> str:
@@ -339,20 +338,31 @@ class SchedulerHostAdapterV3:
             self._require_constrained_online(constrained, online)
             return online, None, scope
         try:
+            explicit, model, arch = compute if compute is not None else (None, "", "")
+            legacy_arch = legacy_cpu_architecture(model)
+            if legacy_arch:
+                if arch and arch != legacy_arch:
+                    raise ComputeCapacityUnavailable("CPU 架构约束互相冲突")
+                arch, model = legacy_arch, ""
             if reserved:
                 values = set(reserved.values())
                 if len(values) != 1:
                     raise ComputeCapacityUnavailable("同一任务已有预留规格不一致")
-                request, model = next(iter(values)), ""
+                request = next(iter(values))
             else:
-                explicit, model = compute if compute is not None else (None, "")
                 pool = payload.get("compute_pool_limits")
                 if type(pool) is not dict or set(pool) != {"cpu_cores_limit", "memory_gib_limit", "cpu_model"}:
                     raise ComputeCapacityUnavailable("项目资源池计算规格不可用")
+                pool_model = str(pool["cpu_model"] or "")
+                pool_arch = legacy_cpu_architecture(pool_model)
+                if pool_arch:
+                    if arch and arch != pool_arch:
+                        raise ComputeCapacityUnavailable("CPU 架构不符合用户资源池限制")
+                    arch, pool_model = pool_arch, ""
                 request, model = resolve_compute(
                     env_spec or self._env_spec(payload), explicit, model,
                     cpu_limit=pool["cpu_cores_limit"], memory_gib_limit=pool["memory_gib_limit"],
-                    cpu_model_limit=str(pool["cpu_model"] or ""),
+                    cpu_model_limit=pool_model,
                 )
         except ComputeCapacityUnavailable as exc:
             from .scheduler_preparation_v3 import JobNotDispatchableError
@@ -364,6 +374,7 @@ class SchedulerHostAdapterV3:
             (node_id, ComputeResources(catalog[node_id].cpu_count, catalog[node_id].memory_bytes))
             for node_id in online
             if (not model or catalog[node_id].cpu_model.casefold() == model.casefold())
+            and (not arch or self._normalize_arch(catalog[node_id].architecture) == arch)
             and (not constrained or node_id in constrained)
         )
         if not limits:
@@ -373,7 +384,7 @@ class SchedulerHostAdapterV3:
             # attempts 后永久静默（不再进入候选、也不再记日志）。
             from .scheduler_preparation_v3 import JobNotDispatchableError
 
-            raise JobNotDispatchableError("没有满足 CPU 型号与节点约束的在线节点")
+            raise JobNotDispatchableError("没有满足 CPU 架构、型号与节点约束的在线节点")
         return online, ComputePlacement(request, limits), scope
 
     def resolve_job(self, job_id: str) -> AuthoritativeSingleNodeJob | None:
@@ -540,7 +551,7 @@ class SchedulerHostAdapterV3:
         compute = self._compute_request(payload)
         reserved = self._repository.reserved_compute(intent.job_id).get(intent.node_uuid)
         if reserved is not None:
-            apply_compute_limits(env_spec, reserved, explicit=compute is not None)
+            apply_compute_limits(env_spec, reserved, explicit=compute is not None and compute[0] is not None)
         elif compute is not None:
             raise ComputeCapacityUnavailable("显式任务缺少计算资源预留")
         env_vars = payload.get("env_vars", {})

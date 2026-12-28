@@ -87,7 +87,7 @@
               <div class="repo-files__commit-right"><span>{{ formatDateTime(activeVersion.created_at) }}</span><button type="button" class="repo-files__commit-count" @click="emit('view-versions')"><v-icon size="16">mdi-history</v-icon>{{ t('training_core.datasetDetail.files.commitCount', '{count} 个版本', { count: versionsCount }) }}</button></div>
             </div>
             <v-progress-linear v-if="filesLoading" indeterminate height="2" />
-            <div v-if="!filesLoading && !visibleRows.length" class="repo-files__empty-list">{{ normalizedFilter ? t('training_core.datasetDetail.files.noSearchMatch', '当前筛选条件下未找到匹配文件') : t('training_core.datasetDetail.overview.noFiles', '当前版本暂无文件索引') }}</div>
+            <div v-if="!filesLoading && !visibleRows.length && !folderErrors.has(activeFolder) && !pendingFolders.has(activeFolder)" class="repo-files__empty-list">{{ normalizedFilter ? t('training_core.datasetDetail.files.noSearchMatch', '当前筛选条件下未找到匹配文件') : t('training_core.datasetDetail.overview.noFiles', '当前版本暂无文件索引') }}</div>
             <div v-else class="repo-files__directory" role="region" tabindex="0" :aria-label="t('training_core.datasetDetail.files.filesLabel', '文件')">
               <table class="repo-files__table">
                 <thead><tr><th scope="col">{{ t('training_core.datasetResourceExplorer.table.name', '名称') }}</th><th scope="col">{{ t('training_core.datasetResourceExplorer.table.size', '大小') }}</th><th scope="col">{{ t('training_core.datasetResourceExplorer.table.indexedAt', '索引时间') }}</th></tr></thead>
@@ -99,6 +99,8 @@
                   </tr>
                 </tbody>
               </table>
+              <v-btn v-if="folderErrors.has(activeFolder)" block variant="text" @click="fetchFolder(activeFolder, true)">{{ t('training_core.common.retry', '重试') }}</v-btn>
+              <v-btn v-else-if="pendingFolders.has(activeFolder) || (moreAvailable && directoryRows.length <= visibleRows.length)" block variant="text" :loading="pendingFolders.has(activeFolder)" @click="fetchFolder(activeFolder, true)">{{ t('training_core.datasetFileTree.more', '加载更多') }}</v-btn>
               <v-btn v-if="directoryRows.length > visibleRows.length" block variant="text" size="small" @click="directoryLimit += 160">{{ t('training_core.datasetDetail.files.showMoreCount', '显示更多（剩余 {count} 项）', { count: directoryRows.length - visibleRows.length }) }}</v-btn>
             </div>
           </div>
@@ -156,6 +158,7 @@ import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { fetchDatasetFileBlob } from '../composables/useDatasetFilePreview.ts'
 import { formatDateTime, formatSize } from '../composables/useFormatting.ts'
 import { findReadmeEntry, presentDatasetFile } from '../utils/datasetFileIcons.ts'
+import { parseExactDatasetFile } from '../utils/datasetFileList.ts'
 import DatasetCardMarkdown from './DatasetCardMarkdown.vue'
 import DatasetFileViewer from './DatasetFileViewer.vue'
 import { PluginCodeEditor } from '@tenon/plugin-ui'
@@ -202,6 +205,7 @@ const props = withDefaults(defineProps<{
   activeVersion: RepoVersionSummary | null
   versionOptions: SelectOption[]
   files: RepoFileEntry[]
+  rootTotal?: number
   filesLoading?: boolean
   filesError?: string
   versionsCount?: number
@@ -247,11 +251,59 @@ const readmeContent = ref<string | null>(null)
 const readmeLoading = ref(false)
 let readmeSerial = 0
 
+const normalizedFilter = computed(() => (fileFilter.value ?? '').trim().toLowerCase())
+const activeFolder = computed(() => normalizedFilter.value ? '$search' : currentPrefix.value)
 const directoryLimit = ref(160)
+type FolderPage = { list: RepoFileEntry[]; page: number; total: number }
+const folders = ref<Record<string, FolderPage>>({})
+const resolvedTarget = ref<RepoFileEntry | null>(null)
+let targetSerial = 0
+const loadedFiles = computed(() => [...props.files, ...Object.entries(folders.value).flatMap(([key, folder]) => key === '$search' ? [] : folder.list), ...(resolvedTarget.value ? [resolvedTarget.value] : [])])
+const pendingFolders = ref(new Set<string>())
+const folderErrors = ref(new Set<string>())
+let generation = 0
+let searchSerial = 0
+function folderSize(prefix: string) {
+  return folders.value[prefix]?.total ?? (prefix ? 0 : props.rootTotal ?? props.files.length)
+}
+const moreAvailable = computed(() => folderSize(activeFolder.value) > directoryRows.value.length)
+async function fetchFolder(prefix: string, more = false) {
+  const previous = folders.value[prefix]
+  if (!props.activeVersionId || pendingFolders.value.has(prefix) || (!more && (!prefix || previous))) return
+  const searching = prefix === '$search'
+  const serial = generation
+  const querySerial = searchSerial
+  const current = () => serial === generation && (!searching || querySerial === searchSerial)
+  const page = (previous?.page ?? (prefix ? 0 : 1)) + 1
+  pendingFolders.value.add(prefix)
+  folderErrors.value.delete(prefix)
+  try {
+    const url = trainingEndpoints.datasets.versionTree(props.projectId, props.datasetId, props.activeVersionId)
+    const response = await apiCall<FolderPage>(c => c.get<FolderPage>(url, {
+      params: { prefix: searching ? '' : prefix, recursive: searching, page, page_size: 200,
+        search: searching ? normalizedFilter.value : undefined },
+    }), { silent: true })
+    if (!current()) return
+    if (!response || !Array.isArray(response.list)) throw new Error()
+    folders.value[prefix] = { list: [...(previous?.list ?? []), ...response.list], total: response.total, page }
+    if (more) directoryLimit.value += 200
+  } catch {
+    if (current()) folderErrors.value.add(prefix)
+  } finally {
+    if (current()) pendingFolders.value.delete(prefix)
+  }
+}
+watch(() => [props.files, props.projectId, props.datasetId, props.activeVersionId], () => {
+  generation++
+  folders.value = {}
+  pendingFolders.value.clear()
+  folderErrors.value.clear()
+  void fetchFolder(activeFolder.value)
+}, { immediate: true })
+watch(currentPrefix, prefix => void fetchFolder(prefix))
 const expandedDirectories = ref(new Set<string>())
 const treeScrollRef = ref<HTMLElement | null>(null)
 const treeLimits = ref<Record<string, number>>({})
-const normalizedFilter = computed(() => (fileFilter.value ?? '').trim().toLowerCase())
 
 const creatorInitial = computed(() => {
   const name = (props.activeVersion?.created_by_name || 'D').trim()
@@ -272,7 +324,7 @@ const treeIndex = computed(() => {
     if (!children) { children = new Map(); directories.set(parent, children) }
     if (!children.has(entry.path) || entry.type === 'file') children.set(entry.path, entry)
   }
-  for (const item of props.files) {
+  for (const item of loadedFiles.value) {
     const normalized = normalizePath(item.path)
     if (!normalized) continue
     const parts = normalized.split('/')
@@ -287,7 +339,7 @@ const treeIndex = computed(() => {
   return new Map([...directories].map(([key, values]) => [key, [...values.values()].sort((a,b) => a.type !== b.type ? a.type === 'dir' ? -1 : 1 : a.path.localeCompare(b.path))]))
 })
 const currentDirectoryEntries = computed(() => treeIndex.value.get(currentPrefix.value) || [])
-const allMatches = computed(() => normalizedFilter.value ? props.files.filter(item => item.path.toLowerCase().includes(normalizedFilter.value)) : [])
+const allMatches = computed(() => folders.value['$search']?.list ?? (normalizedFilter.value ? loadedFiles.value.filter(item => item.path.toLowerCase().includes(normalizedFilter.value)) : []))
 const directoryRows = computed(() => normalizedFilter.value ? allMatches.value : currentDirectoryEntries.value)
 const visibleRows = computed(() => directoryRows.value.slice(0, directoryLimit.value))
 type TreeRow = { key: string; entry: RepoFileEntry; depth: number; parent: string; more?: boolean; remaining?: number }
@@ -295,7 +347,8 @@ const treeRows = computed<TreeRow[]>(() => {
   if (normalizedFilter.value) {
     const limit = treeLimits.value['$search'] || 160
     const rows = allMatches.value.slice(0, limit).map(entry => ({ key: entry.path, entry, depth: 0, parent: '$search' } as TreeRow))
-    if (allMatches.value.length > limit) rows.push({ key: '$search-more', entry: { path: '', type: 'dir', size_bytes: 0, mime_type: '' }, depth: 0, parent: '$search', more: true, remaining: allMatches.value.length - limit })
+    const count = Math.max(allMatches.value.length, folderSize('$search'))
+    if (count > limit) rows.push({ key: '$search-more', entry: { path: '', type: 'dir', size_bytes: 0, mime_type: '' }, depth: 0, parent: '$search', more: true, remaining: count - limit })
     return rows
   }
   const rows: TreeRow[] = []
@@ -311,7 +364,8 @@ const treeRows = computed<TreeRow[]>(() => {
       rows.push({ key: entry.path, entry, depth, parent })
       if (entry.type === 'dir' && expandedDirectories.value.has(entry.path)) visit(entry.path, depth + 1)
     }
-    if (children.length > shown.length) rows.push({ key: parent + ':more', entry: { path: parent, type: 'dir', size_bytes: 0, mime_type: '' }, depth, parent, more: true, remaining: children.length - shown.length })
+    const total = Math.max(children.length, folderSize(parent))
+    if (total > shown.length) rows.push({ key: parent + ':more', entry: { path: parent, type: 'dir', size_bytes: 0, mime_type: '' }, depth, parent, more: true, remaining: total - shown.length })
   }
   visit('', 0)
   return rows
@@ -323,7 +377,10 @@ const breadcrumbParts = computed(() => {
 function toggleDirectory(path: string) {
   const next = new Set(expandedDirectories.value)
   if (next.has(path)) next.delete(path)
-  else next.add(path)
+  else {
+    next.add(path)
+    void fetchFolder(path)
+  }
   expandedDirectories.value = next
 }
 function revealPath(path: string, includeSelf = false) {
@@ -344,10 +401,12 @@ async function locateCurrent() {
   row?.scrollIntoView?.({ block: 'nearest' })
 }
 function showMoreTree(parent: string) {
+  const loaded = parent === '$search' ? allMatches.value.length : treeIndex.value.get(parent)?.length ?? 0
+  if (folderSize(parent) > loaded && (treeLimits.value[parent] || 160) + 160 > loaded) void fetchFolder(parent, true)
   treeLimits.value = { ...treeLimits.value, [parent]: (treeLimits.value[parent] || 160) + 160 }
 }
 
-const folderReadmeEntry = computed(() => findReadmeEntry(props.files, currentPrefix.value))
+const folderReadmeEntry = computed(() => findReadmeEntry(loadedFiles.value, currentPrefix.value))
 
 function fileBaseName(path: string): string {
   return path.replace(/\/+$/, '').split('/').pop() || path
@@ -364,6 +423,7 @@ function iconFor(entry: RepoFileEntry) {
 
 async function openDirectory(prefix: string): Promise<void> {
   if (editorOpen.value && !await allowNavigation()) return
+  ++targetSerial
   currentPrefix.value = normalizePath(prefix) ? normalizePath(prefix) + '/' : ''
   selectedFile.value = null
   fileFilter.value = ''
@@ -378,6 +438,7 @@ async function openFile(entry: RepoFileEntry): Promise<void> {
     openDirectory(entry.path)
     return
   }
+  ++targetSerial
   const clean = entry.path.replace(/^\/+/, '')
   const sep = clean.lastIndexOf('/')
   currentPrefix.value = sep >= 0 ? clean.slice(0, sep + 1) : ''
@@ -386,22 +447,38 @@ async function openFile(entry: RepoFileEntry): Promise<void> {
   revealPath(clean)
 }
 
-function navigateToTarget(targetPath: string, isDir = false): void {
-  if (!targetPath) {
-    openDirectory('')
+async function navigateToTarget(targetPath: string, isDir = false): Promise<void> {
+  if (!targetPath || isDir || targetPath.endsWith('/')) {
+    await openDirectory(targetPath)
     return
   }
-  if (isDir || targetPath.endsWith('/')) {
-    const normalized = targetPath.endsWith('/') ? targetPath : `${targetPath}/`
-    openDirectory(normalized)
-    return
-  }
-  const matched = props.files.find(item => item.path === targetPath && item.type === 'file')
+  const matched = loadedFiles.value.find(item => item.path === targetPath && item.type === 'file')
   if (matched) {
-    openFile(matched)
-  } else {
+    await openFile(matched)
+    return
+  }
+  if (!props.projectId || !props.datasetId || !props.activeVersionId) return
+  const serial = ++targetSerial
+  const identity = [props.projectId, props.datasetId, props.activeVersionId]
+  const current = () => serial === targetSerial && identity.every((id, index) => id === [props.projectId, props.datasetId, props.activeVersionId][index])
+  try {
+    const response = await apiCall<unknown>(c => c.get(trainingEndpoints.datasets.versionTree(identity[0], identity[1], identity[2]), {
+      params: { path: targetPath, recursive: true, page: 1, page_size: 1 },
+    }), { silent: true })
+    if (!current()) return
+    const file = parseExactDatasetFile(response, targetPath)
+    if (file) {
+      resolvedTarget.value = file
+      await openFile(file)
+      return
+    }
+  } catch {
+    if (!current()) return
+  }
+  if (current()) {
+    showError(t('training_core.datasetDetail.errors.filesLoadFailed', '文件索引加载失败，请重试'))
     const sep = targetPath.lastIndexOf('/')
-    openDirectory(sep >= 0 ? targetPath.slice(0, sep + 1) : '')
+    await openDirectory(sep >= 0 ? targetPath.slice(0, sep + 1) : '')
   }
 }
 
@@ -575,13 +652,15 @@ watch(() => draftDirty.value || saving.value, active => {
   if (active) window.addEventListener('beforeunload', beforeUnload)
   else window.removeEventListener('beforeunload', beforeUnload)
 })
-onBeforeUnmount(() => { ++readmeSerial; window.removeEventListener('beforeunload', beforeUnload) })
+onBeforeUnmount(() => { ++readmeSerial; ++targetSerial; ++generation; window.removeEventListener('beforeunload', beforeUnload) })
 
 watch(() => [props.activeVersionId, folderReadmeEntry.value?.path], () => {
   void loadFolderReadme()
 }, { immediate: true })
 
-watch(() => props.activeVersionId, () => {
+watch(() => [props.projectId, props.datasetId, props.activeVersionId], () => {
+  ++targetSerial
+  resolvedTarget.value = null
   selectedFile.value = null
   currentPrefix.value = ''
   expandedDirectories.value = new Set()
@@ -589,17 +668,21 @@ watch(() => props.activeVersionId, () => {
   directoryLimit.value = 160
   editorOpen.value = false
 })
+watch(normalizedFilter, (query, _, cleanup) => {
+  searchSerial++
+  delete folders.value['$search']
+  pendingFolders.value.delete('$search')
+  folderErrors.value.delete('$search')
+  if (!query) return
+  const timer = setTimeout(() => void fetchFolder('$search'), 250)
+  cleanup(() => clearTimeout(timer))
+})
 watch(normalizedFilter, query => { directoryLimit.value = 160; treeLimits.value = { ...treeLimits.value, '$search':160 }; if (query && !showSideTree.value && !editorOpen.value) selectedFile.value = null })
-watch(() => [props.initialPrefix, props.initialFilePath, props.files], () => {
+watch(() => [props.projectId, props.datasetId, props.activeVersionId, props.initialPrefix, props.initialFilePath], () => {
   if (props.initialFilePath) {
-    const match = props.files.find(item => item.path === props.initialFilePath && item.type === 'file')
-    if (match) {
-      openFile(match)
-      return
-    }
-  }
-  if (props.initialPrefix && !selectedFile.value) {
-    currentPrefix.value = props.initialPrefix
+    void navigateToTarget(props.initialFilePath)
+  } else if (props.initialPrefix && !selectedFile.value) {
+    void openDirectory(props.initialPrefix)
   }
 }, { immediate: true })
 </script>

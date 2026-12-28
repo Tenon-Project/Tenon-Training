@@ -16,10 +16,12 @@ from typing import Awaitable, Callable, Mapping
 
 
 class InferenceBrokerError(RuntimeError):
-    pass
+    """推理转发环节失败时抛出；错误消息不得携带凭据或请求正文。"""
 
 
+# 出口策略标识的命名规则，与 Runtime 出口白名单策略名同源。
 _EGRESS_POLICY = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+# 零用量模板，用于各类失败路径的结算上报。
 _ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
 
@@ -45,6 +47,12 @@ class BrokerAdmission:
     relay: bool = False
 
     def __post_init__(self) -> None:
+        """校验准入记录的协议、地址、限额与过期时间合法性。
+
+        Raises:
+            InferenceBrokerError: 关键字段为空、协议不受支持、base_url 非 HTTPS、
+                出口策略名不合规、限额非正整数、过期时间无时区，或 relay 非布尔。
+        """
         if (
             not all(isinstance(item, str) and item for item in (self.run_id, self.provider_id, self.model_id, self.credential_ref))
             or self.protocol not in {"openai_chat", "openai_responses", "anthropic_messages"}
@@ -59,11 +67,18 @@ class BrokerAdmission:
 
 @dataclass(frozen=True, slots=True)
 class BrokerRequest:
+    """一次待转发的推理请求，携带原始请求体与流式标记。"""
+
     run_id: str
     body: bytes
     stream: bool
 
     def __post_init__(self) -> None:
+        """校验 run_id 非空、请求体为 bytes、流式标记为布尔。
+
+        Raises:
+            InferenceBrokerError: 任一字段类型不符或 run_id 为空。
+        """
         if not isinstance(self.run_id, str) or not self.run_id or type(self.body) is not bytes or type(self.stream) is not bool:
             raise InferenceBrokerError("broker request is invalid")
 
@@ -82,6 +97,20 @@ class InferenceBroker:
         max_local_concurrency: int = 64,
         now: Callable[[], datetime] | None = None,
     ) -> None:
+        """保存外部回调并建立本地并发闸门。
+
+        Args:
+            resolve_admission: 按 run_id 解析准入记录的回调。
+            resolve_secret: 按凭据引用解析明文的回调。
+            forward: 非流式转发回调。
+            settle: 用量结算回调。
+            forward_stream: 流式转发回调，缺省表示不支持流式。
+            max_local_concurrency: 本进程并发上限，取值 1 到 1024。
+            now: 当前时间回调，缺省返回 UTC 当前时刻。
+
+        Raises:
+            ValueError: 本地并发上限不是 1 到 1024 的整数。
+        """
         if type(max_local_concurrency) is not int or not 1 <= max_local_concurrency <= 1024:
             raise ValueError("broker local concurrency is invalid")
         self.__resolve_admission = resolve_admission
@@ -93,10 +122,24 @@ class InferenceBroker:
         self.__now = now or (lambda: datetime.now(timezone.utc))
 
     async def dispatch(self, request: BrokerRequest) -> bytes:
+        """转发一次非流式请求，并在每条终止路径上恰好结算一次。
+
+        Args:
+            request: 待转发的请求，stream 必须为 False。
+
+        Returns:
+            上游返回的完整响应体。
+
+        Raises:
+            InferenceBrokerError: 请求为流式、准入过期、请求体超限、凭据不可用、
+                上游超时或失败、响应超限，或用量数据非法。
+        """
         if request.stream:
             raise InferenceBrokerError("streaming requires dispatch_stream")
         admission = await self.__resolve_admission(request.run_id)
+
         async def settle_failure(outcome: str) -> None:
+            """以零用量上报一次失败结算。"""
             await self.__settle(request.run_id, dict(_ZERO_USAGE), outcome)
 
         if admission.run_id != request.run_id or admission.expires_at <= self.__now():
@@ -149,6 +192,7 @@ class InferenceBroker:
         settled = False
 
         async def settle_once(usage: Mapping[str, int], outcome: str) -> None:
+            """保证同一 run_id 只结算一次；用量为空时按零用量上报。"""
             nonlocal settled
             if settled:
                 return
@@ -199,18 +243,24 @@ class InferenceBroker:
                 await settle_once(usage, "upstream_error")
                 raise InferenceBrokerError("upstream inference failed") from error
             else:
-                # The final SSE event is normally complete at this point.  Keep
-                # the last partial line out of accounting rather than guessing.
+                # 走到这里时最后一个 SSE 事件通常已完整。与其猜测，不如把最后
+                # 可能不完整的半行排除在计量之外。
                 await settle_once(usage, "completed")
 
 
 def _consume_stream_usage(buffer: bytes) -> tuple[bytes, dict[str, int]]:
-    """Extract provider token usage from complete SSE data lines.
+    """从完整的 SSE data 行中提取上游 token 用量。
 
-    OpenAI-compatible providers encode usage as ``data: {"usage": ...}``;
-    Anthropic uses the same event framing with ``input_tokens`` and
-    ``output_tokens`` on the final message.  The buffer is retained across
-    network chunks so split JSON cannot be silently discarded.
+    OpenAI 兼容供应商把用量编码为 ``data: {"usage": ...}``；Anthropic 使用同样的
+    事件框架，在最后的 message 上携带 ``input_tokens`` 与 ``output_tokens``。缓冲
+    区跨网络分块保留，避免被切开的 JSON 被静默丢弃。
+
+    Args:
+        buffer: 尚未处理的原始字节缓冲。
+
+    Returns:
+        剩余未消费缓冲，以及本次解析出的用量字典（键为 input_tokens、
+        output_tokens、total_tokens）。
     """
     usage: dict[str, int] = {}
     while b"\n" in buffer:
@@ -224,8 +274,8 @@ def _consume_stream_usage(buffer: bytes) -> tuple[bytes, dict[str, int]]:
         try:
             payload = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
-            # A complete non-JSON data line is not usage metadata.  Leave
-            # accounting unchanged while preserving the stream for the user.
+            # 完整但非 JSON 的 data 行不是用量元数据。保持计量不变，
+            # 同时把流原样留给用户。
             continue
         if not isinstance(payload, dict):
             continue

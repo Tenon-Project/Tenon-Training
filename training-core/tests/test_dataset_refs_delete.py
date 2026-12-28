@@ -27,21 +27,25 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def declared_data_gateway(monkeypatch):
+    """绑定已声明的 worker 插件数据网关。"""
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _stub_gate(decision):
+    """把审批门控桩为返回指定决策。"""
     from backend.services import approval_gate as G
     return patch.object(G, 'request_approval', return_value=decision)
 
 
 def _decision(status, approval_id='APP-REFS', reason=''):
+    """构造门控决策结果。"""
     from backend.services.approval_gate import DecisionResult
     return DecisionResult(status=status, approval_id=approval_id, reason=reason)
 
 
 def _make_branch(dataset_id, name='exp-1', *, is_locked=False, head_version_id='',
                  parent_version_id='', created_by_id=1):
+    """创建数据集分支行。"""
     Branch = F.get_model('DatasetBranch')
     return Branch.objects.create(
         id=uuid.uuid4(), dataset_id=dataset_id, name=name,
@@ -51,6 +55,7 @@ def _make_branch(dataset_id, name='exp-1', *, is_locked=False, head_version_id='
 
 
 def _make_tag(dataset_id, version_id, name='release-1', *, is_locked=False, created_by_id=1):
+    """创建数据集标签行。"""
     Tag = F.get_model('DatasetTag')
     return Tag.objects.create(
         id=uuid.uuid4(), dataset_id=dataset_id, version_id=version_id,
@@ -59,6 +64,7 @@ def _make_tag(dataset_id, version_id, name='release-1', *, is_locked=False, crea
 
 
 def _version_on_branch(dsv, branch, *, version='v2', content_hash='b' * 64):
+    """在指定分支上创建一个数据集版本。"""
     DatasetVersion = F.get_model('DatasetVersion')
     return DatasetVersion.objects.create(
         id=uuid.uuid4(), dataset_id=dsv.dataset_id, project_id=dsv.project_id,
@@ -70,6 +76,7 @@ def _version_on_branch(dsv, branch, *, version='v2', content_hash='b' * 64):
 
 def _refs_request(*, operation, subject_id, requester_id, project_id, dataset_id,
                   tag_id=None, branch_id=None):
+    """构造分支/标签删除的审批重放请求。"""
     context = {
         'project_id': str(project_id),
         'dataset_id': str(dataset_id),
@@ -90,6 +97,7 @@ def _refs_request(*, operation, subject_id, requester_id, project_id, dataset_id
 
 
 def _wire_approved(monkeypatch) -> None:
+    """把审批决策查询桩为已批准。"""
     from backend.services import approval_gate
     monkeypatch.setattr(
         approval_gate,
@@ -106,6 +114,7 @@ def _wire_approved(monkeypatch) -> None:
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_tag_pending_returns_pending_payload():
+    """验证标签删除待审批时返回 pending 包络且资源保留。"""
     project = F.make_project(owner_user_id=1001)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1001)
     tag = _make_tag(dsv.dataset_id, dsv.id, created_by_id=1001)
@@ -119,6 +128,7 @@ def test_delete_tag_pending_returns_pending_payload():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_tag_approved_deletes_row_and_keeps_version():
+    """验证批准后标签行被物理删除而版本保留。"""
     project = F.make_project(owner_user_id=1002)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1002)
     tag = _make_tag(dsv.dataset_id, dsv.id, created_by_id=1002)
@@ -135,6 +145,7 @@ def test_delete_tag_approved_deletes_row_and_keeps_version():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_tag_locked_rejected_in_transaction():
+    """验证事务内复核锁定标签：已批准也被 Conflict 拒绝且行保留。"""
     project = F.make_project(owner_user_id=1003)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1003)
     tag = _make_tag(dsv.dataset_id, dsv.id, is_locked=True, created_by_id=1003)
@@ -149,6 +160,7 @@ def test_delete_tag_locked_rejected_in_transaction():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_tag_unavailable_degraded_state():
+    """验证门控不可用时返回降级包络，标签保留。"""
     project = F.make_project(owner_user_id=1004)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1004)
     tag = _make_tag(dsv.dataset_id, dsv.id, created_by_id=1004)
@@ -163,6 +175,7 @@ def test_delete_tag_unavailable_degraded_state():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_tag_denied_reports_approval_rejection():
+    """验证审批拒绝映射为 403 ApprovalRejected 且标签保留。"""
     project = F.make_project(owner_user_id=1005)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1005)
     tag = _make_tag(dsv.dataset_id, dsv.id, created_by_id=1005)
@@ -179,6 +192,7 @@ def test_delete_tag_denied_reports_approval_rejection():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_tag_idor_non_admin_refused():
+    """验证非管理员删除他人标签被 IDORError 拒绝。"""
     project = F.make_project(owner_user_id=1006)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1006)
     tag = _make_tag(dsv.dataset_id, dsv.id, created_by_id=1006)
@@ -194,6 +208,7 @@ def test_delete_tag_idor_non_admin_refused():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_branch_pending_keeps_branch_and_versions():
+    """验证分支删除待审批时分支与分支上版本全部保留。"""
     project = F.make_project(owner_user_id=1101)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1101)
     branch = _make_branch(dsv.dataset_id, created_by_id=1101)
@@ -210,6 +225,7 @@ def test_delete_branch_pending_keeps_branch_and_versions():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_branch_approved_cascades_only_branch_versions():
+    """验证批准后仅级联删除该分支上的版本，其它版本保留。"""
     project = F.make_project(owner_user_id=1102)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1102)
     branch = _make_branch(dsv.dataset_id, created_by_id=1102)
@@ -236,6 +252,7 @@ def test_delete_branch_approved_cascades_only_branch_versions():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_branch_main_refused():
+    """验证 main 分支不可删除（Conflict）。"""
     project = F.make_project(owner_user_id=1103)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1103)
     branch = _make_branch(dsv.dataset_id, name='main', created_by_id=1103)
@@ -249,6 +266,7 @@ def test_delete_branch_main_refused():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_branch_locked_refused():
+    """验证锁定分支不可删除。"""
     project = F.make_project(owner_user_id=1104)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1104)
     branch = _make_branch(dsv.dataset_id, is_locked=True, created_by_id=1104)
@@ -262,6 +280,7 @@ def test_delete_branch_locked_refused():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_branch_refused_when_version_tagged():
+    """验证分支版本被标签引用时删除被拒。"""
     project = F.make_project(owner_user_id=1105)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1105)
     branch = _make_branch(dsv.dataset_id, created_by_id=1105)
@@ -280,6 +299,7 @@ def test_delete_branch_refused_when_version_tagged():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_branch_refused_when_other_branch_parent_points_to_it():
+    """验证其它分支的 parent 引用指向该分支时删除被拒。"""
     project = F.make_project(owner_user_id=1106)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1106)
     branch = _make_branch(dsv.dataset_id, created_by_id=1106)
@@ -297,6 +317,7 @@ def test_delete_branch_refused_when_other_branch_parent_points_to_it():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_branch_refused_when_active_job_references_version():
+    """验证活跃任务引用分支版本时删除被拒。"""
     project = F.make_project(owner_user_id=1107)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1107)
     branch = _make_branch(dsv.dataset_id, created_by_id=1107)
@@ -338,6 +359,7 @@ def test_delete_branch_refused_when_active_job_references_version():
 
 @pytest.mark.django_db(transaction=True)
 def test_replay_approved_tag_delete_physically_deletes_and_is_idempotent(monkeypatch):
+    """验证标签删除重放物理删除且幂等（重复重放返回 already_deleted）。"""
     project = F.make_project(owner_user_id=2011)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=2011)
     tag = _make_tag(dsv.dataset_id, dsv.id, created_by_id=2011)
@@ -365,6 +387,7 @@ def test_replay_approved_tag_delete_physically_deletes_and_is_idempotent(monkeyp
 
 @pytest.mark.django_db(transaction=True)
 def test_replay_approved_branch_delete_physically_deletes(monkeypatch):
+    """验证分支删除重放级联物理删除分支与分支版本。"""
     project = F.make_project(owner_user_id=2012)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=2012)
     branch = _make_branch(dsv.dataset_id, created_by_id=2012)

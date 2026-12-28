@@ -78,6 +78,7 @@ C1_REQUIRED_PERMISSIONS = {
 
 
 def _effective_hook_manifest(plugin_id: str):
+    """返回插件的类内 hook 清单与合并 YAML 后的有效清单。"""
     loader = PluginLoader()
     plugin_dir = _plugin_dir(plugin_id)
     manifest = loader.load_manifest(str(plugin_dir))
@@ -96,6 +97,7 @@ def _effective_hook_manifest(plugin_id: str):
 
 
 def _contains_none_key(value):
+    """递归检查字典/列表中是否含 None 键（YAML 解析异常哨兵）。"""
     if isinstance(value, dict):
         if any(key is None for key in value):
             return True
@@ -107,6 +109,7 @@ def _contains_none_key(value):
 
 @pytest.mark.parametrize("plugin_id,expected", C1_PLUGIN_EXPECTATIONS.items())
 def test_c1_plugins_expose_business_definitions_through_declarations(plugin_id, expected):
+    """验证 C1 插件的业务定义（路由/事件/节点动作/前端等）数量与预期一致且无解析残损。"""
     hook_manifest, effective = _effective_hook_manifest(plugin_id)
 
     for key, count in expected.items():
@@ -130,6 +133,7 @@ def test_c1_plugins_expose_business_definitions_through_declarations(plugin_id, 
 
 @pytest.mark.parametrize("plugin_id,required", C1_REQUIRED_PERMISSIONS.items())
 def test_c1_plugins_manifest_permissions_cover_runtime_sdk_usage(plugin_id, required):
+    """验证插件 manifest 声明的权限覆盖运行时 SDK 实际使用。"""
     _, effective = _effective_hook_manifest(plugin_id)
     declared = set(get_manifest_permission_names(effective))
 
@@ -140,6 +144,7 @@ def test_c1_plugins_manifest_permissions_cover_runtime_sdk_usage(plugin_id, requ
 
 @pytest.mark.parametrize("plugin_id", C1_PLUGIN_EXPECTATIONS)
 def test_c1_plugins_no_longer_import_legacy_sdk_or_base_plugin(plugin_id):
+    """验证 C1 插件后端不再导入旧版 SDK 或 BasePlugin 基类。"""
     backend_file = _plugin_dir(plugin_id) / "backend" / "__init__.py"
     source = backend_file.read_text(encoding="utf-8")
 
@@ -196,6 +201,7 @@ def test_merged_training_core_exposes_scheduler_declarations():
 
 
 def test_training_scheduler_event_hook_retries_once_then_succeeds():
+    """验证调度器事件 Hook 瞬时失败后自动重试一次并成功。"""
     _, effective = _effective_hook_manifest("training-core")
     handler = _scheduler_event_handler(effective, "training.job.submitted")
     backend_module = sys.modules[handler.__module__]
@@ -203,6 +209,7 @@ def test_training_scheduler_event_hook_retries_once_then_succeeds():
     calls = 0
 
     def flaky_handler(event: object) -> dict[str, object]:
+        """首次抛错的瞬时失败处理器，第二次成功。"""
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -217,6 +224,7 @@ def test_training_scheduler_event_hook_retries_once_then_succeeds():
 
 
 def test_training_scheduler_event_hook_returns_structured_failure_after_retry():
+    """验证持续失败的事件 Hook 重试一次后抛结构化错误，不静默吞掉。"""
     _, effective = _effective_hook_manifest("training-core")
     handler = _scheduler_event_handler(effective, "runner.exec.state_changed")
     backend_module = sys.modules[handler.__module__]
@@ -224,6 +232,7 @@ def test_training_scheduler_event_hook_returns_structured_failure_after_retry():
     calls = 0
 
     def broken_handler(event: object) -> None:
+        """始终抛错的处理器，验证重试耗尽路径。"""
         nonlocal calls
         calls += 1
         raise RuntimeError("runner terminal state failed")

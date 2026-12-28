@@ -208,12 +208,31 @@ class PluginApiRegistrationTests(TestCase):
             registered_api_names=frozenset(names))
 
         identity = "11111111-1111-1111-1111-111111111111"
-        paths = (f"jobs/{identity}/telemetry", f"experiments/{identity}/telemetry",
-                 f"projects/{identity}/telemetry", "users/7/projects-telemetry")
-        matched = [policy.resolve(path) for path in paths]
-        self.assertTrue(all(matched))
-        referenced = {item.api_name for item in matched}
+        from src.apps.plugin.core.realtime_stream_policy import StreamPolicyError
+
+        paths = (
+            (f"jobs/{identity}/telemetry", "training.job.telemetry.authorized", {"job_id": identity}),
+            (f"experiments/{identity}/telemetry", "training.experiment.telemetry.authorized", {"experiment_id": identity}),
+            (f"projects/{identity}/telemetry", "training.project.telemetry.authorized", {"project_id": identity}),
+            ("users/7/projects-telemetry", "training.projects.telemetry.authorized", {"user_id": 7}),
+            ("users/7/queue-telemetry", "training.queue.user.telemetry.authorized", {"user_id": 7}),
+            ("queue/admin-telemetry", "training.queue.admin.telemetry.authorized", {}),
+        )
+        referenced = set()
+        for path, expected_api, args in paths:
+            match = policy.resolve(path)
+            self.assertIsNotNone(match, path)
+            self.assertEqual(match.api_name, expected_api, path)
+            self.assertEqual(dict(match.api_kwargs), args, path)
+            self.assertFalse(match.host_superuser, path)
+            self.assertIsNone(match.lease_owner_plugin_id, path)
+            referenced.add(match.api_name)
         self.assertEqual(len(referenced), len(paths))
+        self.assertIsNone(policy.resolve("users/0/queue-telemetry"))
+        self.assertIsNone(policy.resolve("users/7/queue/admin-telemetry"))
+        for path in ("users/7/queue-telemetry", "queue/admin-telemetry"):
+            with self.assertRaises(StreamPolicyError):
+                policy.resolve(path, has_binding=True)
 
         # The issue/consume API name is a local constant, and the target is the
         # plugin itself rather than a literal. Inspect actual call sites, not

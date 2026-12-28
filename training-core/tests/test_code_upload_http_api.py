@@ -20,13 +20,16 @@ class _StoragePlugin:
         self.objects: dict[str, dict[str, object]] = {}
 
     def host_storage_presigned_put(self, object_key: str, **kwargs: object) -> dict[str, object]:
+        """返回指向测试 S3 的预签名 PUT 直传地址。"""
         return {'url': f'https://s3.test/{object_key}', 'method': 'PUT'}
 
     def host_storage_delete(self, object_key: str) -> None:
+        """从内存对象表中删除指定 key。"""
         self.objects.pop(object_key, None)
 
 
 def _api():
+    """返回代码分发 API 模块。"""
     from backend.api import code_delivery
 
     return code_delivery
@@ -41,6 +44,7 @@ class _Request:
 
 
 def _bind_actor(monkeypatch: pytest.MonkeyPatch, user_id: int) -> None:
+    """把 require_actor 桩为指定 user_id 的操作者。"""
     from backend.api import _helpers as H
 
     monkeypatch.setattr(H, 'require_actor', lambda request: F.actor(user_id))
@@ -50,6 +54,7 @@ def _bind_actor(monkeypatch: pytest.MonkeyPatch, user_id: int) -> None:
 def test_prepare_code_upload_route_issues_direct_put_for_member(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """验证项目成员可签发代码包直传地址并得到约定字段。"""
     project = F.make_project(owner_user_id=84010, pool_total='100')
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     from backend.services import code_delivery as service
@@ -77,6 +82,7 @@ def test_prepare_code_upload_route_issues_direct_put_for_member(
 def test_prepare_code_upload_route_rejects_unknown_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """验证 prepare 路由拒绝未知请求字段。"""
     project = F.make_project(owner_user_id=84011, pool_total='100')
     F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     _bind_actor(monkeypatch, 84011)
@@ -98,6 +104,7 @@ def test_prepare_code_upload_route_rejects_unknown_fields(
 def test_prepare_code_upload_route_rejects_nonmember(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """验证非项目成员签发直传地址被拒绝。"""
     project = F.make_project(owner_user_id=84012, pool_total='100')
     F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     _bind_actor(monkeypatch, 84999)
@@ -115,6 +122,7 @@ def test_prepare_code_upload_route_rejects_nonmember(
 def test_complete_code_upload_route_rejects_wrong_project(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """验证 complete 路由用错项目 id 完成上传时被拒绝。"""
     project = F.make_project(owner_user_id=84013, pool_total='100')
     other = F.make_project(owner_user_id=84013, pool_total='100')
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
@@ -142,6 +150,7 @@ def test_complete_code_upload_route_rejects_wrong_project(
 
 
 def test_list_code_snapshots_route_projects_safe_fields(monkeypatch):
+    """验证快照列表路由只透出安全字段，object_key 与内部错误信息被裁剪。"""
     from types import SimpleNamespace
     from backend.services import code_delivery as service
     from backend.api import _helpers as H
@@ -158,6 +167,7 @@ def test_list_code_snapshots_route_projects_safe_fields(monkeypatch):
         'created_at': None,
     }
     def scoped(actual_actor, *, project_id):
+        """返回携带内部字段的快照行，验证路由层裁剪。"""
         assert actual_actor is actor
         return [{**fields, 'object_key': 'private-storage/key', 'error_message': 'private error'}]
     monkeypatch.setattr(service, 'list_snapshots', scoped)
@@ -168,6 +178,7 @@ def test_list_code_snapshots_route_projects_safe_fields(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_list_code_snapshots_route_rejects_nonmember(monkeypatch):
+    """验证非项目成员列快照被拒绝。"""
     project = F.make_project(owner_user_id=84055, pool_total='100')
     F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     _bind_actor(monkeypatch, 84999)

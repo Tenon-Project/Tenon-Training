@@ -55,7 +55,7 @@ export function useCodeRepositoryActions(options: {
       if (!tab) return null
       tab.opener = null
       tab.document.documentElement.dataset.tenonEditorReservation = 'true'
-      renderEditorOpeningPage(tab, t('training_core.codeWorkspace.state.openingEditor'), t('training_core.codeWorkspace.state.openingEditorHint'), document.documentElement.lang)
+      renderEditorOpeningPage(tab, t('training_core.codeWorkspace.state.openingEditor'), '', document.documentElement.lang)
       try { window.focus() } catch { /* browser controls tab focus */ }
       return tab
     } catch { try { tab?.close() } catch { /* opening blocked */ }; return null }

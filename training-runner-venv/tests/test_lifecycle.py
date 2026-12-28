@@ -417,7 +417,7 @@ def test_cleanup_dispatch_failure_publishes_failed_event(in_memory_cache, respon
 
     assert do_cleanup("e1", retain_artifacts=False, deps=deps) is False
     assert not any(name == "runner.cleanup.completed" for name, _ in rec["published"])
-    assert state_cache.load_exec_state("e1") is None
+    assert state_cache.load_exec_state("e1")["job_id"] == "job-1"
     cleanup_events = [
         payload
         for name, payload in rec["published"]

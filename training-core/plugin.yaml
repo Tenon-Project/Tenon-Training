@@ -1993,6 +1993,8 @@ security_matrix:
   required_permissions:
   - plugin.training-core.dataset.write
   must_cover:
+  - 批量入库按原项目授权和已校验 SHA256 发布，失败不推进持久游标
+  - 批量索引与 blob grant 使用独立声明批准的批量创建能力
   - 大目录请求不逐项执行存储IO
   - Worker有界分批与游标持久化
   - 最终用户和项目绑定的短期委托

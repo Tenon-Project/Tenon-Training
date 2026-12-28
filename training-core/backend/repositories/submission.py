@@ -275,7 +275,8 @@ def _validate_resource_limits(pool: UserPoolBudgetRecord, write: SubmissionWrite
         or constraints.get("processor_model")
         or ""
     ).strip().lower()
-    if pool.cpu_model.strip().lower() and requested_model and requested_model != pool.cpu_model.strip().lower():
+    from ..cpu_identity import cpu_pool_constraints_match
+    if not cpu_pool_constraints_match(pool.cpu_model, requested_model, constraints.get("cpu_architecture")):
         raise ValidationError("处理器型号请求不符合用户资源池限制")
 
 

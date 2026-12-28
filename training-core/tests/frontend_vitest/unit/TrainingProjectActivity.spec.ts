@@ -296,6 +296,18 @@ describe('项目活动父页真实读取状态接线', () => {
     expect(state.get.mock.calls.every(([url]) => url.includes('code-repositories'))).toBe(true)
     wrapper.unmount()
   })
+  it('does not throw when the lazy code panel is still a loading placeholder', async () => {
+    state.route!.query = { tab: 'code' }
+    const wrapper = render()
+    await flushPromises()
+    expect(state.realtime).not.toBeNull()
+    expect(() => state.realtime!.onInitialOpen?.()).not.toThrow()
+    expect(() => state.realtime!.onUpdate('code')).not.toThrow()
+    wrapper.getComponent(ProjectDetailHero).vm.$emit('refresh')
+    await flushPromises()
+    wrapper.unmount()
+  })
+
   it('首次 SSE 连接与代码状态事件主动刷新当前代码页，后台页仅标记失效', async () => {
     state.route!.query = { tab: 'code' }
     const refreshed = vi.fn().mockResolvedValue(undefined)

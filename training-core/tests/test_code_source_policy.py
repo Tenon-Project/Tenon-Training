@@ -1,3 +1,4 @@
+"""代码源取码出口档位策略：按协议与托管属性选择出口，不做主机/端口白名单。"""
 import pytest
 
 
@@ -18,12 +19,14 @@ import pytest
     (True, 'ssh://git@git.example.test:443/team/repo.git', 'managed_local_code_sources'),
 ])
 def test_managed_ssh_repositories_use_the_managed_egress(managed, url, expected):
+    """验证托管仓库的 SSH 取码统一走 managed_local_code_sources 出口档位。"""
     from backend.services.code_source_policy import source_archive_egress
 
     assert source_archive_egress(url, managed=managed) == expected
 
 
 def test_invalid_policy_input_is_rejected():
+    """验证非法策略输入（非 URL 字符串、非布尔 managed）被 ValueError 拒绝。"""
     from backend.services.code_source_policy import source_archive_egress
     from pytest import raises
 
@@ -34,6 +37,7 @@ def test_invalid_policy_input_is_rejected():
 
 
 def test_ordinary_binding_keeps_loopback_ssh_rejected_and_managed_syntax_does_not_grant_network_access():
+    """验证普通档位仍拒绝 loopback SSH，且托管档位语法不额外授予网络访问。"""
     from backend.git_urls import validate_git_url
     from backend.exceptions import ValidationError
 

@@ -1,3 +1,4 @@
+"""浏览器缓存夹具的确定性、上传确认丢失对账与事务失败恢复。"""
 from __future__ import annotations
 
 import importlib
@@ -43,6 +44,7 @@ NONCE = '92fdb288b9fa4d73a904b3ee321af32a'
 
 @pytest.fixture
 def sdk_driver(monkeypatch):
+    """绑定声明插件与项目上下文，返回可供夹具驱动的 SDK 插件上下文。"""
     from src.apps.plugin import startup
     from src.apps.plugin.core.manager import plugin_manager
 
@@ -60,12 +62,14 @@ def sdk_driver(monkeypatch):
 
 
 def run_commands(monkeypatch, capsys, commands):
+    """向夹具主循环注入命令流，返回解析出的逐行 JSON 结果。"""
     monkeypatch.setattr(sys, 'stdin', commands)
     fixture.main()
     return [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{')]
 
 
 def test_archive_fixture_is_deterministic_and_bounded():
+    """验证归档字节确定（重复调用一致、体积有界），成员名无路径穿越且时间戳固定。"""
     first = fixture.archive_bytes()
     assert first == fixture.archive_bytes()
     assert len(first) < 2048
@@ -79,6 +83,7 @@ def test_archive_fixture_is_deterministic_and_bounded():
 
 
 def test_archive_fixture_contains_real_text_and_binary_content():
+    """验证归档内包含真实文本与二进制内容，而非空占位文件。"""
     with ZipFile(BytesIO(fixture.archive_bytes())) as archive:
         assert 'python train.py' in archive.read('README.md').decode('utf-8')
         assert 'batch_size: 32' in archive.read('config.yaml').decode('utf-8')
@@ -87,9 +92,11 @@ def test_archive_fixture_contains_real_text_and_binary_content():
 
 @pytest.mark.django_db(transaction=True)
 def test_upload_acknowledgement_loss_reconciles_before_committing(monkeypatch, capsys, sdk_driver):
+    """验证上传写入后确认丢失时，重试先对账已有对象再提交，不产生重复记录。"""
     write = sdk_driver.ctx.object_storage.write
 
     def timeout_after_write(key, content, *, content_type):
+        """写入成功后丢弃响应，模拟确认丢失。"""
         assert content_type == 'application/octet-stream'
         write(key, content, content_type=content_type)
         raise TimeoutError('response lost')
@@ -105,10 +112,12 @@ def test_upload_acknowledgement_loss_reconciles_before_committing(monkeypatch, c
 
 @pytest.mark.django_db(transaction=True)
 def test_transaction_failure_keeps_owned_source_recoverable(monkeypatch, capsys, sdk_driver):
+    """验证快照插入失败后重试可恢复：已写对象被复用，最终仅一条记录。"""
     create = RepositoryClient.create
     failed = False
 
     def fail_snapshot_once(client, record, **kwargs):
+        """首次上传快照插入抛错，后续放行。"""
         nonlocal failed
         if record.values.get('source_kind') == 'upload' and not failed:
             failed = True
@@ -126,10 +135,12 @@ def test_transaction_failure_keeps_owned_source_recoverable(monkeypatch, capsys,
 
 @pytest.mark.django_db(transaction=True)
 def test_peer_committed_source_is_not_deleted_on_late_transaction_failure(monkeypatch, capsys, sdk_driver):
+    """验证并发提交者已落库的源在事务迟到失败时不被误删。"""
     write = sdk_driver.ctx.object_storage.write
     create = RepositoryClient.create
 
     def peer_commits_after_source_write(key, content, *, content_type):
+        """模拟并发对手在对象写入后抢先提交上传包与快照。"""
         write(key, content, content_type=content_type)
         upload_id = uuid.uuid5(uuid.NAMESPACE_URL, 'training-uiux:upload:' + NONCE)
         snapshot_id = uuid.uuid5(uuid.NAMESPACE_URL, 'training-uiux:snapshot:' + NONCE)
@@ -145,6 +156,7 @@ def test_peer_committed_source_is_not_deleted_on_late_transaction_failure(monkey
         )
 
     def fail_snapshot(client, record, **kwargs):
+        """上传来源的快照插入始终抛错，模拟迟到事务失败。"""
         if record.values.get('source_kind') == 'upload':
             raise RuntimeError('late transaction failure')
         return create(client, record, **kwargs)

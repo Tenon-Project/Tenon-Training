@@ -1140,7 +1140,7 @@ def test_v3_api_preserves_capacity_read_permission_and_dto_shape() -> None:
     api = SchedulerPluginApiV3(
         repository,
         call_training_core=lambda _name, **_kwargs: None,
-        list_visible_nodes=lambda: (NodeSummary(node_id="node-a", name="GPU-A", status="online"),),
+        list_visible_nodes=lambda: (NodeSummary(node_id="node-a", name="GPU-A", status="online", cpu_model="AMD EPYC 7543", architecture="x86_64"),),
     )
     capacity_actor = {
         "user_id": 9,
@@ -1152,6 +1152,11 @@ def test_v3_api_preserves_capacity_read_permission_and_dto_shape() -> None:
     assert isinstance(snapshot, ClusterCapacityDTO)
     assert snapshot.total_gpus_by_vendor == {"nvidia": 1}
     assert snapshot.by_node[0].node_name == "GPU-A"
+    assert snapshot.by_node[0].cpu_model == ""
+    assert snapshot.by_node[0].cpu_architecture == ""
+    scoped = api.cluster_capacity(capacity_actor, project_scoped=True)
+    assert scoped.by_node[0].cpu_model == "AMD EPYC 7543"
+    assert scoped.by_node[0].cpu_architecture == "x86_64"
     assert snapshot.by_node[0].devices[0].model == "H100"
     assert snapshot.by_node[0].devices[0].memory_gb == 80
     assert snapshot.by_node[0].devices[0].busy is False

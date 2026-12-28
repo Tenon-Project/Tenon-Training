@@ -113,6 +113,12 @@ function gpuLabel(item: SessionRow): string {
   return parts.join(' · ') || t('training_workspace.manager.telemetry.notCollected', '未采集')
 }
 
+function isGeneratedPrivateSession(item: SessionRow): boolean {
+  const base = `private-editor-${item.owner_user_id}`
+  return item.resource_class === 'private-editor-default'
+    && (item.name === base || item.name.startsWith(`${base}-`))
+}
+
 function hasWriteMenuItems(item: SessionRow): boolean {
   return props.canWrite && (
     isStartable(item)
@@ -218,14 +224,17 @@ function hasWriteMenuItems(item: SessionRow): boolean {
       </div>
 
       <div class="workspace-card__meta text-caption text-medium-emphasis">
-        <span class="workspace-card__meta-item" :title="presentation.templateName(item.runtime_template_version_id)">
-          <v-icon icon="mdi-code-tags" size="14" class="text-primary" />
-          {{ presentation.templateName(item.runtime_template_version_id) }} · {{ item.name }}
+        <span class="workspace-card__meta-item workspace-card__meta-environment" :title="[presentation.templateName(item.runtime_template_version_id), item.name].filter(Boolean).join(' · ')">
+          <v-icon icon="mdi-code-tags" size="14" class="text-primary workspace-card__meta-icon" />
+          <span class="workspace-card__meta-text">
+            {{ presentation.templateName(item.runtime_template_version_id) }}<span v-if="item.name && !isGeneratedPrivateSession(item)" class="workspace-card__meta-session"> · {{ item.name }}</span>
+          </span>
+          <span v-if="isGeneratedPrivateSession(item)" class="workspace-card__meta-hidden-name"> · {{ item.name }}</span>
         </span>
-        <span class="workspace-card__meta-item">
-          <v-icon icon="mdi-server-outline" size="14" />
-          {{ presentation.runtimePoolLabel(item) }}
-          <span :class="item.runtime_placement_available ? 'text-success' : ''">
+        <span class="workspace-card__meta-item" :title="`${presentation.runtimePoolLabel(item)} (${presentation.runtimePlacementLabel(item)})`">
+          <v-icon icon="mdi-server-outline" size="14" class="workspace-card__meta-icon" />
+          <span class="workspace-card__meta-pool workspace-card__meta-text">{{ presentation.runtimePoolLabel(item) }}</span>
+          <span class="workspace-card__meta-placement" :class="item.runtime_placement_available ? 'text-success' : ''">
             ({{ presentation.runtimePlacementLabel(item) }})
           </span>
         </span>
@@ -426,7 +435,7 @@ function hasWriteMenuItems(item: SessionRow): boolean {
 }
 .workspace-card__project,
 .workspace-card__owner-line,
-.workspace-card__meta-item {
+.workspace-card__meta-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -453,17 +462,34 @@ function hasWriteMenuItems(item: SessionRow): boolean {
   margin-inline-end: 5px;
 }
 .workspace-card__meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
   padding-bottom: 10px;
   border-bottom: 1px solid rgba(var(--v-theme-on-surface), .08);
 }
 .workspace-card__meta-item {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 4px;
-  max-width: 100%;
+  min-inline-size: 0;
+  overflow: hidden;
+}
+.workspace-card__meta-text {
+  min-inline-size: 0;
+}
+.workspace-card__meta-icon,
+.workspace-card__meta-placement {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.workspace-card__meta-hidden-name {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .workspace-card__metrics {
   display: flex;

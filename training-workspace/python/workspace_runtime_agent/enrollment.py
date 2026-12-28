@@ -1,3 +1,4 @@
+"""Workspace Runtime Host 的注册流程：生成 CSR、采集能力、换取证书并落盘凭据。"""
 from __future__ import annotations
 
 import argparse
@@ -31,7 +32,9 @@ from workspace_runtime_pki import (
 )
 
 
+# Agent 镜像摘要的形态约束。
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+# 宿主能力探测项的必需字段集合。
 _CHECK_FIELDS = frozenset(
     {
         "container",
@@ -45,6 +48,7 @@ _CHECK_FIELDS = frozenset(
         "reverse_tunnel",
     }
 )
+# 多种拼写到统一内部架构名的归一化映射。
 _ARCHITECTURE_ALIASES = {
     "amd64": "x86_64",
     "x86_64": "x86_64",
@@ -56,6 +60,18 @@ _ARCHITECTURE_ALIASES = {
 
 
 def _canonical_uuid(value: object, field: str) -> str:
+    """校验取值是规范书写的 UUID 字符串。
+
+    Args:
+        value: 待校验取值。
+        field: 字段名，仅用于错误信息定位。
+
+    Returns:
+        原样返回的规范 UUID 字符串。
+
+    Raises:
+        ValueError: 取值非字符串、无法解析或不是规范写法。
+    """
     if not isinstance(value, str):
         raise ValueError(f"{field} is invalid")
     try:
@@ -71,6 +87,18 @@ def build_enrollment_csr(
     host_id: str,
     host_instance_id: str,
 ):
+    """为宿主实例生成注册用的私钥与 PKCS#10 证书签名请求。
+
+    Args:
+        host_id: 宿主 UUID。
+        host_instance_id: 宿主实例 UUID。
+
+    Returns:
+        (私钥对象, PEM 编码的 CSR) 二元组；CSR 的 SAN 携带 SPIFFE 风格 URI。
+
+    Raises:
+        ValueError: 任一标识不是规范 UUID。
+    """
     host = _canonical_uuid(host_id, "host_id")
     instance = _canonical_uuid(host_instance_id, "host_instance_id")
     key = generate_runtime_pki_key()
@@ -113,6 +141,25 @@ def capability_report(
     reported_at: int,
     checks: dict[str, bool],
 ) -> dict[str, object]:
+    """组装并校验宿主能力报告，返回契约规范化的字典。
+
+    Args:
+        host_id: 宿主 UUID。
+        host_instance_id: 宿主实例 UUID。
+        agent_version: Agent 版本号。
+        agent_digest: Agent 镜像摘要。
+        architecture: 归一化后的宿主架构。
+        challenge: 控制面下发的 challenge。
+        storage_modes: 支持的存储模式元组。
+        reported_at: 上报时刻的秒级时间戳。
+        checks: 能力探测结果；含 storage_backend 时额外允许 disk_quota_metric。
+
+    Returns:
+        经契约解析后的能力报告字典。
+
+    Raises:
+        ValueError: 探测项字段集合不符，或必需项不是布尔值。
+    """
     optional = {"storage_backend", "disk_quota_metric"} if "storage_backend" in checks else set()
     if set(checks) != _CHECK_FIELDS | optional or any(
         not isinstance(checks[field], bool) for field in _CHECK_FIELDS
@@ -136,6 +183,23 @@ def capability_report(
 
 def probe_system(*, data_root: Path, volume_backend: str | None = None,
                  daemon_data_root: Path | None = None, agent_image: str | None = None) -> dict[str, bool]:
+    """探测宿主的安全与隔离能力，返回逐项布尔结果。
+
+    按所选卷后端额外执行真实验证：loop_ext4 与 zfs_dataset 都会实际校验配额与
+    Docker 挂载可见性，通过后才把 disk_hard_quota 置为真。
+
+    Args:
+        data_root: Runtime 数据根目录，必须是绝对路径。
+        volume_backend: 卷后端；为 None 时读环境变量，缺省 named。
+        daemon_data_root: Docker 守护进程侧的数据根，用于跨命名空间校验。
+        agent_image: Agent 镜像引用，供后端校验容器使用。
+
+    Returns:
+        能力探测项到布尔值的映射。
+
+    Raises:
+        ValueError: 数据根非绝对路径、卷后端非法，或后端校验缺少必需前提。
+    """
     if not data_root.is_absolute():
         raise ValueError("Runtime data root must be absolute")
     docker_ready = _command_succeeds(
@@ -166,12 +230,12 @@ def probe_system(*, data_root: Path, volume_backend: str | None = None,
         hard_quota = True
     return {
         "container": docker_ready,
-        # The immutable, allowlisted Agent compiler always supplies a numeric
-        # non-root UID/GID to Workspace containers.
+        # 不可变且经白名单约束的 Agent 编译器总会为 Workspace 容器提供数值的
+        # 非 root UID/GID，因此该项跟随 Docker 可用性。
         "non_root": docker_ready,
         "cgroup_v2": cgroup_v2,
-        # Docker named volumes deliberately support every local Linux filesystem.
-        # They do not provide filesystem-level per-volume ENOSPC isolation.
+        # Docker 命名卷刻意支持所有本地 Linux 文件系统，
+        # 不提供文件系统级的按卷 ENOSPC 隔离。
         "disk_hard_quota": hard_quota,
         "inode_quota": hard_quota and backend != "zfs_dataset",
         **({"storage_backend": "zfs_dataset", "disk_quota_metric": "referenced_bytes"} if backend == "zfs_dataset" else {}),
@@ -186,6 +250,18 @@ def require_security_capabilities(
     security_mode: str,
     checks: dict[str, bool],
 ) -> None:
+    """按安全模式校验宿主能力是否达到强制门槛。
+
+    trusted_single_tenant 只要求容器、非 root、cgroup v2 与反向代理；
+    hostile_multi_tenant 额外要求除 reverse_tunnel 之外的全部探测项通过。
+
+    Args:
+        security_mode: 安全模式名称。
+        checks: 能力探测结果。
+
+    Raises:
+        ValueError: 安全模式非法、探测项集合不符、基础能力未通过，或硬隔离能力未通过。
+    """
     if security_mode not in {"trusted_single_tenant", "hostile_multi_tenant"}:
         raise ValueError("Runtime Host security mode is invalid")
     optional = {"storage_backend", "disk_quota_metric"} if "storage_backend" in checks else set()
@@ -206,6 +282,17 @@ def require_security_capabilities(
 def create_panel_ssl_context(
     ca_file: str | Path | None = None,
 ) -> ssl.SSLContext:
+    """构造校验 Panel 身份的 SSL 上下文。
+
+    Args:
+        ca_file: 自定义 Panel CA 文件路径；为 None 时使用系统默认信任库。
+
+    Returns:
+        强制证书校验与主机名校验的 SSLContext。
+
+    Raises:
+        ValueError: CA 文件不是 1 MiB 以内的绝对路径普通文件、无法加载，或加载后未强制校验。
+    """
     if ca_file is None:
         return ssl.create_default_context()
     path = Path(ca_file).expanduser()
@@ -238,6 +325,30 @@ def enroll_runtime_host(
     checks: dict[str, bool] | None = None,
     clock=lambda: dt.datetime.now(dt.UTC),
 ) -> dict[str, str]:
+    """执行一次完整的宿主注册：换取证书、校验响应并把凭据落盘。
+
+    输出目录必须是新建或空目录；任一步骤失败时会清空本次创建的目录内容后重新抛出。
+
+    Args:
+        panel_url: Panel 的 HTTPS 基址。
+        enrollment: 控制面下发的注册文档。
+        agent_version: Agent 版本号。
+        agent_digest: Agent 镜像摘要。
+        output_dir: 凭据输出目录。
+        data_root: Runtime 数据根目录。
+        panel_ca_file: 自定义 Panel CA 文件路径。
+        exchange: 自定义交换回调，便于测试注入；为 None 时走真实 HTTPS。
+        checks: 预先采集的能力探测结果；为 None 时现场探测并校验架构一致。
+        clock: 带时区的当前时间回调。
+
+    Returns:
+        环境变量名到取值的映射，可直接写入 workspace-runtime.env。
+
+    Raises:
+        ValueError: 注册文档、摘要、时钟、过期时间、架构或能力探测不合规。
+        FileExistsError: 输出目录非空，拒绝覆盖既有注册产物。
+        RuntimeError: 与 Panel 的注册交换失败或响应非法。
+    """
     endpoint = _enrollment_endpoint(panel_url)
     fields = {
         "host_id",
@@ -361,6 +472,22 @@ def _validate_exchange_response(
     private_key,
     now,
 ):
+    """校验 Panel 返回的注册响应：身份一致、网关信息合规、证书链与用途正确。
+
+    Args:
+        response: 交换回调返回的原始响应。
+        host_id: 期望的宿主 UUID。
+        host_instance_id: 期望的宿主实例 UUID。
+        private_key: 本地生成的私钥，用于核对证书公钥一致。
+        now: 带时区的当前时间，用于判断证书是否过期。
+
+    Returns:
+        校验通过的响应 data 字典。
+
+    Raises:
+        ValueError: 响应字段集合不符、身份不一致、网关信息非法、证书密钥类型或
+            公钥不匹配、签发者不符、签名校验失败、用途或 SAN 不符，或证书已过期。
+    """
     fields = {
         "host_id",
         "host_instance_id",
@@ -425,6 +552,17 @@ def _validate_exchange_response(
 
 
 def _enrollment_endpoint(panel_url: str) -> str:
+    """把 Panel 基址规范化为注册接口地址。
+
+    Args:
+        panel_url: Panel 基址，必须是纯 HTTPS 源且路径为空或根路径。
+
+    Returns:
+        注册接口的完整 URL。
+
+    Raises:
+        ValueError: scheme 非 HTTPS、缺主机名、带凭据/查询/片段，或路径不是空或根路径。
+    """
     parsed = urlsplit(str(panel_url or ""))
     if (
         parsed.scheme != "https"

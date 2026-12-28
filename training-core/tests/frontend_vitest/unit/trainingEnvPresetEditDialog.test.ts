@@ -112,10 +112,11 @@ function createPostMock() {
   })
 }
 
-function createGetMock() {
-  return vi.fn(async () => ({
+function createGetMock(kinds: string[] = ['docker', 'venv']) {
+  return vi.fn(async (url: string) => ({
     status: 1,
     data: {
+      available_runner_kinds: kinds,
       list: [
         {
           id: 1,
@@ -205,6 +206,27 @@ describe('EnvPresetEditDialog', () => {
     wrapper.unmount()
   })
 
+  it('does not show or submit any runtime when no runner is registered', async () => {
+    const { wrapper, post } = mountHarness({ get: createGetMock([]) })
+    await settleAsyncWork()
+    expect(wrapper.text()).not.toContain('Docker 容器')
+    expect(wrapper.text()).not.toContain('Python venv')
+    expect(wrapper.get('[data-test="env-preset-runner-state"]').text()).toContain('暂无可用运行环境')
+    await wrapper.find('[data-test="env-preset-name"]').setValue('不可创建')
+    expect(findButtonByText(wrapper, '保存预设').attributes('disabled')).toBeDefined()
+    await findButtonByText(wrapper, '保存预设').trigger('click')
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('shows only the registered venv runner and does not query Docker images', async () => {
+    const { wrapper, get } = mountHarness({ get: createGetMock(['venv']) })
+    await settleAsyncWork()
+    expect(wrapper.text()).not.toContain('Docker 容器')
+    expect(findButtonByText(wrapper, 'Python venv').attributes('data-active')).toBe('true')
+    expect(get.mock.calls.some(([url]) => url.includes('container-images'))).toBe(false)
+    expect(wrapper.find('[data-test="env-preset-python-version"]').exists()).toBe(true)
+  })
+
   it('renders the create docker form and loads container images', async () => {
     const { get, wrapper } = mountHarness()
     await settleAsyncWork()
@@ -258,6 +280,7 @@ describe('EnvPresetEditDialog', () => {
 
   it('saves a Python venv preset', async () => {
     const { post, saved, wrapper } = mountHarness()
+    await settleAsyncWork()
 
     await wrapper.find('[data-test="env-preset-name"]').setValue('Python 训练环境')
     await findButtonByText(wrapper, 'Python venv').trigger('click')
@@ -330,6 +353,7 @@ describe('EnvPresetEditDialog', () => {
 
   it('emits container image build navigation request', async () => {
     const { openBuild, wrapper } = mountHarness()
+    await settleAsyncWork()
 
     await findButtonByText(wrapper, '构建新镜像').trigger('click')
 

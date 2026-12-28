@@ -41,6 +41,7 @@ class _ArchivePlugin:
         return f'{queue}:{task_type}:{idempotency_key or payload.get("snapshot_id", "")}'
 
     def host_delete_secret(self, namespace: str, key: str) -> bool:
+        """记录按命名空间与 key 删除的 Secret 调用。"""
         self.deleted_secrets.append((namespace, key))
         return True
 
@@ -48,22 +49,27 @@ class _ArchivePlugin:
         self, namespace: str, key: str, claim_token: str,
         claim_id: str, claim_generation: int,
     ) -> bool:
+        """记录带认领令牌与代际校验的 Secret 删除调用。"""
         self.deleted_secrets.append((
             namespace, key, claim_token, claim_id, claim_generation,
         ))
         return True
 
     def host_storage_head(self, key: str) -> dict[str, object] | None:
+        """固定返回对象不存在。"""
         return None
 
     def host_storage_sha256(self, key: str) -> str:
+        """固定返回空哈希。"""
         return ''
 
     def host_storage_delete(self, key: str) -> bool:
+        """固定返回删除成功。"""
         return True
 
 
 def _bind_data(plugin: _ArchivePlugin) -> None:
+    """把插件替身绑定为声明的数据网关。"""
     F.bind_declared_data_context(plugin)
 
 
@@ -122,6 +128,7 @@ def test_snapshot_worker_uses_generic_source_archive_port(monkeypatch: pytest.Mo
 def test_snapshot_worker_consumes_snapshot_scoped_credential_and_revokes_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """验证快照作用域凭据被 Worker 消费后按认领令牌撤销并标记 revoked。"""
     from backend.services import code_snapshot_worker
 
     project = F.make_project(owner_user_id=8402, pool_total='100')

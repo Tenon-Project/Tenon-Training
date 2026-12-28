@@ -14,6 +14,7 @@ pytestmark = [pytest.mark.django_db(transaction=True)]
 
 
 def test_e107_venv_node_cleanup_timeout_is_600():
+    """验证 venv runner 节点 cleanup 动作超时为 600 秒（E107 回归）。"""
     plugin_json = (
         plugin_paths_for(__file__).root.parent
         / "training-runner-venv" / "node" / "plugin.json"
@@ -24,6 +25,7 @@ def test_e107_venv_node_cleanup_timeout_is_600():
 
 
 def test_e60_isolation_account_unavailable_is_permanent_launch_failure():
+    """验证隔离账户不可用归入永久启动失败，不再无限重试（E60 回归）。"""
     from backend.scheduler.services.scheduler_delivery_v3 import _PERMANENT_LAUNCH_FAILURES
 
     assert "RunnerIsolationAccountUnavailableError" in _PERMANENT_LAUNCH_FAILURES
@@ -33,6 +35,7 @@ def test_e60_isolation_account_unavailable_is_permanent_launch_failure():
 
 
 def test_e131_pipeline_job_spec_rejects_multiline_entrypoint():
+    """验证流水线 entrypoint 拒绝多行/前后空白/制表符注入（E131 回归）。"""
     from backend.exceptions import ValidationError
     from backend.serializers import parse_pipeline_job_spec
 
@@ -45,6 +48,7 @@ def test_e131_pipeline_job_spec_rejects_multiline_entrypoint():
 
 
 def test_e135_working_dir_roundtrip_across_adapter_and_venv_spec():
+    """验证工作目录在调度器适配器与 venv 规格间往返归一且拒绝越界路径（E135 回归）。"""
     from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
     import importlib.util
     import sys
@@ -78,6 +82,7 @@ def test_e135_working_dir_roundtrip_across_adapter_and_venv_spec():
 
 
 def test_e74_e91_e60_scheduler_filters_nodes_by_venv_architecture_and_platform():
+    """验证调度器按 venv 架构与平台过滤节点，不匹配时拒绝派发（E74/E91/E60 回归）。"""
     from src.plugin_sdk.system.nodes import NodeSummary
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
@@ -113,6 +118,7 @@ def test_e74_e91_e60_scheduler_filters_nodes_by_venv_architecture_and_platform()
 
 
 def test_e74_e91_wheelhouse_build_rejects_missing_or_any_architecture(monkeypatch):
+    """验证 wheelhouse 构建拒绝缺失或 any 架构的环境预设（E74/E91 回归）。"""
     from backend.exceptions import ValidationError
     from backend.services import wheelhouse
 
@@ -129,6 +135,7 @@ def test_e74_e91_wheelhouse_build_rejects_missing_or_any_architecture(monkeypatc
 
 
 def test_e125_legacy_model_migration_populates_object_key(monkeypatch):
+    """验证旧版模型迁移补齐 object_key 且保留原对象路径（E125 回归）。"""
     from backend.repositories.model_version_migration import (
         LegacyModelVersionRecord,
         ModelVersionMigrationRepository,
@@ -180,6 +187,7 @@ def test_e125_legacy_model_migration_populates_object_key(monkeypatch):
 
 
 def test_e126_probe_stored_object_status_and_list_artifacts(monkeypatch):
+    """验证产物列表探测对象存储状态并标注 verified/missing（E126 回归）。"""
     from backend.services import artifacts
 
     F.bind_declared_worker_plugin(monkeypatch)
@@ -214,11 +222,12 @@ def test_e126_probe_stored_object_status_and_list_artifacts(monkeypatch):
 
 
 def test_e145_hpo_completed_without_metric_fails_with_metric_missing_and_budget_maps_code(monkeypatch):
+    """验证 HPO 无指标完成判 metric_missing、配额不足映射 budget 失败码（E145 回归）。"""
     from backend.exceptions import InsufficientProjectQuota
     from backend.services import hpo_controller
     from types import SimpleNamespace
 
-    # 1) completed without metric -> failed + metric_missing (never hangs)
+    # 1) 无指标完成 -> failed + metric_missing（永不挂起）
     from backend.services.hpo_searchers import create_searcher
 
     study_id = str(uuid.uuid4())
@@ -262,7 +271,7 @@ def test_e145_hpo_completed_without_metric_fails_with_metric_missing_and_budget_
     hpo_controller.process_study_tick(study)
     assert any(u.get("state") == "failed" and u.get("failure_code") == "metric_missing" for u in updates)
 
-    # 2) InsufficientProjectQuota -> failure_code="budget"
+    # 2) 项目配额不足 -> failure_code="budget"
     quota_updates = []
 
     class QuotaRepo:

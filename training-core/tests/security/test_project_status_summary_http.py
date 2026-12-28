@@ -1,3 +1,4 @@
+"""项目状态摘要 HTTP 边界：状态计数跨页准确、权限裁剪与未知查询字段拒绝。"""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -15,10 +16,12 @@ pytestmark = [pytest.mark.security, pytest.mark.django_db(transaction=True)]
 
 @pytest.fixture(autouse=True)
 def declared_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """绑定已声明的 worker 插件，供作业状态聚合读取插件配置。"""
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 def test_detail_status_counts_include_jobs_beyond_the_first_page() -> None:
+    """验证项目详情的作业状态计数覆盖分页之外的作业，且无权限用户被拒绝。"""
     owner, root = bootstrap_super_admin('project-status-owner')
     member, reader = bootstrap_plain_user('project-status-reader')
     outsider, foreign = bootstrap_plain_user('project-status-foreign')
@@ -52,6 +55,7 @@ def test_detail_status_counts_include_jobs_beyond_the_first_page() -> None:
 
 
 def test_project_only_reader_has_no_job_counts_and_unknown_queries_are_rejected() -> None:
+    """验证仅有项目读权限的用户不返回作业计数，且未知查询字段被拒绝。"""
     owner, root = bootstrap_super_admin('project-status-limited-owner')
     member, token = bootstrap_plain_user('project-status-limited-reader')
     grant_permissions(member, ('plugin.training-core.project.read',))

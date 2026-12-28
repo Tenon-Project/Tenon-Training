@@ -120,6 +120,7 @@
       }
     },
     "common": {
+      "retry": "重試",
       "empty": "-",
       "unset": "未設定",
       "loading": "載入中...",
@@ -1953,6 +1954,7 @@
         "cpuUnavailable": "沒有可排程 CPU 任務的線上節點",
         "entrypointTooLong": "規範化後的入口命令不能超過 500 個字元",
         "datasetRequired": "已選資料消費模板，請同時選擇資料集版本",
+        "runtimeInvalid": "請輸入有效的執行時長（0.01 至允許的最大值）",
         "capacityLoading": "正在讀取叢集資源，請稍候",
         "capacityError": "無法讀取叢集資源，請稍後重試",
         "blockedTitle": "還不能提交，請先完成："
@@ -2013,6 +2015,8 @@
         "manualNodes": "指定節點",
         "nodes": "參與訓練的節點",
         "cpuModel": "CPU 型號",
+        "cpuArchitecture": "CPU 架構",
+        "cpuModelUnknown": "未採集",
         "cpuCount": "vCPU",
         "ram": "記憶體",
         "nodeGpuCount": "GPU 卡數",
@@ -2879,6 +2883,7 @@
       "defaultHead": "預設主線"
     },
     "datasetFileTree": {
+      "more": "載入更多",
       "parentDirectory": "上一級",
       "loading": "載入檔案列表...",
       "summary": "{count} 個檔案，共 {size}",
@@ -3148,6 +3153,9 @@
         "newVersion": "為當前環境預設追加新的執行環境版本"
       },
       "currentPreset": "當前環境預設",
+      "runnerLoading": "正在讀取執行環境…",
+      "runnerLoadFailed": "無法讀取執行環境，請重新開啟對話框重試",
+      "noRunners": "暫無可用執行環境，請先啟用執行器外掛",
       "fields": {
         "name": "預設名稱",
         "preset": "環境預設",
@@ -5682,7 +5690,6 @@
       "state": {
         "loading": "正在讀取倉庫內容…",
         "openingEditor": "正在準備編輯環境…",
-        "openingEditorHint": "編輯器就緒後將自動開啟，無需重複點擊。",
         "emptyDirectory": "該目錄沒有檔案",
         "binary": "該檔案不是可讀文字，頁面不展示內容。",
         "truncated": "檔案較大，僅展示部分內容。"

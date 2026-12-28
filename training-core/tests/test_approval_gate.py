@@ -1,4 +1,4 @@
-"""Approval gate tests for the Guard business approval SDK bridge."""
+"""Guard 业务审批 SDK 桥接的审批门控测试。"""
 from __future__ import annotations
 
 import time
@@ -19,6 +19,7 @@ def _decision(status: str, approval_id: str = "A1", note: str = "", reason: str 
 
 
 def test_unavailable_when_call_raises(monkeypatch):
+    """验证 SDK 调用抛异常时门控返回 unavailable 并携带原因。"""
     import src.plugin_sdk.services.business_approval as approval_service
     monkeypatch.setattr(approval_service, 'request', lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('boom')))
 
@@ -34,6 +35,7 @@ def test_unavailable_when_call_raises(monkeypatch):
 
 
 def test_cancelled_delete_confirmation_is_renewable_across_resources(monkeypatch):
+    """验证被取消的删除确认可跨资源类型续办，不残留旧拒绝语义。"""
     import src.plugin_sdk.services.business_approval as approval_service
 
     monkeypatch.setattr(approval_service, 'request', lambda intent: BusinessApprovalDecision(
@@ -45,6 +47,7 @@ def test_cancelled_delete_confirmation_is_renewable_across_resources(monkeypatch
 
 
 def test_expired_delete_can_be_renewed_without_changing_rejection_semantics(monkeypatch):
+    """验证过期的删除审批可续办为新审批，但真实拒绝语义不变。"""
     import src.plugin_sdk.services.business_approval as approval_service
 
     def request(intent):
@@ -67,6 +70,7 @@ def test_expired_delete_can_be_renewed_without_changing_rejection_semantics(monk
 
 
 def test_terminal_approved_returned_immediately(monkeypatch):
+    """验证已批准的终态决策立即返回，不进入轮询。"""
     import src.plugin_sdk.services.business_approval as approval_service
     monkeypatch.setattr(
         approval_service,
@@ -86,6 +90,7 @@ def test_terminal_approved_returned_immediately(monkeypatch):
 
 
 def test_denied_propagated(monkeypatch):
+    """验证拒绝决策连同原因透传给调用方。"""
     import src.plugin_sdk.services.business_approval as approval_service
     monkeypatch.setattr(
         approval_service,
@@ -105,6 +110,7 @@ def test_denied_propagated(monkeypatch):
 
 
 def test_pending_returns_approval_id_for_polling(monkeypatch):
+    """验证 pending 状态返回审批 id 供调用方轮询。"""
     import src.plugin_sdk.services.business_approval as approval_service
     monkeypatch.setattr(
         approval_service,
@@ -124,10 +130,12 @@ def test_pending_returns_approval_id_for_polling(monkeypatch):
 
 
 def test_idempotency_token_forwarded(monkeypatch):
+    """验证幂等令牌原样转发给审批 SDK 请求。"""
     import src.plugin_sdk.services.business_approval as approval_service
     captured = {}
 
     def _request(request):
+        """捕获传给 SDK 的审批请求对象。"""
         captured['request'] = request
         return _decision('approved', 'A4')
 
@@ -150,6 +158,7 @@ def test_dataset_refs_operations_map_to_dataset_delete_kind(monkeypatch):
     captured = {}
 
     def _request(request):
+        """捕获 SDK 收到的审批 kind。"""
         captured['kind'] = request.kind
         return _decision('approved', 'A-REFS')
 
@@ -166,13 +175,16 @@ def test_dataset_refs_operations_map_to_dataset_delete_kind(monkeypatch):
 
 
 def test_pending_then_approved_via_polling(monkeypatch):
+    """验证 pending 后轮询到批准时返回 approved 与对应审批 id。"""
     import src.plugin_sdk.services.business_approval as approval_service
     state = {'n': 0}
 
     def _request(_request):
+        """固定返回 pending 决策。"""
         return _decision('pending', 'POLL-1')
 
     def _get(approval_id, **_kwargs):
+        """第二次查询起返回 approved。"""
         state['n'] += 1
         if state['n'] >= 2:
             return _decision('approved', approval_id)
@@ -194,6 +206,7 @@ def test_pending_then_approved_via_polling(monkeypatch):
 
 
 def test_get_decision_returns_unavailable_on_exception(monkeypatch):
+    """验证决策查询异常时返回 unavailable 而非抛错。"""
     import src.plugin_sdk.services.business_approval as approval_service
     monkeypatch.setattr(approval_service, 'status', lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('boom')))
 
@@ -203,10 +216,12 @@ def test_get_decision_returns_unavailable_on_exception(monkeypatch):
 
 
 def test_request_approval_default_does_not_block_on_pending(monkeypatch):
+    """验证默认超时为 0 时 pending 立即返回，不阻塞调用方。"""
     import src.plugin_sdk.services.business_approval as approval_service
     calls = []
 
     def _request(request):
+        """记录调用次数并返回 pending。"""
         calls.append(request)
         return _decision('pending', 'a-1')
 

@@ -21,6 +21,7 @@ class _HttpResponse:
     """模拟出站 HTTP 响应。"""
 
     def __init__(self, payload, status_code: int = 200) -> None:
+        """序列化载荷并设置状态码。"""
         self.status_code = status_code
         self.text = json.dumps(payload)
 
@@ -33,6 +34,7 @@ class _StubObjectStorage:
     """
 
     def __init__(self, sink: dict[str, bytes]) -> None:
+        """绑定存储写入目标字典。"""
         self._sink = sink
 
     def write(self, key, data, *, content_type='application/octet-stream'):
@@ -72,6 +74,7 @@ class _StubContext:
     """仅暴露 object_storage 的插件上下文替身。"""
 
     def __init__(self, sink: dict[str, bytes]) -> None:
+        """构造内存对象存储句柄。"""
         self.object_storage = _StubObjectStorage(sink)
 
 
@@ -79,6 +82,7 @@ class _ImportPlugin:
     """提供出站请求与并行传输替身的插件对象。"""
 
     def __init__(self, *, files: list[dict[str, object]], tree_payload) -> None:
+        """预置远端文件与清单载荷。"""
         self._files = files
         self._tree_payload = tree_payload
         # 供测试存储记录写入对象；键为真实对象键。
@@ -285,10 +289,12 @@ def test_start_import_returns_queued_without_downloading(monkeypatch, project):
 
 
 def test_enqueue_failure_is_visible_and_the_job_can_be_retried(monkeypatch, project):
+    """验证入队失败可见为 failed 状态，恢复后可重试同一作业。"""
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
     enqueue = stub.host_enqueue_task
 
     def unavailable(*args, **kwargs):
+        """注入队列不可用。"""
         raise RuntimeError('queue unavailable')
 
     request = dict(project_id=str(project.id), provider='hf', repo_id='org/demo', dataset_name='retry-enqueue')
@@ -304,12 +310,14 @@ def test_enqueue_failure_is_visible_and_the_job_can_be_retried(monkeypatch, proj
 
 
 def test_worker_preflight_failure_is_terminal_and_an_old_delivery_cannot_retry(monkeypatch, project):
+    """验证 worker 预检失败为终态，旧载荷重试被跳过且新载荷正常执行。"""
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
     request = dict(project_id=str(project.id), provider='hf', repo_id='org/demo', dataset_name='retry-preflight')
     queued = dataset_import.start_import(_actor(), **request)
     first = stub.enqueued[-1]['payload']
 
     def unavailable(**kwargs):
+        """注入远端清单不可用。"""
         raise UpstreamUnavailable('remote listing unavailable')
 
     with monkeypatch.context() as patch:
@@ -326,6 +334,7 @@ def test_worker_preflight_failure_is_terminal_and_an_old_delivery_cannot_retry(m
 
 
 def test_cancel_during_manifest_write_prevents_version_commit(monkeypatch, project):
+    """验证清单写入期间到达的取消阻止版本提交且不残留空容器。"""
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
     from src.apps.plugin.core.database import PluginModelRegistry
 
@@ -337,6 +346,7 @@ def test_cancel_during_manifest_write_prevents_version_commit(monkeypatch, proje
     job_id = queued['job']['id']
 
     def write_and_cancel(*args, **kwargs):
+        """写完清单后注入取消再返回。"""
         manifest = write_manifest(*args, **kwargs)
         dataset_import.cancel_import(_actor(), project_id=str(project.id), job_id=job_id)
         return manifest
@@ -447,6 +457,7 @@ def test_import_records_resolved_commit(monkeypatch, project):
     commit = 'e' * 40
 
     def _route(**kwargs):
+        """按 URL 路由：修订解析返回提交 SHA，其余返回文件清单。"""
         if '/revision/' in str(kwargs.get('url')):
             return _HttpResponse({'sha': commit})
         return _HttpResponse([
@@ -483,6 +494,7 @@ def test_list_imports_returns_jobs(monkeypatch, project):
 
 
 def test_reimport_same_source_reuses_job_row(monkeypatch, project):
+    """验证同源重复导入复用同一作业行，不产生重复记录。"""
     files = [{'path': 'a.csv', 'content': b'1'}]
     _wire_plugin(monkeypatch, files=files)
     from src.apps.plugin.core.database import PluginModelRegistry
@@ -497,6 +509,7 @@ def test_reimport_same_source_reuses_job_row(monkeypatch, project):
 
 
 def test_same_source_different_names_create_independent_jobs(monkeypatch, project):
+    """验证同源不同数据集名创建独立作业并各自入队。"""
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
     first = dataset_import.start_import(
         _actor(), project_id=str(project.id), provider='hf',
@@ -513,6 +526,7 @@ def test_same_source_different_names_create_independent_jobs(monkeypatch, projec
 
 
 def test_same_dataset_accepts_new_revision_from_its_source(monkeypatch, project):
+    """验证同数据集新修订创建新作业并生成新版本。"""
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
     initial = _start_and_run(
         stub, project_id=project.id, repo_id='org/demo', revision='main', dataset_name='versions',
@@ -561,6 +575,7 @@ def test_import_reports_progress_before_completion(monkeypatch, project):
     original = dataset_import._update_job
 
     def _spy(job_id, version, values, **kwargs):
+        """记录 processed_files 写入轨迹并透传原实现。"""
         if 'processed_files' in values:
             seen.append(int(values['processed_files'] or 0))
         return original(job_id, version, values, **kwargs)
@@ -582,6 +597,7 @@ def test_import_failure_lists_each_failed_file(monkeypatch, project):
     stub = _wire_plugin(monkeypatch, files=files)
 
     def _fail(**kwargs):
+        """模拟部分文件下载失败并返回逐文件结果。"""
         outcomes = [
             {'destination_key': spec['destination_key'], 'state': 'completed',
              'size_bytes': 1, 'sha256': 'a' * 64, 'attempts': 1, 'error': ''}
@@ -684,6 +700,7 @@ def test_worker_marks_job_running_when_starting(monkeypatch, project):
     default_transfer = stub.host_transfer_download
 
     def _record_state(**kwargs):
+        """记录下载开始前的作业状态后透传原传输。"""
         job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
         states.append(str(job.state))
         return default_transfer(**kwargs)
@@ -713,6 +730,7 @@ def test_cancel_during_download_keeps_cancelled_terminal(monkeypatch, project):
     from src.apps.plugin.core.database import PluginModelRegistry
 
     def _cancel_then_fail(**kwargs):
+        """先注入取消再让本批传输失败。"""
         job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
         dataset_import.cancel_import(
             _actor(), project_id=str(project.id), job_id=str(job.id),
@@ -754,6 +772,7 @@ def test_cancel_after_successful_download_does_not_commit(monkeypatch, project):
     default_transfer = stub.host_transfer_download
 
     def _cancel_after_download(**kwargs):
+        """注入取消后仍让本批传输成功。"""
         job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
         dataset_import.cancel_import(
             _actor(), project_id=str(project.id), job_id=str(job.id),
@@ -775,6 +794,7 @@ def test_cancel_after_successful_download_does_not_commit(monkeypatch, project):
 
 
 def test_import_target_persists_across_reload_and_resubmit(monkeypatch, project):
+    """验证数据集名与版本标签跨取消和重提持久保留。"""
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
     dataset_import.start_import(
         _actor(), project_id=str(project.id), provider='hf', repo_id='org/remote',
@@ -789,6 +809,7 @@ def test_import_target_persists_across_reload_and_resubmit(monkeypatch, project)
 
 
 def test_cancel_before_dismiss_and_preserve_failed_result(monkeypatch, project):
+    """验证运行中作业不可关闭；取消后可关闭且保留失败信息与可重提。"""
     Conflict = dataset_import.Conflict
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
     dataset_import.start_import(_actor(), project_id=str(project.id), provider='hf',
@@ -816,6 +837,7 @@ def test_cancel_before_dismiss_and_preserve_failed_result(monkeypatch, project):
 
 
 def test_modify_import_keeps_original_until_new_job_is_accepted(monkeypatch, project):
+    """验证修改导入先创建替代作业并标记原作业被替代，重复修改幂等。"""
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
     actor = _actor()
     pid = str(project.id)
@@ -836,6 +858,7 @@ def test_modify_import_keeps_original_until_new_job_is_accepted(monkeypatch, pro
 
 
 def test_verified_source_update_adds_version_to_target_branch(monkeypatch, project):
+    """验证已验证来源的更新在目标分支追加版本且无关仓库被拒绝。"""
     from src.apps.plugin.core.database import PluginModelRegistry
 
     actor = _actor()
@@ -880,6 +903,7 @@ def test_verified_source_update_adds_version_to_target_branch(monkeypatch, proje
 
 
 def test_unrelated_manual_version_cannot_impersonate_import(monkeypatch, project):
+    """验证无关手工版本不得冒充导入来源。"""
     from src.apps.plugin.core.database import PluginModelRegistry
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'first'}])
     first = _start_and_run(stub, project_id=project.id, repo_id='org/demo', dataset_name='linked')
@@ -892,6 +916,7 @@ def test_unrelated_manual_version_cannot_impersonate_import(monkeypatch, project
 
 
 def test_legacy_origin_requires_manifest_session_and_completed_job(monkeypatch, project):
+    """验证历史来源识别要求清单会话与已完成作业。"""
     from src.apps.plugin.core.database import PluginModelRegistry
 
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'legacy'}])
@@ -908,6 +933,7 @@ def test_legacy_origin_requires_manifest_session_and_completed_job(monkeypatch, 
 
 
 def test_modelscope_explicit_update_preserves_target(monkeypatch, project):
+    """验证 ModelScope 显式更新保留目标数据集并在无变化时不建版本。"""
     pid = str(project.id)
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'old'}], provider='modelscope')
     first = _start_and_run(stub, project_id=project.id, provider='modelscope', repo_id='org/demo',
@@ -943,6 +969,7 @@ def test_modelscope_explicit_update_preserves_target(monkeypatch, project):
 
 
 def test_unresolved_tag_retains_requested_download_revision(monkeypatch, project):
+    """验证未解析标签仍按请求修订下载并记录来源修订。"""
     stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'tagged'}])
     result = _start_and_run(stub, project_id=project.id, repo_id='org/demo',
                             revision='release-v2', dataset_name='tagged')
@@ -954,6 +981,7 @@ def test_unresolved_tag_retains_requested_download_revision(monkeypatch, project
 
 
 def test_update_fails_when_target_branch_head_advanced(monkeypatch, project):
+    """验证目标分支头前进后排队与执行的更新均被 Conflict 拒绝。"""
     from src.apps.plugin.core.database import PluginModelRegistry
 
     actor = _actor()
@@ -983,6 +1011,7 @@ def test_update_fails_when_target_branch_head_advanced(monkeypatch, project):
 
 
 def test_edit_dataset_file_appends_immutable_branch_version(monkeypatch, project):
+    """验证编辑数据集文件追加不可变分支版本且各类非法输入全部拒绝。"""
     from src.apps.plugin.core.database import PluginModelRegistry
 
     original_files = [
@@ -1023,8 +1052,8 @@ def test_edit_dataset_file_appends_immutable_branch_version(monkeypatch, project
     assert models['DatasetBlobReference'].objects.get(pk=new_hash).ref_count == 1
     assert models['DatasetBlobReference'].objects.get(pk=original_hashes['README.md']).ref_count == 1
 
-    # Stale old HEAD, binary target, traversal, invalid UTF-8 / NUL content,
-    # cross-project membership and locked HEAD all reject without version mutation.
+    # 过期旧 HEAD、二进制目标、路径穿越、非法 UTF-8/NUL 内容、
+    # 跨项目成员与锁定 HEAD 全部拒绝且不改动版本。
     with pytest.raises(dataset_import.Conflict):
         edit_dataset_file(_actor(), dataset_id=dataset_id, version_id=old_id, branch_id=str(branch.id),
                           path='data.yaml', content='stale', version='stale')
@@ -1052,6 +1081,7 @@ def test_edit_dataset_file_appends_immutable_branch_version(monkeypatch, project
 
 
 def test_text_edit_external_manifest_preserves_other_cas_references(monkeypatch, project):
+    """验证外部清单形态下文本编辑保留其他文件的 CAS 引用计数。"""
     from backend.services.external_tree_import import compute_tree_content_hash
     from backend.dtos import ExternalTreeImportEntry
     from src.apps.plugin.core.database import PluginModelRegistry

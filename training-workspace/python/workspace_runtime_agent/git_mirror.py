@@ -23,6 +23,7 @@ from typing import Protocol
 
 
 _GIT_REFERENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$")
+# mirror cache 在数据根下的目录名。
 _MIRROR_DIR_NAME = "git-mirror"
 
 
@@ -58,10 +59,16 @@ class GitMirrorCache(Protocol):
     ) -> GitMirrorResult:
         """解析 mirror cache，必要时 fetch 目标 commit。
 
-        :param code_repository_id: 代码仓库 UUID。
-        :param commit_sha: 目标 commit SHA。
-        :param clone_url: 远程 clone URL。
-        :returns: 解析结果。
+        Args:
+            code_repository_id: 代码仓库 UUID。
+            commit_sha: 目标 commit SHA。
+            clone_url: 远程 clone URL。
+            ssh_private_key_path: SSH 私钥绝对路径。
+            ssh_known_hosts_path: known_hosts 绝对路径。
+            verify_write: 是否校验部署密钥的写权限。
+
+        Returns:
+            mirror 解析结果。
         """
         ...
 
@@ -79,7 +86,19 @@ def _validate_inputs(
     ssh_known_hosts_path: str | None,
     verify_write: bool,
 ) -> None:
-    """校验输入参数。"""
+    """校验 mirror 解析的输入参数。
+
+    Args:
+        code_repository_id: 代码仓库标识，必须为非空字符串。
+        commit_sha: 目标 commit 引用，须符合 Git 引用命名且不含路径穿越片段。
+        clone_url: 远程 clone 地址，必须为非空字符串。
+        ssh_private_key_path: SSH 私钥绝对路径。
+        ssh_known_hosts_path: known_hosts 绝对路径。
+        verify_write: 是否校验部署密钥的写权限。
+
+    Raises:
+        ValueError: 任一参数形态非法，或 SSH 凭据路径只提供了其中一个。
+    """
     if not isinstance(code_repository_id, str) or not code_repository_id:
         raise ValueError("code_repository_id is invalid")
     if (
@@ -116,6 +135,16 @@ class LocalBareRepoMirrorCache:
         git_binary: str = "/usr/bin/git",
         timeout_seconds: float = 120,
     ) -> None:
+        """保存数据根、git 二进制路径与超时。
+
+        Args:
+            data_root: mirror cache 的数据根目录，必须是绝对路径。
+            git_binary: git 可执行文件绝对路径。
+            timeout_seconds: 单次 git 操作的超时秒数，必须为正数。
+
+        Raises:
+            ValueError: 数据根或 git 路径不是绝对路径，或超时非正数。
+        """
         if not isinstance(data_root, Path) or not data_root.is_absolute():
             raise ValueError("data_root must be an absolute path")
         self._data_root = data_root
@@ -142,10 +171,23 @@ class LocalBareRepoMirrorCache:
     ) -> GitMirrorResult:
         """解析 mirror cache。
 
-        :param code_repository_id: 代码仓库 UUID。
-        :param commit_sha: 目标 commit SHA。
-        :param clone_url: 远程 clone URL。
-        :returns: 解析结果。
+        仓库目录不存在时先 `git clone --mirror`，已存在则 `git fetch --all --prune`，
+        随后用 `git cat-file -e` 判断目标 commit 是否已在本地。
+
+        Args:
+            code_repository_id: 代码仓库 UUID。
+            commit_sha: 目标 commit SHA。
+            clone_url: 远程 clone URL。
+            ssh_private_key_path: SSH 私钥绝对路径。
+            ssh_known_hosts_path: known_hosts 绝对路径。
+            verify_write: 是否校验部署密钥的写权限。
+
+        Returns:
+            mirror 解析结果；hit 表示本地 bare repo 已包含目标 commit。
+
+        Raises:
+            ValueError: 输入参数非法。
+            GitMirrorCacheUnavailable: git 操作失败或超时。
         """
         _validate_inputs(
             code_repository_id=code_repository_id,
@@ -194,7 +236,16 @@ class LocalBareRepoMirrorCache:
         *,
         environment: dict[str, str],
     ) -> None:
-        """克隆 bare repo。"""
+        """克隆 bare repo。
+
+        Args:
+            clone_url: 远程 clone 地址。
+            repo_dir: 本地 bare repo 目标目录。
+            environment: 传给 git 子进程的净化环境变量。
+
+        Raises:
+            GitMirrorCacheUnavailable: 克隆超时或返回非零退出码。
+        """
         result = await asyncio.create_subprocess_exec(
             self._git_binary,
             "clone",
@@ -224,7 +275,15 @@ class LocalBareRepoMirrorCache:
         *,
         environment: dict[str, str],
     ) -> None:
-        """更新 bare repo。"""
+        """更新 bare repo，拉取全部引用并清理已删除的引用。
+
+        Args:
+            repo_dir: 本地 bare repo 目录。
+            environment: 传给 git 子进程的净化环境变量。
+
+        Raises:
+            GitMirrorCacheUnavailable: fetch 超时或返回非零退出码。
+        """
         result = await asyncio.create_subprocess_exec(
             self._git_binary,
             "-C",
@@ -250,7 +309,15 @@ class LocalBareRepoMirrorCache:
             )
 
     async def _has_commit(self, repo_dir: Path, commit_sha: str) -> bool:
-        """检查 bare repo 是否包含目标 commit。"""
+        """检查 bare repo 是否包含目标 commit。
+
+        Args:
+            repo_dir: 本地 bare repo 目录。
+            commit_sha: 目标 commit 引用。
+
+        Returns:
+            `git cat-file -e` 成功返回 True，否则 False。
+        """
         result = await asyncio.create_subprocess_exec(
             self._git_binary,
             "-C",
@@ -270,6 +337,18 @@ class LocalBareRepoMirrorCache:
         ssh_private_key_path: str | None,
         ssh_known_hosts_path: str | None,
     ) -> dict[str, str]:
+        """构造传给 git 子进程的净化环境变量。
+
+        只保留 PATH 与 HOME，禁用系统级 git 配置与终端交互提示；提供 SSH 凭据时
+        额外固定 GIT_SSH_COMMAND，强制只使用指定密钥并严格校验主机密钥。
+
+        Args:
+            ssh_private_key_path: SSH 私钥绝对路径。
+            ssh_known_hosts_path: known_hosts 绝对路径。
+
+        Returns:
+            环境变量字典。
+        """
         environment = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": os.environ.get("HOME", "/tmp"),
@@ -298,6 +377,20 @@ class LocalBareRepoMirrorCache:
         environment: dict[str, str],
         ssh_private_key_path: str | None,
     ) -> None:
+        """用一次性探针引用验证部署密钥具备写权限，并把结论缓存为标记文件。
+
+        推送 HEAD 到一个随机探针引用，成功后立即删除该引用；仅在删除成功后写入
+        以 clone URL 与私钥摘要派生的标记，命中标记时跳过实际验证。
+
+        Args:
+            repo_dir: 本地 bare repo 目录。
+            clone_url: 远程 clone 地址，参与标记值计算。
+            environment: 传给 git 子进程的净化环境变量。
+            ssh_private_key_path: SSH 私钥绝对路径。
+
+        Raises:
+            GitMirrorCacheUnavailable: 未提供 SSH 部署密钥、取不到源 commit，或推送/清理失败。
+        """
         if ssh_private_key_path is None:
             raise GitMirrorCacheUnavailable(
                 "write verification requires an SSH deploy key"
@@ -377,6 +470,20 @@ class LocalBareRepoMirrorCache:
         environment: dict[str, str],
         error_message: str,
     ) -> str:
+        """在指定 bare repo 内执行 git 命令并回收其标准输出。
+
+        Args:
+            repo_dir: 本地 bare repo 目录。
+            arguments: git 子命令及参数。
+            environment: 传给 git 子进程的净化环境变量。
+            error_message: 失败时抛出的错误消息。
+
+        Returns:
+            去除首尾空白后的 ASCII 标准输出，长度不超过 128 字符。
+
+        Raises:
+            GitMirrorCacheUnavailable: 命令超时、返回非零，或输出为空/过长。
+        """
         process = await asyncio.create_subprocess_exec(
             self._git_binary,
             "-C",
@@ -409,6 +516,17 @@ class LocalBareRepoMirrorCache:
         environment: dict[str, str],
         error_message: str,
     ) -> None:
+        """在指定 bare repo 内执行 git 命令，只关心成功与否。
+
+        Args:
+            repo_dir: 本地 bare repo 目录。
+            arguments: git 子命令及参数。
+            environment: 传给 git 子进程的净化环境变量。
+            error_message: 失败时抛出的错误消息。
+
+        Raises:
+            GitMirrorCacheUnavailable: 命令超时或返回非零退出码。
+        """
         process = await asyncio.create_subprocess_exec(
             self._git_binary,
             "-C",
@@ -441,6 +559,14 @@ class FakeMirrorCache:
         downloaded_bytes: int | None = None,
         total_bytes: int | None = None,
     ) -> None:
+        """保存预设的命中结果与字节数，并准备调用记录列表。
+
+        Args:
+            hit: 预设是否命中缓存。
+            local_path: 预设返回的本地路径。
+            downloaded_bytes: 预设的 miss 下载字节数。
+            total_bytes: 预设的 miss 总字节数。
+        """
         self._hit = bool(hit)
         self._local_path = str(local_path)
         self._downloaded_bytes = downloaded_bytes
@@ -457,7 +583,7 @@ class FakeMirrorCache:
         ssh_known_hosts_path: str | None = None,
         verify_write: bool = False,
     ) -> GitMirrorResult:
-        """返回预设结果。"""
+        """返回预设结果，并记录本次调用的全部入参。"""
         self.calls.append({
             "code_repository_id": code_repository_id,
             "commit_sha": commit_sha,

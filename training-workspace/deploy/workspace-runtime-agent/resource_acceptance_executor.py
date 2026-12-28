@@ -1,3 +1,9 @@
+"""Workspace Runtime 资源验收执行器。
+
+按维护窗口对单个 Runtime 容器执行一次有界的资源验收检查（R40 CPU 限流、
+R41 内存 OOM、R42 PID 上限、R43 命名卷行为、R44 磁盘 IO 配额、R45 出口带宽），
+每项都在探测完成后确认目标容器与对照容器仍然存活且可响应。
+"""
 from __future__ import annotations
 
 import argparse
@@ -15,11 +21,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 
+# CPU 忙循环探测脚本：在指定毫秒数内持续做开方运算，用于制造可预期的 CPU 压力。
 _BUSY_LOOP = (
     "const end=Date.now()+Number(process.argv[1]);"
     "let value=1;"
     "while(Date.now()<end){value=Math.sqrt(value+12345);if(value>1e9)value=1;}"
 )
+# PID 上限探测脚本：反复 spawn /bin/sleep 直到被 pids.max 拒绝，记录 EAGAIN 与清理情况。
 _PID_PROBE = (
     'const {spawn}=require("child_process");'
     "const maximum=Number(process.argv[1]);"
@@ -37,7 +45,9 @@ _PID_PROBE = (
     "error_code:errorCode,cleaned}));})().catch((error)=>{"
     "process.stderr.write(String(error&&error.message||error));process.exit(2);});"
 )
+# 内存探测的工作线程数：多个 worker 同时申请配额，用于触发 memory.high/max 事件。
 _MEMORY_WORKER_COUNT = 8
+# 内存探测子进程脚本：按每 worker 均分配额分配常驻缓冲区，全部就绪即退出码 3。
 _MEMORY_CHILD = (
     'const {Worker}=require("worker_threads");'
     "const maximum=Number(process.argv[1]);"
@@ -52,7 +62,9 @@ _MEMORY_CHILD = (
     "ready+=1;if(ready===count)process.exit(3);});"
     "worker.once('error',()=>process.exit(5));}"
 )
+# 等待内存子进程被 OOM kill 的最短超时（秒），与检查时长取较大值。
 _MEMORY_OOM_TIMEOUT_SECONDS = 60
+# 内存探测控制器脚本：拉起子进程、限时观察，并把退出码/信号写入排他创建的标记文件。
 _MEMORY_CONTROLLER = (
     'const fs=require("fs");const {spawn}=require("child_process");'
     "const marker=process.argv[1];const maximum=process.argv[2];"
@@ -68,6 +80,7 @@ _MEMORY_CONTROLLER = (
     "write({exit_code:code,signal,timed_out:timedOut,"
     "reported_limit_not_enforced:code===3&&signal===null});});"
 )
+# 磁盘 IO 探测脚本：用 dd 的 O_DIRECT 写入指定总字节数，并把耗时写入标记文件。
 _IO_PROBE = (
     'const fs=require("fs");const {spawn}=require("child_process");'
     "const dataPath=process.argv[1];const markerPath=process.argv[2];"
@@ -88,11 +101,13 @@ _IO_PROBE = (
     "const duration=process.hrtime.bigint()-started;"
     "finish({bytes_written:total,operations,duration_ns:Number(duration)});});}"
 )
+# 标记文件轮询脚本：文件不存在时以退出码 3 表示探测尚未完成。
 _IO_POLL = (
     'const fs=require("fs");const path=process.argv[1];'
     "if(!fs.existsSync(path))process.exit(3);"
     "process.stdout.write(fs.readFileSync(path,'utf8'));"
 )
+# R43 探测脚本：在每个持久化目录下写入有界字节与 inode，校验哨兵哈希未变并彻底清理。
 _R43_PROBE = r"""
 const crypto = require("crypto");
 const fs = require("fs");
@@ -163,10 +178,12 @@ try {
   }));
 }
 """.strip()
+# 容器内路径存在性探测脚本：存在返回 0，不存在返回 3。
 _PATH_EXISTS = (
     'const fs=require("fs");'
     "process.exit(fs.existsSync(process.argv[1])?0:3);"
 )
+# R45 出口探测脚本：经出口代理 CONNECT + TLS 上传有界字节，并验证被拒目标与连接数上限。
 _EGRESS_PROBE = r"""
 const net = require("net");
 const tls = require("tls");
@@ -350,17 +367,35 @@ main().catch((error) => {
 
 @dataclass(frozen=True)
 class CommandResult:
+    """一次外部命令执行的结果快照。"""
+
     returncode: int
     stdout: str
     stderr: str
 
 
 class CommandRunner(Protocol):
+    """验收命令执行器的协议接口，便于在测试中替换为假实现。"""
+
     def run(self, argv: Sequence[str], *, timeout: float) -> CommandResult: ...
 
 
 class SubprocessRunner:
+    """基于 subprocess 的真实命令执行器，仅允许调用绝对路径的 docker。"""
+
     def run(self, argv: Sequence[str], *, timeout: float) -> CommandResult:
+        """执行一次有超时的 docker 命令并回收输出。
+
+        Args:
+            argv: 命令参数序列，首项必须是名为 docker 的绝对路径。
+            timeout: 超时秒数，必须为正数。
+
+        Returns:
+            含返回码与标准输出/错误的结果快照。
+
+        Raises:
+            ValueError: 命令形态非法、执行失败或超时、输出超过 1 MiB 上限。
+        """
         normalized = tuple(argv)
         if (
             not normalized
@@ -392,6 +427,18 @@ class SubprocessRunner:
 
 
 def _mapping(value: object, field: str) -> Mapping[str, object]:
+    """断言取值为字典并原样返回。
+
+    Args:
+        value: 待校验取值。
+        field: 字段名，仅用于错误信息定位。
+
+    Returns:
+        原样的字典对象。
+
+    Raises:
+        ValueError: 取值不是字典。
+    """
     if not isinstance(value, dict):
         raise ValueError(f"{field} is invalid")
     return value
@@ -404,6 +451,20 @@ def _integer(
     minimum: int,
     maximum: int,
 ) -> int:
+    """断言取值为落在闭区间内的整数（显式排除 bool）。
+
+    Args:
+        value: 待校验取值。
+        field: 字段名，仅用于错误信息定位。
+        minimum: 允许的最小值。
+        maximum: 允许的最大值。
+
+    Returns:
+        原样返回的整数值。
+
+    Raises:
+        ValueError: 取值是布尔、非整数或越界。
+    """
     if (
         isinstance(value, bool)
         or not isinstance(value, int)
@@ -414,6 +475,17 @@ def _integer(
 
 
 def _read_text(path: Path) -> str:
+    """读取验收证据文件，要求非空、可解码且不超过 64 KiB。
+
+    Args:
+        path: 证据文件路径。
+
+    Returns:
+        文件的 UTF-8 文本内容。
+
+    Raises:
+        ValueError: 路径为软链接或非普通文件、读取失败，或内容为空/超限。
+    """
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"acceptance evidence file is invalid: {path}")
     try:
@@ -430,6 +502,18 @@ def _cgroup_directory(
     *,
     read_text: Callable[[Path], str],
 ) -> Path:
+    """由进程 PID 推导其在 cgroup v2 统一层级下的目录路径。
+
+    Args:
+        pid: Runtime 主进程 PID。
+        read_text: 文本读取回调，便于注入假实现。
+
+    Returns:
+        /sys/fs/cgroup 下的对应目录路径。
+
+    Raises:
+        ValueError: /proc/<pid>/cgroup 缺少唯一统一层级条目，或路径含非法片段。
+    """
     cgroup = read_text(Path(f"/proc/{pid}/cgroup"))
     unified_paths: list[str] = []
     for line in cgroup.splitlines():
@@ -449,10 +533,22 @@ def _cpu_stat_path(
     *,
     read_text: Callable[[Path], str],
 ) -> Path:
+    """返回指定进程所在 cgroup 的 cpu.stat 文件路径。"""
     return _cgroup_directory(pid, read_text=read_text) / "cpu.stat"
 
 
 def _cpu_stat(value: str) -> dict[str, int]:
+    """解析 cpu.stat 文本为「指标名到计数」映射。
+
+    Args:
+        value: cpu.stat 原文。
+
+    Returns:
+        指标名到非负整数的映射，至少包含 nr_throttled 与 throttled_usec。
+
+    Raises:
+        ValueError: 存在非两列行、重复键、非负整数值，或缺少必需的限流指标。
+    """
     result: dict[str, int] = {}
     for line in value.splitlines():
         fields = line.split()
@@ -471,6 +567,19 @@ def _cpu_stat(value: str) -> dict[str, int]:
 
 
 def _flat_events(value: str, *, required: str, field: str) -> dict[str, int]:
+    """解析「事件名 计数」形式的扁平 cgroup 事件文本。
+
+    Args:
+        value: 事件文件原文。
+        required: 必须出现的指标名。
+        field: 指标族名称，仅用于错误信息定位。
+
+    Returns:
+        指标名到非负整数的映射。
+
+    Raises:
+        ValueError: 存在非两列行、重复键、负值，或缺少 required 指标。
+    """
     result: dict[str, int] = {}
     for line in value.splitlines():
         fields = line.split()
@@ -495,6 +604,20 @@ def _command(
     timeout: float,
     action: str,
 ) -> CommandResult:
+    """执行命令并要求返回码为 0。
+
+    Args:
+        runner: 命令执行器。
+        argv: 命令参数序列。
+        timeout: 超时秒数。
+        action: 动作描述，仅用于错误信息定位。
+
+    Returns:
+        返回码为 0 的命令结果。
+
+    Raises:
+        ValueError: 返回码非 0。
+    """
     result = runner.run(tuple(argv), timeout=timeout)
     if result.returncode != 0:
         raise ValueError(f"{action} failed with exit {result.returncode}")
@@ -509,6 +632,21 @@ def _latency_sample(
     action: str,
     clock: Callable[[], float],
 ) -> float:
+    """采集一次响应性探测的往返耗时。
+
+    Args:
+        runner: 命令执行器。
+        argv: 探测命令参数序列。
+        timeout: 超时秒数。
+        action: 动作描述；为 peer responsiveness 时额外校验输出为 ok。
+        clock: 单调时钟回调。
+
+    Returns:
+        往返耗时，单位毫秒。
+
+    Raises:
+        ValueError: 单调时钟出现回退，或对照容器输出不是 ok。
+    """
     started = clock()
     result = _command(runner, argv, timeout=timeout, action=action)
     elapsed = clock() - started
@@ -526,6 +664,17 @@ def _require_container_paths_absent(
     container_id: str,
     paths: Sequence[str],
 ) -> None:
+    """确认目标容器内指定路径在探测开始前均不存在。
+
+    Args:
+        docker_path: docker 可执行文件绝对路径。
+        runner: 命令执行器。
+        container_id: 目标容器 ID。
+        paths: 待确认不存在的容器内绝对路径序列。
+
+    Raises:
+        ValueError: 路径不是合规的绝对路径、路径已存在，或存在性探测本身失败。
+    """
     for value in paths:
         path = PurePosixPath(value)
         if (
@@ -553,6 +702,20 @@ def _require_container_paths_absent(
 
 
 def _cpu_inputs(plan: Mapping[str, object]) -> tuple[dict[str, int], tuple[Mapping[str, object], Mapping[str, object]]]:
+    """校验验收计划的通用骨架并抽取预算与两个 Runtime 目标。
+
+    计划必须处于 ready_for_execution 状态且 schema_version 为 1；targets 必须恰好
+    两个且 workspace_id 互不相同，每项都要有 64 位十六进制容器 ID、合法 PID 与 CPU 毫核上限。
+
+    Args:
+        plan: 执行计划映射。
+
+    Returns:
+        预算字典（含时长、采样间隔与两侧延迟预算）与「目标、对照」两个目标映射。
+
+    Raises:
+        ValueError: 计划不可执行、预算字段越界、目标数量或身份字段非法。
+    """
     if plan.get("schema_version") != 1 or plan.get("status") != "ready_for_execution":
         raise ValueError("resource acceptance plan is not executable")
     budget = _mapping(plan.get("budget"), "acceptance budget")
@@ -620,6 +783,25 @@ def run_cpu_check(
     sleeper: Callable[[float], None] = time.sleep,
     read_text: Callable[[Path], str] = _read_text,
 ) -> dict[str, object]:
+    """执行 R40：CPU 限流与邻居干扰验收。
+
+    在目标容器内启动有界 CPU 忙循环，期间持续采样宿主与对照容器的响应延迟，
+    事后核对目标 cgroup 的 nr_throttled/throttled_usec 增量与两侧延迟预算。
+
+    Args:
+        plan: 执行计划映射。
+        docker_executable: docker 可执行文件路径，必须是绝对路径且名为 docker。
+        runner: 命令执行器，缺省使用真实子进程执行器。
+        clock: 单调时钟回调，缺省 time.monotonic。
+        sleeper: 休眠回调，缺省 time.sleep。
+        read_text: 文本读取回调，缺省 _read_text。
+
+    Returns:
+        含 id（R40）、status、reason 与 evidence 的检查结果。
+
+    Raises:
+        ValueError: docker 路径非法、计划不可执行、cgroup 数据非法，或两个容器未保持运行。
+    """
     docker_path = Path(docker_executable)
     if not docker_path.is_absolute() or docker_path.name != "docker":
         raise ValueError("Docker executable is invalid")
@@ -731,6 +913,19 @@ def run_cpu_check(
 
 
 def _cgroup_limit(value: str, field: str, *, minimum: int) -> int:
+    """解析 cgroup 限额文件，要求是单行有限整数且不低于最小值。
+
+    Args:
+        value: 限额文件原文。
+        field: 限额名称，仅用于错误信息定位。
+        minimum: 允许的最小值。
+
+    Returns:
+        解析出的限额字节数。
+
+    Raises:
+        ValueError: 文件不是单行、值为 max，或无法解析为不小于 minimum 的规范整数。
+    """
     lines = value.splitlines()
     if len(lines) != 1 or lines[0] == "max":
         raise ValueError(f"Runtime {field} is not finite")
@@ -744,6 +939,17 @@ def _cgroup_limit(value: str, field: str, *, minimum: int) -> int:
 
 
 def _memory_events(value: str) -> dict[str, int]:
+    """解析 memory.events 并强制要求 high/max/oom/oom_kill 四项齐备。
+
+    Args:
+        value: memory.events 原文。
+
+    Returns:
+        事件名到非负计数的映射。
+
+    Raises:
+        ValueError: 文本格式非法，或缺少 high、max、oom、oom_kill 中任一项。
+    """
     events = _flat_events(
         value,
         required="oom_kill",
@@ -756,6 +962,17 @@ def _memory_events(value: str) -> dict[str, int]:
 
 
 def _memory_marker(value: str) -> dict[str, object]:
+    """解析内存探测控制器写出的标记文件内容。
+
+    Args:
+        value: 标记文件原文 JSON。
+
+    Returns:
+        含 exit_code、signal、timed_out、reported_limit_not_enforced 的字典。
+
+    Raises:
+        ValueError: JSON 无法解析、控制器在容器内失败、字段集合不符，或退出码/信号/布尔取值非法。
+    """
     try:
         payload = json.loads(value)
     except json.JSONDecodeError as error:
@@ -804,6 +1021,20 @@ def _memory_inputs(
     int,
     int,
 ]:
+    """校验 R41 内存验收所需的预算、维护窗口与内存限额组合。
+
+    要求 memory.high 严格低于 memory.max，且探测申请量（memory.max 加上其四分之一
+    与 64 MiB 的较大者）不超过 maximum_memory_probe_bytes 上限。
+
+    Args:
+        plan: 执行计划映射。
+
+    Returns:
+        预算字典、两个目标、维护窗口 ID、预期 high/max 限额与探测申请字节数。
+
+    Raises:
+        ValueError: 维护窗口 ID 非规范 UUID、限额越界或组合关系不成立。
+    """
     budget, targets = _cpu_inputs(plan)
     budget_value = _mapping(plan.get("budget"), "acceptance budget")
     budget["maximum_memory_probe_bytes"] = _integer(
@@ -857,6 +1088,27 @@ def run_memory_check(
     sleeper: Callable[[float], None] = time.sleep,
     read_text: Callable[[Path], str] = _read_text,
 ) -> dict[str, object]:
+    """执行 R41：内存 cgroup 限额与 OOM 行为验收。
+
+    先核对目标容器实际 memory.high/max/swap.max 与计划一致，再在容器内拉起超额
+    内存负载，轮询等待 cgroup SIGKILL 与 memory.events 增量，全程采样宿主与对照
+    容器延迟，最后清理标记文件并确认两个容器仍存活可响应。
+
+    Args:
+        plan: 执行计划映射。
+        docker_executable: docker 可执行文件路径。
+        runner: 命令执行器，缺省使用真实子进程执行器。
+        clock: 单调时钟回调。
+        sleeper: 休眠回调。
+        read_text: 文本读取回调。
+
+    Returns:
+        含 id（R41）、status、reason 与 evidence 的检查结果。
+
+    Raises:
+        ValueError: docker 路径或计划非法、实际 cgroup 限额与计划不符、负载未被
+            SIGKILL 终止、memory.events 无增量、探测超时，或容器未保持存活响应。
+    """
     docker_path = Path(docker_executable)
     if not docker_path.is_absolute() or docker_path.name != "docker":
         raise ValueError("Docker executable is invalid")
@@ -1084,6 +1336,24 @@ def run_pid_check(
     runner: CommandRunner | None = None,
     read_text: Callable[[Path], str] = _read_text,
 ) -> dict[str, object]:
+    """执行 R42：PID 上限拒绝与进程清理验收。
+
+    在目标容器内反复 spawn 子进程直到 pids.max 拒绝，核对 pids.events 的 max 增量、
+    拒绝原因码为 EAGAIN，且所有已 spawn 的进程都被清理，两个容器仍存活可响应。
+
+    Args:
+        plan: 执行计划映射。
+        docker_executable: docker 可执行文件路径。
+        runner: 命令执行器，缺省使用真实子进程执行器。
+        read_text: 文本读取回调。
+
+    Returns:
+        含 id（R42）、status、reason 与 evidence 的检查结果。
+
+    Raises:
+        ValueError: docker 路径或计划非法、PID 上限越界、探测响应非法、未记录拒绝事件，
+            或有进程未被清理，或容器未保持存活响应。
+    """
     docker_path = Path(docker_executable)
     if not docker_path.is_absolute() or docker_path.name != "docker":
         raise ValueError("Docker executable is invalid")
@@ -1210,6 +1480,20 @@ def run_pid_check(
 def _io_inputs(
     plan: Mapping[str, object],
 ) -> tuple[dict[str, int], tuple[Mapping[str, object], Mapping[str, object]], str, int, int]:
+    """校验 R44 磁盘 IO 验收所需的预算、维护窗口与写限速配置。
+
+    要求 BPS 与 IOPS 两条限流指向同一 /dev/ 设备，且两条探测的总写入量不超过
+    maximum_written_bytes。
+
+    Args:
+        plan: 执行计划映射。
+
+    Returns:
+        预算字典、两个目标、维护窗口 ID、写 BPS 上限与写 IOPS 上限。
+
+    Raises:
+        ValueError: 预算字段越界、维护窗口 ID 非规范 UUID、IO 限流字段缺失、设备不一致或写入量超限。
+    """
     budget, targets = _cpu_inputs(plan)
     budget_value = _mapping(plan.get("budget"), "acceptance budget")
     budget.update(
@@ -1276,6 +1560,18 @@ def _io_inputs(
 
 
 def _io_marker(value: str, *, expected_bytes: int) -> dict[str, int]:
+    """解析磁盘 IO 探测写出的标记文件内容。
+
+    Args:
+        value: 标记文件原文 JSON。
+        expected_bytes: 计划要求的写入字节数，用于核对探测完整性。
+
+    Returns:
+        含 bytes_written、operations、duration_ns 的字典。
+
+    Raises:
+        ValueError: JSON 无法解析、探测在容器内失败、字段集合不符、取值越界，或写入字节数与计划不符。
+    """
     try:
         payload = json.loads(value)
     except json.JSONDecodeError as error:
@@ -1330,6 +1626,30 @@ def _run_io_workload(
     clock: Callable[[], float],
     sleeper: Callable[[float], None],
 ) -> tuple[dict[str, int], list[float]]:
+    """在目标容器内执行一次有界磁盘 IO 负载，并轮询等待结果标记。
+
+    期间持续采样对照容器延迟，无论成功或异常都会在 finally 中删除数据文件与标记文件。
+
+    Args:
+        docker_path: docker 可执行文件绝对路径。
+        runner: 命令执行器。
+        target_container: 目标容器 ID。
+        peer_container: 对照容器 ID。
+        data_path: 容器内数据文件路径。
+        marker_path: 容器内结果标记文件路径。
+        total_bytes: 计划写入的总字节数。
+        block_size: 单次写入块大小。
+        duration_seconds: 单轮探测的基准时长。
+        sample_interval_ms: 轮询采样间隔毫秒数。
+        clock: 单调时钟回调。
+        sleeper: 休眠回调。
+
+    Returns:
+        IO 标记解析结果与对照容器延迟采样列表。
+
+    Raises:
+        ValueError: 探测前路径已存在、启动负载失败、标记探测异常、负载超时，或清理失败。
+    """
     _require_container_paths_absent(
         docker_path=docker_path,
         runner=runner,
@@ -1412,6 +1732,16 @@ def _run_io_workload(
 
 
 def _within_tolerance(measured: int, configured: int, tolerance_percent: int) -> bool:
+    """判断实测值是否落在配置值按百分比展开的容差区间内。
+
+    Args:
+        measured: 实测值。
+        configured: 配置值。
+        tolerance_percent: 容差百分比。
+
+    Returns:
+        实测值处于容差区间内返回 True。
+    """
     lower = configured * (100 - tolerance_percent)
     upper = configured * (100 + tolerance_percent)
     scaled = measured * 100
@@ -1419,6 +1749,18 @@ def _within_tolerance(measured: int, configured: int, tolerance_percent: int) ->
 
 
 def _bps_probe_block_size(write_bps: int, write_iops: int) -> int:
+    """推导既能单独测出 BPS 又保持 4 KiB 对齐的探测块大小。
+
+    Args:
+        write_bps: 写 BPS 上限。
+        write_iops: 写 IOPS 上限。
+
+    Returns:
+        不小于 4096 且按 4096 向上对齐的块大小。
+
+    Raises:
+        ValueError: 对齐后的块大小超过 1 MiB，说明两条限流无法被有界探测独立测出。
+    """
     minimum_block = (write_bps + write_iops - 1) // write_iops
     aligned_block = max(4096, ((minimum_block + 4095) // 4096) * 4096)
     if aligned_block > 1024 * 1024:
@@ -1436,6 +1778,24 @@ def run_io_check(
     clock: Callable[[], float] = time.monotonic,
     sleeper: Callable[[float], None] = time.sleep,
 ) -> dict[str, object]:
+    """执行 R44：磁盘写 BPS 与 IOPS 限流验收。
+
+    分别用大块顺序写测 BPS、用 4 KiB 小块写测 IOPS，把实测值与配置上限做容差比对，
+    并核对探测期间对照容器延迟与容器存活状态。
+
+    Args:
+        plan: 执行计划映射。
+        docker_executable: docker 可执行文件路径。
+        runner: 命令执行器，缺省使用真实子进程执行器。
+        clock: 单调时钟回调。
+        sleeper: 休眠回调。
+
+    Returns:
+        含 id（R44）、status、reason 与 evidence 的检查结果。
+
+    Raises:
+        ValueError: docker 路径或计划非法、写入总量超限、负载超时，或容器未保持存活。
+    """
     docker_path = Path(docker_executable)
     if not docker_path.is_absolute() or docker_path.name != "docker":
         raise ValueError("Docker executable is invalid")
@@ -1543,6 +1903,18 @@ def run_io_check(
 
 
 def _https_endpoint(value: object, field: str) -> dict[str, object]:
+    """把 HTTPS 探测 URL 解析为主机、端口与路径三元组。
+
+    Args:
+        value: 待校验的 URL 字符串。
+        field: 字段名，仅用于错误信息定位。
+
+    Returns:
+        含 host、port、path 的字典，端口缺省为 443。
+
+    Raises:
+        ValueError: 取值非字符串、超长、含控制字符、scheme 非 https、带凭据/查询/片段，或端口越界。
+    """
     if (
         not isinstance(value, str)
         or not value
@@ -1581,6 +1953,22 @@ def _egress_inputs(
     tuple[dict[str, object], ...],
     Mapping[str, object],
 ]:
+    """校验 R45 出口验收所需的预算、探测目标与代理配置。
+
+    要求允许探测 URL 命中目标的 allowed_hosts/allowed_ports，被拒探测恰好覆盖
+    private_control_plane、lateral_scan、mining_pool 三类，且上传总量不超过
+    maximum_egress_bytes。
+
+    Args:
+        plan: 执行计划映射。
+
+    Returns:
+        预算字典、两个目标、允许探测端点、被拒探测端点元组，以及代理容器 ID、
+        BPS、最大连接数与上传字节数组成的字典。
+
+    Raises:
+        ValueError: 预算或探测 URL 非法、被拒类别不全、出口目标字段不合规，或上传量超限。
+    """
     budget, targets = _cpu_inputs(plan)
     budget_value = _mapping(plan.get("budget"), "acceptance budget")
     budget.update(
@@ -1675,6 +2063,23 @@ def run_egress_check(
     docker_executable: str,
     runner: CommandRunner | None = None,
 ) -> dict[str, object]:
+    """执行 R45：出口带宽限流与访问控制验收。
+
+    在目标容器内经出口代理上传有界字节，验证允许目标被接受、三类被拒目标返回 403、
+    超出连接数上限的额外连接被拒，且全部持有连接都被清理。
+
+    Args:
+        plan: 执行计划映射。
+        docker_executable: docker 可执行文件路径。
+        runner: 命令执行器，缺省使用真实子进程执行器。
+
+    Returns:
+        含 id（R45）、status、reason 与 evidence 的检查结果。
+
+    Raises:
+        ValueError: docker 路径或计划非法、探测响应非法、上传字节数与计划不符，
+            或对照容器与代理容器未保持存活。
+    """
     docker_path = Path(docker_executable)
     if not docker_path.is_absolute() or docker_path.name != "docker":
         raise ValueError("Docker executable is invalid")
@@ -1854,6 +2259,17 @@ def run_egress_check(
 def _r43_inputs(
     plan: Mapping[str, object],
 ) -> tuple[dict[str, int], tuple[Mapping[str, object], Mapping[str, object]], str]:
+    """校验 R43 命名卷行为验收所需的预算与维护窗口。
+
+    Args:
+        plan: 执行计划映射。
+
+    Returns:
+        预算字典、两个目标映射与维护窗口 ID。
+
+    Raises:
+        ValueError: maximum_written_bytes 越界，或 maintenance_window_id 不是规范 UUID。
+    """
     budget, targets = _cpu_inputs(plan)
     budget_value = _mapping(plan.get("budget"), "acceptance budget")
     budget["maximum_written_bytes"] = _integer(
@@ -1879,6 +2295,19 @@ def _r43_marker(
     expected_written_bytes: int,
     expected_inode_files: int,
 ) -> dict[str, object]:
+    """解析 R43 探测脚本输出的标记结果。
+
+    Args:
+        value: 探测脚本 stdout 原文 JSON。
+        expected_written_bytes: 计划写入字节上限。
+        expected_inode_files: 计划 inode 文件数上限。
+
+    Returns:
+        含写入字节、inode 数、覆盖目录数、配额声明、哨兵哈希与清理结论的字典。
+
+    Raises:
+        ValueError: JSON 无法解析、探测在容器内失败、字段集合或类型不符，或计数越界。
+    """
     try:
         marker = json.loads(value)
     except json.JSONDecodeError as error:
@@ -1936,6 +2365,19 @@ def _r43_volume_evidence(
     workspace_id: str,
     volume_name: str,
 ) -> dict[str, object]:
+    """校验目标命名卷的身份与归属标签，确认它是受管本地卷而非宿主绑定挂载。
+
+    Args:
+        value: docker volume inspect 的 JSON 输出。
+        workspace_id: 目标工作区 ID，用于核对归属标签。
+        volume_name: 命名卷名称，形如 sm-ws-volume-<uuid>。
+
+    Returns:
+        含名称、驱动、驱动选项、归属标签校验结论与宿主绑定缺省结论的字典。
+
+    Raises:
+        ValueError: JSON 无法解析、名称/驱动/选项/标签与工作区身份不一致。
+    """
     try:
         volume = json.loads(value)
     except json.JSONDecodeError as error:
@@ -1974,6 +2416,24 @@ def run_r43_check(
     docker_executable: str,
     runner: CommandRunner | None = None,
 ) -> dict[str, object]:
+    """执行 R43：Workspace 命名卷行为验收。
+
+    先核对目标命名卷的身份与归属标签，再在四个持久化目录内执行有界写入与 inode
+    负载，校验哨兵文件哈希未变、未错误声明硬配额、产物已彻底清理，且容器仍存活。
+
+    Args:
+        plan: 执行计划映射。
+        docker_executable: docker 可执行文件路径。
+        runner: 命令执行器，缺省使用真实子进程执行器。
+
+    Returns:
+        含 id（R43）、status、reason 与 evidence 的检查结果；evidence 中另行标注
+        应用侧准入门控仍需单独验证。
+
+    Raises:
+        ValueError: docker 路径或计划非法、写入量不足以支撑探测、命名卷名称非法、
+            卷身份不符、负载未完成或清理不彻底，或容器未保持存活响应。
+    """
     docker_path = Path(docker_executable)
     if not docker_path.is_absolute() or docker_path.name != "docker":
         raise ValueError("Docker executable is invalid")
@@ -2107,6 +2567,14 @@ def run_r43_check(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令行入口：执行单项资源验收检查并输出 JSON 报告。
+
+    Args:
+        argv: 命令行参数列表，缺省时读取 sys.argv。
+
+    Returns:
+        检查通过返回 0，检查失败返回 1；参数或前置检查失败时以状态码 2 退出。
+    """
     parser = argparse.ArgumentParser(
         description="Execute one bounded Workspace Runtime resource acceptance check",
     )

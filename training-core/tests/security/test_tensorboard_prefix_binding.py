@@ -13,16 +13,19 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _host() -> FakeHost:
+    """复用 TensorBoard 会话测试的主机夹具构建函数。"""
     from test_v3_tensorboard_sessions import _host as build_host
     return build_host(None)
 
 
 def _ports():
+    """复用 TensorBoard 会话测试的端口桩集合。"""
     from test_v3_tensorboard_sessions import _Ports
     return _Ports()
 
 
 def _service(host: FakeHost, ports):
+    """构建绑定固定时钟与端口桩的 TensorBoard 会话 v3 服务。"""
     from backend.services.tensorboard_session_v3 import (
         TensorBoardSessionDependencies, TensorBoardSessionV3Service,
     )

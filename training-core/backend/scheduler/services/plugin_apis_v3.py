@@ -1051,6 +1051,7 @@ class SchedulerPluginApiV3:
                     for device in (item.devices if item else ())
                 ),
                 cpu_model=node.cpu_model,
+                cpu_architecture=node.architecture,
                 cpu_count=node.cpu_count,
                 memory_bytes=node.memory_bytes,
                 free_cpu_count=max(0, node.cpu_count - (used.cpu_count if used else 0)),

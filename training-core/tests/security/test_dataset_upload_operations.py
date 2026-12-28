@@ -47,8 +47,8 @@ def test_prepare_persists_before_storage_and_processes_bounded_batches(upload, m
     assert start(upload)['operation_id'] == pending['operation_id']
     payload = {'operation_id': pending['operation_id']}
     state = operations.worker(payload)
-    assert state['processed_files'] == 512
-    assert len(calls) == 512
+    assert state['processed_files'] == 601
+    assert len(calls) == 601
     while state['state'] != 'completed':
         state = operations.worker(payload)
     assert len(calls) == len(upload.files)
@@ -81,7 +81,7 @@ def test_prepare_12005_small_files_preserves_all_paths_and_bounded_groups(monkey
         batches.append(len(group))
         return {'files': [{'path': item.path, 'sha256': item.sha256,
             'size_bytes': item.size_bytes, 'skip_upload': False} for item in group]}
-    monkeypatch.setattr(ds, 'prepare_directory_upload', prepare)
+    monkeypatch.setattr(ds, '_prepare_entries', prepare)
     monkeypatch.setattr(operations.time, 'monotonic', lambda: 0.0)
     result = []
     cursor, claims = 0, 0
@@ -90,10 +90,10 @@ def test_prepare_12005_small_files_preserves_all_paths_and_bounded_groups(monkey
             project_id='project', dataset_id='dataset', phase='prepare',
             request_data={'version': 'v1', 'session_id': 'a' * 32, 'branch_id': None},
             files=files, cursor=cursor, result=result)
-        assert 0 < processed <= 512
+        assert 0 < processed <= 4096
         cursor += processed
         claims += 1
-    assert claims == 24
+    assert claims == 3
     assert len(batches) == 188 and max(batches) == 64
     assert [entry['path'] for entry in result] == [item.path for item in files]
     assert [entry['sha256'] for entry in result] == [item.sha256 for item in files]
@@ -106,7 +106,7 @@ def test_time_budget_commits_partial_cursor_and_can_resume(monkeypatch):
     def prepare(_actor, **kwargs):
         clock[0] += 21
         return {'files': [{'path': item.path} for item in kwargs['files']]}
-    monkeypatch.setattr(ds, 'prepare_directory_upload', prepare)
+    monkeypatch.setattr(ds, '_prepare_entries', prepare)
     monkeypatch.setattr(operations.time, 'monotonic', lambda: clock[0])
     result = []
     params = dict(project_id='project', dataset_id='dataset', phase='prepare',
@@ -325,6 +325,7 @@ def test_large_directory_index_respects_sdk_filter_limits_and_is_repeatable(uplo
 
 
 def test_failed_operation_retries_without_repeating_completed_files(upload, monkeypatch):
+    monkeypatch.setattr(operations, "_PREPARE_GROUPS_PER_CLAIM", 8)
     upload.files = [DatasetUploadFileSpec(path=f'images/{index}.png', size_bytes=123,
         content_type='image/png', sha256=f'{index:064x}') for index in range(601)]
     monkeypatch.setattr(ds, '_cas_hit_for_file', lambda *_, **__: False)
@@ -389,7 +390,7 @@ def test_bad_worker_payload_and_mismatched_session_rejected(upload):
 def test_storage_error_does_not_leak_diagnostics(upload, monkeypatch):
     def failed(*_args, **_kwargs):
         raise RuntimeError('password=private-fixture-value')
-    monkeypatch.setattr(ds, 'prepare_directory_upload', failed)
+    monkeypatch.setattr(ds, '_prepare_entries', failed)
     state = operations.worker({'operation_id': start(upload)['operation_id']})
     assert state['state'] == 'failed'
     assert state['error_message'] == '上传文件处理失败，请重试'
@@ -479,7 +480,8 @@ def test_packed_transport_scopes_credentials_to_completed_prepare(upload, monkey
         objects[key] = data
     def delete(key):
         objects.pop(key, None)
-    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(head=head, read=read, write=write, delete=delete))
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(head=head, read=read, write=write, delete=delete,
+        write_verified_many=lambda entries: [write(key, data) for key, data, _ in entries]))
     failed = operations.worker({'operation_id': complete['operation_id']})
     assert failed['state'] == 'failed' and signed[0]['key'] in objects
     assert not F.get_model('DatasetBlobGrant').objects.filter(project_id=upload.project_id).exists()
@@ -500,6 +502,21 @@ def test_packed_transport_scopes_credentials_to_completed_prepare(upload, monkey
     replay = operations.prepare_pack(upload.actor, pack_id=pack['id'], **params)
     assert replay == {'id': pack['id'], 'size_bytes': 129*8, 'skip_upload': True}
     assert len(signed) == 1 and signed[0]['key'] not in objects
+
+
+def bind_batch_storage(monkeypatch, storage, grant):
+    def write_many(entries):
+        assert 0 < len(entries) <= 64
+        for key, data, digest in entries:
+            if storage.head(key) is None:
+                storage.write(key, data)
+            elif storage.sha256(key) != digest:
+                raise ValidationError('已有文件对象内容不匹配')
+
+    storage.write_verified_many = write_many
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: storage)
+    repo = SimpleNamespace(create_many=lambda entries: [grant(key, record) for key, record in entries])
+    monkeypatch.setattr(ds, '_data', lambda: SimpleNamespace(repository=lambda _: repo))
 
 
 def test_packed_transport_12005_files_integrity_and_storage_request_counts(monkeypatch):
@@ -527,7 +544,7 @@ def test_packed_transport_12005_files_integrity_and_storage_request_counts(monke
     def write(key, data, **_kwargs):
         calls['write'] += 1
         objects[key] = data
-    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(read=read, head=head, write=write))
+    bind_batch_storage(monkeypatch, SimpleNamespace(read=read, head=head, write=write), lambda *_: None)
     monkeypatch.setattr(ds, '_authorized_cas_hashes', lambda *_: frozenset())
     monkeypatch.setattr(ds, '_record_verified_blob', lambda *_: None)
     result = []
@@ -618,7 +635,7 @@ def test_compare_legacy_and_packed_real_local_file_io(tmp_path, monkeypatch):
             location(key).unlink(missing_ok=True)
         def grant(*_):
             calls['grant'] += 1
-        monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(head=head, read=read, write=write, compose=compose, sha256=sha256, delete=delete))
+        bind_batch_storage(monkeypatch, SimpleNamespace(head=head, read=read, write=write, compose=compose, sha256=sha256, delete=delete), grant)
         monkeypatch.setattr(ds, '_authorized_cas_hashes', lambda *_: frozenset())
         monkeypatch.setattr(ds, '_record_verified_blob', grant)
         cursor, claims, manifest = 0, 0, []
@@ -698,9 +715,138 @@ def test_packed_transport_never_grants_corrupt_existing_cas(monkeypatch):
     storage = SimpleNamespace(head=lambda _: SimpleNamespace(size_bytes=3),
         sha256=lambda _: hashlib.sha256(b'bad').hexdigest(), write=lambda *a,**k: writes.append(a))
     monkeypatch.setattr(ds, '_sdk_storage', lambda _: storage)
+    bind_batch_storage(monkeypatch, storage, lambda *args: grants.append(args))
     with pytest.raises(ValidationError, match='已有文件对象内容不匹配'):
         ds._materialize_packed_file(object(), item, project_id='project', data=b'abc')
     assert grants == writes == []
     storage.sha256 = lambda _: item.sha256
     result = ds._materialize_packed_file(object(), item, project_id='project', data=b'abc')
     assert result['blob_hash'] == item.sha256 and len(grants) == 1 and not writes
+
+
+def test_batch_index_preserves_identical_legacy_idempotency_keys(upload):
+    version = ds.create_dataset_version(upload.actor, dataset_id=upload.dataset_id, version='v1',
+        content_hash='f'*64, total_size_bytes=8)
+    model = F.get_model('DatasetFile')
+    old = model.objects.create(version_id=version.id, path='legacy.png', blob_hash='a'*64,
+        size_bytes=3, mime_type='image/png', idempotency_key='historical-index-key')
+    entries = [{'path':'legacy.png','blob_hash':'a'*64,'size_bytes':3,'mime_type':'image/png'},
+        {'path':'new.png','blob_hash':'b'*64,'size_bytes':5,'mime_type':'image/png'}]
+    assert ds._batch_upsert_files(version.id, entries)==2
+    assert ds._batch_upsert_files(version.id, entries)==2
+    assert model.objects.get(id=old.id).idempotency_key=='historical-index-key'
+    assert model.objects.filter(version_id=version.id).count()==2
+    with pytest.raises(ValidationError, match='重复路径'):
+        ds._batch_upsert_files(version.id,[entries[0],{**entries[0],'blob_hash':'c'*64}])
+    assert model.objects.get(id=old.id).blob_hash=='a'*64
+
+
+def test_batch_rebuild_preserves_legacy_blob_grant_identity(upload, monkeypatch):
+    import hashlib
+    a=DatasetUploadFileSpec(path='a.png',size_bytes=1,content_type='image/png',sha256=hashlib.sha256(b'a').hexdigest())
+    b=DatasetUploadFileSpec(path='b.png',size_bytes=1,content_type='image/png',sha256=hashlib.sha256(b'b').hexdigest())
+    model=F.get_model('DatasetBlobGrant')
+    old=model.objects.create(project_id=upload.project_id,blob_hash=a.sha256,size_bytes=1,idempotency_key='historical-blob-key')
+    stored={}
+    def write_many(entries):
+        for key,data,digest in entries:
+            assert hashlib.sha256(data).hexdigest()==digest
+            stored[key]=data
+    monkeypatch.setattr(ds,'_sdk_storage',lambda _:SimpleNamespace(write_verified_many=write_many))
+    ds._flush_packed_files(upload.plugin,upload.project_id,[(a,b'a'),(b,b'b')],authorized_hashes=frozenset({a.sha256}))
+    assert stored=={ds._cas_object_key(a.sha256):b'a',ds._cas_object_key(b.sha256):b'b'}
+    assert model.objects.get(id=old.id).idempotency_key=='historical-blob-key'
+    assert model.objects.filter(project_id=upload.project_id).count()==2
+
+
+def test_packed_batch_failure_does_not_publish_cursor_or_grants(upload, monkeypatch):
+    import hashlib
+    upload.files=[DatasetUploadFileSpec(path=f'images/{i:03}.png',size_bytes=1,content_type='image/png',
+        sha256=hashlib.sha256(bytes([i])).hexdigest()) for i in range(65)]
+    objects={}; signed=[]; fail=True
+    def head(key):return SimpleNamespace(size_bytes=len(objects[key])) if key in objects else None
+    def sign(requests,**kwargs):
+        signed.extend(requests)
+        return [SimpleNamespace(url='https://storage.example.test/object',expires_at=1800000000)]
+    def write_many(entries):
+        for i,(key,data,digest) in enumerate(entries):
+            assert hashlib.sha256(data).hexdigest()==digest
+            if key in objects:assert objects[key]==data
+            else:objects[key]=data
+            if fail and i==1:raise RuntimeError('simulated partial storage failure')
+    storage=SimpleNamespace(head=head,presigned_put_many=sign,read=lambda key,**_:objects[key],
+        write=lambda key,data,**_:objects.__setitem__(key,data),delete=lambda key:objects.pop(key,None),write_verified_many=write_many)
+    monkeypatch.setattr(ds,'_sdk_storage',lambda _:storage)
+    state=start(upload)
+    while state['state']!='completed':state=operations.worker({'operation_id':state['operation_id']})
+    ticket=state['result']; pack=ticket['packs'][0]
+    operations.prepare_pack(upload.actor,project_id=upload.project_id,dataset_id=upload.dataset_id,version='v1',session_id=ticket['session_id'],pack_id=pack['id'])
+    objects[signed[0]['key']]=bytes(range(65))
+    op=start(upload,'complete',session_id=ticket['session_id'],transport='packed-v1')
+    state=operations.worker({'operation_id':op['operation_id']})
+    assert state['state']=='failed' and state['processed_files']==0 and state['result'] is None
+    assert signed[0]['key'] in objects
+    assert F.get_model('DatasetBlobGrant').objects.filter(project_id=upload.project_id).count()==0
+    fail=False
+    retry=start(upload,'complete',session_id=ticket['session_id'],transport='packed-v1')
+    while retry['state']!='completed':
+        retry=operations.worker({'operation_id':retry['operation_id']});assert retry['state']!='failed'
+    assert retry['processed_files']==65 and F.get_model('DatasetBlobGrant').objects.filter(project_id=upload.project_id).count()==65
+    assert signed[0]['key'] not in objects
+
+
+def test_legacy_pending_session_resumes_existing_cursor_and_staging(upload, monkeypatch):
+    import hashlib, json
+    upload.files=[DatasetUploadFileSpec(path=f'old/{i:03}.png',size_bytes=1,content_type='image/png',
+        sha256=hashlib.sha256(bytes([i])).hexdigest()) for i in range(70)]
+    session=ds._directory_session_id(project_id=upload.project_id,dataset_id=upload.dataset_id,version='v1',files=upload.files)
+    prefix=ds._directory_upload_prefix(upload.project_id,upload.dataset_id,'v1',session)
+    objects={ds._directory_chunk_key(prefix,item.path,0):bytes([i]) for i,item in enumerate(upload.files)}
+    def head(key):return SimpleNamespace(size_bytes=len(objects[key])) if key in objects else None
+    def compose(key,sources,**kwargs):objects[key]=b''.join(objects[src['key']] for src in sources)
+    storage=SimpleNamespace(head=head,compose=compose,sha256=lambda key:hashlib.sha256(objects[key]).hexdigest(),
+        write=lambda key,data,**_:objects.__setitem__(key,data),delete=lambda key:objects.pop(key,None))
+    monkeypatch.setattr(ds,'_sdk_storage',lambda _:storage)
+    # A previous worker already durably published 64 legacy entries; recreate the
+    # persisted pre-upgrade row shape, which has no transport or new batch fields.
+    previous=[ds._materialize_directory_file(upload.plugin,item,project_id=upload.project_id,
+        dataset_id=upload.dataset_id,version='v1',prefix=prefix,cas_verified=False) for item in upload.files[:64]]
+    op=start(upload,'complete',session_id=session)
+    row=operations._get(op['operation_id'])
+    assert 'transport' not in row.fields['request_json']
+    operations._repo().update(row.key,UpdateRecord({'processed_files':64,'result_json':previous}),expected_version=row.version)
+    result=operations.worker({'operation_id':op['operation_id']})
+    assert result['state']=='completed' and result['processed_files']==70
+    manifest=json.loads(objects[result['result']['manifest_object_key']])
+    assert manifest['files'][:64]==previous and len(manifest['files'])==70
+    assert all(hashlib.sha256(objects[entry['object_key']]).hexdigest()==entry['blob_hash'] for entry in manifest['files'])
+    assert all(not key.startswith(prefix) for key in objects)
+    assert F.get_model('DatasetBlobGrant').objects.filter(project_id=upload.project_id).count()==70
+
+
+def test_legacy_single_file_multichunk_retry_preserves_exact_bytes(upload, monkeypatch):
+    import hashlib,json
+    data=b'x'*ds._DIRECTORY_UPLOAD_CHUNK_SIZE+b'trailing-chunk'
+    item=DatasetUploadFileSpec(path='old.bin',size_bytes=len(data),content_type='application/octet-stream',sha256=hashlib.sha256(data).hexdigest())
+    objects={};signed=[]
+    def head(key):return SimpleNamespace(size_bytes=len(objects[key])) if key in objects else None
+    def compose(key,sources,**kwargs):objects[key]=b''.join(objects[src['key']] for src in sources)
+    def sign(requests,**kwargs):
+        signed.extend(requests)
+        return [SimpleNamespace(url='https://storage.example.test/old',expires_at=1800000000) for _ in requests]
+    storage=SimpleNamespace(head=head,compose=compose,sha256=lambda key:hashlib.sha256(objects[key]).hexdigest(),
+        write=lambda key,data,**_:objects.__setitem__(key,data),delete=lambda key:objects.pop(key,None),presigned_put_many=sign)
+    monkeypatch.setattr(ds,'_sdk_storage',lambda _:storage)
+    ticket=ds.prepare_directory_upload(upload.actor,project_id=upload.project_id,dataset_id=upload.dataset_id,version='v1',files=[item])
+    session=ticket['session_id'];prefix=ds._directory_upload_prefix(upload.project_id,upload.dataset_id,'v1',session)
+    objects[ds._directory_chunk_key(prefix,item.path,0)]=data[:ds._DIRECTORY_UPLOAD_CHUNK_SIZE]
+    result=ds.prepare_directory_file_upload(upload.actor,project_id=upload.project_id,dataset_id=upload.dataset_id,
+        version='v1',session_id=session,path=item.path,size_bytes=item.size_bytes,content_type=item.content_type)
+    assert len(result['chunks'])==2 and result['chunks'][0]['skip_upload'] is True
+    assert len(signed)==1 and signed[0]['max_size_bytes']==len(data)-ds._DIRECTORY_UPLOAD_CHUNK_SIZE
+    objects[signed[0]['key']]=data[ds._DIRECTORY_UPLOAD_CHUNK_SIZE:]
+    receipt=ds.complete_directory_upload(upload.actor,project_id=upload.project_id,dataset_id=upload.dataset_id,
+        version='v1',session_id=session,files=[item])
+    manifest=json.loads(objects[receipt['manifest_object_key']]);entry=manifest['files'][0]
+    assert entry['blob_hash']==item.sha256 and objects[entry['object_key']]==data
+    assert not any(key.startswith(prefix) for key in objects)

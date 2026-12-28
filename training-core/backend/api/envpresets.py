@@ -113,6 +113,7 @@ def list_presets(request: HttpRequest, project_id) -> JsonResponse:
             total=result.total, page=result.page, page_size=result.page_size,
         )
         payload['project_name'] = result.project_name
+        payload['available_runner_kinds'] = envpreset_service.available_runner_kinds()
         return H.json_response(payload)
     except TrainingCoreError as exc:
         return H.from_exception(exc)

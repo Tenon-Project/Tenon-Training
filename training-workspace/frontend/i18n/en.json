@@ -514,7 +514,6 @@
         "readyTitle": "Workspace is ready",
         "readyText": "The workspace is ready. If the browser blocked automatic opening, click Open editor.",
         "openEditor": "Open editor",
-        "reservedHint": "The workspace is being prepared in the original tab. The editor will open automatically when ready.",
         "stoppingText": "Waiting for the current workspace to stop safely…",
         "checkingText": "Checking permissions, workspace status and runtime…",
         "initializingText": "Creating or restoring the workspace and waiting for the runtime…",

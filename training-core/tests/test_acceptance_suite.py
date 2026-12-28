@@ -18,10 +18,12 @@ SUITE_FILE = TESTS_DIR / 'acceptance-suites.yml'
 
 
 def _suite():
+    """加载 training-core 验收套件 YAML。"""
     return load_suite(SUITE_FILE)
 
 
 def test_suite_loads_with_expected_points() -> None:
+    """验证套件按预期顺序加载全部浏览器验收点，且参数声明正确。"""
     suite = _suite()
     assert suite.id == 'training-core'
     assert [point.id for point in suite.points] == [

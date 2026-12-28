@@ -1,3 +1,4 @@
+"""数据集消费档案：注册/更新、提交侧命令绑定与调度器投影安全。"""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -11,10 +12,12 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_data_plugin(monkeypatch):
+    """绑定已声明的 worker 插件。"""
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def test_manifest_declares_consumption_profile_model_route_and_plugin_apis():
+    """验证 manifest 声明消费档案模型、路由与插件 API。"""
     from training_core_manifest_utils import effective_manifest
 
     manifest = effective_manifest()
@@ -31,6 +34,7 @@ def test_manifest_declares_consumption_profile_model_route_and_plugin_apis():
 
 
 def _profile_payload(version, **overrides):
+    """构造消费档案注册请求体（可用 overrides 覆盖字段）。"""
     payload = {
         'dataset_version_id': str(version.id),
         'provider_plugin_id': 'sample-dataset-provider',
@@ -47,6 +51,7 @@ def _profile_payload(version, **overrides):
 
 
 def _register(actor, version, **overrides):
+    """以提供方插件身份注册消费档案并返回结果。"""
     from backend.services.dataset_consumption import api_dataset_register_consumption_profile
 
     payload = _profile_payload(version, **overrides)
@@ -57,6 +62,7 @@ def _register(actor, version, **overrides):
 
 @pytest.mark.django_db(transaction=True)
 def test_register_and_list_consumption_profile_normalizes_entry_path():
+    """验证注册归一化 data_entry_path（去掉 ./ 前缀）且列表可查回。"""
     project = F.make_project(owner_user_id=901)
     version = F.make_dataset_version(project_id=project.id, created_by_id=901)
 
@@ -76,6 +82,7 @@ def test_register_and_list_consumption_profile_normalizes_entry_path():
 
 @pytest.mark.django_db(transaction=True)
 def test_register_upserts_provider_template_for_dataset_version():
+    """验证同提供方同模板重复注册为 upsert：同一档案被更新而非新建。"""
     project = F.make_project(owner_user_id=902)
     version = F.make_dataset_version(project_id=project.id, created_by_id=902)
 
@@ -97,6 +104,7 @@ def test_register_upserts_provider_template_for_dataset_version():
 
 @pytest.mark.django_db(transaction=True)
 def test_register_reports_stable_conflict_on_concurrent_insert(monkeypatch):
+    """验证并发插入唯一冲突映射为稳定的 Conflict 错误。"""
     project = F.make_project(owner_user_id=906)
     version = F.make_dataset_version(project_id=project.id, created_by_id=906)
 
@@ -105,6 +113,7 @@ def test_register_reports_stable_conflict_on_concurrent_insert(monkeypatch):
     from backend.services import dataset_consumption
 
     def raise_concurrent_conflict(_repository, _draft):
+        """注入唯一约束冲突。"""
         raise PluginConflictError('unique collision')
 
     monkeypatch.setattr(
@@ -153,6 +162,7 @@ def test_submit_rejects_consumption_profile_without_any_dataset():
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_uses_profile_command_not_client_supplied_entrypoint():
+    """验证提交使用档案命令而非客户端 entrypoint/args（防命令注入）。"""
     user_id = 903
     F.make_user_pool(user_id=user_id, total='100')
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -186,6 +196,7 @@ def test_submit_uses_profile_command_not_client_supplied_entrypoint():
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_appends_safe_training_options_without_overriding_profile_data():
+    """验证追加安全训练选项时保留档案 data 参数，丢弃不安全位置参数。"""
     user_id = 908
     F.make_user_pool(user_id=user_id, total='100')
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -232,6 +243,7 @@ def test_submit_appends_safe_training_options_without_overriding_profile_data():
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_job_get_returns_presigned_dataset_files_without_storage_keys(monkeypatch):
+    """验证调度器投影返回数据集文件的预签名 URL，不透出 object_key。"""
     user_id = 907
     F.make_user_pool(user_id=user_id, total='100')
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -297,6 +309,7 @@ def test_scheduler_job_get_returns_presigned_dataset_files_without_storage_keys(
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_rejects_profile_not_bound_to_selected_dataset_version():
+    """验证消费档案未绑定所选数据集版本时被 IDORError 拒绝。"""
     user_id = 904
     F.make_user_pool(user_id=user_id, total='100')
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -328,6 +341,7 @@ def test_submit_rejects_profile_not_bound_to_selected_dataset_version():
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_rejects_incompatible_environment_before_job_creation():
+    """验证环境依赖不满足时在创建作业前拒绝（environment_incompatible）。"""
     user_id = 905
     F.make_user_pool(user_id=user_id, total='100')
     project = F.make_project(owner_user_id=user_id, pool_total='100')

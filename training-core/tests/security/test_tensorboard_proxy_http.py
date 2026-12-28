@@ -49,10 +49,12 @@ class _ProxyPlugin(F.DeclaredWorkerPlugin):
         )
 
     def host_stop_local_service(self, _service_id: str) -> bool:
+        """停止本地服务并把状态置为未运行。"""
         self.running = False
         return True
 
     def host_get_user_account_status(self, user_id: int) -> dict[str, object]:
+        """返回激活状态的替身用户账户信息。"""
         return {'user_id': user_id, 'is_active': True, 'email': ''}
 
 

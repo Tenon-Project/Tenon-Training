@@ -53,6 +53,7 @@ _FIELDS = ('id', 'project_id', 'dataset_id', 'actor_user_id', 'actor_was_superus
 # session 校验、数据库 CAS 更新及任务重新入队。领取租约为 120 秒，保留充分余量。
 _BATCH_SIZE = 64
 _MAX_GROUPS_PER_CLAIM = 8
+_PREPARE_GROUPS_PER_CLAIM = 64
 _BATCH_TIME_BUDGET_SECONDS = 20
 _BATCH_BYTES = 8 * 1024 * 1024
 #: SFTP 提交批次的文件数与哈希/复制字节预算。单文件最大 1 GiB，至少处理一个文件。
@@ -571,13 +572,13 @@ def _process_web_batch(plugin, actor: ActorContext, *, project_id: str, dataset_
     packs = {item.path: (identity, group) for identity, group in ds._directory_pack_plan(files) for item in group} if packed else {}
     active_pack = None
     pack_data = {}
-    for _ in range(_MAX_GROUPS_PER_CLAIM):
+    for _ in range(_PREPARE_GROUPS_PER_CLAIM if phase == 'prepare' else _MAX_GROUPS_PER_CLAIM):
         group = files[cursor + processed:cursor + processed + _BATCH_SIZE]
         if not group or (processed and time.monotonic() - started >= _BATCH_TIME_BUDGET_SECONDS):
             break
         if phase == 'prepare':
-            prepared = ds.prepare_directory_upload(actor, project_id=project_id, dataset_id=dataset_id,
-                version=request_data['version'], files=group, branch_id=request_data['branch_id'])
+            prepared = ds._prepare_entries(plugin, project_id=project_id, dataset_id=dataset_id,
+                version=request_data['version'], files=group)
             entries = prepared['files']
             if len(entries) != len(group):
                 raise ValidationError('上传清单准备结果不完整')
@@ -587,6 +588,7 @@ def _process_web_batch(plugin, actor: ActorContext, *, project_id: str, dataset_
 
         authorized_hashes = ds._authorized_cas_hashes(project_id, group)
         completed = 0
+        pending = []
         for item in group:
             if processed and time.monotonic() - started >= _BATCH_TIME_BUDGET_SECONDS:
                 break
@@ -599,7 +601,7 @@ def _process_web_batch(plugin, actor: ActorContext, *, project_id: str, dataset_
                     pack_data = ds._read_directory_pack(plugin, prefix=prefix, identity=identity, group=pack_group)
                     active_pack = identity
                 result.append(ds._materialize_packed_file(plugin, item, project_id=project_id,
-                    data=pack_data.get(item.path) if not cached else None, cached=cached))
+                    data=pack_data.get(item.path) if not cached else None, cached=cached, pending=pending))
             else:
                 result.append(ds._materialize_directory_file(plugin, item, project_id=project_id,
                     dataset_id=dataset_id, version=request_data['version'], prefix=prefix, cas_verified=cached))
@@ -607,6 +609,7 @@ def _process_web_batch(plugin, actor: ActorContext, *, project_id: str, dataset_
             completed += 1
             if not cached:
                 batch_bytes += item.size_bytes
+        ds._flush_packed_files(plugin, project_id, pending, authorized_hashes=authorized_hashes)
         if completed < len(group):
             break
     return processed
@@ -623,7 +626,7 @@ def process(payload: object) -> dict:
     claim_seconds = _SFTP_CLAIM_SECONDS if current.fields['phase'] == 'sftp_commit' else 120
     try:
         with ds._data().transaction() as transaction:
-            row = _get(operation_id, transaction)
+            row = current
             if row.fields['state'] in {'completed', 'failed'}:
                 return _public(row)
             if row.fields['state'] == 'running' and row.fields['claim_until'] > now:

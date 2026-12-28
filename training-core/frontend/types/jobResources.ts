@@ -12,6 +12,7 @@ export interface ClusterCapacityNode {
   node_uuid?: string
   node_name?: string
   cpu_model?: string
+  cpu_architecture?: string
   cpu_count?: number
   memory_bytes?: number
   free_cpu_count?: number
@@ -36,6 +37,7 @@ export interface JobResourceSelection {
   manualNodes?: boolean
   nodes?: SelectedJobNode[]
   cpuModel?: string
+  cpuArchitecture?: string
   cpuCores?: number
   memoryGib?: number
 }

@@ -28,3 +28,12 @@ export function parseDatasetFiles(value: unknown): DatasetFileEntry[] {
     }
   })
 }
+
+/** A direct lookup must return at most the exact requested file, never a partial match. */
+export function parseExactDatasetFile(value: unknown, path: string): DatasetFileEntry | null {
+  const rows = parseDatasetFiles(value)
+  if (rows.length > 1 || (rows.length && (rows[0].type !== 'file' || rows[0].path !== path))) {
+    throw new Error('Dataset file lookup response differs')
+  }
+  return rows[0] ?? null
+}

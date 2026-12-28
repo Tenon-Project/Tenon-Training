@@ -18,7 +18,7 @@ const sessionMenu = {
 }
 const apiData = (data: unknown) => ({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 1, data }) })
 
-async function setup(page: Page, dirty = false) {
+async function setup(page: Page, dirty = false, cardFixture = false) {
   const calls: any[] = []
   let workspace = {
     id: workspaceId, project_id: project.id, project_name: project.name,
@@ -52,7 +52,32 @@ async function setup(page: Page, dirty = false) {
       try { return route.fulfill({ status: 200, contentType: 'text/plain', body: await readFile(file, 'utf8') }) }
       catch { return route.fulfill({ status: 404 }) }
     }
-    if (pathname === base + '/admin/workspaces') return route.fulfill(apiData({ projects: [project], templates: [template], runtime_pools: [], items: [workspace] }))
+    if (pathname === base + '/admin/workspaces') {
+      const names = [
+        'private-editor-12-v2-uBRYwFcCXmWh2yBeKjxo1-long',
+        'private-editor-12',
+        'user-defined-long-workspace-name-that-must-remain-inspectable-1234567890',
+      ]
+      const items = cardFixture ? names.map((name, index) => ({
+        ...workspace,
+        id: `76805f10-386a-46b1-b94e-eddf28a813b${index + 4}`,
+        name,
+        state: 'stopped',
+        desired_state: 'stopped',
+        resource_class: index < 2 ? 'private-editor-default' : workspace.resource_class,
+        runtime_pool_name: 'Panel Local',
+        runtime_placement_available: true,
+      })) : [workspace]
+      return route.fulfill(apiData({
+        projects: [project],
+        templates: [cardFixture ? { ...template, name: 'environment-28d2a33a-390a-4ae9-a9c1-4e54bd2c56cd', version: 1 } : template],
+        runtime_pools: [],
+        items,
+      }))
+    }
+    if (pathname === base + '/projects/' + project.id + '/workspaces/' + workspaceId && route.request().method() === 'GET') {
+      return route.fulfill(apiData({ ...workspace, stop_intent: { workspace_version: workspace.version, token: 'a'.repeat(43) } }))
+    }
     if (pathname === base + '/projects/' + project.id + '/workspaces/' + workspaceId + '/stop') {
       calls.push(route.request().postDataJSON()); workspace = { ...workspace, state: 'stopped', desired_state: 'stopped' }
       return route.fulfill(apiData({ workspace }))
@@ -70,7 +95,7 @@ async function setup(page: Page, dirty = false) {
     localStorage.setItem('accessToken', token)
     localStorage.setItem('loginStatus', 'true')
   })
-  await page.goto(url + '?action=stop&workspace=' + workspaceId)
+  await page.goto(cardFixture ? url : url + '?action=stop&workspace=' + workspaceId)
   return calls
 }
 
@@ -132,6 +157,63 @@ test('actual plugin stop dialog mobile dark long name / active and forced / ackn
   await confirm.click()
   await expect.poll(() => calls.length).toBe(1)
   expect(calls[0].expected_version).toBe(4)
+  expect(calls[0].stop_intent).toBe('a'.repeat(43))
+  expect(calls[0].allow_unsaved).toBe(true)
   expect(calls[0].operation_id).toBeTruthy()
   expect(calls[0].idempotency_key).toContain('workspace-stop:')
+})
+
+
+test('workspace card metadata stays aligned with long names on desktop and mobile', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1530, height: 960 })
+  await page.emulateMedia({ colorScheme: 'light' })
+  const calls = await setup(page, false, true)
+  const cards = page.locator('.workspace-card')
+  await expect(cards).toHaveCount(3, { timeout: 45_000 })
+  for (const [width, height, theme] of [[1530, 960, 'light'], [390, 844, 'dark']] as const) {
+    await page.setViewportSize({ width, height })
+    await page.emulateMedia({ colorScheme: theme })
+    await expect(page.locator('.v-application')).toHaveClass(new RegExp(`v-theme--${theme}`))
+    const geometry = await cards.evaluateAll(elements => elements.map(card => {
+      const meta = card.querySelector<HTMLElement>('.workspace-card__meta')!
+      const environment = meta.querySelector<HTMLElement>('.workspace-card__meta-environment')!
+      const pool = meta.querySelector<HTMLElement>('.workspace-card__meta-pool')!
+      const placement = meta.querySelector<HTMLElement>('.workspace-card__meta-placement')!
+      const text = environment.querySelector<HTMLElement>('.workspace-card__meta-text')!
+      const hidden = environment.querySelector<HTMLElement>('.workspace-card__meta-hidden-name')
+      return {
+        metaHeight: meta.getBoundingClientRect().height,
+        envY: environment.getBoundingClientRect().top,
+        poolY: pool.getBoundingClientRect().top,
+        placementRight: placement.getBoundingClientRect().right,
+        metaRight: meta.getBoundingClientRect().right,
+        title: environment.title,
+        poolText: pool.textContent?.trim(),
+        placementText: placement.textContent?.trim(),
+        hiddenWidth: hidden?.getBoundingClientRect().width ?? null,
+        textClient: text.clientWidth,
+        textScroll: text.scrollWidth,
+        overflow: getComputedStyle(text).textOverflow,
+        cardScroll: card.scrollWidth,
+        cardClient: card.clientWidth,
+      }
+    }))
+    const height0 = geometry[0].metaHeight
+    for (const entry of geometry) {
+      expect(Math.abs(entry.envY - entry.poolY)).toBeLessThanOrEqual(1)
+      expect(Math.abs(entry.metaHeight - height0)).toBeLessThanOrEqual(1)
+      expect(entry.placementRight).toBeLessThanOrEqual(entry.metaRight + 1)
+      expect(entry.poolText).toBe('Panel Local')
+      expect(entry.placementText).toBe('(已分配)')
+      expect(entry.cardScroll).toBeLessThanOrEqual(entry.cardClient + 1)
+    }
+    expect(geometry[0].hiddenWidth).toBe(1)
+    expect(geometry[1].hiddenWidth).toBe(1)
+    expect(geometry[0].title).toContain('private-editor-12-v2-')
+    expect(geometry[2].title).toContain('user-defined-long-workspace-name')
+    expect(geometry[2].textScroll).toBeGreaterThan(geometry[2].textClient)
+    expect(geometry[2].overflow).toBe('ellipsis')
+    await page.screenshot({ path: testInfo.outputPath(`cards-${theme}-${width}.png`), animations: 'disabled' })
+  }
+  expect(calls).toHaveLength(0)
 })

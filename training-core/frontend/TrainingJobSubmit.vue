@@ -187,7 +187,8 @@
                       v-model.number="form.runtimeValue"
                       class="training-job-submit__runtime-input"
                       type="number"
-                      min="1"
+                      min="0.01"
+                      step="0.01"
                       :max="form.runtimeUnit === 'day' ? 7 : 168"
                       density="compact"
                       variant="outlined"
@@ -466,8 +467,10 @@
             :node-labels="selectedNodeLabels"
             :manual-nodes="resourceSelection.manualNodes"
             :manual-nodes-ready="manualNodesReady"
-            :resource-invalid="Boolean(resourceError)"
+            :resource-invalid="Boolean(resourceError) || capacityLoadFailed"
+            :resource-error="resourceError || (capacityLoadFailed ? t('training_core.jobSubmit.validation.capacityError', '无法读取集群资源，请稍后重试') : '')"
             :cpu-model="resourceSelection.cpuModel"
+            :cpu-architecture="resourceSelection.cpuArchitecture"
             :cpu-cores="resourceSelection.cpuCores"
             :memory-gib="resourceSelection.memoryGib"
             :runtime-label="formatRuntime(maxRuntimeSeconds)"
@@ -713,7 +716,8 @@ const sourceDetailsOpen = ref(true)
 const sourceDetailsTouched = ref(false)
 const loadingPresets = ref(false)
 const loadingVersions = ref(false)
-const loadingCapacity = ref(false)
+const loadingCapacity = ref(true)
+const capacityLoadFailed = ref(false)
 const loadingProfiles = shallowRef(false)
 const envPresets = ref<EnvPresetItem[]>([])
 const envVersions = ref<EnvPresetVersionItem[]>([])
@@ -786,28 +790,38 @@ const selectedProfile = computed(() => (
 ))
 const entrypointPreview = computed(() => selectedProfile.value?.entrypoint ?? '')
 const argsPreview = computed(() => selectedProfile.value?.args ?? [])
+const runtimeValid = computed(() => {
+  if (form.value.runtimeUnit === 'unlimited') return true
+  const value = Number(form.value.runtimeValue)
+  return Number.isFinite(value) && value >= 0.01 && value <= (form.value.runtimeUnit === 'day' ? 7 : 168)
+})
+const runtimeError = computed(() => runtimeValid.value ? '' : t(
+  'training_core.jobSubmit.validation.runtimeInvalid', '请输入有效的运行时长（0.01 至允许的最大值）',
+))
 const maxRuntimeSeconds = computed(() => {
   if (form.value.runtimeUnit === 'unlimited') return 0
-  const value = Math.max(1, Number(form.value.runtimeValue || 1))
-  return Math.min(7 * 24 * 3600, value * (form.value.runtimeUnit === 'day' ? 86400 : 3600))
+  if (!runtimeValid.value) return Number.NaN
+  return Math.round(Number(form.value.runtimeValue) * (form.value.runtimeUnit === 'day' ? 86400 : 3600))
 })
 const isCpuMode = computed(() => resourceSelection.value.kind === 'cpu')
 const computeRequested = computed(() => {
-  const { cpuCores, memoryGib, cpuModel } = resourceSelection.value
-  return cpuCores !== undefined || memoryGib !== undefined || Boolean(cpuModel)
+  const { cpuCores, memoryGib, cpuModel, cpuArchitecture } = resourceSelection.value
+  return cpuCores !== undefined || memoryGib !== undefined || Boolean(cpuModel || cpuArchitecture)
 })
 const computeError = computed(() => {
   if (!computeRequested.value) return ''
-  const { cpuCores = 0, memoryGib = 0 } = resourceSelection.value
+  const { cpuCores, memoryGib } = resourceSelection.value
   const version = envVersions.value.find(item => item.id === form.value.envPresetVersionId)
   const kind = version?.kind || version?.spec_json?.kind
   if (kind && kind !== 'docker' && kind !== 'venv') {
     return t('training_core.jobSubmit.resources.unsupportedCompute', '当前运行环境不支持 CPU 和内存限额。')
   }
+  // CPU 型号可独立选择；两个数值均不填写时由既有调度策略采用环境预设。
+  if (cpuCores === undefined && memoryGib === undefined) return ''
   const maxCores = kind === 'venv' ? 32 : 65536
   const maxMemory = kind === 'venv' ? 1024 : 1048576
-  if (!Number.isInteger(cpuCores) || cpuCores < 1 || cpuCores > maxCores
-    || !Number.isInteger(memoryGib) || memoryGib < 1 || memoryGib > maxMemory) {
+  if (cpuCores === undefined || !Number.isInteger(cpuCores) || cpuCores < 1 || cpuCores > maxCores
+    || memoryGib === undefined || !Number.isInteger(memoryGib) || memoryGib < 1 || memoryGib > maxMemory) {
     return t('training_core.jobSubmit.resources.invalidCompute', '请输入 1 至 {cores} vCPU 和 1 至 {memory} GiB 内存。', {
       cores: maxCores, memory: maxMemory,
     })
@@ -920,6 +934,7 @@ const datasetReferenceError = computed(() => {
 
 const submitBlockers = computed<string[]>(() => {
   const blockers: string[] = []
+  if (runtimeError.value) blockers.push(runtimeError.value)
   if (dependencyBlocker.value) blockers.push(dependencyBlocker.value)
   if (codeSelectionBusy.value) blockers.push(t('training_core.codeSource.loadingSelection', '请选择有效的代码版本'))
   if (!form.value.envPresetVersionId) {
@@ -937,9 +952,8 @@ const submitBlockers = computed<string[]>(() => {
   if (loadingCapacity.value) {
     blockers.push(t('training_core.jobSubmit.validation.capacityLoading', '正在读取集群资源，请稍候'))
   }
-  if (resourceError.value) {
-    blockers.push(t('training_core.jobSubmit.validation.capacityError', '无法读取集群资源，请稍后重试'))
-  }
+  if (capacityLoadFailed.value) blockers.push(t('training_core.jobSubmit.validation.capacityError', '无法读取集群资源，请稍后重试'))
+  if (resourceError.value) blockers.push(resourceError.value)
   const resourceReady = resourceSelection.value.manualNodes ? manualNodesReady.value : isCpuMode.value
     ? cpuNodes.value >= 1
     : Boolean(resourceSelection.value.vendor)
@@ -1244,6 +1258,7 @@ async function retryReferences(): Promise<void> {
 /** 加载调度器提供的脱敏 GPU 库存，供厂商与卡数约束使用。 */
 async function loadClusterCapacity(): Promise<void> {
   loadingCapacity.value = true
+  capacityLoadFailed.value = false
   try {
     const response = await apiCall<ClusterCapacitySnapshot>(
       client => client.get<ClusterCapacitySnapshot>(trainingEndpoints.clusterCapacity.get(projectId.value)),
@@ -1278,6 +1293,7 @@ async function loadClusterCapacity(): Promise<void> {
       gpuCount: Math.max(1, Math.min(resourceSelection.value.gpuCount, maxTotalPerNode)),
     }
   } catch (error) {
+    capacityLoadFailed.value = true
     clusterCapacity.value = {
       total_gpus_by_vendor: {},
       free_gpus_by_vendor: {},
@@ -1308,15 +1324,16 @@ function applyRuntimePreset(seconds: number): void {
     form.value.runtimeUnit = 'day'
     return
   }
-  form.value.runtimeValue = Math.max(1, Math.round(seconds / 3600))
+  form.value.runtimeValue = seconds / 3600
   form.value.runtimeUnit = 'hour'
 }
 
 /** 格式化任务时限摘要。 */
 function formatRuntime(seconds: number): string {
+  if (!Number.isFinite(seconds)) return '—'
   if (seconds === 0) return t('training_core.jobSubmit.runtime.unlimited', '不限')
   if (seconds % 86400 === 0) return t('training_core.jobSubmit.runtime.dayCount', '{count} 天', { count: seconds / 86400 })
-  return t('training_core.jobSubmit.runtime.hourCount', '{count} 小时', { count: Math.round(seconds / 3600) })
+  return t('training_core.jobSubmit.runtime.hourCount', '{count} 小时', { count: Number((seconds / 3600).toFixed(6)) })
 }
 
 /** 将参数键值对转成后端接受的命令参数字符串数组。 */
@@ -1374,6 +1391,7 @@ function buildEnvVars(pairs: KeyValuePair[]): Record<string, string> {
 async function submit(): Promise<void> {
   if (submitting.value || dependencyBlocker.value || codeSelectionBusy.value) return
   submitError.value = ''
+  if (runtimeError.value) { submitError.value = runtimeError.value; return }
   const expId = trainingRouteParam(route, 'experimentId')
   if (!expId) {
     submitError.value = t('training_core.jobSubmit.errors.missingExperimentId', '实验 ID 缺失')
@@ -1396,8 +1414,8 @@ async function submit(): Promise<void> {
     submitError.value = datasetReferenceError.value
     return
   }
-  if (resourceError.value || loadingCapacity.value) {
-    submitError.value = resourceError.value
+  if (resourceError.value || loadingCapacity.value || capacityLoadFailed.value) {
+    submitError.value = resourceError.value || (capacityLoadFailed.value ? t('training_core.jobSubmit.validation.capacityError', '无法读取集群资源，请稍后重试') : '')
     return
   }
   if (isCpuMode.value && cpuNodes.value < 1) {
@@ -1464,11 +1482,11 @@ async function submit(): Promise<void> {
         } : {}),
       }
     }
-    const { cpuCores, memoryGib, cpuModel } = resourceSelection.value
-    if (computeRequested.value && cpuCores && memoryGib) {
+    const { cpuCores, memoryGib, cpuModel, cpuArchitecture } = resourceSelection.value
+    if (computeRequested.value) {
       payload.node_constraint = {
         ...payload.node_constraint,
-        compute: { cpu_cores: cpuCores, memory_gib: memoryGib, ...(cpuModel ? { cpu_model: cpuModel } : {}) },
+        compute: { ...(cpuCores !== undefined && memoryGib !== undefined ? { cpu_cores: cpuCores, memory_gib: memoryGib } : {}), ...(cpuModel ? { cpu_model: cpuModel } : {}), ...(cpuArchitecture ? { cpu_architecture: cpuArchitecture } : {}) },
       }
     }
     if (!selectedProfileId.value) {

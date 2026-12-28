@@ -130,6 +130,9 @@ def _host() -> FakeHost:
             "id": "uuid", "user_id": "int", "total_gpu_hours_per_month": "decimal",
             "cpu_cores_limit": "int", "cpu_model": "str", "memory_gb_limit": "decimal",
             "storage_gb_limit": "decimal", "runner_kind_limit": "str",
+            "gpu_cards_limit": "int", "runtime_instances_limit": "int", "training_concurrency_limit": "int",
+            "workspace_concurrency_limit": "int", "gpu_quotas_json": "json", "runtime_instance_quotas_json": "json",
+            "storage_quotas_json": "json", "last_reset_at": "datetime", "created_at": "datetime", "updated_at": "datetime",
             "used_this_cycle": "decimal", "reserved_this_cycle": "decimal",
             "version": "int", "idempotency_key": "str",
         },
@@ -137,7 +140,9 @@ def _host() -> FakeHost:
         readable_fields=(
             "user_id", "total_gpu_hours_per_month", "cpu_cores_limit", "cpu_model",
             "memory_gb_limit", "storage_gb_limit", "runner_kind_limit",
-            "used_this_cycle", "reserved_this_cycle", "version",
+            "gpu_cards_limit", "runtime_instances_limit", "training_concurrency_limit", "workspace_concurrency_limit",
+            "gpu_quotas_json", "runtime_instance_quotas_json", "storage_quotas_json", "last_reset_at",
+            "used_this_cycle", "reserved_this_cycle", "created_at", "updated_at", "version", "idempotency_key",
         ),
         writable_fields=(
             "user_id", "total_gpu_hours_per_month", "cpu_cores_limit", "cpu_model",
@@ -147,6 +152,11 @@ def _host() -> FakeHost:
         filters={"user_id": ("eq",)},
         version_field="version",
         idempotency_field="idempotency_key",
+        defaults={
+            "gpu_cards_limit": None, "runtime_instances_limit": None, "training_concurrency_limit": None,
+            "workspace_concurrency_limit": None, "gpu_quotas_json": [], "runtime_instance_quotas_json": [],
+            "storage_quotas_json": [], "last_reset_at": None, "idempotency_key": None,
+        },
     )
     _declare_simple(host, "EnvPresetVersion", {
         "id": "uuid", "preset_id": "uuid", "project_id": "uuid", "version": "int",
@@ -227,7 +237,7 @@ def _host() -> FakeHost:
     return host
 
 
-def _facts(host: FakeHost, *, env_spec=None) -> tuple[str, str, str, str]:
+def _facts(host: FakeHost, *, env_spec=None, runner_kind_limit="docker") -> tuple[str, str, str, str]:
     data = host.context().data
     project = data.repository("Project").create(CreateRecord({
         "owner_user_id": 7, "budget_source_user_id": 7,
@@ -238,7 +248,7 @@ def _facts(host: FakeHost, *, env_spec=None) -> tuple[str, str, str, str]:
     data.repository("UserResourcePool").create(CreateRecord({
         "user_id": 7, "total_gpu_hours_per_month": "100", "cpu_cores_limit": 8,
         "cpu_model": "x86", "memory_gb_limit": "64", "storage_gb_limit": "500",
-        "runner_kind_limit": "docker", "used_this_cycle": "0", "reserved_this_cycle": "0",
+        "runner_kind_limit": runner_kind_limit, "used_this_cycle": "0", "reserved_this_cycle": "0",
     }), idempotency_key="pool")
     env = data.repository("EnvPresetVersion").create(CreateRecord({
         "preset_id": project_id, "project_id": project_id, "version": 1, "kind": "docker",
@@ -332,6 +342,50 @@ def test_v3_submission_service_composes_declared_reads_and_atomic_write() -> Non
     }]
     assert len(host.gateway.declared_v3_models["TrainingJob"].rows) == 1
     assert host.gateway.declared_v3_models["Project"].rows[0]["pool_reserved_gpu_hours"] == 2
+
+
+@pytest.mark.parametrize("kind", ["docker", "venv"])
+def test_model_only_compute_constraints_preserve_automatic_limits_and_validate_user_pool(kind) -> None:
+    from backend.dtos import ActorContext
+    from backend.exceptions import ValidationError
+
+    host = _host()
+    facts = _facts(host, env_spec={"kind": kind, **({"venv_archive_object_key": "venv/archive.tar.gz"} if kind == "venv" else {})}, runner_kind_limit=kind)
+    spec = replace(_spec(*facts), node_constraint={"compute": {"cpu_model": "x86"}})
+    _service(host, []).submit(ActorContext(user_id=7), spec)
+    assert host.gateway.declared_v3_models["TrainingJob"].rows[0]["node_constraint_json"]["compute"] == {"cpu_model": "x86"}
+
+    host = _host()
+    facts = _facts(host, env_spec={"kind": kind, **({"venv_archive_object_key": "venv/archive.tar.gz"} if kind == "venv" else {})}, runner_kind_limit=kind)
+    spec = replace(_spec(*facts), node_constraint={"compute": {"cpu_model": "different-model"}})
+    with pytest.raises(ValidationError, match="处理器型号"):
+        _service(host, []).submit(ActorContext(user_id=7), spec)
+    assert not host.gateway.declared_v3_models["TrainingJob"].rows
+
+
+def test_cpu_architecture_and_model_are_distinct_constraint_fields():
+    from backend.serializers import parse_compute_request
+    from backend.cpu_identity import cpu_pool_constraints_match
+
+    assert parse_compute_request({"cpu_architecture": "amd64"}) == {"cpu_architecture": "x86_64"}
+    assert parse_compute_request({"cpu_architecture": "arm64", "cpu_model": "Cortex-A72"}) == {
+        "cpu_architecture": "aarch64", "cpu_model": "Cortex-A72",
+    }
+    assert cpu_pool_constraints_match("x86_64", "AMD EPYC", "amd64")
+    assert not cpu_pool_constraints_match("x86_64", "Cortex-A72", "aarch64")
+    assert not cpu_pool_constraints_match("AMD EPYC", "Intel Xeon", "x86_64")
+    from backend.exceptions import ValidationError
+    with pytest.raises(ValidationError, match="架构约束"):
+        parse_compute_request({"cpu_architecture": "aarch64", "cpu_model": "x86_64"})
+
+
+@pytest.mark.parametrize("compute", [{}, {"cpu_cores": 4}, {"memory_gib": 8}, {"cpu_cores": 0, "memory_gib": 8}, {"cpu_model": ""}, {"cpu_model": "x86", "memory_gib": None}])
+def test_compute_constraints_do_not_accept_incomplete_or_invalid_numeric_pairs(compute) -> None:
+    from backend.exceptions import ValidationError
+    from backend.serializers import parse_compute_request
+
+    with pytest.raises(ValidationError):
+        parse_compute_request(compute)
 
 
 def test_v3_submission_service_fails_closed_for_membership_and_missing_key() -> None:

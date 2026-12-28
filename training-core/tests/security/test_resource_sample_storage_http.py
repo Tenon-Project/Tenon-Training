@@ -1,4 +1,4 @@
-"""Resource heartbeat data must survive the real host write and scoped HTTP read."""
+"""资源心跳数据必须经真实宿主写入落盘，并经作用域限定的 HTTP 读取返回。"""
 from datetime import timedelta
 from uuid import uuid4
 
@@ -13,6 +13,7 @@ from security.test_resource_series_http import _submit_job, _grant_job_read, RES
 
 @pytest.mark.django_db(transaction=True)
 def test_real_resource_worker_fallback_and_http_scope():
+    """验证真实 worker 在 TDengine 降级时落主库，HTTP 序列与权限边界正确。"""
     from backend.services.resource_samples_worker import write_resource_samples
     from src.apps.tdengine import degradation
     from src.apps.tdengine.models import TelemetryPluginMetric
@@ -33,7 +34,7 @@ def test_real_resource_worker_fallback_and_http_scope():
                'samples':{'cpu_usage_pct':82, 'memory_used_bytes':69529600, 'memory_limit_bytes':268435456,
                           'disk_read_bytes':4096,'disk_write_bytes':16777216,
                           'network_rx_bytes':3151776,'network_tx_bytes':None}}
-    # Enable the real degraded storage path without emitting a separate asynchronous notification.
+    # 启用真实降级存储路径，但不额外发出异步降级通知。
     degradation._cache_set_degraded()
     try:
         result=write_resource_samples(payload)
@@ -54,8 +55,8 @@ def test_real_resource_worker_fallback_and_http_scope():
         assert get_with_token(Client(),RESOURCE_PATH.format(job_id=job_id),token=outsider_token).status_code==403
     finally:
         degradation._cache_clear_degraded()
-        # TelemetryPort sync writes use the persistent host event loop; its
-        # thread-sensitive ORM connection must close on the same executor.
+        # TelemetryPort 的同步写走常驻宿主事件循环；其线程敏感的 ORM
+        # 连接必须在同一 executor 上关闭。
         from asgiref.sync import sync_to_async
         from django.db import connections
         from src.util.background_loop import run_in_background_loop
@@ -72,6 +73,7 @@ def test_real_resource_worker_fallback_and_http_scope():
 ])
 def test_real_cpu_capacity_projection_preserves_raw_storage_and_http_scope(
         degraded_mode, runner, source, capacity, raw, percent, over):
+    """验证 CPU 容量投影保留原始采样值，并按分配账本换算核数与占比。"""
     from backend.services.resource_samples_worker import write_resource_samples
     from backend.repositories.dispatch_ledger import EVENT
     from src.apps.tdengine import degradation

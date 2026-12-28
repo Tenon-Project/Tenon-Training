@@ -59,6 +59,30 @@ def test_active_collection_retries_without_reclaim(f):
  f.plugin.call_plugin_api.return_value={'files':[],'pending':True}
  assert not M.cleanup_task_handler(f.plugin,{'exec_handle_id':'handle'})['cleaned']
  f.cleaned.assert_not_called();f.plugin.host_enqueue_task.assert_called_once()
+@pytest.mark.parametrize("state", [
+    {"last_known_state": "running"},
+    {"terminal_delivery_pending": True},
+    {"terminal_flush_pending": True},
+])
+def test_cleanup_waits_for_terminal_logs_and_delivery(f, state):
+    f.cache["handle"].update(state)
+    result = M.cleanup_task_handler(f.plugin, {"exec_handle_id": "handle"})
+    assert result["delivery_pending"] and not result["cleaned"]
+    f.cleaned.assert_not_called()
+    f.plugin.call_plugin_api.assert_not_called()
+
+
+def test_recovery_rejects_stale_generation_and_pending_logs(f):
+    item = {"exec_handle_id": "handle", "job_id": "job", "node_uuid": "node",
+            "attempt_generation": 1, "process_terminal": True}
+    f.plugin.call_plugin_api.return_value = {"items": [item]}
+    f.cache["handle"]["attempt_generation"] = 2
+    assert M.recover_artifact_cleanup(f.plugin, {})["recovered"] == 0
+    f.cache["handle"].update(attempt_generation=1, terminal_flush_pending=True)
+    assert M.recover_artifact_cleanup(f.plugin, {})["recovered"] == 0
+    f.plugin.host_enqueue_task.assert_not_called()
+
+
 def test_stale_restart_recovery(f):
  f.cache['handle']['collection_activity_at']=0
  f.plugin.call_plugin_api.return_value={'items':[{'exec_handle_id':'handle','job_id':'job','project_id':'project','node_uuid':'node','resource_id':'resource','state':'completed','actor_context':{},'process_terminal':True}]}

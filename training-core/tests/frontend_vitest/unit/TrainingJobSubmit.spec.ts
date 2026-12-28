@@ -81,6 +81,68 @@ describe('TrainingJobSubmit submission intent', () => {
     wrapper.unmount()
   })
 
+  it('allows a P4 GPU task with CPU model only and leaves the numeric compute limits automatic', async () => {
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'model-job', state: 'queued' } })
+    const wrapper = await setup(post, undefined, {
+      total_gpus_by_vendor: { NVIDIA: 1 }, free_gpus_by_vendor: { NVIDIA: 1 }, total_gpus: 1, free_gpus_total: 1,
+      by_node: [{ node_uuid: 'p4-node', cpu_model: 'x86_64', cpu_count: 16, memory_bytes: 64 * 1024 ** 3,
+        free_cpu_count: 16, free_memory_bytes: 64 * 1024 ** 3,
+        devices: [{ vendor: 'NVIDIA', model: 'Tesla P4', memory_gb: 7.5, busy: false }] }],
+    })
+    const selector = wrapper.findComponent({ name: 'JobResourceSelector' })
+    selector.vm.$emit('update:modelValue', { kind: 'gpu', vendor: 'NVIDIA', gpuModel: 'Tesla P4', gpuCount: 1, minMemoryGb: 0, cpuModel: 'x86_64' })
+    await flushPromises()
+    const summary = wrapper.findComponent({ name: 'JobSubmitSummary' })
+    expect(summary.props('resourceInvalid')).toBe(false)
+    expect(summary.props('blockers')).not.toContain('无法读取集群资源，请稍后重试')
+    expect(wrapper.get('button.training-job-submit__actions-submit').attributes('disabled')).toBeUndefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][1].node_constraint).toEqual({ compute: { cpu_model: 'x86_64' } })
+    wrapper.unmount()
+  })
+
+  it('submits architecture and real CPU model as separate constraints', async () => {
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'arch-job', state: 'queued' } })
+    const wrapper = await setup(post, undefined, {
+      total_gpus_by_vendor: { NVIDIA: 1 }, free_gpus_by_vendor: { NVIDIA: 1 }, total_gpus: 1, free_gpus_total: 1,
+      by_node: [{ node_uuid: 'p4-node', cpu_architecture: 'x86_64', cpu_model: 'Intel Xeon Gold 5218', cpu_count: 16,
+        memory_bytes: 64 * 1024 ** 3, free_cpu_count: 16, free_memory_bytes: 64 * 1024 ** 3,
+        devices: [{ vendor: 'NVIDIA', model: 'Tesla P4', memory_gb: 7.5, busy: false }] }],
+    })
+    wrapper.findComponent({ name: 'JobResourceSelector' }).vm.$emit('update:modelValue', {
+      kind: 'gpu', vendor: 'NVIDIA', gpuModel: 'Tesla P4', gpuCount: 1, minMemoryGb: 0,
+      cpuArchitecture: 'x86_64', cpuModel: 'Intel Xeon Gold 5218',
+    })
+    await flushPromises()
+    expect(wrapper.get('button.training-job-submit__actions-submit').attributes('disabled')).toBeUndefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(post.mock.calls[0][1].node_constraint).toEqual({ compute: { cpu_architecture: 'x86_64', cpu_model: 'Intel Xeon Gold 5218' } })
+    wrapper.unmount()
+  })
+
+  it('reports an incomplete explicit resource pair as validation rather than a capacity fetch failure', async () => {
+    const post = vi.fn()
+    const wrapper = await setup(post, undefined, {
+      total_gpus_by_vendor: { NVIDIA: 1 }, free_gpus_by_vendor: { NVIDIA: 1 }, total_gpus: 1, free_gpus_total: 1,
+      by_node: [{ node_uuid: 'p4-node', cpu_model: 'x86_64', cpu_count: 16, memory_bytes: 64 * 1024 ** 3,
+        free_cpu_count: 16, free_memory_bytes: 64 * 1024 ** 3,
+        devices: [{ vendor: 'NVIDIA', model: 'Tesla P4', memory_gb: 7.5, busy: false }] }],
+    })
+    wrapper.findComponent({ name: 'JobResourceSelector' }).vm.$emit('update:modelValue', {
+      kind: 'gpu', vendor: 'NVIDIA', gpuModel: 'Tesla P4', gpuCount: 1, minMemoryGb: 0, cpuModel: 'x86_64', cpuCores: 4,
+    })
+    await flushPromises()
+    expect(wrapper.find('.training-job-submit__actions-blockers').text()).toContain('vCPU')
+    expect(wrapper.find('.training-job-submit__actions-blockers').text()).not.toContain('无法读取集群资源')
+    expect(wrapper.get('button.training-job-submit__actions-submit').attributes('disabled')).toBeDefined()
+    await wrapper.get('form').trigger('submit')
+    expect(post).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('still rejects submission when the project has no matching GPU inventory', async () => {
     const post = vi.fn()
     const wrapper = await setup(post, undefined, {
@@ -189,6 +251,22 @@ describe('TrainingJobSubmit submission intent', () => {
     expect(post).toHaveBeenCalledTimes(1)
     resolve({ status: 1, data: { job_id: 'job-1' } })
     await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('submits a fractional-hour runtime exactly and rejects invalid limits', async () => {
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
+    const wrapper = await setup(post)
+    const runtime = wrapper.get('input[aria-label="最大运行时长"]')
+    await runtime.setValue('0')
+    await wrapper.get('form').trigger('submit')
+    expect(post).not.toHaveBeenCalled()
+    await runtime.setValue('0.25')
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'JobSubmitSummary' }).props('runtimeLabel')).toBe('0.25 小时')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(post.mock.calls[0][1].max_runtime_seconds).toBe(900)
     wrapper.unmount()
   })
 

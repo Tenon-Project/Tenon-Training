@@ -77,10 +77,14 @@ export function validateSubmission(raw: unknown): Value {
           !ids.every(id => integer(counts[id],1,500)) ||
           ids.reduce((total,id) => total+Number(counts[id]),0)>500 || counts[ids[0]] !== gpu.count) invalid();
     } else if ('gpu_counts' in nodes || (Array.isArray(ids) && Number(gpu.count)>500)) invalid();
-    if ('compute' in nodes && (!object(compute) ||
-        !shape(compute,['cpu_cores','memory_gib',...('cpu_model' in compute?['cpu_model']:[])]) ||
-        !integer(compute.cpu_cores,1,65536) || !integer(compute.memory_gib,1,1048576) ||
-        ('cpu_model' in compute && !text(compute.cpu_model,256)))) invalid();
+    if ('compute' in nodes) {
+      if (!object(compute) || Object.keys(compute).some(k => !['cpu_cores','memory_gib','cpu_model','cpu_architecture'].includes(k))) invalid();
+      const numeric = 'cpu_cores' in compute || 'memory_gib' in compute;
+      if ((numeric && (!integer(compute.cpu_cores,1,65536) || !integer(compute.memory_gib,1,1048576))) ||
+          ('cpu_model' in compute && !text(compute.cpu_model,256)) ||
+          ('cpu_architecture' in compute && !text(compute.cpu_architecture,64)) ||
+          (!numeric && !compute.cpu_model && !compute.cpu_architecture)) invalid();
+    }
   }
   return {experiment_id:raw.experiment_id,name:raw.name.trim(),priority:raw.priority,
     config:{env_preset_version_id:cfg.env_preset_version_id,dataset_version_ids:[...cfg.dataset_version_ids],
@@ -127,7 +131,9 @@ function safeRead(kind: string, raw: Value): Value {
       if (!object(node) || !uuid(node.node_uuid) || !text(node.node_name,512) || !text(node.cpu_model,256) ||
           !integer(node.free_cpu_count,0,Number.MAX_SAFE_INTEGER) ||
           !integer(node.free_memory_bytes,0,Number.MAX_SAFE_INTEGER) || !Array.isArray(node.devices)) invalid();
+      if ('cpu_architecture' in node && !text(node.cpu_architecture,64)) invalid();
       return {node_uuid:node.node_uuid,node_name:node.node_name,cpu_model:node.cpu_model,
+        cpu_architecture:node.cpu_architecture || '',
         cpu_count:integer(node.cpu_count,0,Number.MAX_SAFE_INTEGER)?node.cpu_count:0,
         memory_bytes:integer(node.memory_bytes,0,Number.MAX_SAFE_INTEGER)?node.memory_bytes:0,
         free_cpu_count:node.free_cpu_count,free_memory_bytes:node.free_memory_bytes,

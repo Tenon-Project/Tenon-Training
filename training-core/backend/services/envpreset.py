@@ -238,6 +238,24 @@ def _raise_data_error(error: Exception) -> None:
     raise error
 
 
+def available_runner_kinds() -> list[str]:
+    """只列出宿主当前加载并启用的 Runner；解析失败时禁止新建预设。"""
+    from .. import _get_plugin
+
+    try:
+        plugin = _get_plugin()
+        if plugin is not None:
+            return [kind for kind in sorted(RunnerKind.ALL) if plugin.host_resolve_runner(kind)]
+    except Exception as exc:
+        Log.warning(f'[training-core] 运行器注册状态读取失败: {type(exc).__name__}')
+    return []
+
+
+def _require_available_runner(kind: str) -> None:
+    if kind not in available_runner_kinds():
+        raise ValidationError('当前运行环境类型未启用或尚未注册，请先启用相应的运行器插件')
+
+
 def create_env_preset(
     actor: ActorContext, *, project_id: str, name: str, idempotency_key: str,
     kind: str = RunnerKind.DOCKER, spec_json: Optional[dict] = None, data=None,
@@ -270,6 +288,7 @@ def create_env_preset(
     if not ProjectAccessRepository(client).exists(project_id):
         raise NotFound('项目不存在')
     _require_member(client, actor, project_id)
+    _require_available_runner(kind)
     spec = _validate_spec_json(client, actor, project_id, kind, spec_json)
     try:
         record = EnvPresetRepository(client).create_preset(
@@ -313,6 +332,7 @@ def create_env_preset_version(
     if preset is None:
         raise NotFound('EnvPreset 不存在')
     _require_member(client, actor, preset.project_id)
+    _require_available_runner(kind)
     spec = _validate_spec_json(client, actor, preset.project_id, kind, spec_json)
     record = repository.create_version(
         preset, kind=kind, spec_json=spec, created_by_id=actor.user_id,
@@ -343,6 +363,7 @@ def request_env_preset_version(
     if preset is None:
         raise NotFound('EnvPreset 不存在')
     _require_member(client, actor, preset.project_id)
+    _require_available_runner(kind)
     spec = _validate_spec_json(client, actor, preset.project_id, kind, spec_json)
     token = approval_token or env_preset_modify_token(
         preset_id, idempotency_key, actor.user_id,

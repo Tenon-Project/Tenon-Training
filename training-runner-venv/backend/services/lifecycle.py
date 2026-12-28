@@ -1138,7 +1138,7 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
             f"handle={exec_handle_id}: {exc}"
         )
         cleanup_errors.append(f"node_cleanup_failed: {exc}")
-    if not cleanup_errors or exec_state.get("attempt_generation") is None:
+    if not cleanup_errors:
         latest = state_cache.load_exec_state(exec_handle_id)
         if latest and latest.get("reliable_output_ack_pending") is True:
             state_cache.save_exec_state(exec_handle_id, {key: latest[key] for key in (
@@ -1237,7 +1237,7 @@ def do_replay_cleanup(
         )
         cleanup_errors.append(f"node_cleanup_failed: {exc}")
 
-    if exec_handle_id and (not cleanup_errors or not cleanup_payload.get("attempt_id")):
+    if exec_handle_id and not cleanup_errors:
         latest = state_cache.load_exec_state(exec_handle_id)
         if latest and latest.get("reliable_output_ack_pending") is True:
             state_cache.save_exec_state(exec_handle_id, {key: latest[key] for key in (

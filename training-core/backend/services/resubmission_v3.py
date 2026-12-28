@@ -1,4 +1,4 @@
-"""Retry and clone preparation over a declared TrainingJob snapshot."""
+"""基于声明式 TrainingJob 快照的重试（retry）与克隆（clone）准备服务。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,17 @@ def _source_spec(
     idempotency_key: str,
     overrides: dict[str, object],
 ) -> JobSpec:
+    """由源任务快照构造新的 JobSpec：应用字段覆盖项并写入血缘（lineage）与幂等键。
+
+    Args:
+        source: 源任务快照。
+        lineage_kind: 血缘类型（retry / clone / original）。
+        idempotency_key: 新任务的幂等键。
+        overrides: 字段覆盖字典，仅覆盖其中出现的键。
+
+    Returns:
+        可直接提交的新任务规格。
+    """
     source_id = source.id
     parent_id = source.parent_job_id or source_id
     return JobSpec(
@@ -73,17 +84,41 @@ def _source_spec(
 
 
 class ResubmissionV3Service:
+    """SDK V3 重试/克隆服务：从源任务快照派生新任务并提交。"""
+
     __slots__ = ("__data", "__submit")
 
     def __init__(
         self, data: DataClient, submit: Callable[[ActorContext, JobSpec], SubmissionResult],
     ) -> None:
+        """初始化重试/克隆服务。
+
+        Args:
+            data: 插件 SDK 数据客户端。
+            submit: 提交新任务的可调用对象（ActorContext, JobSpec）-> SubmissionResult。
+
+        Raises:
+            TypeError: 依赖类型不满足要求时抛出。
+        """
         if type(data) is not DataClient or not callable(submit):
             raise TypeError("ResubmissionV3Service 依赖无效")
         self.__data = data
         self.__submit = submit
 
     def _source(self, actor: ActorContext, job_id: str) -> ResubmissionSource:
+        """校验操作者身份与项目访问权后读取源任务快照。
+
+        Args:
+            actor: 操作者上下文。
+            job_id: 源任务 id。
+
+        Returns:
+            源任务快照。
+
+        Raises:
+            IDORError: 匿名操作者或非项目成员时抛出。
+            NotFound: 任务不存在时抛出。
+        """
         if type(actor) is not ActorContext or actor.is_anonymous:
             raise IDORError("未授权的重试或克隆操作")
         source = ResubmissionRepository(self.__data).get(job_id)
@@ -101,6 +136,20 @@ class ResubmissionV3Service:
     def retry(
         self, actor: ActorContext, job_id: str, *, idempotency_key: str, **overrides,
     ) -> SubmissionResult:
+        """对处于可重试状态且已完成结算的任务发起重试。
+
+        Args:
+            actor: 操作者上下文。
+            job_id: 源任务 id。
+            idempotency_key: 新任务幂等键。
+            **overrides: 提交字段覆盖项。
+
+        Returns:
+            新任务提交结果。
+
+        Raises:
+            InvalidStateTransition: 状态不可重试或结算未完成时抛出。
+        """
         source = self._source(actor, job_id)
         if source.state not in _RETRYABLE_STATES:
             raise InvalidStateTransition(current=source.state, requested="retry")
@@ -113,6 +162,17 @@ class ResubmissionV3Service:
     def clone(
         self, actor: ActorContext, job_id: str, *, idempotency_key: str, **overrides,
     ) -> SubmissionResult:
+        """基于源任务快照克隆一个新任务并提交。
+
+        Args:
+            actor: 操作者上下文。
+            job_id: 源任务 id。
+            idempotency_key: 新任务幂等键。
+            **overrides: 提交字段覆盖项。
+
+        Returns:
+            新任务提交结果。
+        """
         source = self._source(actor, job_id)
         return self.__submit(actor, _source_spec(
             source, lineage_kind="clone", idempotency_key=idempotency_key, overrides=overrides,

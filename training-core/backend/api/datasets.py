@@ -682,26 +682,38 @@ def version_tree(request: HttpRequest, project_id, dataset_id, version_id) -> Js
     """GET /projects/<id>/datasets/<id>/versions/<id>/tree?prefix=&recursive=true|false"""
     try:
         actor = H.require_actor(request)
-        unknown = set(request.GET.keys()) - {'prefix', 'recursive'}
+        allowed = {'prefix', 'recursive', 'page', 'page_size', 'summary', 'search', 'overview', 'path'}
+        unknown = set(request.GET.keys()) - allowed
         if unknown:
             raise UnknownFieldError(unknown)
-        if any(len(request.GET.getlist(field)) > 1 for field in ('prefix', 'recursive')):
+        if any(len(request.GET.getlist(field)) > 1 for field in allowed):
             raise ValidationError('文件树参数只能出现一次')
         prefix = parse_str(request.GET.get('prefix', ''), 'prefix', max_length=500, allow_blank=True)
         recursive_value = request.GET.get('recursive', 'false').strip().lower()
         if recursive_value not in {'1', 'true', 'yes', '0', 'false', 'no'}:
             raise ValidationError('recursive 必须是布尔值')
         recursive = recursive_value in {'1', 'true', 'yes'}
+        summary = request.GET.get('summary', 'false').lower()
+        overview = request.GET.get('overview', 'false').lower()
+        if overview not in {'true', 'false'}:
+            raise ValidationError('overview 必须是布尔值')
+        if summary not in {'true', 'false'}:
+            raise ValidationError('summary 必须是布尔值')
+        metadata = {}
         items = dataset_service.list_version_tree(
             actor,
             str(version_id),
             prefix=prefix,
-            recursive=recursive,
+            recursive=recursive, summary=summary == 'true', overview=overview == 'true', metadata=metadata,
+            search=parse_str(request.GET.get('search', ''), 'search', max_length=500, allow_blank=True),
+            file_path=parse_str(request.GET.get('path', ''), 'path', max_length=500, allow_blank=True),
+            page=parse_int(request.GET.get('page', '1'), 'page', minimum=1, maximum=2147483647),
+            page_size=parse_int(request.GET.get('page_size', '200'), 'page_size', minimum=1, maximum=500),
             expected_project_id=str(project_id),
             expected_dataset_id=str(dataset_id),
         )
         return H.json_response({
-            'list': [_file_to_response(i) for i in items],
+            **metadata, 'list': [_file_to_response(i) for i in items],
             'prefix': prefix,
             'recursive': recursive,
         })

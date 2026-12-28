@@ -170,6 +170,17 @@
 
     <div class="job-resource-selector__grid job-resource-selector__grid--compute">
       <div class="job-resource-selector__field">
+        <label>{{ t('training_core.jobSubmit.resources.cpuArchitecture', 'CPU 架构') }}</label>
+        <v-select
+          :aria-label="t('training_core.jobSubmit.resources.cpuArchitecture', 'CPU 架构')"
+          :model-value="modelValue.cpuArchitecture || ''"
+          :items="cpuArchitectureOptions"
+          :disabled="loading || cpuArchitectureOptions.length < 2"
+          density="compact" variant="outlined" hide-details="auto"
+          @update:model-value="cpuArchitecture => emitSelection({ ...modelValue, cpuArchitecture: String(cpuArchitecture || '') })"
+        />
+      </div>
+      <div class="job-resource-selector__field">
         <label>{{ t('training_core.jobSubmit.resources.cpuModel', 'CPU 型号') }}</label>
         <v-select
           :aria-label="t('training_core.jobSubmit.resources.cpuModel', 'CPU 型号')"
@@ -237,6 +248,7 @@
           <thead>
             <tr>
               <th scope="col">{{ nodeListLabel }}</th>
+              <th scope="col">{{ t('training_core.jobSubmit.resources.cpuArchitecture', 'CPU 架构') }}</th>
               <th scope="col">{{ t('training_core.jobSubmit.resources.cpuModel', 'CPU 型号') }}</th>
               <th scope="col">{{ t('training_core.jobSubmit.resources.cpuCount', 'vCPU') }}</th>
               <th scope="col">{{ t('training_core.jobSubmit.resources.ram', '内存') }}</th>
@@ -258,7 +270,8 @@
                   {{ node.node_name || node.node_uuid }}
                 </label>
               </th>
-              <td>{{ node.cpu_model || '—' }}</td>
+              <td>{{ nodeCpuArchitecture(node) || '—' }}</td>
+              <td>{{ nodeCpuModel(node) || t('training_core.jobSubmit.resources.cpuModelUnknown', '未采集') }}</td>
               <td>{{ node.cpu_count ? `${node.free_cpu_count ?? 0} / ${node.cpu_count}` : '—' }}</td>
               <td>{{ node.memory_bytes
                 ? `${(Number(node.free_memory_bytes ?? 0) / 1024 ** 3).toFixed(1)} / ${(node.memory_bytes / 1024 ** 3).toFixed(1)} GiB`
@@ -340,7 +353,7 @@
 
 <script setup lang="ts">
 import { computed, useId } from 'vue'
-import { matchesCompute, matchesComputeTotal, matchingGpuCapacity, matchingNodeGpuCapacity } from '../composables/matchingGpuCapacity.ts'
+import { matchesCompute, matchesComputeTotal, matchingGpuCapacity, matchingNodeGpuCapacity, nodeCpuArchitecture, nodeCpuModel } from '../composables/matchingGpuCapacity.ts'
 import type { ClusterCapacitySnapshot, JobResourceSelection, SelectedJobNode } from '../types/jobResources.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 
@@ -380,9 +393,14 @@ const cpuNodeGroup = useId()
 const isCpuMode = computed(() => props.modelValue.kind === 'cpu')
 const nodeListLabel = computed(() => t('training_core.jobSubmit.resources.nodes', '节点'))
 const selectedNodes = computed(() => new Map((props.modelValue.nodes || []).map(node => [node.nodeId, node])))
+const cpuArchitectureOptions = computed(() => [
+  { title: t('training_core.jobSubmit.resources.anyGpuModel', '不限'), value: '' },
+  ...[...new Set(props.capacity.by_node.map(nodeCpuArchitecture).filter(Boolean))]
+    .sort().map(arch => ({ title: arch, value: arch })),
+])
 const cpuModelOptions = computed(() => [
   { title: t('training_core.jobSubmit.resources.anyGpuModel', '不限型号'), value: '' },
-  ...[...new Set(props.capacity.by_node.flatMap(node => node.cpu_model ? [node.cpu_model] : []))]
+  ...[...new Set(props.capacity.by_node.map(nodeCpuModel).filter(Boolean))]
     .sort().map(model => ({ title: model, value: model })),
 ])
 const nodeOptions = computed(() => props.capacity.by_node.flatMap(node => {
@@ -732,7 +750,7 @@ function updateCompute(field: 'cpuCores' | 'memoryGib', value: string | number |
 }
 
 .job-resource-selector__grid--compute {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 @media (max-width: 600px) {

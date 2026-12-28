@@ -194,7 +194,7 @@ def test_project_capacity_and_pinned_submission_respect_node_and_project_visibil
         )
         _create_with_sqlite_lock_retry(
             lambda: Node_BaseInfo.objects.create(
-                node=node, online=True, processor_count=16, memory_total=64 * 1024**3,
+                node=node, online=True, architecture="x86_64", processor_count=16, memory_total=64 * 1024**3,
             )
         )
         _create_with_sqlite_lock_retry(
@@ -240,7 +240,7 @@ def test_project_capacity_and_pinned_submission_respect_node_and_project_visibil
     assert response.json()['data']['by_node'] == [{
         'node_uuid': str(visible.uuid), 'node_name': visible.name,
         'total_by_vendor': {}, 'free_by_vendor': {}, 'total_gpus': 0, 'free_gpus': 0, 'devices': [],
-        'cpu_model': 'Example CPU', 'cpu_count': 16, 'memory_bytes': 64 * 1024**3,
+        'cpu_model': 'Example CPU', 'cpu_architecture': 'x86_64', 'cpu_count': 16, 'memory_bytes': 64 * 1024**3,
         'free_cpu_count': 16, 'free_memory_bytes': 64 * 1024**3,
     }]
     response = _get(client, capacity, admin_token)

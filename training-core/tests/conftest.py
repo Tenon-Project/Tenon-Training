@@ -375,3 +375,13 @@ def _register_training_core_models_from_manifest(manifest):
     from src.apps.plugin.core.database import register_api_v2_models
 
     register_api_v2_models('training-core', manifest.get('database_models') or [])
+
+
+@pytest.fixture
+def enabled_env_preset_runners(monkeypatch):
+    """Existing environment-preset contracts run with both supported runners available."""
+    from importlib import import_module
+
+    for name in ("backend.services.envpreset", "plugins.training-core.backend.services.envpreset"):
+        module = import_module(name)
+        monkeypatch.setattr(module, "available_runner_kinds", lambda: ["docker", "venv"])

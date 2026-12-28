@@ -406,21 +406,27 @@ const datasetPanel = ref<{ refresh: () => Promise<void> } | null>(null)
 const envPresetPanel = ref<{ refresh: () => Promise<void> } | null>(null)
 const membersPanel = ref<{ refresh: () => Promise<void> } | null>(null)
 const codeVisited = ref(false)
+type RefreshableTab = 'datasets' | 'env-presets' | 'members' | 'code'
 const dirtyPanels = new Set<string>()
+const panelRefs = { datasets: datasetPanel, 'env-presets': envPresetPanel, members: membersPanel, code: codePanel }
+function isRefreshableTab(tab: string): tab is RefreshableTab {
+  return Object.hasOwn(panelRefs, tab)
+}
 watch(activeTab, tab => {
   visitedPanels.value.add(tab)
-  if (!dirtyPanels.has(tab)) return
-  dirtyPanels.delete(tab)
-  if (tab === 'datasets') void datasetPanel.value?.refresh()
-  else if (tab === 'env-presets') void envPresetPanel.value?.refresh()
-  else if (tab === 'members') void membersPanel.value?.refresh()
-  else if (tab === 'code') void codePanel.value?.refresh()
+  if (isRefreshableTab(tab) && dirtyPanels.has(tab)) refreshOrMarkPanel(tab)
 })
+// defineAsyncComponent 的 loadingComponent 会暂时成为 ref，尚无 refresh 方法。
+// 保留失效标记，真正面板挂载后再补偿，而不是令 SSE 回调抛出异常。
+watch([datasetPanel, envPresetPanel, membersPanel, codePanel], () => {
+  const tab = activeTab.value
+  if (isRefreshableTab(tab) && dirtyPanels.has(tab)) refreshOrMarkPanel(tab)
+}, { flush: 'post' })
 const activeSectionLabel = computed(() => t(`training_core.projectDetail.tabs.${activeTab.value === 'env-presets' ? 'envPresets' : activeTab.value}`))
 
 function refreshProject(): void {
   void load(true)
-  if (activeTab.value === 'code') void codePanel.value?.refresh()
+  if (activeTab.value === 'code') refreshOrMarkPanel('code')
 }
 function refreshCodeSummary(id: string): void {
   if (canOpenCode.value && sameUuid(id, projectId.value)) void summary.loadCode()
@@ -996,13 +1002,15 @@ const projectStreamTarget = computed(() => {
       typeof data.project_id === 'string' && sameUuid(data.project_id, id),
   }
 })
-function refreshOrMarkPanel(tab: 'datasets' | 'env-presets' | 'members' | 'code') {
+function refreshOrMarkPanel(tab: RefreshableTab) {
   if (activeTab.value === tab) {
+    const panel = panelRefs[tab].value
+    if (typeof panel?.refresh !== 'function') {
+      dirtyPanels.add(tab)
+      return
+    }
     dirtyPanels.delete(tab)
-    if (tab === 'datasets') void datasetPanel.value?.refresh()
-    else if (tab === 'env-presets') void envPresetPanel.value?.refresh()
-    else if (tab === 'members') void membersPanel.value?.refresh()
-    else if (tab === 'code') void codePanel.value?.refresh()
+    void panel.refresh()
   } else if (visitedPanels.value.has(tab) || (tab === 'code' && codeVisited.value)) {
     dirtyPanels.add(tab)
   }
@@ -1050,6 +1058,7 @@ watch(() => route.path, (n, o) => { if (n !== o) load() })
 watch([canReadExperiments, canReadJobs, canReadDatasets], () => { void load() }, { flush: 'sync' })
 watch(projectId, () => {
   visitedPanels.value = new Set([activeTab.value])
+  dirtyPanels.clear()
   writeScope++; experimentIntent = null
   creatingExp.value = false; creatingExpLoading.value = false
   confirmDelete.value = false; deleting.value = false; lastDeleteResult.value = null

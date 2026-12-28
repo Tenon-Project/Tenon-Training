@@ -17,24 +17,44 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_governance_plugin(monkeypatch):
+    """绑定已声明的 worker 插件。"""
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _gov():
+    """导入并返回 dataset_governance 服务模块。"""
     from backend.services import dataset_governance
     return dataset_governance
 
 
 def _exc():
+    """导入并返回 backend.exceptions 模块。"""
     from backend import exceptions
     return exceptions
 
 
 def _make_project(user_id: int = 3001):
+    """创建带存储配额的测试项目。
+
+    Args:
+        user_id: 项目归属用户 ID。
+
+    Returns:
+        项目记录。
+    """
     return F.make_project(owner_user_id=user_id, pool_total='100')
 
 
 def _make_dataset_version(project_id, user_id: int = 3001):
+    """在项目下创建数据集版本。
+
+    Args:
+        project_id: 项目 ID。
+        user_id: 创建者用户 ID。
+
+    Returns:
+        数据集版本记录。
+    """
     return F.make_dataset_version(project_id=project_id, created_by_id=user_id)
 
 
@@ -43,6 +63,7 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_build_profile_creates_pending(self):
+        """验证构建画像创建 pending 行并返回画像 ID。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         result = _gov().build_profile(F.actor(3001), str(version.id))
@@ -51,6 +72,7 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_profile_build_handler_completes(self):
+        """验证画像构建 handler 完成后状态为 completed 且摘要含文件计数。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         result = _gov().build_profile(F.actor(3001), str(version.id))
@@ -66,6 +88,7 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_profile_summary_only_derives_samples_from_indexed_images(self):
+        """验证画像样本数只统计已索引图像文件，并标注来源。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         DatasetFile = F.get_model('DatasetFile')
@@ -91,6 +114,7 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_latest_profile_none(self):
+        """验证无画像时最新画像查询返回 None。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         profile = _gov().get_latest_profile(F.actor(3001), str(version.id))
@@ -98,6 +122,7 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_profiles(self):
+        """验证画像列表至少返回已构建的画像。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().build_profile(F.actor(3001), str(version.id))
@@ -106,6 +131,7 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_profile_by_id(self):
+        """验证按 ID 查询画像返回一致记录。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         result = _gov().build_profile(F.actor(3001), str(version.id))
@@ -114,12 +140,14 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_profile_not_found(self):
+        """验证未知画像 ID 返回 NotFound。"""
         import uuid
         with pytest.raises(_exc().NotFound):
             _gov().get_profile_by_id(F.actor(3001), str(uuid.uuid4()))
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_profile_access_denied(self):
+        """验证非项目成员构建画像被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         project_b = _make_project(3002)
         version_a = _make_dataset_version(project_a.id)
@@ -129,6 +157,7 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_profile_by_id_denied(self):
+        """验证跨项目按 ID 读取画像被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         project_b = _make_project(3002)
         version_a = _make_dataset_version(project_a.id)
@@ -138,6 +167,7 @@ class TestProfile:
 
     @pytest.mark.django_db(transaction=True)
     def test_profile_build_handler_invalid_payload(self):
+        """验证空载荷画像 handler 跳过且标记未完成。"""
         result = _gov().dataset_profile_build_handler({})
         assert result['completed'] is False
         assert result['skipped'] is True
@@ -165,6 +195,7 @@ class TestSchema:
 
     @pytest.mark.django_db(transaction=True)
     def test_set_schema_manual(self):
+        """验证手动设置 Schema 标记为人工录入且字段完整。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         fields = [
@@ -177,6 +208,7 @@ class TestSchema:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_latest_schema_none(self):
+        """验证无 Schema 时最新查询返回 None。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         schema = _gov().get_latest_schema(F.actor(3001), str(version.id))
@@ -184,6 +216,7 @@ class TestSchema:
 
     @pytest.mark.django_db(transaction=True)
     def test_set_schema_overwrites_previous(self):
+        """验证重复设置 Schema 覆盖旧记录，最新版本生效。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().set_schema(F.actor(3001), str(version.id), [
@@ -198,6 +231,7 @@ class TestSchema:
 
     @pytest.mark.django_db(transaction=True)
     def test_set_schema_invalid_fields_not_list(self):
+        """验证非列表字段输入被 ValidationError 拒绝。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         with pytest.raises(_exc().ValidationError):
@@ -205,6 +239,7 @@ class TestSchema:
 
     @pytest.mark.django_db(transaction=True)
     def test_set_schema_empty_field_name(self):
+        """验证空字段名被 ValidationError 拒绝。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         with pytest.raises(_exc().ValidationError):
@@ -214,6 +249,7 @@ class TestSchema:
 
     @pytest.mark.django_db(transaction=True)
     def test_infer_schema_triggers_worker(self):
+        """验证推断 Schema 触发 worker 并返回 pending 状态。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         result = _gov().infer_schema(F.actor(3001), str(version.id))
@@ -221,6 +257,7 @@ class TestSchema:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_schema_denied(self):
+        """验证跨项目设置 Schema 被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         project_b = _make_project(3002)
         version_a = _make_dataset_version(project_a.id)
@@ -348,12 +385,14 @@ class TestCasDownload:
         """
 
         def __init__(self, data: bytes, *, missing: bool = False, short_read: bool = False) -> None:
+            """记录对象数据并配置缺失/短读行为。"""
             self._data = data
             self._missing = missing
             self._short_read = short_read
             self.range_calls: list[tuple[int, int]] = []
 
         def head(self, key):
+            """返回对象大小；缺失模式返回 None。"""
             from types import SimpleNamespace
 
             if self._missing:
@@ -361,6 +400,7 @@ class TestCasDownload:
             return SimpleNamespace(size_bytes=len(self._data))
 
         def read_range(self, key, *, offset, length):
+            """返回对象区间内容；短读模式下非首块返回空。"""
             self.range_calls.append((offset, length))
             if self._short_read and offset > 0:
                 return b''
@@ -370,6 +410,7 @@ class TestCasDownload:
         """ensure_dir 的内存实现（插件数据目录子区）。"""
 
         def ensure_dir(self, dirname: str = '') -> str:
+            """返回临时目录路径（模拟插件数据目录子区）。"""
             import tempfile as _tempfile
 
             return _tempfile.mkdtemp(prefix='fake-plugin-tmp-')
@@ -424,6 +465,7 @@ class TestCasDownload:
         original_mkstemp = _tempfile.mkstemp
 
         def _mkstemp(*args, **kwargs):
+            """透传 mkstemp 并记录创建的临时文件路径。"""
             fd, path = original_mkstemp(*args, **kwargs)
             created.append(path)
             return fd, path
@@ -481,6 +523,7 @@ class TestQualityRule:
 
     @pytest.mark.django_db(transaction=True)
     def test_create_rule(self):
+        """验证创建质量规则默认启用且字段一致。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         rule = _gov().create_quality_rule(
@@ -494,6 +537,7 @@ class TestQualityRule:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_rules(self):
+        """验证质量规则列表返回数据集全部规则。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().create_quality_rule(
@@ -509,6 +553,7 @@ class TestQualityRule:
 
     @pytest.mark.django_db(transaction=True)
     def test_duplicate_name_rejected(self):
+        """验证同数据集重名规则被 Conflict 拒绝。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().create_quality_rule(
@@ -523,6 +568,7 @@ class TestQualityRule:
 
     @pytest.mark.django_db(transaction=True)
     def test_invalid_rule_type(self):
+        """验证未知规则类型被 ValidationError 拒绝。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         with pytest.raises(_exc().ValidationError):
@@ -533,6 +579,7 @@ class TestQualityRule:
 
     @pytest.mark.django_db(transaction=True)
     def test_update_rule(self):
+        """验证更新规则严重级别与启用状态。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         rule = _gov().create_quality_rule(
@@ -547,6 +594,7 @@ class TestQualityRule:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_rule(self):
+        """验证删除规则后列表为空。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         rule = _gov().create_quality_rule(
@@ -560,6 +608,7 @@ class TestQualityRule:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_rule_removes_derived_results_atomically(self):
+        """验证删除规则时派生检查结果被原子清理。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         rule = _gov().create_quality_rule(
@@ -580,12 +629,14 @@ class TestQualityRule:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_rule_not_found(self):
+        """验证删除未知规则返回 NotFound。"""
         import uuid
         with pytest.raises(_exc().NotFound):
             _gov().delete_quality_rule(F.actor(3001), str(uuid.uuid4()))
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_delete_denied(self):
+        """验证跨项目删除质量规则被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         project_b = _make_project(3002)
         version_a = _make_dataset_version(project_a.id)
@@ -602,6 +653,7 @@ class TestQualityCheck:
 
     @pytest.mark.django_db(transaction=True)
     def test_quality_check_handler_creates_results(self):
+        """验证质量检查 handler 依据规则生成结果。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().create_quality_rule(
@@ -640,12 +692,14 @@ class TestQualityCheck:
 
     @pytest.mark.django_db(transaction=True)
     def test_quality_check_invalid_payload(self):
+        """验证空载荷质量检查 handler 跳过且计数为零。"""
         result = _gov().dataset_quality_check_handler({})
         assert result['checked'] == 0
         assert result['skipped'] is True
 
     @pytest.mark.django_db(transaction=True)
     def test_quality_check_passes(self):
+        """验证满足规则的版本质量检查通过。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().create_quality_rule(
@@ -664,6 +718,7 @@ class TestQualityCheck:
 
     @pytest.mark.django_db(transaction=True)
     def test_quality_check_fails(self):
+        """验证无法满足的规则质量检查失败。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().create_quality_rule(
@@ -682,6 +737,7 @@ class TestQualityCheck:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_results_denied(self):
+        """验证跨项目读取质量检查结果被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         project_b = _make_project(3002)
         version_a = _make_dataset_version(project_a.id)
@@ -694,6 +750,7 @@ class TestSlice:
 
     @pytest.mark.django_db(transaction=True)
     def test_create_slice(self):
+        """验证创建切片记录过滤表达式与内容哈希。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         sl = _gov().create_slice(
@@ -707,6 +764,7 @@ class TestSlice:
 
     @pytest.mark.django_db(transaction=True)
     def test_list_slices(self):
+        """验证切片列表返回版本全部切片。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().create_slice(F.actor(3001), str(version.id), name='s1')
@@ -716,6 +774,7 @@ class TestSlice:
 
     @pytest.mark.django_db(transaction=True)
     def test_duplicate_slice_name(self):
+        """验证同版本重名切片被 Conflict 拒绝。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         _gov().create_slice(F.actor(3001), str(version.id), name='dup')
@@ -724,6 +783,7 @@ class TestSlice:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_slice(self):
+        """验证删除切片后列表为空。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         sl = _gov().create_slice(F.actor(3001), str(version.id), name='to_del')
@@ -733,12 +793,14 @@ class TestSlice:
 
     @pytest.mark.django_db(transaction=True)
     def test_delete_slice_not_found(self):
+        """验证删除未知切片返回 NotFound。"""
         import uuid
         with pytest.raises(_exc().NotFound):
             _gov().delete_slice(F.actor(3001), str(uuid.uuid4()))
 
     @pytest.mark.django_db(transaction=True)
     def test_create_slice_empty_name(self):
+        """验证空切片名被 ValidationError 拒绝。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         with pytest.raises(_exc().ValidationError):
@@ -746,6 +808,7 @@ class TestSlice:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_slice_denied(self):
+        """验证跨项目创建切片被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         project_b = _make_project(3002)
         version_a = _make_dataset_version(project_a.id)
@@ -754,6 +817,7 @@ class TestSlice:
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_delete_slice_denied(self):
+        """验证跨项目删除切片被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         project_b = _make_project(3002)
         version_a = _make_dataset_version(project_a.id)
@@ -833,6 +897,7 @@ class TestLineage:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_lineage_graph(self):
+        """验证无血缘时项目血缘图返回空节点与空边。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         # 无血缘时返回空图
@@ -842,6 +907,7 @@ class TestLineage:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_dataset_lineage_empty(self):
+        """验证无血缘时数据集血缘仅含自身节点。"""
         project = _make_project()
         version = _make_dataset_version(project.id)
         graph = _gov().get_dataset_lineage(F.actor(3001), str(version.id))
@@ -850,18 +916,21 @@ class TestLineage:
 
     @pytest.mark.django_db(transaction=True)
     def test_get_model_lineage_not_found(self):
+        """验证未知模型版本血缘返回 NotFound。"""
         import uuid
         with pytest.raises(_exc().NotFound):
             _gov().get_model_lineage(F.actor(3001), str(uuid.uuid4()))
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_lineage_graph_denied(self):
+        """验证跨项目读取血缘图被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         with pytest.raises(_exc().IDORError):
             _gov().get_lineage_graph(F.actor(3002), str(project_a.id))
 
     @pytest.mark.django_db(transaction=True)
     def test_idor_dataset_lineage_denied(self):
+        """验证跨项目读取数据集血缘被 IDOR 拒绝。"""
         project_a = _make_project(3001)
         project_b = _make_project(3002)
         version_a = _make_dataset_version(project_a.id)

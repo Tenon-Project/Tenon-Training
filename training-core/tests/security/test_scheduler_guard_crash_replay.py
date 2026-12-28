@@ -1,3 +1,4 @@
+"""调度器守卫操作在 worker 崩溃后的提交结果保留与幂等重放。"""
 from datetime import timedelta
 from uuid import uuid4
 
@@ -30,6 +31,7 @@ from training_core_test_factories import sdk_call_context
 def test_scheduler_guard_recovers_committed_result_after_worker_crash(
     operation, action, queue_state, job_state, job_event, monkeypatch,
 ):
+    """验证守卫派发在提交后崩溃时结果不回滚，重派经 Outbox 回执幂等重放且不重复副作用。"""
     permission = "plugin.training-core.training.scheduler.admin"
     PermissionSeedService().sync_tables(apply_default_groups=False)
     requester = User.objects.create(userName="queue-requester", passwordSalt=uuid4().hex)
@@ -72,9 +74,12 @@ def test_scheduler_guard_recovers_committed_result_after_worker_crash(
     commit_response_lost = operation == "adjust_job_priority"
 
     class WorkerCrash(BaseException):
+        """模拟 worker 进程在提交之后立即崩溃的终止信号。"""
+
         pass
 
     def crash_after_commit(handler, context):
+        """先真实执行处理器，成功后再抛崩溃模拟进程失联。"""
         result = execute(handler, context)
         assert result.ok, result.detail
         raise WorkerCrash
@@ -82,6 +87,7 @@ def test_scheduler_guard_recovers_committed_result_after_worker_crash(
     finish_transaction = plugin_data.finish_plugin_data_transaction
 
     def lose_commit_response(plugin_id, identity, *, rollback):
+        """提交成功后丢弃响应（连接中断），模拟 COMMIT 结果不可知。"""
         finish_transaction(plugin_id, identity, rollback=rollback)
         if not rollback:
             raise OperationalError("connection lost after COMMIT")
@@ -133,6 +139,7 @@ def test_scheduler_guard_recovers_committed_result_after_worker_crash(
         call_data = PluginDataGateway.call
 
         def unavailable_receipt(gateway, repository, operation, request):
+            """让回执存储的 list 查询暂时不可用，模拟重试窗口。"""
             if repository == "JobOutboxEvent" and operation == "list":
                 raise PluginUnavailableError("回执存储暂时不可用")
             return call_data(gateway, repository, operation, request)

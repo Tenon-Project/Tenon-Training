@@ -1,3 +1,4 @@
+"""Agent 侧到 Workspace Runtime Gateway 的反向隧道控制面客户端。"""
 from __future__ import annotations
 
 import asyncio
@@ -19,6 +20,8 @@ from .enrollment import capability_report
 
 
 class AgentReverseTunnelClient:
+    """建立一次到网关的反向隧道连接：校验网关证书、应答 challenge 并注册绑定。"""
+
     def __init__(
         self,
         *,
@@ -38,6 +41,25 @@ class AgentReverseTunnelClient:
         capability_checks: dict[str, object] | None = None,
         image_preparation_supported: bool = False,
     ) -> None:
+        """保存网关连接参数、宿主身份、绑定注册表与隧道端点。
+
+        Args:
+            gateway_host: 网关主机名。
+            gateway_port: 网关控制端口。
+            server_hostname: TLS SNI 与证书校验用的主机名。
+            ssl_context: 客户端 TLS 上下文。
+            certificate_verifier: 网关证书校验器。
+            expected_gateway_fingerprint_sha256: 期望的网关证书指纹。
+            host_id: 宿主 ID。
+            host_instance_id: 宿主实例 ID。
+            agent_version: Agent 版本号。
+            agent_digest: Agent 镜像摘要。
+            bindings: 运行时绑定注册表。
+            endpoint: 隧道数据面端点。
+            clock: 时间回调，返回秒级时间戳。
+            capability_checks: 能力检查结果；为 None 时不上报能力报告。
+            image_preparation_supported: 是否声明支持镜像准备能力。
+        """
         self._gateway_host = gateway_host
         self._gateway_port = gateway_port
         self._server_hostname = server_hostname
@@ -56,6 +78,12 @@ class AgentReverseTunnelClient:
         self._writer: asyncio.StreamWriter | None = None
 
     async def run_once(self) -> None:
+        """执行一轮完整的控制面握手：连接、验证书、应答 challenge、注册绑定并进入数据面。
+
+        Raises:
+            ValueError: 宿主架构不受支持、challenge 非法、网关接受回执与预期不符。
+            OSError: 连接或写入失败。
+        """
         reader, writer = await asyncio.open_connection(
             self._gateway_host,
             self._gateway_port,
@@ -142,6 +170,14 @@ class AgentReverseTunnelClient:
             await writer.wait_closed()
 
     def _validate_challenge(self, value: object) -> None:
+        """校验网关 challenge 消息的字段集合、绑定身份与时间窗。
+
+        Args:
+            value: 从控制通道读到的原始消息。
+
+        Raises:
+            ValueError: 字段集合不符、schema/类型不符、宿主身份不匹配，或签发时间超出 30 秒漂移窗口。
+        """
         if not isinstance(value, dict) or set(value) != {
             "schema_version",
             "type",
@@ -161,6 +197,7 @@ class AgentReverseTunnelClient:
             raise ValueError("Gateway challenge binding is invalid")
 
     async def close(self) -> None:
+        """主动关闭当前控制连接；未建立连接时直接返回。"""
         writer = self._writer
         self._writer = None
         if writer is not None:

@@ -10,10 +10,12 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def declared_data_gateway(monkeypatch):
+    """绑定已声明的 worker 插件数据网关。"""
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _request(*, operation: str, subject_id, requester_id: int, project_id, dataset_id, version_id=None):
+    """构造已通过审批的数据集删除重放请求（含 pending_context 快照）。"""
     context = {
         "project_id": str(project_id),
         "dataset_id": str(dataset_id),
@@ -32,6 +34,7 @@ def _request(*, operation: str, subject_id, requester_id: int, project_id, datas
 
 
 def _wire_approved(monkeypatch) -> None:
+    """把审批决策查询桩为「已批准」。"""
     from backend.services import approval_gate
 
     monkeypatch.setattr(
@@ -46,6 +49,7 @@ def _wire_approved(monkeypatch) -> None:
 
 @pytest.mark.django_db(transaction=True)
 def test_approved_dataset_delete_replay_physically_deletes_and_is_idempotent(monkeypatch):
+    """验证已批准的数据集删除重放物理删除且幂等：第二次返回 already_deleted，Outbox 仅一条。"""
     project = F.make_project(owner_user_id=2001)
     version = F.make_dataset_version(project_id=project.id, created_by_id=2001)
     request = _request(
@@ -79,6 +83,7 @@ def test_approved_dataset_delete_replay_physically_deletes_and_is_idempotent(mon
 
 @pytest.mark.django_db(transaction=True)
 def test_approved_dataset_version_replay_rejects_non_member_and_accepts_matching_owner(monkeypatch):
+    """验证版本删除重放拒绝非成员请求者，改为匹配的属主后成功删除。"""
     project = F.make_project(owner_user_id=2002)
     version = F.make_dataset_version(project_id=project.id, created_by_id=2002)
     request = _request(
@@ -106,6 +111,7 @@ def test_approved_dataset_version_replay_rejects_non_member_and_accepts_matching
 
 
 def test_dataset_approval_context_rejects_unknown_fields_and_mismatched_subject():
+    """验证审批上下文解析拒绝未知字段与 subject_id 不匹配数据集的请求。"""
     from backend.services.approval_callback import _parse_dataset_request
 
     dataset_id = str(uuid.uuid4())

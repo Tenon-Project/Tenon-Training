@@ -63,7 +63,7 @@ function takeEditorTab(): Window | null { const tab = reservedTab; reservedTab =
 function closeProject(): void { closeEditorPreparationTab(reservedTab); reservedTab = null; selectedProject.value = null }
 function openProject(project: WorkspaceProject): void {
   if (selectedProject.value) return
-  reservedTab = reserveEditorPreparationTab(t('training_workspace.editor.progress.title', '正在打开编辑器'), t('training_workspace.editor.progress.reservedHint', '工作区正在原页面准备，就绪后将自动打开编辑器。'))
+  reservedTab = reserveEditorPreparationTab(t('training_workspace.editor.progress.title', '正在打开编辑器'), '')
   selectedProject.value = project
 }
 onBeforeUnmount(closeProject)

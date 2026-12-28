@@ -42,7 +42,7 @@ def _job_payload() -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize("compute", [None, {"cpu_cores": 4, "memory_gib": 8, "cpu_model": "Example CPU"}])
+@pytest.mark.parametrize("compute", [None, {"cpu_cores": 4, "memory_gib": 8, "cpu_model": "Example CPU"}, {"cpu_model": "Example CPU"}, {"cpu_architecture": "amd64"}, {"cpu_architecture": "x86_64", "cpu_model": "Example CPU"}, {"cpu_model": "x86_64"}])
 def test_v3_host_adapter_resolves_authoritative_job_runner_and_envelope(compute) -> None:
     from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
@@ -51,7 +51,7 @@ def test_v3_host_adapter_resolves_authoritative_job_runner_and_envelope(compute)
     plugin = SimpleNamespace(
         get_inventory_nodes=lambda: (
             SimpleNamespace(
-                node_id="node-a", status="online", cpu_model="Example CPU",
+                node_id="node-a", status="online", cpu_model="Example CPU", architecture="x86_64",
                 cpu_count=16, memory_bytes=64 * 1024**3,
             ),
         ),
@@ -70,7 +70,7 @@ def test_v3_host_adapter_resolves_authoritative_job_runner_and_envelope(compute)
                 payload["node_constraint_json"]["compute"] = compute
             return payload
         if api_name == "training.env.resolve":
-            return {"kind": "docker", "spec_json": {"docker_image": "python:3.13"}}
+            return {"kind": "docker", "spec_json": {"docker_image": "python:3.13", "cpu_limit_cores": 1.5, "memory_limit_bytes": 3 * 1024**3}}
         raise AssertionError(api_name)
 
     adapter = SchedulerHostAdapterV3(
@@ -101,10 +101,13 @@ def test_v3_host_adapter_resolves_authoritative_job_runner_and_envelope(compute)
 
     assert payload["job_id"] == "job-a"
     assert payload["job_spec"]["env_preset_version_spec"]["kind"] == "docker"
-    if compute:
-        limits = payload["job_spec"]["env_preset_version_spec"]
+    limits = payload["job_spec"]["env_preset_version_spec"]
+    if compute and "cpu_cores" in compute:
         assert limits["cpu_limit_cores"] == 4
         assert limits["memory_limit_bytes"] == 8 * 1024**3
+    else:
+        assert limits["cpu_limit_cores"] == 1.5
+        assert limits["memory_limit_bytes"] == 3 * 1024**3
     assert payload["allocation"]["assignments"] == [{
         "node_uuid": "node-a",
         "gpu_indices": [0],
@@ -504,7 +507,8 @@ def test_v3_host_adapter_preserves_venv_insecure_fallback_authorization() -> Non
     assert isolation_out["fallback_approved_by_user_id"] == 7
 
 
-def test_v3_host_adapter_waits_when_compute_filter_leaves_no_pinnable_node() -> None:
+@pytest.mark.parametrize("compute", [{"cpu_cores": 1, "memory_gib": 1, "cpu_model": "Absent CPU"}, {"cpu_model": "Absent CPU"}, {"cpu_architecture": "aarch64"}, {"cpu_architecture": "aarch64", "cpu_model": "x86_64"}])
+def test_v3_host_adapter_waits_when_compute_filter_leaves_no_pinnable_node(compute) -> None:
     """compute 型号/约束过滤后为空必须是可恢复等待，而不是 TypeError。
 
     回归背景：``_placement`` 曾把过滤后的空 tuple 直接交给
@@ -519,13 +523,13 @@ def test_v3_host_adapter_waits_when_compute_filter_leaves_no_pinnable_node() -> 
     payload = _job_payload()
     payload["node_constraint_json"] = {
         "node_uuids": [],
-        "compute": {"cpu_cores": 1, "memory_gib": 1, "cpu_model": "Absent CPU"},
+        "compute": compute,
     }
     adapter = SchedulerHostAdapterV3(
         SimpleNamespace(
             get_inventory_nodes=lambda: (
                 SimpleNamespace(
-                    node_id="node-a", status="online", cpu_model="Example CPU",
+                    node_id="node-a", status="online", cpu_model="Example CPU", architecture="x86_64",
                     cpu_count=16, memory_bytes=64 * 1024**3,
                 ),
             ),
@@ -538,7 +542,7 @@ def test_v3_host_adapter_waits_when_compute_filter_leaves_no_pinnable_node() -> 
         ),
     )
 
-    with pytest.raises(JobNotDispatchableError, match="在线节点"):
+    with pytest.raises(JobNotDispatchableError, match="在线节点|CPU 架构约束互相冲突"):
         adapter.resolve_job("job-a")
 
 

@@ -442,6 +442,25 @@ def test_monitor_tick_polls_active_execs(in_memory_cache):
     assert dispatched[0][3]["pid"] == 1
 
 
+def test_terminal_cleanup_enqueue_recovers_without_republishing(in_memory_cache):
+    from unittest.mock import Mock
+    from backend import event_handlers
+    from backend.services import state_cache
+
+    plugin = _StubPlugin()
+    plugin.host_enqueue_task = Mock(side_effect=[ConnectionError(), "task-id"])
+    state_cache.save_exec_state("finished", {
+        "handle_id": "finished", "last_known_state": "completed", "cleanup_enqueue_pending": True,
+    })
+    state_cache.add_active_exec("finished")
+    assert event_handlers.monitor_tick_handler(plugin, {})["errors"] == 1
+    assert "finished" in state_cache.list_active_execs()
+    assert event_handlers.monitor_tick_handler(plugin, {})["errors"] == 0
+    assert "finished" not in state_cache.list_active_execs()
+    assert not plugin.published
+    assert plugin.host_enqueue_task.call_count == 2
+
+
 def test_monitor_tick_recovers_active_process_after_cache_loss(in_memory_cache):
     """Redis 全失后重建索引，脱敏材料缺失时保持安全等待，不探测或清理。"""
     from backend.event_handlers import monitor_tick_handler

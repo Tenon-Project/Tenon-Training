@@ -1,3 +1,10 @@
+"""训练核心插件的请求体解析与字段形状校验层。
+
+集中提供类型化解析器：未知字段一律拒绝、必填与长度/范围严格校验、
+数值拒绝隐式转换（布尔不算整数、十进制拒绝非有限值），并覆盖 GPU/
+执行槽资源请求、节点约束、重试策略、复现包与流水线步骤规格等领域结构。
+"""
+
 from __future__ import annotations
 
 import json
@@ -7,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, List, Mapping, Optional, Set
 
 from .artifact_delivery import parse_artifact_inputs, parse_artifact_outputs
+from .cpu_identity import legacy_cpu_architecture, normalize_cpu_architecture
 from .exceptions import (
     MissingFieldError,
     UnknownFieldError,
@@ -15,6 +23,19 @@ from .exceptions import (
 
 
 def parse_body(raw: Any) -> dict:
+    """把原始请求体归一为 JSON 对象字典。
+
+    None 视为空请求体；字节串与文本按 UTF-8 解码后解析 JSON。
+
+    Args:
+        raw: 原始请求体，可为 None、字典、字节串或文本。
+
+    Returns:
+        JSON 对象字典；raw 为 None 时返回空字典。
+
+    Raises:
+        ValidationError: 请求体不是合法 JSON，或解析结果不是 JSON 对象。
+    """
     if raw is None:
         return {}
     if isinstance(raw, dict):
@@ -37,6 +58,17 @@ def enforce_field_shape(
     allowed: Iterable[str],
     required: Iterable[str] = (),
 ) -> None:
+    """校验请求体字段形状：先拒绝未知字段，再检查必填字段。
+
+    Args:
+        body: 待校验的请求体映射。
+        allowed: 允许的字段名集合。
+        required: 必填字段名集合；取值为 None 或空串同样视为缺失。
+
+    Raises:
+        UnknownFieldError: 出现允许集合之外的字段。
+        MissingFieldError: 必填字段缺失或为空。
+    """
     allowed_set: Set[str] = set(allowed)
     keys = set(body.keys())
     unknown = keys - allowed_set
@@ -51,6 +83,18 @@ _UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 
 
 def parse_uuid(value: Any, field_name: str) -> str:
+    """解析必填 UUID 字段并归一为标准文本形式。
+
+    Args:
+        value: 原始值，可为 uuid.UUID 实例或 UUID 文本。
+        field_name: 字段名，用于错误信息定位。
+
+    Returns:
+        UUID 的标准文本表示。
+
+    Raises:
+        ValidationError: 值为 None、不是字符串或不匹配 UUID 格式。
+    """
     if value is None:
         raise ValidationError(f'{field_name} 必填')
     if isinstance(value, uuid.UUID):
@@ -61,12 +105,27 @@ def parse_uuid(value: Any, field_name: str) -> str:
 
 
 def parse_optional_uuid(value: Any, field_name: str) -> Optional[str]:
+    """解析可选 UUID 字段；None 或空串返回 None，否则按必填 UUID 校验。"""
     if value in (None, ''):
         return None
     return parse_uuid(value, field_name)
 
 
 def parse_str(value: Any, field_name: str, *, max_length: int = 1024, allow_blank: bool = False) -> str:
+    """解析必填字符串字段，校验类型、空白与长度上限。
+
+    Args:
+        value: 原始值。
+        field_name: 字段名，用于错误信息定位。
+        max_length: 允许的最大字符数。
+        allow_blank: 是否允许纯空白串。
+
+    Returns:
+        原样返回的字符串，不做 strip 归一。
+
+    Raises:
+        ValidationError: 值为 None、不是字符串、为空白或超长。
+    """
     if value is None:
         raise ValidationError(f'{field_name} 必填')
     if not isinstance(value, str):
@@ -79,12 +138,32 @@ def parse_str(value: Any, field_name: str, *, max_length: int = 1024, allow_blan
 
 
 def parse_optional_str(body: Mapping[str, Any], field_name: str, *, max_length: int = 1024) -> Optional[str]:
+    """从请求体读取可选字符串字段；字段缺失或为 None 时返回 None。
+
+    与 parse_str 的差别是允许空白串，便于前端把「清空该字段」表达为空串。
+    """
     if field_name not in body or body[field_name] is None:
         return None
     return parse_str(body[field_name], field_name, max_length=max_length, allow_blank=True)
 
 
 def parse_int(value: Any, field_name: str, *, minimum: Optional[int] = None, maximum: Optional[int] = None) -> int:
+    """解析必填整数字段，可附带上下界。
+
+    显式拒绝布尔值，避免 True / False 被 int() 静默转成 1 / 0。
+
+    Args:
+        value: 原始值，可为整数或可转整数的文本。
+        field_name: 字段名，用于错误信息定位。
+        minimum: 下界（含）；None 表示不限制。
+        maximum: 上界（含）；None 表示不限制。
+
+    Returns:
+        解析后的整数。
+
+    Raises:
+        ValidationError: 值为布尔、无法转整数或超出上下界。
+    """
     if isinstance(value, bool):
         raise ValidationError(f'{field_name} 必须是整数（不能是布尔值）')
     if not isinstance(value, int):
@@ -119,18 +198,21 @@ def parse_decimal(value: Any, field_name: str, *, minimum: Optional[Decimal] = N
 
 
 def parse_optional_decimal(body: Mapping[str, Any], field_name: str, *, minimum: Optional[Decimal] = None) -> Optional[Decimal]:
+    """从请求体读取可选十进制字段；字段缺失或为 None 时返回 None。"""
     if field_name not in body or body[field_name] is None:
         return None
     return parse_decimal(body[field_name], field_name, minimum=minimum)
 
 
 def parse_bool(value: Any, field_name: str) -> bool:
+    """解析必填布尔字段，拒绝 0 / 1 与文本等隐式真值写法。"""
     if not isinstance(value, bool):
         raise ValidationError(f'{field_name} 必须是布尔值')
     return value
 
 
 def parse_json_object(value: Any, field_name: str) -> dict:
+    """解析 JSON 对象字段；None 归一为空字典，非对象类型则拒绝。"""
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -139,6 +221,20 @@ def parse_json_object(value: Any, field_name: str) -> dict:
 
 
 def parse_str_list(value: Any, field_name: str, *, item_max_length: int = 1024, max_items: int = 1024) -> List[str]:
+    """解析字符串数组字段，逐项校验元素长度并限制数组规模。
+
+    Args:
+        value: 原始值，None 归一为空列表。
+        field_name: 字段名，元素级错误信息会带下标。
+        item_max_length: 单个元素允许的最大字符数。
+        max_items: 数组元素数量上限。
+
+    Returns:
+        字符串列表；value 为 None 时返回空列表。
+
+    Raises:
+        ValidationError: 不是数组、元素过多、某元素为空或超长。
+    """
     if value is None:
         return []
     if not isinstance(value, list):
@@ -152,7 +248,21 @@ def parse_str_list(value: Any, field_name: str, *, item_max_length: int = 1024, 
 
 
 def parse_string_map(value: Any, field_name: str, *, key_max_length: int = 160, value_max_length: int = 4096, max_items: int = 256) -> dict[str, str]:
-    """Parse a bounded string map without allowing opaque nested values."""
+    """解析有界的字符串映射，禁止嵌套对象等不透明值。
+
+    Args:
+        value: 原始值，None 归一为空字典。
+        field_name: 字段名，用于错误信息定位。
+        key_max_length: 键允许的最大字符数。
+        value_max_length: 值允许的最大字符数（值允许为空串）。
+        max_items: 键值对数量上限。
+
+    Returns:
+        键与值均为字符串的字典。
+
+    Raises:
+        ValidationError: 不是对象、条目过多、键为空或超长、值超长。
+    """
     obj = parse_json_object(value, field_name)
     if len(obj) > max_items:
         raise ValidationError(f'{field_name} 元素过多')
@@ -165,6 +275,19 @@ def parse_string_map(value: Any, field_name: str, *, key_max_length: int = 160, 
 
 
 def parse_uuid_list(value: Any, field_name: str, *, max_items: int = 1024) -> List[str]:
+    """解析 UUID 数组字段，逐项校验格式并限制数组规模。
+
+    Args:
+        value: 原始值，None 归一为空列表。
+        field_name: 字段名，元素级错误信息会带下标。
+        max_items: 数组元素数量上限。
+
+    Returns:
+        UUID 标准文本列表；value 为 None 时返回空列表。
+
+    Raises:
+        ValidationError: 不是数组、元素过多或某元素不是合法 UUID。
+    """
     if value is None:
         return []
     if not isinstance(value, list):
@@ -184,6 +307,22 @@ RETRY_POLICY_FAILURE_TYPES = {'infrastructure'}
 
 
 def parse_gpu_request(value: Any) -> dict:
+    """解析并归一任务提交时的加速器 / 执行槽资源请求。
+
+    先做字段白名单校验，再逐项校验数量、显式型号与显式厂商；kind='cpu'
+    时强制单节点执行槽形态：数量恒为 1、厂商固定为 'cpu'、不申请显存、
+    禁用 MIG 切片与 GPU 型号。
+
+    Args:
+        value: 原始 gpu_request 对象。
+
+    Returns:
+        归一后的资源请求字典；model 为空时不出现在结果中。
+
+    Raises:
+        UnknownFieldError: 出现白名单之外的字段。
+        ValidationError: 字段类型、取值或 CPU 形态约束不符。
+    """
     obj = parse_json_object(value, 'gpu_request')
     unknown = set(obj.keys()) - GPU_REQUEST_ALLOWED
     if unknown:
@@ -231,20 +370,63 @@ def parse_gpu_request(value: Any) -> dict:
 
 
 def parse_compute_request(value: Any) -> dict:
-    obj = parse_json_object(value, 'node_constraint.compute')
-    unknown = set(obj) - {'cpu_cores', 'memory_gib', 'cpu_model'}
+    """解析节点约束中的 CPU 型号 / 架构约束与算力配额。
+
+    型号与架构约束独立于显式 CPU / 内存配额：只给型号或架构而不给配额时，
+    直接返回该约束而不补配额数值，由已发布预设与用户池的自动限制兜底；
+    一旦给出配额就必须是界内整数。显式架构与型号推导出的历史架构冲突时拒绝。
+
+    Args:
+        value: 原始 node_constraint.compute 对象。
+
+    Returns:
+        归一后的约束字典，cpu_architecture 已归一为标准写法。
+
+    Raises:
+        UnknownFieldError: 出现白名单之外的字段。
+        ValidationError: 型号或架构含控制符 / 首尾空白、架构互相冲突、配额越界。
+    """
+    obj = dict(parse_json_object(value, 'node_constraint.compute'))
+    unknown = set(obj) - {'cpu_cores', 'memory_gib', 'cpu_model', 'cpu_architecture'}
     if unknown:
         raise UnknownFieldError({f'node_constraint.compute.{key}' for key in unknown})
-    for name, maximum in [('cpu_cores', 65536), ('memory_gib', 1048576)]:
-        if type(obj.get(name)) is not int or not 1 <= obj[name] <= maximum:
-            raise ValidationError(f'node_constraint.compute.{name} 必须为 1 到 {maximum} 之间的整数')
     model = parse_str(obj.get('cpu_model', ''), 'node_constraint.compute.cpu_model', max_length=256, allow_blank=True)
     if model != model.strip() or any(ord(char) < 32 or ord(char) == 127 for char in model):
         raise ValidationError('node_constraint.compute.cpu_model 无效')
+    # 型号约束与显式 CPU/内存配额独立；未填写数值时沿用已发布预设和用户池的自动限制。
+    arch = parse_str(obj.get('cpu_architecture', ''), 'node_constraint.compute.cpu_architecture', max_length=64, allow_blank=True)
+    if arch != arch.strip() or any(ord(char) < 32 or ord(char) == 127 for char in arch):
+        raise ValidationError('node_constraint.compute.cpu_architecture 无效')
+    if arch:
+        obj['cpu_architecture'] = normalize_cpu_architecture(arch)
+        legacy_arch = legacy_cpu_architecture(model)
+        if legacy_arch and obj['cpu_architecture'] != legacy_arch:
+            raise ValidationError('CPU 架构约束互相冲突')
+    if 'cpu_cores' not in obj and 'memory_gib' not in obj and (model or arch):
+        return {**({'cpu_model': model} if model else {}), **({'cpu_architecture': obj['cpu_architecture']} if arch else {})}
+    for name, maximum in [('cpu_cores', 65536), ('memory_gib', 1048576)]:
+        if type(obj.get(name)) is not int or not 1 <= obj[name] <= maximum:
+            raise ValidationError(f'node_constraint.compute.{name} 必须为 1 到 {maximum} 之间的整数')
     return dict(obj)
 
 
 def parse_job_node_constraint(value: Any) -> dict:
+    """解析任务节点约束：候选节点集合、按节点卡数映射与算力约束。
+
+    node_uuids 去重后排序以保证约束的确定性表达；gpu_counts 校验节点 UUID
+    合法性并把键归一为 UUID 文本；白名单内的历史别名键（cores、cpu_count、
+    ram_gb、disk_gb 等）原样透传由下游解释，白名单外字段仍拒绝。
+
+    Args:
+        value: 原始 node_constraint 对象。
+
+    Returns:
+        归一后的节点约束字典。
+
+    Raises:
+        UnknownFieldError: 出现白名单之外的字段。
+        ValidationError: 节点 UUID 非法、重复、卡数映射规模越界或算力约束非法。
+    """
     obj = parse_json_object(value, 'node_constraint')
     unknown = set(obj) - {
         'node_uuids', 'gpu_counts', 'compute',
@@ -277,6 +459,21 @@ def parse_job_node_constraint(value: Any) -> dict:
 
 
 def parse_retry_policy(value: Any) -> dict:
+    """解析任务重试策略；未提供时返回关闭状态下的默认策略。
+
+    目前仅支持基础设施类失败自动重试；enabled 为真时 max_attempts 必须大于 0，
+    failure_types 为空时回落到 infrastructure。
+
+    Args:
+        value: 原始 retry_policy 对象，None 表示未配置。
+
+    Returns:
+        归一后的重试策略字典。
+
+    Raises:
+        UnknownFieldError: 出现白名单之外的字段。
+        ValidationError: 类型或取值不符、失败类型不支持、开启却无重试次数。
+    """
     if value is None:
         return {
             'enabled': False,
@@ -314,6 +511,18 @@ REPRO_BUNDLE_ALLOWED = {'git_commit_sha', 'image_digest', 'seed'}
 
 
 def parse_repro_bundle(value: Any) -> dict:
+    """解析复现包输入：代码提交、镜像摘要与随机种子。
+
+    Args:
+        value: 原始 repro_bundle 对象。
+
+    Returns:
+        归一后的复现包字典，三个字段恒定出现。
+
+    Raises:
+        UnknownFieldError: 出现白名单之外的字段。
+        ValidationError: 字段类型或长度不符。
+    """
     obj = parse_json_object(value, 'repro_bundle')
     unknown = set(obj.keys()) - REPRO_BUNDLE_ALLOWED
     if unknown:
@@ -339,7 +548,21 @@ PIPELINE_GPU_REQUEST_ALLOWED = GPU_REQUEST_ALLOWED
 
 
 def parse_pipeline_gpu_request(value: Any) -> dict:
-    """Accept an incomplete GPU draft, while validating every supplied field."""
+    """接受未填完的 GPU 请求草稿，但严格校验每个已填写的字段。
+
+    流水线定义要经历多轮界面编辑，因此草稿允许缺字段；一旦提供某字段，
+    其类型与取值就是严格的，白名单外字段仍拒绝。
+
+    Args:
+        value: 原始 job_spec_json.gpu_request 对象。
+
+    Returns:
+        仅含已提供字段的字典。
+
+    Raises:
+        UnknownFieldError: 出现白名单之外的字段。
+        ValidationError: 已提供字段的类型或取值不符。
+    """
     obj = parse_json_object(value, 'job_spec_json.gpu_request')
     unknown = set(obj.keys()) - PIPELINE_GPU_REQUEST_ALLOWED
     if unknown:
@@ -380,11 +603,20 @@ def validate_entrypoint(value: Any, field: str, *, allow_blank: bool = False) ->
 
 
 def parse_pipeline_job_spec(value: Any) -> dict:
-    """Normalize the persisted pipeline step job spec.
+    """归一持久化的流水线步骤任务规格。
 
-    Pipeline definitions are edited over several UI passes, so optional runtime
-    references are allowed to be absent while the DAG is being designed. Once a
-    field is supplied, however, its shape and nested field names are strict.
+    流水线定义要经历多轮界面编辑，因此在 DAG 设计阶段允许可选的运行期引用
+    缺省；但字段一旦提供，其形状与嵌套字段名就是严格的。
+
+    Args:
+        value: 原始 job_spec_json 对象。
+
+    Returns:
+        仅含已提供字段的归一字典；产物输入 / 输出已转为载荷形式。
+
+    Raises:
+        UnknownFieldError: 出现白名单之外的字段。
+        ValidationError: 字段类型、取值或嵌套结构解析失败。
     """
     obj = parse_json_object(value, 'job_spec_json')
     unknown = set(obj.keys()) - PIPELINE_JOB_SPEC_ALLOWED
@@ -443,6 +675,18 @@ def parse_pipeline_job_spec(value: Any) -> dict:
 
 
 def parse_pipeline_edge(value: Mapping[str, object], *, index: int = 0) -> dict[str, str]:
+    """解析流水线依赖边，校验两端步骤键非空且不含未知字段。
+
+    Args:
+        value: 原始依赖边映射。
+        index: 依赖边下标，用于错误信息定位。
+
+    Returns:
+        含 from_step_key 与 to_step_key 的字典，两端已去除首尾空白。
+
+    Raises:
+        ValidationError: 不是映射、含未知字段或任一端为空。
+    """
     if not isinstance(value, Mapping):
         raise ValidationError(f'依赖边[{index}] 必须是 JSON 对象')
     unknown = set(value) - {'from_step_key', 'to_step_key'}
@@ -458,6 +702,19 @@ def parse_pipeline_edge(value: Mapping[str, object], *, index: int = 0) -> dict[
 
 
 def parse_pipeline_step(value: Any, *, index: int | None = None) -> dict:
+    """解析流水线步骤定义并递归归一其任务规格。
+
+    Args:
+        value: 原始步骤映射。
+        index: 步骤下标，用于错误信息定位；None 时标签不带下标。
+
+    Returns:
+        归一后的步骤字典，job_spec_json 已递归归一，name 缺省回落 step_key。
+
+    Raises:
+        UnknownFieldError: 出现白名单之外的字段。
+        ValidationError: 字段类型或任务规格解析失败。
+    """
     label = f'步骤[{index}]' if index is not None else '步骤'
     if not isinstance(value, Mapping):
         raise ValidationError(f'{label} 必须是 JSON 对象')

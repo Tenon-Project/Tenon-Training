@@ -1,3 +1,4 @@
+"""训练产物测试：检查点登记与标注、软删除、下载 URL、保留策略清理与 Runner 产物就绪。"""
 from __future__ import annotations
 
 import pytest
@@ -9,10 +10,19 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_submission_plugin(monkeypatch):
+    """绑定已声明的 worker 插件。"""
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _submitted_job(user_id: int = 701):
+    """构造已提交的训练任务，返回项目/实验/环境与作业四元组。
+
+    Args:
+        user_id: 归属用户 ID。
+
+    Returns:
+        项目、实验、环境预设版本与作业记录四元组。
+    """
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
     exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
@@ -29,6 +39,7 @@ def _submitted_job(user_id: int = 701):
 
 @pytest.mark.django_db(transaction=True)
 def test_register_checkpoint_artifact_and_list():
+    """验证注册检查点产物后列表返回步数投影与上报来源标注。"""
     _, _, _, job = _submitted_job()
     from backend.services import artifacts
 
@@ -55,6 +66,7 @@ def test_register_checkpoint_artifact_and_list():
 
 @pytest.mark.django_db(transaction=True)
 def test_checkpoint_step_projection_retains_record_and_distinguishes_unknown_and_reported_zero():
+    """验证检查点步数投影区分文件名推断、未知与上报零值，且不回写数据库。"""
     _, _, _, job = _submitted_job(user_id=742)
     from backend.services import artifacts
     from backend.api.artifacts import _parse_checkpoint
@@ -90,6 +102,7 @@ def test_checkpoint_step_projection_retains_record_and_distinguishes_unknown_and
 
 @pytest.mark.django_db(transaction=True)
 def test_mark_checkpoint_latest_and_best_are_job_local():
+    """验证最新/最优检查点标记限定在任务内，重复标记幂等且事件去重。"""
     _, _, _, job = _submitted_job(user_id=702)
     a1 = F.make_artifact(job=job, object_key=f'checkpoints/{job.id}/step-1.pt', created_by_user_id=702)
     a2 = F.make_artifact(job=job, object_key=f'checkpoints/{job.id}/step-2.pt', created_by_user_id=702)
@@ -127,6 +140,7 @@ def test_mark_checkpoint_latest_and_best_are_job_local():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_artifact_soft_deletes_and_removes_checkpoint():
+    """验证产物软删除：任务产出物拒绝单独删除，用户上传产物可注销并级联移除检查点。"""
     from training_core_test_security import bootstrap_plain_user, grant_permissions
     from backend import _get_plugin
     owner, _ = bootstrap_plain_user('checkpoint-delete-owner')
@@ -143,7 +157,7 @@ def test_delete_artifact_soft_deletes_and_removes_checkpoint():
     artifact.refresh_from_db()
     assert artifact.deleted is False
     assert F.get_model('Checkpoint').objects.filter(artifact_id=artifact.id).count() == 1
-    # Only an independently registered user artifact can be deregistered.
+    # 仅独立登记的用户产物允许注销。
     artifact.source = 'user'
     artifact.save(update_fields=['source'])
 
@@ -156,6 +170,7 @@ def test_delete_artifact_soft_deletes_and_removes_checkpoint():
 
 @pytest.mark.django_db(transaction=True)
 def test_artifact_download_url_uses_presigned_get_and_bounds_expiry(monkeypatch):
+    """验证产物下载走预签名 GET 且有效期受限，超限被拒绝。"""
     _, _, _, job = _submitted_job(user_id=710)
     artifact = F.make_artifact(job=job, object_key=f'checkpoints/{job.id}/step-download.pt', created_by_user_id=710)
     from backend.exceptions import ValidationError
@@ -164,10 +179,14 @@ def test_artifact_download_url_uses_presigned_get_and_bounds_expiry(monkeypatch)
     calls = []
 
     class _Storage:
+        """产物存储桩：仅允许探测与预签名下载。"""
+
         def head(self, key: str):
+            """返回对象探测结果，未知对象返回 None。"""
             return {'key': key} if key == artifact.object_key else None
 
         def presigned_get(self, key: str, *, expires_seconds: int):
+            """记录调用并返回预签名下载地址。"""
             calls.append((key, expires_seconds))
             return f'https://s3.test/{key}?expires={expires_seconds}'
 
@@ -185,6 +204,7 @@ def test_artifact_download_url_uses_presigned_get_and_bounds_expiry(monkeypatch)
 
 @pytest.mark.django_db(transaction=True)
 def test_cleanup_latest_only_deletes_non_latest_checkpoint_artifact(monkeypatch):
+    """验证 latest_only 保留策略只清理非最新检查点产物，最新与用户产物受保护。"""
     _, _, _, job = _submitted_job(user_id=711)
     old_artifact = F.make_artifact(
         job=job,
@@ -237,6 +257,7 @@ def test_cleanup_latest_only_deletes_non_latest_checkpoint_artifact(monkeypatch)
 
 @pytest.mark.django_db(transaction=True)
 def test_cleanup_ttl_uses_artifact_metadata_and_supports_dry_run(monkeypatch):
+    """验证 TTL 保留策略按元数据过期清理且支持 dry_run 预演。"""
     _, _, _, job = _submitted_job(user_id=712)
     old_artifact = F.make_artifact(
         job=job,
@@ -283,6 +304,7 @@ def test_cleanup_ttl_uses_artifact_metadata_and_supports_dry_run(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_cleanup_artifacts_handler_rejects_unknown_fields():
+    """验证清理处理器拒绝未知字段与非法类型。"""
     from backend.services import artifacts
 
     result = artifacts.cleanup_artifacts_handler({'limit': 10, 'surprise': True})
@@ -296,6 +318,7 @@ def test_cleanup_artifacts_handler_rejects_unknown_fields():
 
 @pytest.mark.django_db(transaction=True)
 def test_resume_checkpoint_must_exist_and_match_project():
+    """验证断点续训检查点必须属于源作业所在项目，跨项目被 IDOR 拒绝。"""
     _, _, _, source_job = _submitted_job(user_id=704)
     other_project, _, _, other_job = _submitted_job(user_id=705)
     other_artifact = F.make_artifact(job=other_job, object_key=f'checkpoints/{other_job.id}/step-1.pt', created_by_user_id=705)
@@ -311,6 +334,7 @@ def test_resume_checkpoint_must_exist_and_match_project():
 
 @pytest.mark.django_db(transaction=True)
 def test_model_version_and_evaluation_registration():
+    """验证注册模型版本与离线评估并可查询。"""
     _, _, _, job = _submitted_job(user_id=706)
     artifact = F.make_artifact(job=job, artifact_type='model', object_key=f'models/{job.id}/model.bin', created_by_user_id=706)
     from backend.services import artifacts
@@ -336,6 +360,7 @@ def test_model_version_and_evaluation_registration():
 
 @pytest.mark.django_db(transaction=True)
 def test_artifact_object_key_rejects_path_traversal():
+    """验证产物 object_key 拒绝路径穿越。"""
     _, _, _, job = _submitted_job(user_id=707)
     from backend.exceptions import ValidationError
     from backend.services import artifacts
@@ -352,6 +377,7 @@ def test_artifact_object_key_rejects_path_traversal():
 
 @pytest.mark.django_db(transaction=True)
 def test_runner_artifact_ready_registers_log_artifact_idempotently():
+    """验证 runner 日志产物就绪事件幂等登记为 log 产物。"""
     _, _, _, job = _submitted_job(user_id=708)
     from src.plugin_sdk.events import PluginEvent
     from backend.services import artifacts
@@ -386,6 +412,7 @@ def test_runner_artifact_ready_registers_log_artifact_idempotently():
 
 @pytest.mark.django_db(transaction=True)
 def test_runner_artifact_ready_registers_checkpoint_and_strips_plugin_prefix():
+    """验证 runner 检查点就绪事件登记并剥离插件路径前缀。"""
     _, _, _, job = _submitted_job(user_id=709)
     from backend.services import artifacts
 
@@ -464,6 +491,7 @@ def test_tensorboard_artifact_registers_event_file_for_ingest(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_tensorboard_event_file_failure_rolls_back_artifact_and_outbox(monkeypatch):
+    """验证事件文件写入失败时产物登记与 outbox 事件整体回滚。"""
     _, _, _, job = _submitted_job(user_id=713)
     from src.apps.plugin.core.data_repository import PluginDataRepository
     from backend.services import artifacts
@@ -471,6 +499,7 @@ def test_tensorboard_event_file_failure_rolls_back_artifact_and_outbox(monkeypat
     original_create = PluginDataRepository._create
 
     def fail_event_file_create(repository, grant, request):
+        """桩：TensorBoardEventFile 创建时注入失败。"""
         if grant.name == 'TensorBoardEventFile':
             raise RuntimeError('event file write failed')
         return original_create(repository, grant, request)
@@ -559,11 +588,17 @@ def test_runner_artifact_inputs_resolves_venv_code_snapshot_as_service_actor(mon
     from backend.services import artifact_delivery
 
     class _Storage:
+        """存储桩：返回预签名下载地址。"""
+
         def presigned_get(self, key: str, *, expires_seconds: int, absolute: bool = False):
+            """返回预签名 URL。"""
             return f'https://s3.test/{key}?expires={expires_seconds}'
 
     class _Plugin:
+        """插件桩：转发存储预签名调用。"""
+
         def host_storage_presigned_get(self, key: str, **kwargs):
+            """返回预签名 URL。"""
             return f'https://s3.test/{key}'
 
     import backend

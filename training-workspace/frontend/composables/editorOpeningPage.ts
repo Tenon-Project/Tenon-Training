@@ -99,12 +99,16 @@ export function renderEditorOpeningPage(tab: Window, title: string, description:
   brand.append(mark, doc.createTextNode('Tenon'))
   const heading = doc.createElement('h1')
   heading.textContent = title
-  const hint = doc.createElement('p')
-  hint.textContent = description
   const progress = doc.createElement('progress')
   progress.setAttribute('aria-label', title)
   main.setAttribute('role', 'status')
   main.setAttribute('aria-live', 'polite')
-  main.append(brand, heading, hint, progress)
+  main.append(brand, heading)
+  if (description) {
+    const hint = doc.createElement('p')
+    hint.textContent = description
+    main.append(hint)
+  }
+  main.append(progress)
   doc.body.replaceChildren(main)
 }

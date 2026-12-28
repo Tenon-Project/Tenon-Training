@@ -1,4 +1,4 @@
-"""Dataset versioning tests."""
+"""数据集版本管理：新版本保留历史、重复约束与跨项目拒绝。"""
 from __future__ import annotations
 
 import pytest
@@ -8,11 +8,13 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def declared_dataset_plugin(monkeypatch):
+    """绑定已声明的 worker 插件数据网关。"""
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 @pytest.mark.django_db(transaction=True)
 def test_new_dataset_version_keeps_prior_intact():
+    """验证新版本创建后历史版本完整保留且按时间倒序可查。"""
     F.make_user_pool(user_id=400, total=None)
     project = F.make_project(owner_user_id=400, pool_total='100')
 
@@ -43,6 +45,7 @@ def test_new_dataset_version_keeps_prior_intact():
 
 @pytest.mark.django_db(transaction=True)
 def test_duplicate_version_string_per_dataset_rejected():
+    """验证同一数据集内版本号重复时创建被 Conflict 拒绝。"""
     F.make_user_pool(user_id=401, total=None)
     project = F.make_project(owner_user_id=401, pool_total='100')
 
@@ -67,6 +70,7 @@ def test_duplicate_version_string_per_dataset_rejected():
 
 @pytest.mark.django_db(transaction=True)
 def test_duplicate_content_hash_per_dataset_rejected():
+    """验证同一数据集内内容哈希重复时创建被 Conflict 拒绝。"""
     F.make_user_pool(user_id=402, total=None)
     project = F.make_project(owner_user_id=402, pool_total='100')
 
@@ -91,6 +95,7 @@ def test_duplicate_content_hash_per_dataset_rejected():
 
 @pytest.mark.django_db(transaction=True)
 def test_invalid_content_hash_format_rejected():
+    """验证非 SHA-256 格式的 content_hash 在创建时被拒绝。"""
     F.make_user_pool(user_id=403, total=None)
     project = F.make_project(owner_user_id=403, pool_total='100')
 
@@ -109,6 +114,7 @@ def test_invalid_content_hash_format_rejected():
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_dataset_version_denies_cross_project():
+    """验证跨项目解析数据集版本被 IDORError 拒绝。"""
     F.make_user_pool(user_id=404, total=None)
     F.make_user_pool(user_id=405, total=None)
     project = F.make_project(owner_user_id=404, pool_total='100')
@@ -129,6 +135,7 @@ def test_resolve_dataset_version_denies_cross_project():
 
 @pytest.mark.django_db(transaction=True)
 def test_duplicate_dataset_name_per_project_rejected():
+    """验证同一项目内数据集重名时创建被 Conflict 拒绝。"""
     F.make_user_pool(user_id=406, total=None)
     project = F.make_project(owner_user_id=406, pool_total='100')
 

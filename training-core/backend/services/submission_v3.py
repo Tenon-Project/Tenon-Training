@@ -291,7 +291,7 @@ class SubmissionV3Service:
         if compute and runner_kind not in {"docker", "venv"}:
             raise ValidationError("当前运行环境不支持 CPU 和内存限额")
         if compute and runner_kind == "venv" and (
-            compute["cpu_cores"] > 32 or compute["memory_gib"] > 1024
+            compute.get("cpu_cores", 0) > 32 or compute.get("memory_gib", 0) > 1024
         ):
             raise ValidationError("Venv 任务每节点最多支持 32 vCPU 和 1024 GiB 内存")
         if compute:
@@ -303,9 +303,10 @@ class SubmissionV3Service:
                 enforce_user_pool_resource_limits(
                     user_pool,
                     node_constraint={
-                        "cpu_cores": compute["cpu_cores"],
-                        "memory_gb": compute["memory_gib"],
+                        **({"cpu_cores": compute["cpu_cores"], "memory_gb": compute["memory_gib"]}
+                           if "cpu_cores" in compute else {}),
                         "cpu_model": compute.get("cpu_model") or user_pool.cpu_model,
+                        "cpu_architecture": compute.get("cpu_architecture"),
                     },
                     runner_kind=runner_kind,
                 )

@@ -1032,6 +1032,44 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     expect(post.mock.calls[0][0]).toContain('/76805f10-386a-46b1-b94e-eddf28a813b4/start')
   })
 
+  it('卡片分隔环境与运行池，隐藏内部私有会话名但保留完整名称供查看', async () => {
+    const catalog = makeAdminCatalog()
+    const names = [
+      'private-editor-12-v2-uBRYwFcCXmWh2yBeKjxo1-long',
+      'private-editor-15-bbee84142-46a4-541d-96b1-87c53588ab99',
+      'private-editor-9-custom-long-workspace-name-to-retain',
+    ]
+    catalog.items = catalog.items.map((item, index) => ({
+      ...item,
+      name: names[index],
+      resource_class: index < 2 ? 'private-editor-default' : 'standard-2c4g',
+      runtime_pool_name: 'Panel Local',
+      runtime_placement_available: true,
+    }))
+    const baseGet = defaultGet()
+    const get = vi.fn(async (url: string) => url.endsWith('/admin/workspaces') ? catalog : baseGet(url))
+    const { wrapper } = mountManager({ get })
+    await flushPromises()
+
+    const cards = wrapper.findAll('.workspace-card')
+    expect(cards).toHaveLength(3)
+    for (const card of cards) {
+      expect(card.get('.workspace-card__meta-pool').text()).toBe('Panel Local')
+      expect(card.get('.workspace-card__meta-placement').text()).toBe('(已分配)')
+    }
+    for (const [index, card] of cards.entries()) {
+      const environment = card.get('.workspace-card__meta-environment')
+      expect(environment.attributes('title')).toBe(`code-server v3 · ${names[index]}`)
+      expect(environment.text()).toContain('code-server v3')
+      if (index < 2) {
+        expect(environment.find('.workspace-card__meta-session').exists()).toBe(false)
+      } else {
+        expect(environment.get('.workspace-card__meta-session').text()).toContain(names[index])
+      }
+    }
+    wrapper.unmount()
+  })
+
   it('默认进入卡片视图，不含多选框，通过 SSE 遥测接口展示资源使用率且 GPU 按需显示', async () => {
     const baseGet = defaultGet()
     const get = vi.fn(async (url: string) => {

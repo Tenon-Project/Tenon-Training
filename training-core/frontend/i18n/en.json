@@ -120,6 +120,7 @@
       }
     },
     "common": {
+      "retry": "Retry",
       "empty": "-",
       "unset": "Unset",
       "loading": "Loading...",
@@ -1953,6 +1954,7 @@
         "cpuUnavailable": "No online nodes available for CPU jobs",
         "entrypointTooLong": "Normalized entrypoint command must not exceed 500 characters",
         "datasetRequired": "A dataset version is required when a consumption profile is selected",
+        "runtimeInvalid": "Enter a valid runtime (0.01 to the allowed maximum).",
         "capacityLoading": "Reading cluster resources, please wait",
         "capacityError": "Unable to read cluster resources, please retry later",
         "blockedTitle": "Cannot submit yet. Complete the following first:"
@@ -2013,6 +2015,8 @@
         "manualNodes": "Specify nodes",
         "nodes": "Training nodes",
         "cpuModel": "CPU model",
+        "cpuArchitecture": "CPU architecture",
+        "cpuModelUnknown": "Not collected",
         "cpuCount": "vCPU",
         "ram": "Memory",
         "nodeGpuCount": "GPU count",
@@ -2879,6 +2883,7 @@
       "defaultHead": "Default branch"
     },
     "datasetFileTree": {
+      "more": "Load more",
       "parentDirectory": "Parent Directory",
       "loading": "Loading file list...",
       "summary": "{count} files, {size}",
@@ -3148,6 +3153,9 @@
         "newVersion": "Add a new runtime version to the current environment preset"
       },
       "currentPreset": "Current Environment Preset",
+      "runnerLoading": "Loading runtimes…",
+      "runnerLoadFailed": "Could not load runtimes. Reopen the dialog to retry.",
+      "noRunners": "No runtimes available. Enable a runner plugin first.",
       "fields": {
         "name": "Preset Name",
         "preset": "Environment Preset",
@@ -5682,7 +5690,6 @@
       "state": {
         "loading": "Loading repository content…",
         "openingEditor": "Preparing your editor…",
-        "openingEditorHint": "The editor will open automatically when ready.",
         "emptyDirectory": "This directory has no files",
         "binary": "This file is not readable text and is not displayed.",
         "truncated": "This file is large; only part of it is shown."

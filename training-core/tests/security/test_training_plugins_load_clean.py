@@ -1,21 +1,20 @@
 """training-* 插件必须经由真实插件生命周期加载的端到端测试。
-(manifest sync → permission approval → sandbox execution → on_load → hook
-registration) WITHOUT any WARNING or ERROR log messages.
+(manifest sync → 权限审批 → 沙箱执行 → on_load → hook 注册) 全程不得
+出现任何 WARNING 或 ERROR 日志。
 
-This catches an entire class of bugs that unit tests cannot:
-  * `submit publisher 安装失败: 无权访问危险属性: __dict__` — Python 3.13 stdlib
-    dataclasses uses getattr(cls, '__dict__'), which the sandbox reflection
-    guard wrongly blocked even when caller was stdlib (not plugin code).
-  * `worker handler registration denied: 缺少权限: worker.handler` — manifest
-    forgot to declare the permission needed by on_load.
-  * `submit publisher 安装失败: 插件无权直接导入: django.db` — sandbox import
-    guard listed django.db in SENSITIVE_INTERNAL_PATHS without considering the
-    SAFE_BUSINESS_IMPORTS opt-in for plugins with database.* permissions.
+这能捕获一整类单元测试无法发现的缺陷：
+  * `submit publisher 安装失败: 无权访问危险属性: __dict__` — Python 3.13
+    标准库 dataclasses 使用 getattr(cls, '__dict__')，沙箱反射守卫在调用方
+    是标准库（而非插件代码）时也误拦截。
+  * `worker handler registration denied: 缺少权限: worker.handler` —
+    manifest 漏声明 on_load 所需权限。
+  * `submit publisher 安装失败: 插件无权直接导入: django.db` — 沙箱导入
+    守卫把 django.db 列入 SENSITIVE_INTERNAL_PATHS 时，未考虑持有
+    database.* 权限插件的 SAFE_BUSINESS_IMPORTS 豁免。
 
-The standard `verify_builtin_plugins_real_enable.py` only checks
-`enable_plugin()` doesn't raise — it does NOT inspect log records. Without
-this test, plugins can load "successfully" while emitting WARNINGs that mask
-broken features (publishers not wired, handlers not registered, etc).
+标准的 ``verify_builtin_plugins_real_enable.py`` 只检查 ``enable_plugin()``
+不抛异常——它不检查日志记录。没有本测试，插件可以在「加载成功」的同时
+输出 WARNING，掩盖已损坏的功能（publisher 未接线、handler 未注册等）。
 """
 from __future__ import annotations
 
@@ -43,6 +42,7 @@ PLUGIN_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 
 
 def _effective_manifest(loader, plugin_dir: Path, manifest: dict) -> dict:
+    """返回加载器视角的有效 manifest：已加载则直接返回，否则合并类内 hook 定义。"""
     from src.apps.plugin.permissions import get_manifest_permission_names
     from src.plugin_sdk.hook_registry import HookRegistry
 
@@ -71,15 +71,15 @@ def _prepare_plugin_row(manager, manifest: dict, dir_name: str):
 
 @pytest.fixture
 def prepared_training_plugins(db, monkeypatch):
-    """Sync every required plugin's manifest + approve permissions before the
-    test body. Required because enable_plugin() checks DB-recorded approvals
-    and dependency chain (training-runner-* needs training-core +
-    training-scheduler approved+enabled). transaction=True tests truncate the
-    `plugin` table, so this MUST run per-test (function scope) — not session.
+    """测试体执行前同步全部所需插件的 manifest 并完成权限审批。
 
-    Teardown: unload all plugins we touched, both to keep tests independent
-    AND to avoid polluting downstream test files (e.g. test_phase1a_security_matrix.py)
-    with duplicate scheduler-job registrations from a still-loaded plugin.
+    enable_plugin() 会检查数据库记录的审批与依赖链（training-runner-* 需要
+    training-core 审批并启用）。transaction=True 的测试会清空 `plugin` 表，
+    因此必须按用例（function 作用域）执行——不能用 session 作用域。
+
+    Teardown：卸载本夹具触及的全部插件，既保证用例相互独立，也避免把仍在
+    加载的插件的重复调度任务注册泄漏到下游测试文件（如
+    test_phase1a_security_matrix.py）。
     """
     # 部分依赖声明了 sensitive cache namespace；测试必须显式提供
     # 宿主所有的加密主密钥，不能依赖其他用例残留的环境变量。
@@ -117,9 +117,8 @@ def prepared_training_plugins(db, monkeypatch):
 
     yield {'plugins_dir': resolve_plugin_dir('training-core').parent, 'loader': loader}
 
-    # Teardown: unload in reverse-dependency order to clean process-level state
-    # (registry, scheduler jobs, hooks, sys.modules) so subsequent tests see a
-    # clean slate.
+    # Teardown：按依赖逆序卸载，清理进程级状态（注册表、调度任务、hook、
+    # sys.modules），让后续测试看到干净环境。
     for dir_name in reversed(ordered_dirs):
         try:
             plugin_manager.unload_plugin(dir_name)
@@ -152,11 +151,10 @@ def prepared_training_plugins(db, monkeypatch):
 
 @pytest.fixture
 def captured_logs():
-    """Capture all WARNING+ records emitted by loguru during plugin lifecycle.
+    """捕获插件生命周期中 loguru 输出的全部 WARNING 及以上级别记录。
 
-    The system uses loguru (not stdlib logging), so adding a stdlib Handler
-    sees nothing. We register a loguru sink that records into a list and
-    yield it; sink is removed in teardown.
+    系统使用 loguru（而非标准库 logging），挂标准库 Handler 看不到任何内容。
+    这里注册一个把记录写入列表的 loguru sink 并 yield 该列表；teardown 时移除。
     """
     from src.plugin_sdk import Log
 
@@ -164,7 +162,7 @@ def captured_logs():
 
     def _sink(message):
         record = message.record
-        if record['level'].no >= 30:  # WARNING and above
+        if record['level'].no >= 30:  # WARNING 及以上级别
             records.append({
                 'level': record['level'].name,
                 'name': record['name'] or '',
@@ -179,6 +177,7 @@ def captured_logs():
 
 
 def _is_relevant(record: dict, plugin_id: str) -> bool:
+    """判断日志记录是否与目标插件相关，排除 pip 升级提示等良性噪音。"""
     msg = record['message']
     name = record['name']
     if plugin_id not in msg and f'plugins.{plugin_id}' not in name:
@@ -193,8 +192,7 @@ def _is_relevant(record: dict, plugin_id: str) -> bool:
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize('plugin_id', PLUGIN_IDS)
 def test_training_plugin_loads_without_warnings(plugin_id, prepared_training_plugins, captured_logs):
-    """Real-pipeline contract: every training-* plugin loads through the full
-    lifecycle without emitting any WARNING/ERROR log record."""
+    """真实管线契约：每个 training-* 插件经完整生命周期加载且不产生任何 WARNING/ERROR 日志。"""
     from src.apps.plugin.core.manager import plugin_manager
     from src.apps.plugin.models import Plugin as PluginModel
 

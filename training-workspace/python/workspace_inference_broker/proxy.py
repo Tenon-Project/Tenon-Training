@@ -12,10 +12,24 @@ from collections.abc import Awaitable, Callable
 from .broker import InferenceBrokerError
 
 
+# 建立到代理的原始双向流连接的回调类型。
 ProxyOpen = Callable[[str, int], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]]
 
 
 def connector(*, host: str, port: int = 3128, open_connection: ProxyOpen | None = None):
+    """构造经 egress proxy 建立上游 TLS 连接的连接器。
+
+    Args:
+        host: egress proxy 主机名，不得为空或含空白字符。
+        port: egress proxy 端口，缺省 3128。
+        open_connection: 底层连接回调，缺省使用 asyncio.open_connection。
+
+    Returns:
+        异步连接回调，签名为 (target_host, target_port, server_name)。
+
+    Raises:
+        ValueError: proxy 主机或端口非法。
+    """
     if not isinstance(host, str) or not host or any(character.isspace() for character in host):
         raise ValueError("broker egress proxy host is invalid")
     if type(port) is not int or not 1 <= port <= 65535:
@@ -23,6 +37,19 @@ def connector(*, host: str, port: int = 3128, open_connection: ProxyOpen | None 
     opener = open_connection or asyncio.open_connection
 
     async def connect(target_host: str, target_port: int, server_name: str | None):
+        """向 proxy 发起 CONNECT 并在 Established 隧道上升级为 TLS。
+
+        Args:
+            target_host: 上游推理服务主机名。
+            target_port: 上游端口。
+            server_name: TLS SNI，必须与 target_host 完全一致。
+
+        Returns:
+            已建立 TLS 的双向流读写对象。
+
+        Raises:
+            InferenceBrokerError: 目标参数非法、CONNECT 被拒，或连接/握手过程失败。
+        """
         if (
             not isinstance(target_host, str) or not target_host
             or type(target_port) is not int or not 1 <= target_port <= 65535

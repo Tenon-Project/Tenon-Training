@@ -6,15 +6,19 @@ from unittest.mock import patch
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("enabled_env_preset_runners")
+
 import training_core_test_factories as F
 
 
 @pytest.fixture(autouse=True)
 def declared_data_gateway(monkeypatch):
+    """绑定已声明的 worker 插件数据网关。"""
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _request(operation: str, subject_id, requester_id: int, context: dict):
+    """构造已通过审批的写操作重放请求。"""
     return {
         "approval_id": str(uuid.uuid4()),
         "subject_type": operation,
@@ -26,6 +30,7 @@ def _request(operation: str, subject_id, requester_id: int, context: dict):
 
 
 def _wire_approval(monkeypatch, request):
+    """把审批门控桩为已批准并携带指定审批 id。"""
     from backend.services import approval_gate
 
     approved = approval_gate.DecisionResult(
@@ -38,6 +43,7 @@ def _wire_approval(monkeypatch, request):
 
 @pytest.mark.django_db(transaction=True)
 def test_project_delete_replay_physically_deletes_and_is_idempotent(monkeypatch):
+    """验证已批准的项目删除重放物理删除且幂等，Outbox 仅一条事件。"""
     project = F.make_project(owner_user_id=3101)
     request = _request(
         "training.delete.project",
@@ -69,6 +75,7 @@ def test_project_delete_replay_physically_deletes_and_is_idempotent(monkeypatch)
 
 @pytest.mark.django_db(transaction=True)
 def test_experiment_delete_replay_rechecks_project_admin(monkeypatch):
+    """验证实验删除重放重新校验项目管理员：非管理员被拒，管理员可删。"""
     project = F.make_project(owner_user_id=3102)
     experiment = F.make_experiment(project_id=project.id)
     request = _request(
@@ -99,6 +106,7 @@ def test_experiment_delete_replay_rechecks_project_admin(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_envpreset_modify_replay_creates_one_immutable_version(monkeypatch):
+    """验证环境预设修改重放创建不可变新版本且重复执行不重复建版。"""
     project = F.make_project(owner_user_id=3104)
     current = F.make_env_preset_version(project_id=project.id)
     request = _request(
@@ -131,6 +139,7 @@ def test_envpreset_modify_replay_creates_one_immutable_version(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_write_api_project_delete_returns_pending_approval():
+    """验证写 API 在项目删除待审批时返回 pending_approval 而不执行删除。"""
     project = F.make_project(owner_user_id=3105)
     from backend.services import approval_gate
     from backend.services.write_api import api_project_delete
@@ -146,6 +155,7 @@ def test_write_api_project_delete_returns_pending_approval():
 
 @pytest.mark.django_db(transaction=True)
 def test_write_api_envpreset_modify_returns_pending_without_creating_version():
+    """验证预设修改待审批时不创建版本行。"""
     project = F.make_project(owner_user_id=3106)
     current = F.make_env_preset_version(project_id=project.id)
     from backend.services import approval_gate
@@ -169,6 +179,7 @@ def test_write_api_envpreset_modify_returns_pending_without_creating_version():
 
 @pytest.mark.django_db(transaction=True)
 def test_write_api_rejects_non_admin_and_cross_project_access():
+    """验证非属主与跨项目访问写 API 被 IDORError 拒绝。"""
     from backend.exceptions import IDORError
     from backend.services.write_api import api_envpreset_modify, api_project_delete
 
@@ -188,6 +199,7 @@ def test_write_api_rejects_non_admin_and_cross_project_access():
 
 @pytest.mark.django_db(transaction=True)
 def test_write_api_rejects_actor_context_spoofing():
+    """验证调用方在 sdk 上下文中伪造 actor_user_id/is_superuser 不被信任。"""
     from backend.exceptions import IDORError
     from backend.services.write_api import api_project_delete
 
@@ -233,6 +245,7 @@ def test_write_api_rejects_actor_context_spoofing():
     ],
 )
 def test_agent_write_approval_rejects_subject_context_mismatch(operation, subject_id, context):
+    """验证审批重放时 subject_id 与 pending_context 内资源 id 不一致被拒绝。"""
     from backend.services.approval_callback import (
         _parse_envpreset_modify_request,
         _parse_experiment_request,

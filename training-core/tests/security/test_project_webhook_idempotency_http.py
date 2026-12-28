@@ -1,3 +1,4 @@
+"""项目 Webhook 订阅的 HTTP 幂等、审计 Outbox 回滚与权限边界。"""
 from __future__ import annotations
 
 import json
@@ -14,14 +15,17 @@ pytestmark = [pytest.mark.security, pytest.mark.django_db(transaction=True)]
 
 @pytest.fixture(autouse=True)
 def declared_plugin(monkeypatch):
+    """绑定已声明的 worker 插件。"""
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 def post(client, path, token, body, key='uiux-webhook-operation'):
+    """以 Bearer token 与幂等键发起 JSON POST。"""
     return client.post(path, data=json.dumps(body), content_type='application/json', HTTP_AUTHORIZATION='Bearer ' + token, HTTP_IDEMPOTENCY_KEY=key)
 
 
 def test_webhook_create_idempotency_conflict_and_project_namespace():
+    """验证创建 Webhook 的幂等重放返回同一资源、变更意图冲突 409、命名空间按项目隔离。"""
     owner, token = bootstrap_super_admin('webhook-idempotency-owner')
     first = F.make_project(owner_user_id=owner.id, pool_total='100')
     second = F.make_project(owner_user_id=owner.id, pool_total='100')
@@ -50,6 +54,7 @@ def test_webhook_create_idempotency_conflict_and_project_namespace():
 
 
 def test_webhook_mutations_emit_retryable_audit_and_ignore_noop_and_missing_delete():
+    """验证 Webhook 变更产生可重试审计事件，空操作不重复发事件，重复删除返回未删除。"""
     owner, token = bootstrap_super_admin('webhook-mutation-audit-owner')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     client = Client()
@@ -74,6 +79,7 @@ def test_webhook_mutations_emit_retryable_audit_and_ignore_noop_and_missing_dele
 
 
 def test_webhook_update_and_audit_outbox_rollback_together():
+    """验证更新与审计 Outbox 写入同事务：审计键冲突时更新整体回滚。"""
     owner, token = bootstrap_super_admin('webhook-audit-rollback-owner')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     client = Client()
@@ -100,11 +106,13 @@ def test_webhook_update_and_audit_outbox_rollback_together():
 
 
 def test_webhook_create_rolls_back_if_audit_outbox_write_conflicts(monkeypatch):
+    """验证审计 Outbox 写入冲突时 Webhook 创建整体回滚，不留订阅行。"""
     owner, token = bootstrap_super_admin('webhook-create-audit-rollback-owner')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     original_create = PluginDataRepository._create
 
     def reject_audit_outbox(repository, grant, request):
+        """注入审计 Outbox 写入冲突，模拟审计与订阅写入的幂等键撞车。"""
         if grant.name == 'JobOutboxEvent' and request.payload.values.get('event_type') == 'training.webhook.created':
             raise PluginConflictError('injected audit outbox conflict')
         return original_create(repository, grant, request)
@@ -124,6 +132,7 @@ def test_webhook_create_rolls_back_if_audit_outbox_write_conflicts(monkeypatch):
 
 
 def test_webhook_delete_rolls_back_if_audit_outbox_write_conflicts(monkeypatch):
+    """验证审计 Outbox 写入冲突时 Webhook 删除回滚，订阅行保留。"""
     owner, token = bootstrap_super_admin('webhook-delete-audit-rollback-owner')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     client = Client(); base = f'/api/plugins/training-core/projects/{project.id}/notifications/webhooks'
@@ -147,6 +156,7 @@ def test_webhook_delete_rolls_back_if_audit_outbox_write_conflicts(monkeypatch):
 
 
 def test_webhook_invalid_keys_unknown_fields_and_unsafe_url_do_not_write():
+    """验证非法幂等键、未知字段、非法枚举与内网 URL 均被拒绝且不落库。"""
     owner, token = bootstrap_super_admin('webhook-invalid-owner')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     client = Client(); base = f'/api/plugins/training-core/projects/{project.id}/notifications/webhooks/create'
@@ -161,6 +171,7 @@ def test_webhook_invalid_keys_unknown_fields_and_unsafe_url_do_not_write():
 
 
 def test_webhook_member_and_foreign_admin_cannot_create_or_delete():
+    """验证普通成员与无权限外部用户不能创建或删除 Webhook，仅属主可操作。"""
     owner, root = bootstrap_super_admin('webhook-scope-owner')
     member, member_token = bootstrap_plain_user('webhook-scope-member')
     outsider, foreign = bootstrap_plain_user('webhook-scope-foreign')

@@ -1,4 +1,4 @@
-"""Alert list/resolve API service tests."""
+"""告警列表/摘要/解决 API 的服务层测试：过滤、分页、权限与项目隔离。"""
 from __future__ import annotations
 
 import uuid
@@ -15,6 +15,7 @@ from training_core_test_security import bootstrap_plain_user, bootstrap_super_ad
 
 @pytest.fixture(autouse=True)
 def declared_notification_data(monkeypatch):
+    """绑定已声明的 worker 插件。"""
     F.bind_declared_worker_plugin(monkeypatch)
 
 
@@ -30,6 +31,7 @@ def _make_alert_state(
     payload=None,
     job_id=None,
 ):
+    """创建一条 TrainingAlertState 记录。"""
     AlertState = F.get_model('TrainingAlertState')
     return AlertState.objects.create(
         id=uuid.uuid4(),
@@ -46,6 +48,7 @@ def _make_alert_state(
 
 
 def _api_request(path: str, *, user_id: int, is_superuser: bool = False):
+    """构造带 principal 上下文的 GET 请求。"""
     request = RequestFactory().get(path)
     request.context = SimpleNamespace(principal=SimpleNamespace(
         user_id=user_id,
@@ -58,6 +61,7 @@ def _api_request(path: str, *, user_id: int, is_superuser: bool = False):
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_returns_empty_for_new_project():
+    """验证新项目告警列表返回空分页包络。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-list-empty-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -73,6 +77,7 @@ def test_list_alerts_returns_empty_for_new_project():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_returns_active_and_resolved():
+    """验证列表同时返回 active 与 resolved 告警。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-list-multi-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -104,6 +109,7 @@ def test_list_alerts_returns_active_and_resolved():
 
 @pytest.mark.django_db(transaction=True)
 def test_alert_summary_returns_exact_project_scoped_status_and_level_counts():
+    """验证告警摘要按项目精确统计状态与级别计数。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-summary-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -120,6 +126,7 @@ def test_alert_summary_returns_exact_project_scoped_status_and_level_counts():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_searches_only_authorized_title_and_summary_fields():
+    """验证搜索只命中授权可查的标题与摘要字段。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-search-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -142,6 +149,7 @@ def test_list_alerts_searches_only_authorized_title_and_summary_fields():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_filter_by_status():
+    """验证按状态过滤告警列表。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-filter-status-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -161,6 +169,7 @@ def test_list_alerts_filter_by_status():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_filter_by_alert_type():
+    """验证按告警类型过滤列表。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-filter-type-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -179,6 +188,7 @@ def test_list_alerts_filter_by_alert_type():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_filter_by_level():
+    """验证按级别过滤列表。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-filter-level-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -197,6 +207,7 @@ def test_list_alerts_filter_by_level():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_pagination():
+    """验证分页参数正确切片与回显。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-pagination-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -217,6 +228,7 @@ def test_list_alerts_pagination():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_http_exposes_authorized_total_and_pagination_metadata():
+    """验证 HTTP 列表透出授权 total 与分页元数据。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-http-payload-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -242,6 +254,7 @@ def test_list_alerts_http_exposes_authorized_total_and_pagination_metadata():
 
 @pytest.mark.django_db(transaction=True)
 def test_alert_summary_http_rejects_query_fields_and_keeps_project_scope():
+    """验证摘要 HTTP 端点拒绝未知查询字段并保持项目作用域。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-summary-http-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -267,6 +280,7 @@ def test_alert_summary_http_rejects_query_fields_and_keeps_project_scope():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_http_rejects_unknown_and_invalid_query_parameters():
+    """验证 HTTP 列表拒绝未知字段、非法枚举与重复参数。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-http-query-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -300,6 +314,7 @@ def test_list_alerts_http_rejects_unknown_and_invalid_query_parameters():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_non_member_denied():
+    """验证非项目成员列告警被拒绝。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-member-owner')
     outsider, _ = bootstrap_plain_user(username='alerts-outsider')
@@ -313,6 +328,7 @@ def test_list_alerts_non_member_denied():
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_alert_success():
+    """验证解决告警后状态与 resolved_at 正确落库。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-resolve-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -333,6 +349,7 @@ def test_resolve_alert_success():
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_alert_already_resolved_is_idempotent():
+    """验证重复解决已 resolved 的告警幂等返回。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-resolve-idem-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -347,6 +364,7 @@ def test_resolve_alert_already_resolved_is_idempotent():
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_alert_not_found():
+    """验证解决不存在的告警返回 NotFound。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-resolve-notfound-owner')
     F.make_user_pool(user_id=owner.id, total=None)
@@ -359,6 +377,7 @@ def test_resolve_alert_not_found():
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_alert_cross_project_denied():
+    """验证跨项目解决告警被 NotFound 拒绝。"""
     cache.clear()
     owner_a, _ = bootstrap_super_admin(username='alerts-cross-a')
     owner_b, _ = bootstrap_super_admin(username='alerts-cross-b')
@@ -378,6 +397,7 @@ def test_resolve_alert_cross_project_denied():
 
 @pytest.mark.django_db(transaction=True)
 def test_resolve_alert_non_admin_denied():
+    """验证普通成员（非管理员）解决告警被拒绝。"""
     cache.clear()
     owner, _ = bootstrap_super_admin(username='alerts-resolve-admin-owner')
     member, _ = bootstrap_plain_user(username='alerts-resolve-member')
@@ -394,6 +414,7 @@ def test_resolve_alert_non_admin_denied():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_alerts_cross_project_isolation():
+    """验证两个项目的告警列表相互隔离。"""
     cache.clear()
     owner_a, _ = bootstrap_super_admin(username='alerts-iso-a')
     owner_b, _ = bootstrap_super_admin(username='alerts-iso-b')

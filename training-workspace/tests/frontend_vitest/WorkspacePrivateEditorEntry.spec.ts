@@ -1030,10 +1030,12 @@ it('extends only a valid image-preparation phase and keeps a bounded opening dea
 
 
 it('renders a branded holding card for the gesture reservation before runtime readiness', async () => {
-  const { reserveEditorPreparationTab } = await import('../../frontend/composables/editorOpeningPage.ts')
-  const tab = reserveEditorPreparationTab('正在打开编辑器', '工作区正在原页面准备，就绪后将自动打开编辑器。')!
+  const { reserveEditorPreparationTab, renderEditorOpeningPage } = await import('../../frontend/composables/editorOpeningPage.ts')
+  const tab = reserveEditorPreparationTab('正在打开编辑器', '')!
   expect(tab.document.querySelector('main h1')?.textContent).toBe('正在打开编辑器')
-  expect(tab.document.querySelector('main p')?.textContent).toContain('原页面')
+  expect(tab.document.querySelector('main p')).toBeNull()
+  renderEditorOpeningPage(tab, '正在加载编辑器…', '正在连接会话并加载界面资源。', 'zh-CN')
+  expect(tab.document.querySelector('main p')?.textContent).toContain('正在连接会话')
   expect(tab.document.querySelector('img.mark')?.getAttribute('src')).toContain('/favicon.svg')
   expect(tab.document.querySelector('main[role="status"] progress')).not.toBeNull()
   expect(tab.document.querySelector('style[data-tenon-editor-opening]')).not.toBeNull()

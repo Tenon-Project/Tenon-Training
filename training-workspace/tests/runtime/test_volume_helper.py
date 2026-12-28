@@ -321,13 +321,36 @@ def test_sparse_image_consumes_only_written_blocks(tmp_path):
     size = 20 * 1024**3
     allocator.allocate(image, size)
     assert image.stat().st_size == size
-    assert image.stat().st_blocks * 512 < 1024**2
+    initial_blocks = image.stat().st_blocks * 512
+    assert initial_blocks < 1024**2
+    # Deterministic incompressible bytes: a repeated byte can consume just one
+    # physical sector on a compressed filesystem such as ZFS.
+    from hashlib import shake_256
+    block = shake_256(b"tenon-sparse-image-written-block").digest(4096)
     with image.open("r+b") as output:
-        output.seek(size - 4096)
-        output.write(b"x" * 4096)
+        output.seek(size - len(block))
+        output.write(block)
         output.flush()
         os.fsync(output.fileno())
-    assert 4096 <= image.stat().st_blocks * 512 < 1024**2
+    # ZFS may publish physical accounting at a later transaction-group sync,
+    # even after file contents are durable. Poll for that accounting, not for
+    # the contents, without issuing a filesystem-wide sync.
+    from time import monotonic, sleep
+    deadline = monotonic() + 15
+    while True:
+        written_blocks = image.stat().st_blocks * 512
+        assert written_blocks < 1024**2
+        if written_blocks > initial_blocks and written_blocks >= len(block):
+            break
+        if monotonic() >= deadline:
+            pytest.fail(f"physical accounting did not grow: {initial_blocks} -> {written_blocks} bytes")
+        sleep(0.1)
+    assert written_blocks > initial_blocks
+    assert len(block) <= written_blocks < 1024**2
+    with image.open("rb") as restored:
+        assert restored.read(len(block)) == bytes(len(block))
+        restored.seek(size - len(block))
+        assert restored.read() == block
     _require_image(image, size)
     with pytest.raises(ManagedVolumeHelperError):
         _require_image(image, size + 1)

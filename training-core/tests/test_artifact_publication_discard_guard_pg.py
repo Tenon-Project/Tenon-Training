@@ -1,4 +1,4 @@
-"""Real host Guard approval dispatch protects the paused artifact scope."""
+"""真实宿主 Guard 审批派发保护暂停中的制品发布作用域。"""
 from datetime import timedelta
 import pytest
 from django.utils import timezone
@@ -24,6 +24,7 @@ pytestmark=pytest.mark.django_db(transaction=True)
 
 @pytest.mark.parametrize("prior_completed",[False,True])
 def test_discard_requires_real_guard_confirmation_and_exact_pause_epoch(monkeypatch,guarded,prior_completed):
+    """验证丢弃未发布制品必须经真实 Guard 确认且发布纪元精确匹配，过期审批失效。"""
     import importlib, backend
     from src.apps.core.guard.contracts import GuardDenied
     from backend.scheduler.services import terminal_events_v3
@@ -61,6 +62,7 @@ def test_discard_requires_real_guard_confirmation_and_exact_pause_epoch(monkeypa
     monkeypatch.setattr(workers_live_v3,"log_ingest_service_v3",lambda _:LogIngestV3Service(data,deps))
     monkeypatch.setattr(backend._get_plugin(),"publish_event",lambda *_:None,raising=False)
     def core_call(_plugin,api,**kwargs):
+        """把终态事件对核心插件的调用桥接到本地服务实现。"""
         if api=="training.job.update_state":
             kwargs.pop("actor_context",None)
             return update_state(caller_plugin_id="training-scheduler",**kwargs)
@@ -84,10 +86,11 @@ def test_discard_requires_real_guard_confirmation_and_exact_pause_epoch(monkeypa
         assert D.api_runner_artifact_cleanup_done(**bind,finalize_only=True,reason="timeout")["publication_paused"]
     monkeypatch.setattr("src.apps.core.guard.services.policy.get_preset",lambda:"personal")
     monkeypatch.setattr("src.apps.core.guard.services.routing.get_preset",lambda:"personal")
-    # Actual host SDK user permission gateway, rather than a fixture allow boolean.
+    # 走真实宿主 SDK 用户权限网关，而非夹具布尔放行。
     plugin=backend._get_plugin()
     plugin.ctx.users.check_permission=lambda **kwargs:plugin_manager.registry.get_plugin("training-core")._bound_sdk_context().users.check_permission(**kwargs)
     def request(user,token):
+        """以 system 调用方身份发起制品发布丢弃请求。"""
         with F.sdk_call_context(caller_plugin_id="system",target_plugin_id="training-core",capability="plugin.route",actor_user_id=user.id):
             return D.request_publication_discard(F.actor(user.id),jid,request_token=token)
     with pytest.raises(Exception):
@@ -99,13 +102,14 @@ def test_discard_requires_real_guard_confirmation_and_exact_pause_epoch(monkeypa
     entry=GuardEntry(registry)
     assert approval.kind_id=="plugin:training-core/artifact_discard_unpublished"
     assert approval.risk=="critical" or int(approval.risk)==4
-    # A wrong actor cannot confirm and cancel does not release the source.
+    # 错误的操作者不能确认，且取消确认不会释放源数据。
     with pytest.raises(Exception):
         entry.confirm(str(approval.id),actor_user_id=outsider.id,phrase="wrong")
     entry.cancel_confirmation(str(approval.id),owner.id)
     with F.sdk_call_context(caller_plugin_id="training-runner-venv",target_plugin_id="training-core"):
         assert D.api_runner_artifact_cleanup_done(**bind,finalize_only=True)["publication_paused"]
     def approve(id):
+        """确认真实 Guard 审批并派发执行，返回刷新后的审批行。"""
         row=GuardConfirmation.objects.get(pk=id)
         kind=registry.get_kind(row.kind_id)
         receipt=entry.confirm(str(row.id),actor_user_id=owner.id,phrase=confirmation_phrase(kind,row.payload),step_up_method="totp",now=timezone.now()-timedelta(seconds=20))
@@ -120,8 +124,8 @@ def test_discard_requires_real_guard_confirmation_and_exact_pause_epoch(monkeypa
             D.api_retry_artifact_collection(F.actor(owner.id),jid)
         epoch=1
     else:
-        # Explicit new confirmation; while it remains pending an authorized resume
-        # changes the epoch, making the previous approval unsafe even if approved.
+        # 显式发起新确认；确认仍处于 pending 时授权的重试会改变纪元，
+        # 即使旧审批已通过也不再安全。
         stale=request(owner,"second")
         with F.sdk_call_context(caller_plugin_id="system",target_plugin_id="training-core",capability="plugin.route",actor_user_id=owner.id):
             assert D.api_retry_artifact_collection(F.actor(owner.id),jid)["publication_epoch"]==1

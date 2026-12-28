@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a minimal immutable host-helper deployment archive from this checkout."""
+"""从当前代码检出构建最小化的不可变宿主 helper 部署归档。"""
 from __future__ import annotations
 import argparse
 import hashlib
@@ -10,6 +10,11 @@ from pathlib import Path
 
 
 def main() -> None:
+    """打包 workspace_runtime_agent 源码与 ZFS helper 部署脚本为 gzip tar 归档。
+
+    归档内每个成员都记录 SHA-256 到 MANIFEST.sha256.json，并在 stdout 输出归档
+    自身的哈希与路径。源文件缺失、为软链接或越出仓库根目录时直接以非零码退出。
+    """
     parser=argparse.ArgumentParser()
     parser.add_argument("--repo-root",required=True,type=Path)
     parser.add_argument("--output",required=True,type=Path)

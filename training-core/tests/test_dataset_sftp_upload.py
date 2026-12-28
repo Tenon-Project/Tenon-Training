@@ -23,10 +23,12 @@ class FakeStorage:
 
     @staticmethod
     def _relative(key: str) -> str:
+        """去掉插件前缀，返回存储内相对 key。"""
         prefix = 'plugin/training-core/'
         return key[len(prefix):] if key.startswith(prefix) else key
 
     def list(self, prefix: str):
+        """按前缀列出非目录对象，返回带完整 key 与大小的行。"""
         rows = []
         for name, data in sorted(self.objects.items()):
             if name.startswith(prefix) and not name.endswith('/'):
@@ -34,6 +36,7 @@ class FakeStorage:
         return tuple(rows)
 
     def head(self, key: str):
+        """返回单个对象的元数据，不存在时返回 None。"""
         name = self._relative(key)
         data = self.objects.get(name)
         if data is None:
@@ -41,18 +44,22 @@ class FakeStorage:
         return SimpleNamespace(key=f'plugin/training-core/{name}', size_bytes=len(data))
 
     def sha256(self, key: str) -> str:
+        """计算对象内容的 SHA-256 十六进制摘要。"""
         return hashlib.sha256(self.objects[self._relative(key)]).hexdigest()
 
     def compose(self, destination: str, sources, *, content_type: str = 'application/octet-stream'):
+        """按顺序拼接源对象写入目标 key（模拟分片合并）。"""
         data = b''.join(self.objects[self._relative(source['key'])] for source in sources)
         self.objects[self._relative(destination)] = data
         return SimpleNamespace(key=destination, size_bytes=len(data))
 
     def write(self, key: str, data: bytes, *, content_type: str = 'application/octet-stream'):
+        """写入对象并返回 key 与大小。"""
         self.objects[self._relative(key)] = data
         return SimpleNamespace(key=key, size_bytes=len(data))
 
     def delete(self, key: str) -> None:
+        """记录并删除对象。"""
         self.deleted.append(key)
         self.objects.pop(self._relative(key), None)
 
@@ -136,6 +143,7 @@ def test_sftp_commit_quota_failure_cleans_staging(sftp_upload, monkeypatch):
     from backend.exceptions import ValidationError
 
     def reject_quota(*_args, **_kwargs):
+        """注入配额校验失败。"""
         raise ValidationError('项目存储空间不足')
 
     monkeypatch.setattr(ds, '_assert_storage_quota', reject_quota)
@@ -157,6 +165,7 @@ def test_sftp_commit_transient_manifest_failure_keeps_staging(sftp_upload, monke
     sftp_upload.storage.objects.pop(sftp_upload.prefix + 'empty.txt')
 
     def fail_write(*_args, **_kwargs):
+        """注入瞬时存储写失败。"""
         raise RuntimeError('transient storage failure')
 
     monkeypatch.setattr(sftp_upload.storage, 'write', fail_write)
@@ -208,6 +217,7 @@ def test_sftp_commit_rejects_oversized_file(sftp_upload, monkeypatch):
     original_head = sftp_upload.storage.head
 
     def oversized_head(key: str):
+        """把 huge.bin 的 head 大小伪造成超过单文件上限。"""
         meta = original_head(key)
         if meta is not None and key.endswith('huge.bin'):
             return SimpleNamespace(key=meta.key, size_bytes=ds._DIRECTORY_UPLOAD_MAX_FILE_SIZE + 1)

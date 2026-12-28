@@ -31,10 +31,22 @@ _MAX_VSIX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 
 
 class ExtensionInstallError(RuntimeError):
-    pass
+    """受管扩展下载、校验或安装环节失败时抛出的错误。"""
 
 
 def _https_url(value: object, field: str) -> str:
+    """校验单个受管扩展 URL 是否为安全的纯 HTTPS 地址。
+
+    Args:
+        value: 待校验的原始值，允许为任意类型。
+        field: 字段名，仅用于错误信息定位。
+
+    Returns:
+        校验通过后的原始 URL 字符串。
+
+    Raises:
+        ExtensionInstallError: 值不是字符串、超长，或 scheme/主机/凭据/片段不合规。
+    """
     if type(value) is not str or len(value) > 2_000:
         raise ExtensionInstallError(f"managed extension {field} is invalid")
     parsed = urlsplit(value)
@@ -44,6 +56,17 @@ def _https_url(value: object, field: str) -> str:
 
 
 def _entries(raw: str) -> list[dict[str, str]]:
+    """解析并逐条校验控制面下发的受管扩展清单 JSON。
+
+    Args:
+        raw: 清单原文，空串表示策略为空集。
+
+    Returns:
+        规范化后的条目列表，每项含扩展 ID、版本、哈希、下载地址、签名地址与公钥路径。
+
+    Raises:
+        ExtensionInstallError: JSON 非法、条目字段缺失或越界、公钥路径不在受信任目录、清单存在重复扩展。
+    """
     if not raw:
         return []
     try:
@@ -101,6 +124,16 @@ def _entries(raw: str) -> list[dict[str, str]]:
 
 
 def _download(url: str, destination: Path, *, maximum_bytes: int = 256 * 1024 * 1024) -> None:
+    """按大小上限分块下载受管扩展制品到本地路径。
+
+    Args:
+        url: 制品下载地址。
+        destination: 落盘目标路径。
+        maximum_bytes: 允许下载的最大字节数，超出即中断。
+
+    Raises:
+        ExtensionInstallError: 超过大小限制或下载过程发生任何异常。
+    """
     request = urllib.request.Request(url, headers={"User-Agent": "Tenon-Workspace"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response, destination.open("wb") as output:
@@ -120,6 +153,14 @@ def _download(url: str, destination: Path, *, maximum_bytes: int = 256 * 1024 * 
 
 
 def _validate_vsix_archive(artifact: Path) -> None:
+    """校验 VSIX 归档的成员数量、路径安全与解压后总大小。
+
+    Args:
+        artifact: 已下载的 VSIX 文件路径。
+
+    Raises:
+        ExtensionInstallError: 归档无法解析、成员数越界、存在绝对路径/空段/软链接成员，或解压总大小超限。
+    """
     try:
         with ZipFile(artifact) as archive:
             members = archive.infolist()
@@ -146,6 +187,16 @@ def _validate_vsix_archive(artifact: Path) -> None:
 
 
 def _install(entry: dict[str, str], *, extensions_dir: Path, code_server: str) -> None:
+    """下载单个扩展制品，校验哈希与 Ed25519 签名后调用 code-server 安装。
+
+    Args:
+        entry: 已通过清单校验的单条扩展记录。
+        extensions_dir: 安装目标扩展目录，此处传入的是暂存目录。
+        code_server: code-server 可执行文件路径。
+
+    Raises:
+        ExtensionInstallError: 公钥不可读或权限过宽、哈希不一致、签名校验失败或安装命令失败。
+    """
     key_path = Path(entry["public_key_path"])
     if not key_path.is_file() or not os.access(key_path, os.R_OK) or key_path.stat().st_mode & 0o022:
         raise ExtensionInstallError("managed extension public key is unavailable")
@@ -179,6 +230,17 @@ def _install(entry: dict[str, str], *, extensions_dir: Path, code_server: str) -
 
 
 def _manifest_revision(entries: list[dict[str, str]]) -> int:
+    """确定本次应用的清单修订号，并在环境变量与清单声明冲突时报错。
+
+    Args:
+        entries: 已通过校验的扩展条目列表。
+
+    Returns:
+        非负的清单修订号。
+
+    Raises:
+        ExtensionInstallError: 多个条目声明了不同修订号，或修订号无法解析为整数、为负数。
+    """
     declared = {entry["manifest_revision"] for entry in entries if "manifest_revision" in entry}
     raw = os.environ.get("SM_WORKSPACE_EXTENSION_MANIFEST_REVISION")
     if raw is None:
@@ -197,6 +259,15 @@ def _manifest_revision(entries: list[dict[str, str]]) -> int:
 
 
 def _receipt(entries: list[dict[str, str]], revision: int) -> dict[str, object]:
+    """构造本次安装的控制面回执内容。
+
+    Args:
+        entries: 本次成功安装的扩展条目。
+        revision: 对应的清单修订号。
+
+    Returns:
+        可直接序列化为回执文件的字典，含模式版本、状态、修订号、扩展列表与时间戳。
+    """
     installed: list[dict[str, str]] = []
     for entry in sorted(entries, key=lambda item: item["extension_id"]):
         item = {
@@ -217,7 +288,15 @@ def _receipt(entries: list[dict[str, str]], revision: int) -> dict[str, object]:
 
 
 def _validate_staged_target(entries: list[dict[str, str]], staging: Path) -> None:
-    """Verify that every successful code-server install produced a real tree."""
+    """校验暂存目录中每个成功安装的扩展都产出了真实目录树。
+
+    Args:
+        entries: 本次安装的扩展条目。
+        staging: 暂存目录路径。
+
+    Raises:
+        ExtensionInstallError: 期望的「扩展 ID-版本」目录缺失、不唯一、不是目录或为软链接，或树内存在任何软链接。
+    """
     for entry in entries:
         expected = f"{entry['extension_id']}-{entry['version']}"
         candidates = [item for item in staging.iterdir() if item.name == expected]
@@ -229,6 +308,14 @@ def _validate_staged_target(entries: list[dict[str, str]], staging: Path) -> Non
 
 
 def _extension_identity(directory: Path) -> str | None:
+    """从扩展目录的 package.json 推导「发布者.名称」形式的扩展身份。
+
+    Args:
+        directory: 扩展目录路径。
+
+    Returns:
+        合法的扩展身份字符串；清单缺失、格式非法或身份不符合命名规则时返回 None。
+    """
     package = directory / "package.json"
     try:
         value = json.loads(package.read_text(encoding="utf-8"))
@@ -245,11 +332,15 @@ def _extension_identity(directory: Path) -> str | None:
 
 
 def _copy_user_extensions(source: Path, target: Path, managed_ids: set[str]) -> None:
-    """Carry forward user-installed extensions while dropping old managed ones.
+    """把用户自行安装的扩展搬迁到新的原子目标目录，同时丢弃旧的受管扩展。
 
-    The persistent extensions directory is shared by code-server's normal user
-    installs and the platform policy.  Replacing it with only the policy target
-    would silently delete a user's extensions on every workspace restart.
+    持久化扩展目录由 code-server 的普通用户安装与平台策略共用。若只用策略目标
+    整体替换该目录，每次工作区重启都会静默删除用户自己安装的扩展。
+
+    Args:
+        source: 现有扩展目录。
+        target: 新暂存目录。
+        managed_ids: 需要排除的受管扩展身份集合。
     """
     if not source.exists():
         return
@@ -257,9 +348,8 @@ def _copy_user_extensions(source: Path, target: Path, managed_ids: set[str]) -> 
         if item.name == _RECEIPT_FILENAME or item.is_symlink() or not item.is_dir():
             continue
         identity = _extension_identity(item)
-        # An extension without a valid manifest identity is not safe to carry
-        # into the new atomic target.  It is either a stale managed directory
-        # or corrupted data and must not become an implicit extension source.
+        # 没有合法清单身份的扩展不能被搬进新的原子目标。它要么是过期的受管
+        # 目录，要么是损坏数据，都不能成为隐式的扩展来源。
         if identity is None or identity in managed_ids:
             continue
         destination = target / item.name
@@ -267,6 +357,15 @@ def _copy_user_extensions(source: Path, target: Path, managed_ids: set[str]) -> 
 
 
 def _write_receipt(path: Path, value: dict[str, object]) -> None:
+    """以原子替换方式写入受管扩展回执文件。
+
+    Args:
+        path: 回执目标路径，文件名必须是约定的回执名。
+        value: 待写入的回执内容。
+
+    Raises:
+        ExtensionInstallError: 路径名不符合约定，或临时文件写入/替换失败。
+    """
     if path.name != _RECEIPT_FILENAME:
         raise ExtensionInstallError("managed extension receipt path is invalid")
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
@@ -281,7 +380,17 @@ def _write_receipt(path: Path, value: dict[str, object]) -> None:
 
 
 def read_application_receipt(path: Path) -> dict[str, object]:
-    """Read the only control-plane receipt format emitted by this installer."""
+    """读取并校验本安装器输出的唯一控制面回执格式。
+
+    Args:
+        path: 回执文件路径。
+
+    Returns:
+        校验通过的回执字典。
+
+    Raises:
+        ExtensionInstallError: 路径名不合规、文件不可读、结构或字段取值不符合回执模式。
+    """
     if not isinstance(path, Path) or path.name != _RECEIPT_FILENAME:
         raise ExtensionInstallError("managed extension receipt path is invalid")
     try:
@@ -316,19 +425,26 @@ def read_application_receipt(path: Path) -> dict[str, object]:
 
 
 def _reconcile_target(entries: list[dict[str, str]], *, extensions_dir: Path, code_server: str) -> dict[str, object]:
-    """Build a complete target in a sibling directory, then switch it back.
+    """在相邻目录中构建完整的扩展目标目录，再切换回原位置。
 
-    The current directory is moved to a same-filesystem rollback name before
-    the verified target is moved into place.  Any failure before the switch
-    leaves the old directory untouched; a failed switch restores the old
-    directory before propagating the error.
+    已验证的目标目录就位前，当前目录会先被移动到同一文件系统内的回滚名。切换
+    之前的任何失败都不会触碰旧目录；切换本身失败时先恢复旧目录再向上抛出错误。
+
+    Args:
+        entries: 本次策略要求安装的扩展条目。
+        extensions_dir: 持久化扩展目录。
+        code_server: code-server 可执行文件路径。
+
+    Returns:
+        本次成功应用并写入的回执内容。
+
+    Raises:
+        ExtensionInstallError: 目标构建、校验、回执写入或目录切换失败。
     """
     parent = extensions_dir.parent
-    # Runtime deployments may mount only the individual code-server data
-    # directories. In that layout the image-owned parent is not writable even
-    # though the extensions directory is writable. Keep the atomic sibling
-    # switch when possible and use a rollback-protected in-place switch when
-    # the mount topology does not allow renaming the directory itself.
+    # 运行时部署可能只挂载 code-server 的各个数据目录。这种布局下镜像所属的父
+    # 目录不可写，而扩展目录本身可写。尽量保留原子相邻切换；当挂载拓扑不允许
+    # 重命名目录本身时，改用带回滚保护的原地切换。
     atomic_switch = os.access(parent, os.W_OK)
     staging_parent = parent if atomic_switch else extensions_dir
     staging = Path(tempfile.mkdtemp(prefix=f".{extensions_dir.name}.staging-", dir=staging_parent))
@@ -403,10 +519,17 @@ def _reconcile_target(entries: list[dict[str, str]], *, extensions_dir: Path, co
 
 
 def install_from_environment() -> int:
+    """从环境变量读取受管扩展策略并对齐扩展目录，返回已安装扩展数量。
+
+    Returns:
+        本次策略中扩展条目的数量。
+
+    Raises:
+        ExtensionInstallError: 清单非法，或扩展目录不可用。
+    """
     raw_manifest = os.environ.get("SM_WORKSPACE_EXTENSION_MANIFEST_JSON")
-    # Missing manifest means the current policy is the empty set.  Reconcile
-    # it as well so a revoked managed extension is removed on the next start;
-    # user-installed extensions are copied forward by _reconcile_target.
+    # 清单缺失意味着当前策略是空集。同样要对齐一次，这样被撤销的受管扩展会在
+    # 下次启动时被移除；用户自行安装的扩展由 _reconcile_target 搬迁保留。
     entries = _entries(raw_manifest or "")
     extensions_dir = Path(os.environ.get("SM_CODE_SERVER_EXTENSIONS_DIR", ""))
     if not extensions_dir.is_absolute() or not extensions_dir.is_dir() or not os.access(extensions_dir, os.W_OK):

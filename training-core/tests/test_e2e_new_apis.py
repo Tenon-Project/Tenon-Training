@@ -16,6 +16,8 @@ from types import SimpleNamespace
 import pytest
 from django.test import TestCase
 
+pytestmark = pytest.mark.usefixtures("enabled_env_preset_runners")
+
 import training_core_test_factories as F
 
 
@@ -38,6 +40,33 @@ def declared_project_plugin(monkeypatch):
 
     monkeypatch.setattr(dataset, '_data', lambda: plugin.ctx.data)
     return plugin
+
+
+@pytest.mark.django_db(transaction=True)
+def test_large_directory_pages(actor, project, django_assert_max_num_queries):
+    from backend.services import dataset as ds
+
+    version = F.make_dataset_version(project_id=project.id)
+    entries = [dict(path=f'images/{i:05}.png', size_bytes=2, mime_type='image/png', blob_hash=f'{i:064x}') for i in range(12005)]
+    with django_assert_max_num_queries(500):
+        assert ds._batch_upsert_files(version.id, entries) == 12005
+    metadata = {}
+    root = ds.list_version_tree(actor, str(version.id), summary=True, overview=True, metadata=metadata)
+    assert [item['path'] for item in root] == ['images']
+    assert metadata.pop('formats') == [{'extension': 'png', 'mime_type': 'image/png', 'count': 12005}]
+    assert metadata.pop('formats_truncated') is False
+    assert [row['path'] for row in metadata.pop('images')] == [entry['path'] for entry in entries[:5]]
+    assert metadata == dict(total=1, files=12005, bytes=24010, page=1, page_size=200)
+    metadata = {}
+    last = ds.list_version_tree(actor, str(version.id), prefix='images/', page=61, metadata=metadata)
+    assert metadata == dict(total=12005, page=61, page_size=200)
+    matches = ds.list_version_tree(actor, str(version.id), prefix='images/', search='12004.PNG')
+    assert [item['path'] for item in matches] == ['images/12004.png']
+    assert not ds.list_version_tree(actor, str(version.id), prefix='Images/')
+    assert not ds.list_version_tree(actor, str(version.id), prefix='image/')
+    with pytest.raises(ds.ValidationError):
+        ds.list_version_tree(actor, str(version.id), expected_project_id=str(uuid.uuid4()))
+    assert [item['path'] for item in last] == [entry['path'] for entry in entries[-5:]]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -73,7 +102,15 @@ def test_dataset_version_with_manifest_enqueues_index_worker(actor, project, mon
     assert task_type == ds.DATASET_INDEX_TASK_TYPE
     assert payload['version_id'] == version.id
     assert payload['manifest_object_key'].endswith('/dataset-manifest.json')
-    assert idem.startswith(f'dataset-index:{version.id}:')
+    assert idem == ds.stable_key(f"dataset-index:{version.id}", payload["manifest_object_key"])
+    assert len(idem) < 128
+    long_manifest = "upload-manifests/" + "a" * 180 + "/dataset-manifest.json"
+    assert ds._enqueue_dataset_index(version.id, long_manifest) == "task-dataset-index"
+    assert ds._enqueue_dataset_index(version.id, long_manifest) == "task-dataset-index"
+    assert ds._enqueue_dataset_index(version.id, long_manifest + ".different") == "task-dataset-index"
+    first, duplicate, other = [entry[3] for entry in plugin.enqueued[-3:]]
+    assert first == duplicate and first != other
+    assert len(first) < 128 and long_manifest not in first
 
 
 @pytest.mark.django_db(transaction=True)

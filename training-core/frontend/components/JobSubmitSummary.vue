@@ -56,7 +56,15 @@
           </div>
           <div v-if="cpuCores && memoryGib" class="training-job-submit-summary__row">
             <dt>{{ t('training_core.jobSubmit.resources.computePerNode', '每节点规格') }}</dt>
-            <dd>{{ cpuCores }} vCPU · {{ memoryGib }} GiB<span v-if="cpuModel"> · {{ cpuModel }}</span></dd>
+            <dd>{{ cpuCores }} vCPU · {{ memoryGib }} GiB</dd>
+          </div>
+          <div v-if="cpuArchitecture" class="training-job-submit-summary__row">
+            <dt>{{ t('training_core.jobSubmit.resources.cpuArchitecture', 'CPU 架构') }}</dt>
+            <dd>{{ cpuArchitecture }}</dd>
+          </div>
+          <div v-if="cpuModel" class="training-job-submit-summary__row">
+            <dt>{{ t('training_core.jobSubmit.resources.cpuModel', 'CPU 型号') }}</dt>
+            <dd>{{ cpuModel }}</dd>
           </div>
           <div v-if="!isCpuMode" class="training-job-submit-summary__row">
             <dt>{{ t('training_core.jobSubmit.resources.minMemory', '最低显存 GiB（可选）') }}</dt>
@@ -97,7 +105,7 @@
           <strong>{{ capacityDetail }}</strong>
         </div>
         <v-progress-linear
-          v-if="!isCpuMode && !loadingCapacity"
+          v-if="!isCpuMode && !loadingCapacity && !resourceInvalid"
           :model-value="capacityProgress"
           :color="capacityReady ? 'primary' : 'warning'"
           height="6"
@@ -164,9 +172,11 @@ const props = defineProps<{
   manualNodes?: boolean
   manualNodesReady?: boolean
   resourceInvalid?: boolean
+  resourceError?: string
   cpuCores?: number
   memoryGib?: number
   cpuModel?: string
+  cpuArchitecture?: string
   runtimeLabel: string
   priorityLabel: string
   secretCount: number
@@ -234,7 +244,7 @@ const capacityReady = computed(() => !props.loadingCapacity && !props.resourceIn
 const capacityProgress = computed(() => props.freeGpus > 0
   ? Math.min(100, Math.round((props.gpuCount / props.freeGpus) * 100))
   : 0)
-const capacityDetail = computed(() => props.loadingCapacity ? '' : isCpuMode.value
+const capacityDetail = computed(() => props.loadingCapacity || props.resourceInvalid ? '' : isCpuMode.value
   ? t('training_core.jobSubmit.submissionSummary.cpuNodesRequested', '需要 1 台节点')
   : t(
     capacityReady.value
@@ -244,6 +254,7 @@ const capacityDetail = computed(() => props.loadingCapacity ? '' : isCpuMode.val
     { requested: props.gpuCount, free: props.freeGpus },
   ))
 const capacityHint = computed(() => {
+  if (props.resourceInvalid && props.resourceError) return props.resourceError
   if (isCpuMode.value) {
     return capacityReady.value
       ? t('training_core.jobSubmit.submissionSummary.cpuCapacityReadyHint', '任务将使用其中 1 台节点。')

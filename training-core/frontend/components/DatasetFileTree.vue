@@ -15,12 +15,12 @@
       </template>
     </div>
 
-    <div v-if="loading" class="text-center py-6 text-body-2 text-medium-emphasis">{{ t('training_core.datasetFileTree.loading', '加载文件列表...') }}</div>
-    <v-alert v-else-if="errorText" type="error" variant="tonal" class="ma-2">
+    <div v-if="loading && !items.length" class="text-center py-6 text-body-2 text-medium-emphasis">{{ t('training_core.datasetFileTree.loading', '加载文件列表...') }}</div>
+    <v-alert v-if="errorText" type="error" variant="tonal" class="ma-2">
       {{ errorText }}
-      <template #append><v-btn size="small" variant="text" @click="refresh">{{ t('training_core.common.actions.retry') }}</v-btn></template>
+      <template #append><v-btn size="small" variant="text" @click="retry">{{ t('training_core.common.actions.retry') }}</v-btn></template>
     </v-alert>
-    <div v-else-if="items.length === 0" class="text-center py-6 text-body-2 text-medium-emphasis">
+    <div v-if="!loading && !errorText && items.length === 0" class="text-center py-6 text-body-2 text-medium-emphasis">
       <StateIllustration name="no-files" :width="132" />
       <p class="mb-2">{{ emptyText }}</p>
       <v-btn
@@ -32,7 +32,7 @@
         @click="refresh"
       >{{ t('training_core.common.actions.refresh', '刷新') }}</v-btn>
     </div>
-    <v-list v-else density="compact" class="dataset-file-tree__list">
+    <v-list v-if="items.length" density="compact" class="dataset-file-tree__list">
       <v-list-item
         v-if="prefix"
         prepend-icon="mdi-folder-arrow-up"
@@ -48,6 +48,7 @@
         @click="item.type === 'dir' ? navigateTo(item.path + '/') : emit('select-file', item)"
         :class="{ 'cursor-pointer': true, 'dataset-file-tree__item--selected': item.path === selectedPath }"
       />
+      <v-list-item v-if="items.length < total" prepend-icon="mdi-chevron-down" :title="t('training_core.datasetFileTree.more', '加载更多')" :disabled="loading" @click="loadMore" />
     </v-list>
 
     <div v-if="totalFiles > 0" class="dataset-file-tree__summary text-caption text-medium-emphasis">
@@ -78,12 +79,16 @@ interface FileItem {
 
 interface FileTreeResponse {
   list?: FileItem[]
+  total?: number
+  files?: number
+  bytes?: number
 }
 
 const props = defineProps<{
   projectId: string
   datasetId: string
   versionId: string
+  search?: string
   initialPrefix?: string
   initialPath?: string
 }>()
@@ -91,7 +96,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'select-file', item: FileItem): void
   (e: 'prefix-change', prefix: string): void
-  (e: 'files-change', items: FileItem[]): void
+  (e: 'files-change', items: FileItem[], total: number): void
   (e: 'load-error', message: string): void
 }>()
 
@@ -102,12 +107,16 @@ const items = ref<FileItem[]>([])
 const loading = ref(false)
 const prefix = ref(props.initialPrefix || '')
 const selectedPath = ref(props.initialPath || '')
-const allFiles = ref<FileItem[]>([])
+const page = ref(1)
+const total = ref(0)
+const totalFiles = ref(0)
+const totalBytes = ref(0)
 const directoryError = ref('')
-const indexError = ref('')
-const errorText = computed(() => directoryError.value || indexError.value)
+const errorText = directoryError
 let directorySerial = 0
-let indexSerial = 0
+let summarySerial = 0
+let failedPage = 1
+let failedSummary = false
 watch(errorText, message => emit('load-error', message))
 
 const breadcrumbParts = computed(() => {
@@ -124,8 +133,6 @@ const breadcrumbPaths = computed(() => {
   return paths
 })
 
-const totalFiles = computed(() => allFiles.value.filter(f => f.type === 'file').length)
-const totalBytes = computed(() => allFiles.value.filter(f => f.type === 'file').reduce((s, f) => s + (f.size_bytes || 0), 0))
 const emptyText = computed(() =>
   prefix.value
     ? t('training_core.datasetFileTree.empty.currentDir', '当前目录暂无文件')
@@ -133,59 +140,72 @@ const emptyText = computed(() =>
 )
 
 /** 加载当前目录的文件树。 */
-async function load(): Promise<void> {
+async function load(next = 1, summary = false): Promise<void> {
   const serial = ++directorySerial
-  if (!props.projectId || !props.datasetId || !props.versionId) return
+  const summaryToken = summary ? ++summarySerial : 0
+  const target = [props.projectId, props.datasetId, props.versionId]
+  if (!props.projectId || !props.datasetId || !props.versionId) { loading.value = false; return }
+  if (next === 1) clearTimeout(searchTimer)
+  if (next === 1) {
+    items.value = []
+    total.value = 0
+    page.value = 1
+    emit('files-change', [], 0)
+  }
   loading.value = true
   directoryError.value = ''
   try {
     const resp = await apiCall<FileTreeResponse>(
       c => c.get<FileTreeResponse>(trainingEndpoints.datasets.versionTree(props.projectId, props.datasetId, props.versionId), {
-        params: { prefix: prefix.value, recursive: false },
+        params: { prefix: prefix.value, recursive: false, page: next, page_size: 200, summary, search: props.search?.trim() || undefined },
       }),
       { silent: true },
     )
+    const rows = parseDatasetFiles(resp)
+    if (summary && summaryToken === summarySerial && target.every((id, index) => id === [props.projectId, props.datasetId, props.versionId][index])) {
+      totalFiles.value = resp?.files ?? 0
+      totalBytes.value = resp?.bytes ?? 0
+    }
     if (serial !== directorySerial) return
-    items.value = parseDatasetFiles(resp)
+    const unique = new Map((next === 1 ? [] : items.value).map(item => [item.path, item]))
+    for (const row of rows) unique.set(row.path, row)
+    items.value = [...unique.values()]
+    total.value = resp?.total ?? items.value.length
+    page.value = next
+    emit('files-change', items.value, total.value)
   } catch {
     if (serial !== directorySerial) return
-    items.value = []
+    failedPage = next
+    failedSummary = summary
     directoryError.value = t('training_core.datasetFileTree.errors.loadFailed')
   }
   finally { if (serial === directorySerial) loading.value = false }
 }
 
-/** 加载全量文件用于统计数量和大小。 */
-async function loadAllFiles(): Promise<void> {
-  const serial = ++indexSerial
-  if (!props.projectId || !props.datasetId || !props.versionId) return
-  indexError.value = ''
-  try {
-    const resp = await apiCall<FileTreeResponse>(
-      c => c.get<FileTreeResponse>(trainingEndpoints.datasets.versionTree(props.projectId, props.datasetId, props.versionId), {
-        params: { prefix: '', recursive: true },
-      }),
-      { silent: true },
-    )
-    if (serial !== indexSerial) return
-    allFiles.value = parseDatasetFiles(resp)
-  } catch {
-    if (serial !== indexSerial) return
-    allFiles.value = []
-    indexError.value = t('training_core.datasetFileTree.errors.loadFailed')
-  } finally {
-    if (serial === indexSerial) emit('files-change', allFiles.value)
-  }
-}
-
-/** 手动刷新当前目录和文件统计。 */
 function refresh(): void {
-  void load()
-  void loadAllFiles()
+  void load(1, true)
 }
 
-defineExpose({ refresh })
-onBeforeUnmount(() => { ++directorySerial; ++indexSerial })
+function retry(): void {
+  void load(failedPage, failedSummary)
+}
+
+function loadMore() {
+  if (!loading.value && items.value.length < total.value) void load(page.value + 1)
+}
+
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+watch(() => props.search, () => {
+  ++directorySerial
+  clearTimeout(searchTimer)
+  loading.value = true
+  items.value = []
+  total.value = 0
+  emit('files-change', [], 0)
+  searchTimer = setTimeout(() => void load(), 250)
+}, { flush: 'sync' })
+defineExpose({ refresh, loadMore })
+onBeforeUnmount(() => { ++directorySerial; ++summarySerial; clearTimeout(searchTimer) })
 
 /** 导航到指定目录前缀。 */
 function navigateTo(path: string): void {
@@ -242,18 +262,16 @@ function isImageFile(item: FileItem): boolean {
 
 watch(() => [props.projectId, props.datasetId, props.versionId], () => {
   ++directorySerial
-  ++indexSerial
+  ++summarySerial
   loading.value = false
   items.value = []
-  allFiles.value = []
+  totalFiles.value = totalBytes.value = total.value = 0
   directoryError.value = ''
-  indexError.value = ''
-  emit('files-change', [])
+  emit('files-change', [], 0)
   prefix.value = props.initialPrefix || ''
   selectedPath.value = props.initialPath || ''
   if (props.projectId && props.datasetId && props.versionId) {
-    void load()
-    void loadAllFiles()
+    refresh()
   }
 }, { immediate: true })
 
