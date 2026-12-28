@@ -1,3 +1,7 @@
+"""工作区训练提交操作仓储：以乐观版本号推进提交状态机并绑定代码快照。
+
+重试次数有上限，超限即落为超时失败；每次更新都校验版本号递增，避免并发覆盖。
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,6 +15,7 @@ from ..state import WORKSPACE_STATES
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验并规范化 UUID 字符串，非法取值抛出带字段名的错误。"""
     if type(value) is not str:
         raise ValueError(f"{field} 无效")
     try:
@@ -24,6 +29,8 @@ def _uuid(value: object, field: str) -> str:
 
 @dataclass(frozen=True)
 class TrainingSubmissionOperation:
+    """一条训练提交操作记录，请求与结果以只读映射暴露。"""
+
     id: str
     workspace_id: str
     actor_user_id: int
@@ -35,6 +42,19 @@ class TrainingSubmissionOperation:
 
     @classmethod
     def from_dto(cls, value: object, *, workspace_id: str | None = None) -> "TrainingSubmissionOperation":
+        """从记录 DTO 构造提交操作，严格校验状态、重试次数与归属。
+
+        Args:
+            value: WorkspaceOperation 仓储返回的记录 DTO。
+            workspace_id: 可选的期望工作区标识，用于核对归属一致。
+
+        Returns:
+            冻结的提交操作对象。
+
+        Raises:
+            ValueError: 响应类型不符、含关联数据、kind 或状态非法、
+                重试次数越界或工作区不一致时抛出。
+        """
         if type(value) is not RecordDTO or value.created or value.relations:
             raise ValueError("training submission operation 响应无效")
         fields = value.fields
@@ -77,14 +97,29 @@ class TrainingSubmissionOperation:
 
 
 class WorkspaceTrainingSubmissionRepository:
+    """训练提交操作的持久化仓储，封装状态推进与乐观并发更新。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定数据客户端，类型不符立即拒绝。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def continuation(self, *, operation_id: str, workspace_id: str) -> TrainingSubmissionOperation:
+        """校验提交操作仍可续跑，返回该操作记录。
+
+        Args:
+            operation_id: 提交操作标识。
+            workspace_id: 目标工作区标识。
+
+        Returns:
+            处于 running 状态的提交操作。
+
+        Raises:
+            PermissionError: 操作不存在、非运行中，或工作区归属与项目不一致时抛出。
+        """
         with self.__data.transaction() as transaction:
             operation = self._get_operation(transaction, _uuid(operation_id, 'operation_id'))
             workspace = transaction.repository('Workspace').get(key=RecordKey(_uuid(workspace_id, 'workspace_id')))
@@ -103,6 +138,21 @@ class WorkspaceTrainingSubmissionRepository:
         attempt: object,
         started_at: datetime,
     ) -> TrainingSubmissionOperation:
+        """开启或推进一次提交尝试，重试超限时落为超时失败。
+
+        Args:
+            operation_id: 提交操作标识。
+            workspace_id: 目标工作区标识。
+            attempt: 本次尝试序号，须与记录中的次数衔接。
+            started_at: 本次尝试的开始时刻。
+
+        Returns:
+            推进后的提交操作；已终态或尝试已过期时原样返回。
+
+        Raises:
+            ValueError: 标识、尝试序号非法或与记录不一致时抛出。
+            LookupError: 工作区或操作记录不可用时抛出。
+        """
         operation_identity = _uuid(operation_id, "operation_id")
         workspace_identity = _uuid(workspace_id, "workspace_id")
         if type(attempt) is not int or not 0 <= attempt <= 120:
@@ -146,6 +196,19 @@ class WorkspaceTrainingSubmissionRepository:
         operation_id: object,
         snapshot_id: object,
     ) -> TrainingSubmissionOperation:
+        """把代码快照绑定到提交操作，重复绑定同一快照时幂等返回。
+
+        Args:
+            operation_id: 提交操作标识。
+            snapshot_id: 代码快照标识。
+
+        Returns:
+            绑定后的提交操作。
+
+        Raises:
+            ValueError: 快照与已绑定值不同，或操作已终态时抛出。
+            LookupError: 操作记录不可用时抛出。
+        """
         operation_identity = _uuid(operation_id, "operation_id")
         snapshot_identity = _uuid(snapshot_id, "snapshot_id")
         with self.__data.transaction() as transaction:
@@ -170,6 +233,22 @@ class WorkspaceTrainingSubmissionRepository:
         job_state: str,
         completed_at: datetime,
     ) -> TrainingSubmissionOperation:
+        """把提交操作结算为成功，写入快照、任务标识与任务状态。
+
+        Args:
+            operation_id: 提交操作标识。
+            snapshot_id: 代码快照标识。
+            job_id: 训练任务标识。
+            job_state: 训练任务的初始状态。
+            completed_at: 完成时刻。
+
+        Returns:
+            结算后的提交操作；已成功时校验任务一致后原样返回。
+
+        Raises:
+            ValueError: 任务与已记录值不同，或操作已终态时抛出。
+            LookupError: 操作记录不可用时抛出。
+        """
         operation_identity = _uuid(operation_id, "operation_id")
         snapshot_identity = _uuid(snapshot_id, "snapshot_id")
         job_identity = _uuid(job_id, "job_id")
@@ -199,6 +278,20 @@ class WorkspaceTrainingSubmissionRepository:
         message: str,
         completed_at: datetime,
     ) -> TrainingSubmissionOperation:
+        """把提交操作结算为失败，错误信息截断到 500 字符后落库。
+
+        Args:
+            operation_id: 提交操作标识。
+            code: 错误码。
+            message: 错误信息，超长部分被截断。
+            completed_at: 完成时刻。
+
+        Returns:
+            结算后的提交操作；已处于失败、取消或成功态时原样返回。
+
+        Raises:
+            LookupError: 操作记录不可用时抛出。
+        """
         operation_identity = _uuid(operation_id, "operation_id")
         with self.__data.transaction() as transaction:
             operation = self._get_operation(transaction, operation_identity)
@@ -213,6 +306,7 @@ class WorkspaceTrainingSubmissionRepository:
 
     @staticmethod
     def _get_operation(transaction, operation_id: str) -> TrainingSubmissionOperation:
+        """在事务内读取提交操作，缺失时抛出。"""
         dto = transaction.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
         if dto is None:
             raise LookupError("training submission operation is unavailable")
@@ -220,6 +314,7 @@ class WorkspaceTrainingSubmissionRepository:
 
     @staticmethod
     def _update(transaction, operation: TrainingSubmissionOperation, changes: dict[str, object]) -> TrainingSubmissionOperation:
+        """按期望版本号更新操作记录，并确认版本号恰好递增一。"""
         dto = transaction.repository("WorkspaceOperation").update(
             RecordKey(operation.id),
             UpdateRecord(changes),

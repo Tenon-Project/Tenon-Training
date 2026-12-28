@@ -1,3 +1,8 @@
+"""工作区运行时能力凭据的冻结契约与 SecretRef 解析规则。
+
+定义申领意图与申领凭据两类不可变对象，并在构造时严格校验身份、作用域、
+生命周期与密钥命名，供服务层与宿主密钥接口共用。
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -9,6 +14,7 @@ from uuid import UUID
 from .exceptions import WorkspaceProtocolError
 
 
+# 宿主返回的密钥描述字段白名单。
 _PLUGIN = 'training-workspace'
 _NAMESPACE = 'runtime-capability'
 _REFERENCE_FIELDS = frozenset({
@@ -18,12 +24,14 @@ _REFERENCE_FIELDS = frozenset({
 
 
 def _uuid(value: object) -> str:
+    """校验取值为规范化的 UUID 字符串。"""
     if type(value) is not str or str(UUID(value)) != value:
         raise ValueError('capability Secret identity is invalid')
     return value
 
 
 def _positive(value: object) -> int:
+    """校验取值为 64 位有符号范围内的正整数。"""
     if type(value) is not int or not 1 <= value < 2**63:
         raise ValueError('capability Secret version is invalid')
     return value
@@ -39,6 +47,8 @@ def _expiry(value: object) -> datetime:
 
 @dataclass(frozen=True)
 class CapabilitySecretIntent:
+    """能力凭据申领意图，描述本次申领的项目、工作区、操作者与授权范围。"""
+
     project_id: str
     workspace_id: str
     user_id: int
@@ -51,6 +61,7 @@ class CapabilitySecretIntent:
     now: datetime
 
     def __post_init__(self) -> None:
+        """在构造时校验身份、作用域与生命周期，非法意图立即拒绝。"""
         for value in (self.project_id, self.workspace_id, self.operation_id, self.lease_id):
             _uuid(value)
         _positive(self.user_id)
@@ -69,15 +80,18 @@ class CapabilitySecretIntent:
 
     @property
     def key(self) -> str:
+        """按受众推导密钥键名，运行时与推理凭据分列不同后缀。"""
         suffix = 'active' if self.audience == 'runtime' else 'inference'
         return f'workspace-{self.workspace_id}-{self.operation_id}-{suffix}'
 
     @property
     def secret_ref(self) -> str:
+        """返回本意图对应的完整 SecretRef 引用串。"""
         return f'plugin-secret://{_PLUGIN}/{_NAMESPACE}/{self.key}'
 
     @property
     def metadata(self) -> dict[str, object]:
+        """返回写入宿主密钥的元数据，含用途与全部授权上下文。"""
         return {
             'purpose': 'workspace_runtime_capability', 'project_id': self.project_id,
             'workspace_id': self.workspace_id, 'user_id': self.user_id,
@@ -87,12 +101,24 @@ class CapabilitySecretIntent:
         }
 
     def payload(self) -> dict[str, object]:
+        """返回可持久化的检查点载荷，去掉用途字段并补充创建与过期时间。"""
         return {key: value for key, value in self.metadata.items() if key != 'purpose'} | {
             'created_at': self.now.isoformat(), 'expires_at': self.expires_at.isoformat(),
         }
 
     @classmethod
     def from_payload(cls, payload: object) -> 'CapabilitySecretIntent':
+        """从持久化检查点载荷严格重建申领意图。
+
+        Args:
+            payload: 由 payload() 产出的检查点字典，字段必须完全匹配。
+
+        Returns:
+            重建后的 CapabilitySecretIntent 实例。
+
+        Raises:
+            ValueError: 载荷类型、字段集合、时间格式或身份作用域校验失败时抛出。
+        """
         fields = {'project_id', 'workspace_id', 'user_id', 'operation_id', 'lease_id',
             'fencing_epoch', 'audience', 'scopes', 'created_at', 'expires_at'}
         if type(payload) is not dict or set(payload) != fields or type(payload['scopes']) is not list:
@@ -109,6 +135,8 @@ class CapabilitySecretIntent:
 
 @dataclass(frozen=True)
 class CapabilitySecretClaim:
+    """能力凭据的宿主申领回执，用于后续按申领身份删除密钥。"""
+
     secret_ref: str
     token_hash: str
     claim_id: str
@@ -116,6 +144,7 @@ class CapabilitySecretClaim:
     expires_at: datetime
 
     def __post_init__(self) -> None:
+        """在构造时校验引用格式、摘要形状与申领代次。"""
         secret_key(self.secret_ref)
         if type(self.token_hash) is not str or len(self.token_hash) != 64 or any(c not in '0123456789abcdef' for c in self.token_hash):
             raise ValueError('capability Secret digest is invalid')
@@ -125,6 +154,8 @@ class CapabilitySecretClaim:
 
 
 class CapabilitySecretHost(Protocol):
+    """宿主密钥能力的结构化协议，声明本插件所需的四个宿主方法。"""
+
     def host_claim_secret(self, namespace: str, key: str, value: str, claim_token: str, *, metadata: dict[str, object], expires_at: datetime) -> object: ...
     def host_describe_secret(self, namespace: str, key: str) -> object: ...
     def host_resolve_secret(self, namespace: str, key: str) -> object: ...
@@ -132,6 +163,17 @@ class CapabilitySecretHost(Protocol):
 
 
 def secret_key(secret_ref: str) -> str:
+    """从 SecretRef 引用串解析出密钥键名，并校验其形状合法。
+
+    Args:
+        secret_ref: 形如 plugin-secret://<plugin>/<namespace>/workspace-<uuid>-<uuid>-<suffix> 的引用串。
+
+    Returns:
+        引用串末段的密钥键名。
+
+    Raises:
+        ValueError: 引用前缀不匹配、长度或分隔符不符、UUID 段非法时抛出。
+    """
     prefix = f'plugin-secret://{_PLUGIN}/{_NAMESPACE}/workspace-'
     if type(secret_ref) is not str or not secret_ref.startswith(prefix):
         raise ValueError('capability SecretRef is invalid')
@@ -145,5 +187,6 @@ def secret_key(secret_ref: str) -> str:
 
 
 def _claim_token(secret_ref: str) -> str:
+    """由 SecretRef 派生确定性的申领令牌，供宿主做申领归属校验。"""
     secret_key(secret_ref)
     return sha256(secret_ref.encode('ascii')).hexdigest()

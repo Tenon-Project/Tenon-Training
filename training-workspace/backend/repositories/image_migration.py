@@ -1,3 +1,7 @@
+"""工作区镜像迁移仓储：编排恢复点创建、迁移完成与失败回滚的事实落库。
+
+所有状态推进都在事务内以期望版本号做乐观并发控制，并以幂等键复用恢复点。
+"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -17,6 +21,7 @@ from src.plugin_sdk.data import (
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
+    """把记录 DTO 展开为含 id 与 version 的字典。"""
     if type(value) is not RecordDTO or value.relations:
         raise ValueError("workspace image migration 响应无效")
     result = dict(value.fields)
@@ -27,12 +32,14 @@ def _record(value: RecordDTO) -> dict[str, object]:
 
 
 def _version(value: RecordDTO, field: str) -> int:
+    """读取记录版本号，缺失或非正整数时拒绝。"""
     if type(value.version) is not int or value.version < 1:
         raise ValueError(f"{field} version 无效")
     return value.version
 
 
 def _one(repository, *filters: DataFilter, ordering=(DataSort("id"),)) -> RecordDTO | None:
+    """按过滤条件取唯一一条记录，命中多条时拒绝。"""
     page = repository.list(DataQuery(
         filters=tuple(filters), ordering=tuple(ordering), page=1, page_size=1,
     ))
@@ -42,9 +49,12 @@ def _one(repository, *filters: DataFilter, ordering=(DataSort("id"),)) -> Record
 
 
 class WorkspaceImageMigrationRepository:
+    """镜像迁移仓储，负责迁移前置校验、恢复点登记与结算。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定数据客户端，类型不符立即拒绝。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
@@ -55,6 +65,20 @@ class WorkspaceImageMigrationRepository:
         workspace_id: str,
         expected_binding_version: int | None,
     ) -> dict[str, object]:
+        """校验迁移前置条件并创建或复用恢复点，把工作区置为迁移中。
+
+        Args:
+            workspace_id: 目标工作区标识。
+            expected_binding_version: 期望的镜像绑定版本号，可为空表示不校验。
+
+        Returns:
+            含工作区、绑定、源与目标模板、恢复点的字典；已应用过时
+            already_applied 为 True 且不含源与目标。
+
+        Raises:
+            LookupError: 绑定、模板或恢复点事实不可用时抛出。
+            ValueError: 工作区未停止、运行时仍在、版本不符或目标模板不可用时抛出。
+        """
         with self.__data.transaction() as transaction:
             workspace_dto = transaction.repository("Workspace").get(key=RecordKey(workspace_id))
             bindings = transaction.repository("WorkspaceImageBinding")
@@ -189,6 +213,21 @@ class WorkspaceImageMigrationRepository:
         value: Mapping[str, object],
         now: datetime,
     ) -> dict[str, object]:
+        """写入恢复点引用与快照信息，把恢复点置为就绪。
+
+        Args:
+            recovery_id: 恢复点标识。
+            expected_version: 期望的恢复点版本号。
+            value: 恢复点内容，含引用、Git 头、脏树摘要与扩展列表。
+            now: 就绪时刻。
+
+        Returns:
+            更新后的恢复点字典。
+
+        Raises:
+            LookupError: 恢复点不存在时抛出。
+            ValueError: 已有不同的恢复引用时抛出。
+        """
         with self.__data.transaction() as transaction:
             repository = transaction.repository("WorkspaceRecoveryPoint")
             row = repository.get(key=RecordKey(recovery_id))
@@ -218,6 +257,17 @@ class WorkspaceImageMigrationRepository:
         restored: bool,
         now: datetime,
     ) -> None:
+        """登记迁移失败：可选已回滚或仅失败，并把绑定标记为升级失败。
+
+        Args:
+            workspace_id: 目标工作区标识。
+            recovery_id: 恢复点标识。
+            restored: True 表示已从恢复点回滚，False 表示仅迁移失败。
+            now: 当前时刻。
+
+        Raises:
+            LookupError: 恢复点或绑定不存在时抛出。
+        """
         with self.__data.transaction() as transaction:
             recoveries = transaction.repository("WorkspaceRecoveryPoint")
             recovery = recoveries.get(key=RecordKey(recovery_id))
@@ -251,6 +301,20 @@ class WorkspaceImageMigrationRepository:
         migration: Mapping[str, object],
         now: datetime,
     ) -> dict[str, object]:
+        """结算迁移完成：把绑定与工作区切换到目标模板并把恢复点标记为已应用。
+
+        Args:
+            facts: stage 阶段产出的事实集合，含工作区、绑定、源与目标。
+            migration: 迁移执行结果，须含恢复引用。
+            now: 完成时刻。
+
+        Returns:
+            含更新后工作区、绑定与恢复点的字典。
+
+        Raises:
+            LookupError: 工作区、绑定或恢复点不可用时抛出。
+            ValueError: 相关事实已被并发修改时抛出。
+        """
         workspace_id = str(facts["workspace"]["id"])
         with self.__data.transaction() as transaction:
             workspaces = transaction.repository("Workspace")

@@ -1,4 +1,8 @@
-"""将执行期日志脱敏上下文交给宿主加密保存。"""
+"""将执行期日志脱敏上下文交给宿主加密保存。
+
+超长脱敏值无法整条存入宿主密钥空间，因此按固定分片切分后分批写入，
+并另存一份含分片数与整体摘要的清单，读取时据此校验完整性后重组。
+"""
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -7,6 +11,7 @@ import json
 from src.plugin_sdk.secrets import SecretResolveResult
 
 
+# 密钥命名空间、分片大小与容量上限、单批写入条数、默认存活期与续期周期。
 NAMESPACE = "execution-log-redactions"
 PART_SIZE = 60_000
 MAX_PARTS = 200
@@ -16,6 +21,18 @@ RENEW_INTERVAL_SECONDS = 24 * 3600
 
 
 def _manifest(plugin, handle_id: str) -> dict:
+    """读取并校验脱敏上下文的分片清单。
+
+    Args:
+        plugin: 插件宿主句柄，用于解析密钥。
+        handle_id: 脱敏上下文句柄标识。
+
+    Returns:
+        含句柄、分片数、整体摘要与偏移模式的清单字典。
+
+    Raises:
+        ValueError: 清单结构或取值不合契约时抛出。
+    """
     result = plugin.host_resolve_secret(NAMESPACE, handle_id)
     _check_identity(plugin, result, handle_id)
     manifest = json.loads(result.value)
@@ -29,16 +46,32 @@ def _manifest(plugin, handle_id: str) -> dict:
 
 
 def _check_identity(plugin, result, key: str) -> None:
+    """校验宿主返回的密钥身份确实属于本插件与本命名空间。"""
     if (type(result) is not SecretResolveResult or result.plugin_id != plugin.plugin_id
             or result.namespace != NAMESPACE or result.key != key):
         raise ValueError("日志脱敏上下文身份不符")
 
 
 def _part_keys(handle_id: str, count: int) -> tuple[str, ...]:
+    """按分片序号生成脱敏上下文的密钥键名序列。"""
     return tuple(handle_id + ".part." + str(index) for index in range(count))
 
 
 def store(plugin, handle_id: str, values, *, ttl_days: int = DEFAULT_TTL_DAYS) -> tuple[str, ...]:
+    """把脱敏值序列、分片并加密写入宿主密钥空间。
+
+    Args:
+        plugin: 插件宿主句柄。
+        handle_id: 脱敏上下文句柄标识。
+        values: 需要脱敏的原始值集合，非字符串与空值会被忽略并去重。
+        ttl_days: 密钥存活天数。
+
+    Returns:
+        去重后实际落盘的脱敏值元组。
+
+    Raises:
+        ValueError: 存活期非法或分片数超出容量上限时抛出。
+    """
     if type(ttl_days) is not int or ttl_days < 1:
         raise ValueError("日志脱敏上下文 TTL 非法")
     normalized = tuple(dict.fromkeys(value for value in values if type(value) is str and value))
@@ -66,6 +99,18 @@ def renew(plugin, handle_id: str, values, *, ttl_days: int = DEFAULT_TTL_DAYS) -
 
 
 def restore(plugin, handle_id: str) -> tuple[str, ...]:
+    """按清单重组并校验脱敏上下文，返回原始脱敏值序列。
+
+    Args:
+        plugin: 插件宿主句柄。
+        handle_id: 脱敏上下文句柄标识。
+
+    Returns:
+        还原后的脱敏值元组，顺序与写入时一致。
+
+    Raises:
+        ValueError: 清单、分片响应、摘要或格式任一环节不合契约时抛出。
+    """
     manifest = _manifest(plugin, handle_id)
     keys = _part_keys(handle_id, manifest["count"])
     results = ()
@@ -94,4 +139,5 @@ def restore(plugin, handle_id: str) -> tuple[str, ...]:
 
 
 def delete(plugin, handle_id: str) -> None:
+    """删除该句柄下全部分片与清单密钥，按上限一次性覆盖所有可能键名。"""
     plugin.host_delete_secrets(NAMESPACE, handle_id, _part_keys(handle_id, MAX_PARTS) + (handle_id,))

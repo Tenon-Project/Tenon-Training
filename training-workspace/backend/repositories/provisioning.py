@@ -1,3 +1,8 @@
+"""工作区开通仓储：以绑定版本为围栏，编排部署密钥材料的预留、检查点与回收。
+
+密钥材料的引用位置、公钥与授权标识都绑定到同一绑定代次，
+任何原生副作用前后都要先落库检查点，保证中断后可恢复且不重复授权。
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -20,6 +25,7 @@ from src.plugin_sdk.data import (
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验并规范化 UUID 字符串，非法取值抛出带字段名的错误。"""
     if type(value) is not str:
         raise ValueError(f"{field} 无效")
     try:
@@ -33,6 +39,8 @@ def _uuid(value: object, field: str) -> str:
 
 @dataclass(frozen=True)
 class ProvisioningFacts:
+    """一次工作区开通所需的全部事实快照：操作、工作区与 Git 绑定及密钥材料位置。"""
+
     operation_id: str
     operation_kind: str
     operation_state: str
@@ -78,14 +86,29 @@ def key_material_epoch(facts: ProvisioningFacts) -> int:
 
 
 class WorkspaceProvisioningRepository:
+    """工作区开通仓储，封装事实读取与密钥材料各阶段的状态推进。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定数据客户端，类型不符立即拒绝。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def get_facts(self, *, operation_id: object, workspace_id: object) -> ProvisioningFacts | None:
+        """读取操作、工作区与 Git 绑定，合成开通事实快照。
+
+        Args:
+            operation_id: 开通操作标识。
+            workspace_id: 目标工作区标识。
+
+        Returns:
+            开通事实快照；三者任一缺失时返回 None。
+
+        Raises:
+            ValueError: 标识非法、响应形态不符或身份版本不一致时抛出。
+        """
         operation_identity = _uuid(operation_id, "operation_id")
         workspace_identity = _uuid(workspace_id, "workspace_id")
         operation = self.__data.repository("WorkspaceOperation").get(
@@ -175,6 +198,23 @@ class WorkspaceProvisioningRepository:
         snapshot_grant_id: str,
         ssh_known_hosts_secret_ref: str,
     ) -> None:
+        """把已核对的密钥材料与授权标识写入绑定，并把状态推进为 active。
+
+        Args:
+            facts: 开通事实快照，部署密钥状态须为 pending。
+            interactive_private_key_secret_ref: 交互私钥的密钥引用。
+            interactive_public_key: 交互公钥。
+            interactive_key_fingerprint: 交互密钥指纹。
+            interactive_grant_id: 交互密钥的授权标识。
+            snapshot_private_key_secret_ref: 快照私钥的密钥引用。
+            snapshot_public_key: 快照公钥。
+            snapshot_key_fingerprint: 快照密钥指纹。
+            snapshot_grant_id: 快照密钥的授权标识。
+            ssh_known_hosts_secret_ref: known_hosts 的密钥引用。
+
+        Raises:
+            ValueError: 事实状态非法、材料与已存内容不一致或响应不符时抛出。
+        """
         if type(facts) is not ProvisioningFacts or facts.deploy_key_state != "pending":
             raise ValueError("workspace deploy key checkpoint facts 无效")
         if (interactive_private_key_secret_ref, interactive_public_key, interactive_key_fingerprint,
@@ -267,7 +307,7 @@ class WorkspaceProvisioningRepository:
                 UpdateRecord({'deploy_key_state': 'pending'}), expected_version=facts.binding_version)
 
     def assert_key_cleanup_identity(self, facts: ProvisioningFacts) -> None:
-        """Verify the exact persisted project and repository before revoking native keys."""
+        """在撤销原生密钥前，核实持久化的项目与仓库身份未变。"""
         page = self.__data.repository('WorkspaceGitBinding').list(DataQuery(
             filters=(DataFilter('workspace_id', 'eq', facts.workspace_id),),
             ordering=(DataSort('id'),), page_size=1))
@@ -326,6 +366,19 @@ class WorkspaceProvisioningRepository:
         default_branch: str,
         last_commit: str,
     ) -> None:
+        """写入克隆地址与初始提交，把 Git 绑定推进为 active。
+
+        Args:
+            facts: 开通事实快照。
+            https_clone_url: HTTPS 克隆地址。
+            ssh_clone_url: SSH 克隆地址。
+            default_branch: 默认分支名。
+            last_commit: 初始提交摘要。
+
+        Raises:
+            TypeError: 事实快照类型非法时抛出。
+            ValueError: 绑定激活响应无效或不一致时抛出。
+        """
         if type(facts) is not ProvisioningFacts:
             raise TypeError("facts 无效")
         updated = self.__data.repository("WorkspaceGitBinding").update(

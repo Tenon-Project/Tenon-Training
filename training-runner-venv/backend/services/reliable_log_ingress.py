@@ -1,4 +1,4 @@
-"""Authenticated reliable Venv log ingress; ACK only after Core durable commit."""
+"""经认证的可靠 Venv 日志入口，仅在 Core 持久化提交成功后才回 ACK。"""
 from __future__ import annotations
 import base64
 import hashlib
@@ -6,15 +6,29 @@ import re
 from collections.abc import Mapping
 from uuid import UUID
 
+# 重叠区上限、单帧正文上限与帧字段白名单。
 PREFIX_BYTES = 65536
 FRAME_BYTES = 8192
 FIELDS = frozenset({"request_id","job_id","phase","seq","stream","stream_offset",
                     "bytes_b64","overlap_b64","raw_digest","overlap_digest"})
 
 def _digest(value):
+    """计算字节的 SHA-256 十六进制摘要。"""
     return hashlib.sha256(value).hexdigest()
 
 def _decode(value, limit):
+    """解码受长度约束的 Base64 日志帧，并拒绝非规范化编码。
+
+    Args:
+        value: 待解码的 Base64 字符串。
+        limit: 解码后允许的最大字节数。
+
+    Returns:
+        解码后的原始字节。
+
+    Raises:
+        ValueError: 类型非法、长度超限、解码失败或编码非规范化时抛出。
+    """
     if not isinstance(value,str) or len(value)>4*((limit+2)//3):
         raise ValueError("invalid bounded encoded log frame")
     data=base64.b64decode(value,validate=True)
@@ -23,6 +37,17 @@ def _decode(value, limit):
     return data
 
 def parse_frame(payload):
+    """严格校验并解析单帧可靠日志，返回解构后的帧内容。
+
+    Args:
+        payload: 节点上行帧载荷，字段必须与白名单完全一致。
+
+    Returns:
+        由任务、派发句柄、流别、序号、流偏移、正文与重叠区组成的元组。
+
+    Raises:
+        ValueError: 字段集合、身份格式、位置范围、长度或摘要任一校验失败时抛出。
+    """
     if not isinstance(payload,Mapping) or set(payload)!=FIELDS or payload["phase"]!="launch":
         raise ValueError("invalid Venv output frame")
     job,handle,stream=payload["job_id"],payload["request_id"],payload["stream"]
@@ -44,6 +69,22 @@ def parse_frame(payload):
     return job,handle,stream,seq,offset,raw,overlap
 
 def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
+    """处理单帧可靠日志：校验来源与执行域，脱敏后提交 Core，再向节点回 ACK。
+
+    Args:
+        plugin: 插件宿主句柄，用于调用 plugin_api 与派发节点动作。
+        payload: 节点上行的日志帧载荷。
+        origin: 动作来源二元组，来源动作名必须是插件的 output_frame。
+        load_execution: 按派发句柄与任务加载执行域信息的回调。
+        load_redactor: 按派发句柄加载脱敏器的回调，不可用时返回 None。
+
+    Returns:
+        含全局确认序号 ack_global_seq 的字典。
+
+    Raises:
+        PermissionError: 来源动作、执行域或终态序号越界时抛出。
+        RuntimeError: 脱敏不可用、提交回执非法或 ACK 未落定时抛出。
+    """
     if not isinstance(origin,tuple) or len(origin)!=2 or origin[1]!="plugin:training-runner-venv:output_frame":
         raise PermissionError("authenticated Venv log action required")
     node_uuid=origin[0]
@@ -71,8 +112,8 @@ def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
     if (not isinstance(receipt,Mapping) or type(receipt.get("ack_global_seq")) is not int or
             receipt["ack_global_seq"]<seq):
         raise RuntimeError("invalid durable log commit receipt")
-    # An ACK command may be retried via the duplicate, idempotent frame commit.
-    # Never acknowledge on enqueue or on a failed Core commit.
+    # ACK 命令可借由重复的幂等帧提交重试。
+    # 绝不在入队成功或 Core 提交失败时就确认。
     result=plugin.host_dispatch_node_action(dict(execution.get("actor_context") or {}),
         node_uuid,"plugin:training-runner-venv:output_ack",{"request_id":f"{handle}-ack-{seq}","job_id":job,
             "handle_id":handle,"through_seq":seq})

@@ -1,3 +1,8 @@
+"""工作区运行时镜像灰度发布仓储：管理模板版本状态机与镜像绑定升级。
+
+模板以 draft → canary → active → deprecated 推进，可被 blocked 并强制回滚；
+每次状态迁移都在同一事务内以 CAS 更新绑定，schema 版本不兼容时标记需迁移。
+"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -18,12 +23,24 @@ from src.plugin_sdk.data import (
 from ..constants import RUNTIME_RELEASE_SIGNATURE_REF_PREFIX
 
 
+# 分页页大小、单次查询硬上限，以及外部架构名到内部架构名的别名映射。
 _PAGE_SIZE = 500
 _HARD_LIMIT = 10_000
 _ARCH_ALIASES = {"amd64": "x86_64", "aarch64": "arm64", "loong64": "loongarch64"}
 
 
 def _architectures(value) -> set[str]:
+    """把架构列表规范化为内部架构名集合。
+
+    Args:
+        value: 架构名列表或元组。
+
+    Returns:
+        规范化后的架构名集合。
+
+    Raises:
+        ValueError: 类型不符、为空或含不支持的架构名时抛出。
+    """
     if type(value) not in {list, tuple} or not value or any(type(item) is not str for item in value):
         raise ValueError("runtime template architectures are invalid")
     result = {_ARCH_ALIASES.get(item, item) for item in value}
@@ -33,6 +50,17 @@ def _architectures(value) -> set[str]:
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
+    """把无关联的 RecordDTO 摊平为普通字典，并把版本号写成 repository_version。
+
+    Args:
+        value: 数据网关返回的记录 DTO。
+
+    Returns:
+        含 id 与全部业务字段的字典。
+
+    Raises:
+        ValueError: DTO 类型不精确或携带关联数据时抛出。
+    """
     if type(value) is not RecordDTO or value.relations:
         raise ValueError("workspace image rollout 响应无效")
     result = dict(value.fields)
@@ -43,18 +71,54 @@ def _record(value: RecordDTO) -> dict[str, object]:
 
 
 def _version(value: RecordDTO, field: str) -> int:
+    """读取记录的正整数乐观版本号。
+
+    Args:
+        value: 数据网关返回的记录 DTO。
+        field: 用于错误信息的字段描述。
+
+    Returns:
+        记录的版本号。
+
+    Raises:
+        ValueError: 版本号不是正整数时抛出。
+    """
     if type(value.version) is not int or value.version < 1:
         raise ValueError(f"{field} repository version 无效")
     return value.version
 
 
 def _records(page: PageDTO) -> tuple[RecordDTO, ...]:
+    """校验分页响应自洽且未超硬上限，并返回其中记录。
+
+    Args:
+        page: 数据网关返回的分页响应。
+
+    Returns:
+        记录元组。
+
+    Raises:
+        ValueError: 响应类型不符、总数不自洽或超出硬上限时抛出。
+    """
     if type(page) is not PageDTO or page.total < len(page.records) or page.total > _HARD_LIMIT:
         raise ValueError("workspace image rollout 查询响应无效")
     return page.records
 
 
 def _list_all(repository, *, filters=(), ordering=(DataSort("id"),)) -> tuple[RecordDTO, ...]:
+    """按页翻完全部匹配记录，分页无进展时立即失败。
+
+    Args:
+        repository: 数据网关仓储对象。
+        filters: 过滤条件集合。
+        ordering: 排序条件集合。
+
+    Returns:
+        全部匹配记录的元组。
+
+    Raises:
+        ValueError: 分页无进展或累计条数超硬上限时抛出。
+    """
     result: list[RecordDTO] = []
     page_number = 1
     while True:
@@ -71,6 +135,18 @@ def _list_all(repository, *, filters=(), ordering=(DataSort("id"),)) -> tuple[Re
 
 
 def _one(repository, *filters: DataFilter) -> RecordDTO | None:
+    """按过滤条件取唯一一条记录，响应形状异常时直接失败。
+
+    Args:
+        repository: 数据网关仓储对象。
+        filters: 过滤条件集合。
+
+    Returns:
+        唯一匹配的记录；无匹配时返回 None。
+
+    Raises:
+        ValueError: 响应形状不合法或匹配到多条记录时抛出。
+    """
     page = repository.list(DataQuery(
         filters=tuple(filters), ordering=(DataSort("id"),), page=1, page_size=1,
     ))
@@ -81,14 +157,32 @@ def _one(repository, *filters: DataFilter) -> RecordDTO | None:
 
 
 class WorkspaceImageRolloutRepository:
+    """工作区运行时镜像灰度发布仓储：模板状态机迁移与镜像绑定升级的唯一写入口。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定数据网关客户端。
+
+        Args:
+            data: 插件 SDK 数据网关客户端。
+
+        Raises:
+            TypeError: 客户端不是精确 DataClient 类型时抛出。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def list_releases(self) -> tuple[dict[str, object], ...]:
+        """按版本降序列出全部运行时模板版本。
+
+        Returns:
+            模板版本记录字典元组。
+
+        Raises:
+            ValueError: 分页无进展或超出硬上限时抛出。
+        """
         rows = _list_all(
             self.__data.repository("WorkspaceRuntimeTemplateVersion"),
             ordering=(DataSort("version", "desc"), DataSort("id")),
@@ -96,12 +190,31 @@ class WorkspaceImageRolloutRepository:
         return tuple(_record(row) for row in rows)
 
     def get_release(self, template_id: str) -> dict[str, object] | None:
+        """按标识读取单个运行时模板版本。
+
+        Args:
+            template_id: 模板版本标识。
+
+        Returns:
+            模板版本记录字典；不存在时返回 None。
+        """
         row = self.__data.repository("WorkspaceRuntimeTemplateVersion").get(
             key=RecordKey(template_id)
         )
         return _record(row) if row is not None else None
 
     def list_release_history(self, name: str) -> tuple[dict[str, object], ...]:
+        """按模板名称列出其全部历史版本，按版本降序排列。
+
+        Args:
+            name: 模板名称。
+
+        Returns:
+            模板版本记录字典元组。
+
+        Raises:
+            ValueError: 分页无进展或超出硬上限时抛出。
+        """
         rows = _list_all(
             self.__data.repository("WorkspaceRuntimeTemplateVersion"),
             filters=(DataFilter("name", "eq", name),),
@@ -110,6 +223,17 @@ class WorkspaceImageRolloutRepository:
         return tuple(_record(row) for row in rows)
 
     def create_draft(self, release: Mapping[str, object]) -> dict[str, object]:
+        """登记一个 draft 状态的模板版本，同名同版本重放时按证明哈希幂等。
+
+        Args:
+            release: 发布事实，含名称、版本、镜像摘要、架构、schema 版本与证明哈希等。
+
+        Returns:
+            新建或已存在的模板版本记录字典。
+
+        Raises:
+            ValueError: 同名同版本但证明哈希不同，或证明哈希已被其它版本占用时抛出。
+        """
         with self.__data.transaction() as transaction:
             repository = transaction.repository("WorkspaceRuntimeTemplateVersion")
             existing = _one(
@@ -157,6 +281,14 @@ class WorkspaceImageRolloutRepository:
 
     @staticmethod
     def _verified(template: RecordDTO) -> None:
+        """断言模板已通过完整校验：无漏洞、有校验时间、签名引用与证明哈希合规。
+
+        Args:
+            template: 模板版本记录。
+
+        Raises:
+            ValueError: 校验条件不完整或格式不合规时抛出。
+        """
         fields = template.fields
         if (fields.get("vulnerability_state") != "clean" or fields.get("verified_at") is None
                 or not str(fields.get("signature_ref") or "").startswith(RUNTIME_RELEASE_SIGNATURE_REF_PREFIX)
@@ -171,6 +303,19 @@ class WorkspaceImageRolloutRepository:
         target_id: str | None,
         current: RecordDTO,
     ) -> RecordDTO | None:
+        """校验回滚目标：同名、状态可用、版本更低且本身已通过校验。
+
+        Args:
+            repository: 模板版本仓储。
+            target_id: 回滚目标标识；为 None 时直接返回 None。
+            current: 当前模板版本记录。
+
+        Returns:
+            回滚目标记录；未指定目标时返回 None。
+
+        Raises:
+            ValueError: 目标不存在、指向自身、名称或状态不符、版本不低于当前时抛出。
+        """
         if target_id is None:
             return None
         rollback = repository.get(key=RecordKey(target_id))
@@ -191,6 +336,18 @@ class WorkspaceImageRolloutRepository:
 
     @staticmethod
     def _clear_target(repository, binding: RecordDTO) -> RecordDTO:
+        """清除镜像绑定上的目标版本，并把绑定恢复为 current 状态。
+
+        Args:
+            repository: 镜像绑定仓储。
+            binding: 待清理的镜像绑定记录。
+
+        Returns:
+            更新后的绑定记录。
+
+        Raises:
+            ValueError: 绑定版本号非法时抛出。
+        """
         return repository.update(binding.key, UpdateRecord({
             "target_template_id": None,
             "state": "current",
@@ -203,7 +360,23 @@ class WorkspaceImageRolloutRepository:
     def _targeted_candidates(workspaces, bindings, templates, target: RecordDTO, *,
                              workspace_ids: tuple[str, ...],
                              eligible_pools: Mapping[str, tuple[str, ...]]) -> tuple[tuple[RecordDTO, RecordDTO], ...]:
-        """Validate every requested workspace before any writes; guarded later by CAS."""
+        """在任何写入之前校验全部指定工作区；并发安全由后续 CAS 兜底。
+
+        Args:
+            workspaces: 工作区仓储。
+            bindings: 镜像绑定仓储。
+            templates: 模板版本仓储。
+            target: 目标模板版本记录。
+            workspace_ids: 指定的工作区标识元组。
+            eligible_pools: 资源池标识到其可用架构的映射。
+
+        Returns:
+            工作区与镜像绑定的二元组元组。
+
+        Raises:
+            ValueError: 工作区不可用或未停止、绑定不合资格、版本不更低、
+                schema 版本需迁移或架构不兼容时抛出。
+        """
         result = []
         target_id = str(target.key.id)
         target_architectures = _architectures(target.fields.get("architectures_json"))
@@ -246,6 +419,18 @@ class WorkspaceImageRolloutRepository:
         now: datetime,
         preserve_error: bool = False,
     ) -> None:
+        """把镜像绑定指向目标模板，schema 版本兼容时置 pending_restart，否则置需迁移。
+
+        Args:
+            repository: 镜像绑定仓储。
+            binding: 待更新的镜像绑定记录。
+            target: 目标模板版本记录。
+            now: 目标分配时刻。
+            preserve_error: 为真时不覆盖既有的错误码。
+
+        Raises:
+            ValueError: schema 版本字段不是整数时抛出。
+        """
         current_config = binding.fields.get("current_config_schema_version")
         current_volume = binding.fields.get("current_volume_schema_version")
         target_config = target.fields.get("config_schema_version")
@@ -277,6 +462,32 @@ class WorkspaceImageRolloutRepository:
         workspace_ids: tuple[str, ...] | None = None,
         eligible_pools: Mapping[str, tuple[str, ...]] | None = None,
     ) -> dict[str, object]:
+        """推进模板发布状态机：blocked 走强制回滚，canary/active 走灰度或全量发布。
+
+        blocked 分支把当前绑定切到回滚目标、清除指向本版本的目标绑定；
+        canary 分支支持定向灰度（指定工作区）与按比例灰度（由回调判定入选）；
+        active 分支把同名旧 active 版本降级为 deprecated。
+
+        Args:
+            template_id: 模板版本标识。
+            target_state: 目标状态，限 canary、active、blocked。
+            canary_percent: 灰度比例，仅 canary 生效。
+            rollback_target_id: 回滚目标标识。
+            block_reason: 阻断原因，仅 blocked 生效。
+            now: 当前时刻。
+            canary_selected: 判定某工作区是否入选灰度的回调。
+            workspace_ids: 定向灰度的工作区标识；None 表示按比例灰度。
+            eligible_pools: 定向灰度时资源池到可用架构的映射。
+
+        Returns:
+            迁移后的模板版本记录字典。
+
+        Raises:
+            LookupError: 模板版本不可用时抛出。
+            TypeError: blocked 迁移未给出回滚目标时抛出。
+            ValueError: 回滚目标不合法、重放字段漂移、状态迁移不合前提、
+                架构不兼容或 schema 版本需要迁移时抛出。
+        """
         with self.__data.transaction() as transaction:
             templates = transaction.repository("WorkspaceRuntimeTemplateVersion")
             row = templates.get(key=RecordKey(template_id))
@@ -344,8 +555,8 @@ class WorkspaceImageRolloutRepository:
 
             expected_state = "draft" if target_state == "canary" else "canary"
             if workspace_ids is not None and fields.get("rollout_state") == "canary" and fields.get("canary_percent") == 0:
-                # A targeted replay is a no-op, never a means to enlarge the
-                # cohort. Already adopted members count as originally selected.
+                # 定向灰度重放是空操作，绝不作为扩大灰度批次的手段。
+                # 已采纳该版本的成员视为最初就已入选。
                 self._verified(row)
                 current = _list_all(bindings, filters=(DataFilter("current_template_id", "eq", template_id),))
                 pending = _list_all(bindings, filters=(DataFilter("target_template_id", "eq", template_id),))
@@ -401,9 +612,8 @@ class WorkspaceImageRolloutRepository:
             )
             if workspace_ids is not None:
                 for workspace, binding in targeted:
-                    # Lock/check the observed workspace state version in the same
-                    # transaction. A concurrent start/delete cannot silently
-                    # turn a stopped-only assignment into an ineligible one.
+                    # 在同一事务内以原值回写锁定并复核观测到的工作区状态版本，
+                    # 防止并发的启动或删除把「仅限已停止」的指派悄悄变成不合资格的指派。
                     workspaces.update(workspace.key, UpdateRecord({
                         "runtime_template_version_id": workspace.fields["runtime_template_version_id"],
                     }), expected_version=_version(workspace, "workspace"))
@@ -437,6 +647,14 @@ class WorkspaceImageRolloutRepository:
 
     @staticmethod
     def _startable(template: RecordDTO) -> None:
+        """断言模板可用于启动：状态未被阻断，且漏洞扫描与校验均已通过。
+
+        Args:
+            template: 模板版本记录。
+
+        Raises:
+            ValueError: 状态为 blocked，或校验不完整时抛出。
+        """
         if template.fields.get("rollout_state") not in {"canary", "active", "deprecated"}:
             raise ValueError("workspace Runtime template is blocked")
         if template.fields.get("vulnerability_state") != "clean" or template.fields.get("verified_at") is None:
@@ -444,7 +662,19 @@ class WorkspaceImageRolloutRepository:
 
     def start_candidates(self, workspace: Mapping[str, object], operation: Mapping[str, object],
                          pool_architectures: tuple[str, ...]) -> dict[str, object] | None:
-        """读取同一版本的可验证架构候选和资源，供宿主只读容量预选。"""
+        """读取同一版本的可验证架构候选和资源，供宿主只读容量预选。
+
+        Args:
+            workspace: 工作区字段映射。
+            operation: 启动操作字段映射。
+            pool_architectures: 资源池可用架构元组。
+
+        Returns:
+            含架构候选与 CPU、内存、磁盘需求的字典；无生效环境版本时返回 None。
+
+        Raises:
+            ValueError: 无可用架构候选或磁盘容量非法时抛出。
+        """
         from .environment import EnvironmentRepository
         environments = EnvironmentRepository(self.__data)
         head = environments.read()
@@ -476,7 +706,27 @@ class WorkspaceImageRolloutRepository:
         pool_architectures: tuple[str, ...] = (), placement_architecture: str | None = None,
         preferred_digest: str | None = None,
     ) -> dict[str, object]:
-        """按已有卷的主机架构或可用池架构固定本次启动输入。"""
+        """按已有卷的主机架构或可用池架构固定本次启动输入。
+
+        存在生效环境版本时走「冻结启动」路径：把环境版本、镜像、架构与资源快照
+        写回启动操作，并同步预留配额与镜像绑定；否则走传统的目标模板采纳路径，
+        包括 blocked 强制回滚与 deprecated 自动追平到最新 active 版本。
+
+        Args:
+            workspace_id: 工作区标识。
+            operation_id: 启动操作标识。
+            pool_architectures: 资源池可用架构元组。
+            placement_architecture: 放置阶段选定的架构，可选。
+            preferred_digest: 预选阶段观测到的镜像摘要，用于检测环境版本变化。
+
+        Returns:
+            本次启动生效的模板版本记录字典。
+
+        Raises:
+            LookupError: 工作区、模板或绑定不可用时抛出。
+            ValueError: 启动操作失效、架构或镜像摘要不一致、需要数据迁移、
+                磁盘配额未同步或回滚架构不兼容时抛出。
+        """
         with self.__data.transaction() as transaction:
             workspaces = transaction.repository("Workspace")
             workspace = workspaces.get(key=RecordKey(workspace_id))
@@ -587,8 +837,8 @@ class WorkspaceImageRolloutRepository:
                 return _record(target)
             forced_rollback = current.fields.get("rollout_state") == "blocked"
             if forced_rollback:
-                # Recover a stale/missing assignment left by a prior block.
-                # Only the recorded, valid rollback may replace a blocked current.
+                # 恢复此前阻断遗留的过期或缺失指派。
+                # 只有已记录且校验通过的回滚目标才能替换被阻断的当前版本。
                 rollback = self._rollback(templates, target_id=current.fields.get("rollback_target_id"), current=current)
                 if rollback is None:
                     raise ValueError("blocked Runtime template has no verified rollback")

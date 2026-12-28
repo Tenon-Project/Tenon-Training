@@ -1,3 +1,7 @@
+"""运行时镜像发布的管理员路由：注册草稿、查询目录与推进灰度状态机。
+
+所有端点都要求系统超管身份，状态推进与注册均写入审计。
+"""
 from __future__ import annotations
 
 import json
@@ -12,6 +16,7 @@ from ..exceptions import (
 from . import _helpers as H
 
 
+# 注册信封字段、状态推进必填字段与可选的定向工作区范围。
 _ENVELOPE_FIELDS = {"attestation", "signature"}
 _TRANSITION_FIELDS = {
     "target_state",
@@ -23,6 +28,7 @@ _TRANSITION_OPTIONAL_FIELDS = {"workspace_ids"}
 
 
 def _require_system_admin(request: HttpRequest):
+    """要求请求方为已登录的系统超管。"""
     actor = H.require_actor(request)
     if not actor.is_superuser:
         raise WorkspaceForbidden("system superuser is required")
@@ -30,6 +36,7 @@ def _require_system_admin(request: HttpRequest):
 
 
 def _audit(actor, action: str, payload: dict[str, object]) -> None:
+    """写入运行时发布相关审计，明细按键排序序列化。"""
     H.plugin_service().write_audit(
         actor.user_id,
         action,
@@ -39,6 +46,7 @@ def _audit(actor, action: str, payload: dict[str, object]) -> None:
 
 
 def list_runtime_releases(request: HttpRequest) -> JsonResponse:
+    """列出全部运行时镜像发布记录。"""
     try:
         actor = _require_system_admin(request)
         if request.GET:
@@ -49,6 +57,7 @@ def list_runtime_releases(request: HttpRequest) -> JsonResponse:
 
 
 def get_runtime_release(request: HttpRequest, template_id) -> JsonResponse:
+    """返回单个运行时镜像发布的详情。"""
     try:
         actor = _require_system_admin(request)
         if request.GET:
@@ -61,6 +70,7 @@ def get_runtime_release(request: HttpRequest, template_id) -> JsonResponse:
 
 
 def list_runtime_release_catalog(request: HttpRequest) -> JsonResponse:
+    """列出运行时池目录，供发布选择目标池。"""
     try:
         actor = _require_system_admin(request)
         if request.GET:
@@ -71,6 +81,18 @@ def list_runtime_release_catalog(request: HttpRequest) -> JsonResponse:
 
 
 def register_runtime_release(request: HttpRequest) -> JsonResponse:
+    """凭证明信封注册一个新的发布草稿，成功返回 201 并记录审计。
+
+    Args:
+        request: 含 attestation 与 signature 的信封请求体。
+
+    Returns:
+        新建草稿发布记录的响应。
+
+    Raises:
+        WorkspaceValidationError: 信封字段缺失或含未知字段时抛出。
+        WorkspaceForbidden: 非系统超管时抛出。
+    """
     try:
         actor = _require_system_admin(request)
         envelope = H.parse_body(
@@ -99,6 +121,20 @@ def register_runtime_release(request: HttpRequest) -> JsonResponse:
 
 
 def transition_runtime_release(request: HttpRequest, template_id) -> JsonResponse:
+    """推进发布状态机：灰度、阻断或回滚，并按目标状态写入对应审计。
+
+    Args:
+        request: 含 target_state、canary_percent、rollback_target_id、
+            block_reason 的请求体，可选携带定向的 workspace_ids 数组。
+        template_id: 目标发布记录标识。
+
+    Returns:
+        推进后的发布记录响应。
+
+    Raises:
+        WorkspaceValidationError: 字段非法、workspace_ids 不是数组时抛出。
+        WorkspaceForbidden: 非系统超管或状态迁移不被允许时抛出。
+    """
     try:
         actor = _require_system_admin(request)
         body = H.parse_body(

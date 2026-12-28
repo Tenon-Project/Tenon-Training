@@ -1,4 +1,8 @@
-"""Git HTTPS 的内部网关鉴权接口。"""
+"""Git HTTPS 的内部网关鉴权接口。
+
+为 Nginx 的 bodyless auth_request 与 LFS 元数据转发提供统一的凭据校验入口，
+所有失败路径一律 fail closed，不泄露凭据、不回落原生 Basic/PAT。
+"""
 
 from __future__ import annotations
 
@@ -16,7 +20,17 @@ from . import _helpers as H
 
 
 def authenticate_git_http(request: HttpRequest, *, metadata=None):
-    """供 Nginx bodyless auth_request 使用，普通 Gitea 凭据永不转换身份。"""
+    """供 Nginx bodyless auth_request 使用，普通 Gitea 凭据永不转换身份。
+
+    Args:
+        request: 网关转发的原始请求，须带 X-Original-Host/URI/Method 头。
+        metadata: 可选的 LFS 元数据二元组（操作类型、已解析请求体）；
+            提供时走 LFS 元数据代理分支，否则走纯鉴权分支。
+
+    Returns:
+        鉴权通过返回 204 空响应并附受控身份头；LFS 分支返回改写后的
+        batch 响应；任何失败路径返回 401/403/422 空响应。
+    """
     try:
         password = workspace_password(str(request.headers.get("Authorization") or ""))
         if password is None:
@@ -33,6 +47,7 @@ def authenticate_git_http(request: HttpRequest, *, metadata=None):
         requested = git_operation(authority, uri, method, lfs_metadata_operation=operation)
 
         def resolve(grant: WorkspaceCapabilityGrantRecord) -> str:
+            """解析并严格校验能力凭据对应的宿主密钥值。"""
             key = secret_key(grant.secret_ref)
             secret = plugin.host_resolve_secret("runtime-capability", key)
             if (
@@ -45,6 +60,7 @@ def authenticate_git_http(request: HttpRequest, *, metadata=None):
             return secret.value
 
         def active(grant: WorkspaceCapabilityGrantRecord, capability: str, scope: str) -> None:
+            """确认授权记录仍活跃、运行时未停止，且凭据身份与授权一致。"""
             current = repository.get_active_grant_by_token_hash(grant.token_hash)
             if current is None or current != grant or not repository.git_runtime_is_active(grant):
                 raise PermissionError("Workspace Git capability is unavailable")
@@ -56,11 +72,13 @@ def authenticate_git_http(request: HttpRequest, *, metadata=None):
             require_code_access(plugin, grant.project_id, grant.user_id)
 
         def repositories(grant: WorkspaceCapabilityGrantRecord) -> object:
+            """列出该授权用户在项目内可见的代码仓库。"""
             return plugin.host_call_scm_provider("repository.list", {
                 "actor": {"user_id": grant.user_id}, "project_id": grant.project_id,
             })
 
         def authorize(grant: WorkspaceCapabilityGrantRecord, repository_id: str, operation: GitOperation) -> None:
+            """校验目标仓库与项目绑定一致，并向 SCM 核实读写权限。"""
             binding = resolve_editor_repository(plugin, grant.project_id, grant.user_id,
                                                 repository_id=repository_id)
             if clone_target(binding.web_url + ".git") != operation.target:
@@ -104,7 +122,14 @@ def authenticate_git_http(request: HttpRequest, *, metadata=None):
 
 
 def git_lfs_metadata(request: HttpRequest) -> HttpResponse:
-    """小型 LFS batch/verify 专用端点，拒绝流式文件及其他请求。"""
+    """小型 LFS batch/verify 专用端点，拒绝流式文件及其他请求。
+
+    Args:
+        request: 由 Nginx 转发的内部请求，须带原始方法、URI 与 LFS 内容类型头。
+
+    Returns:
+        校验通过后交鉴权主流程处理；否则返回 400/413/415 空响应。
+    """
     try:
         if (str(request.headers.get("X-Original-LFS-Content-Type", "")).split(";", 1)[0] != MEDIA
                 or str(request.headers.get("Content-Type", "")).split(";", 1)[0] != "application/json"
@@ -118,9 +143,9 @@ def git_lfs_metadata(request: HttpRequest) -> HttpResponse:
             return empty_response(status=400)
         if length and (len(length) > 20 or int(length) > MAX_BODY):
             return empty_response(status=413)
-        # Generic DRF PluginRouteAPIView caches the raw body before parsing
-        # JSON; its parser may consume the stream. The internal Nginx metadata
-        # route enforces the fixed and chunked 128 KiB limits before this cache.
+        # 通用 DRF PluginRouteAPIView 在解析 JSON 前会缓存原始 body，
+        # 其解析器可能已消费数据流。内部 Nginx 元数据路由已在此缓存之前
+        # 强制执行固定的 128 KiB 与分块长度上限。
         body = request.body
         if len(body) > MAX_BODY:
             return empty_response(status=413)

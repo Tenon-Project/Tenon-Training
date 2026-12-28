@@ -1,10 +1,22 @@
+"""服务层内部使用的通用记录投影工具。"""
+
 from __future__ import annotations
 
 from itertools import chain
 
 
 def model_record(instance) -> dict[str, object]:
-    """Project a Django model through its public field metadata."""
+    """按 Django 公开字段元数据投影模型实例。
+
+    Args:
+        instance: 已持久化的 Django 模型实例。
+
+    Returns:
+        以字段名为键、字段值为值的字典，仅包含可编辑字段。
+
+    Raises:
+        TypeError: 实例缺少 Django 元数据（无 `_meta` 或为 None）时抛出。
+    """
     try:
         meta = instance._meta
     except AttributeError as exc:

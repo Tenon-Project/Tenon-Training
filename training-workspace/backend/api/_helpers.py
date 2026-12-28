@@ -1,3 +1,8 @@
+"""工作区 HTTP 入口的公共装配与响应工具。
+
+集中提供插件句柄获取、请求身份解析、请求体严格校验、统一响应封装，
+以及各业务服务的依赖装配入口，使视图函数只做参数解析与响应输出。
+"""
 from __future__ import annotations
 
 import json
@@ -36,10 +41,12 @@ from ..runtime_host import workspace_runtime_host
 
 
 def plugin_service():
+    """取得 training-workspace 插件句柄。"""
     return get_plugin("training-workspace")
 
 
 def actor_from_request(request: HttpRequest) -> ActorContext:
+    """从请求上下文或 JWT 载荷解析操作者身份，无法识别时返回匿名身份。"""
     context = request.context
     principal = context.principal if context is not None else None
     payload = request.jwt_payload
@@ -58,6 +65,7 @@ def actor_from_request(request: HttpRequest) -> ActorContext:
 
 
 def require_actor(request: HttpRequest) -> ActorContext:
+    """要求请求携带可识别的登录身份，否则拒绝。"""
     actor = actor_from_request(request)
     if actor.is_anonymous:
         raise WorkspaceForbidden("authentication required")
@@ -70,6 +78,20 @@ def parse_body(
     allowed: set[str],
     required: set[str] | None = None,
 ) -> dict[str, object]:
+    """严格解析 JSON 请求体，未知字段与缺失字段一律拒绝。
+
+    Args:
+        request: 待解析的 HTTP 请求。
+        allowed: 允许的字段白名单。
+        required: 必须出现的字段集合，可为空。
+
+    Returns:
+        请求体的字典副本。
+
+    Raises:
+        WorkspaceValidationError: 请求体不是 JSON 对象，或含未知字段、
+            缺失必填字段时抛出。
+    """
     raw = request.data
     if raw is None:
         raw = request.body
@@ -93,6 +115,7 @@ def parse_body(
 
 
 def _coerce(value):
+    """递归归一化为可 JSON 序列化的值，非有限浮点降级为 None。"""
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
@@ -107,6 +130,7 @@ def _coerce(value):
 
 
 def success(data, *, status: int = 200) -> JsonResponse:
+    """按统一成功结构（status=1 + data）封装响应。"""
     return JsonResponse(
         {"status": 1, "data": _coerce(data)},
         status=status,
@@ -115,6 +139,7 @@ def success(data, *, status: int = 200) -> JsonResponse:
 
 
 def failure(error: TrainingWorkspaceError) -> JsonResponse:
+    """按统一失败结构封装响应，配额与运行时不可用类错误附带明细。"""
     return JsonResponse(
         {"status": 0, "code": error.code, "message": error.message,
          **({"details": error.details, "retryable": False}
@@ -125,6 +150,7 @@ def failure(error: TrainingWorkspaceError) -> JsonResponse:
 
 
 def _resolve_project_role(actor: ActorContext, project_id: str) -> str:
+    """向 training-core 查询操作者在目标项目中的角色。"""
     plugin = plugin_service()
     try:
         result = plugin.call_plugin_api(
@@ -143,6 +169,17 @@ def _resolve_project_role(actor: ActorContext, project_id: str) -> str:
 
 
 def list_visible_projects(actor: ActorContext) -> list[dict[str, object]]:
+    """列出操作者可见且未归档的项目，供前端选择器使用。
+
+    Args:
+        actor: 操作者身份。
+
+    Returns:
+        含 id 与 name 的项目字典列表，已归档项目被过滤掉。
+
+    Raises:
+        WorkspaceProtocolError: Core 不可达或返回结构不合契约时抛出。
+    """
     plugin = plugin_service()
     try:
         result = plugin.call_plugin_api(
@@ -172,12 +209,14 @@ def list_visible_projects(actor: ActorContext) -> list[dict[str, object]]:
 
 
 def _list_runtime_pools(actor: ActorContext):
+    """列出操作者可选的运行时池。"""
     return workspace_runtime_host(plugin_service()).list_pools(
         actor.to_plugin_payload()
     )
 
 
 def _dispatch_operation(payload: dict[str, object]) -> None:
+    """把工作区操作投递到任务队列，以操作 ID 作幂等键防重复执行。"""
     plugin = plugin_service()
     plugin.host_enqueue_task(
         "default",
@@ -188,6 +227,7 @@ def _dispatch_operation(payload: dict[str, object]) -> None:
 
 
 def _storage_api(operation: str):
+    """构造调用 training-core 存储接口的适配闭包，供存储服务注入。"""
     def invoke(_actor, payload):
         return plugin_service().call_plugin_api(
             "training-core",
@@ -199,6 +239,7 @@ def _storage_api(operation: str):
 
 
 def storage_accounting_service() -> WorkspaceStorageAccountingService:
+    """装配存储配额核算服务，把 Core 存储接口接为服务依赖。"""
     return WorkspaceStorageAccountingService(
         WorkspaceStorageAccountingRepository(plugin_service().ctx.data),
         reserve=_storage_api("training.storage.reserve"),
@@ -210,6 +251,14 @@ def storage_accounting_service() -> WorkspaceStorageAccountingService:
 
 
 def access_service() -> WorkspaceAccessService:
+    """装配工作区访问服务：绑定生命周期、代码访问、运行时放置与存储核算依赖。
+
+    Returns:
+        已完成依赖注入的 WorkspaceAccessService 实例。
+
+    Raises:
+        WorkspaceProtocolError: 运行时目标类型设置或池策略配置非法时抛出。
+    """
     from ..services.code_access import require_code_access
     from ..services.editor_repository import resolve_editor_repository
     from ..services.stop_intent import WorkspaceStopIntentService
@@ -273,6 +322,7 @@ def access_service() -> WorkspaceAccessService:
 
 
 def image_rollout_service() -> WorkspaceImageRolloutService:
+    """装配镜像灰度发布服务，绑定发布校验与运行时池列举能力。"""
     plugin = plugin_service()
     runtime_host = workspace_runtime_host(plugin)
     return WorkspaceImageRolloutService(
@@ -283,11 +333,13 @@ def image_rollout_service() -> WorkspaceImageRolloutService:
 
 
 def inference_service() -> WorkspaceInferenceService:
+    """装配推理服务，把凭据存取与任务入队接为服务依赖。"""
     from urllib.parse import unquote, urlsplit
 
     plugin = plugin_service()
 
     def store_secret(key: str, value: str) -> str:
+        """把推理凭据写入宿主密钥空间，返回引用标识。"""
         result = plugin.host_store_secret(
             "workspace-inference",
             key,
@@ -299,9 +351,11 @@ def inference_service() -> WorkspaceInferenceService:
         return str(result.secret_ref or "")
 
     def enqueue(task_type: str, payload: dict[str, object], idempotency_key: str) -> None:
+        """按幂等键把工作负载投递到默认任务队列。"""
         plugin.host_enqueue_task("default", task_type, payload, idempotency_key=idempotency_key)
 
     def delete_secret(secret_ref: str) -> object:
+        """校验引用格式后删除对应的推理凭据密钥。"""
         parsed = urlsplit(secret_ref)
         parts = tuple(unquote(part) for part in parsed.path.split("/") if part)
         if (
@@ -322,6 +376,7 @@ def inference_service() -> WorkspaceInferenceService:
 
 
 def capability_service() -> WorkspaceCapabilityService:
+    """装配能力凭据服务，绑定租约解析与凭据申领、删除、恢复能力。"""
     from ..services.capability_secrets import claim_capability_secret, delete_capability_secret, recover_capability_secret
 
     plugin = plugin_service()
@@ -343,6 +398,20 @@ def require_workspace_capability(
     workspace_id: str,
     required_scope: str,
 ) -> ActorContext:
+    """校验请求携带的工作区能力凭据，并返回凭据对应的操作者身份。
+
+    Args:
+        request: 待校验的 HTTP 请求，须含单个 Bearer 形式的 Authorization 头。
+        project_id: 目标项目标识。
+        workspace_id: 目标工作区标识。
+        required_scope: 本次访问所需的能力范围。
+
+    Returns:
+        凭据校验通过后的操作者身份。
+
+    Raises:
+        WorkspaceForbidden: 认证头格式不合法时抛出。
+    """
     authorization = str(request.headers.get("Authorization") or "")
     if not authorization.startswith("Bearer ") or authorization.count(" ") != 1:
         raise WorkspaceForbidden("workspace capability is required")

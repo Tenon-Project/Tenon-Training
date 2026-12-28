@@ -1,3 +1,8 @@
+"""工作区能力 Secret 生命周期服务：申领、清理与孤儿回收。
+
+申领时把令牌摘要与引用元数据绑定到同一 SecretRef，宿主冲突时先描述再解析出
+原令牌并重放申领；回收路径只删除归属当前意图且未被他人接管的 Secret。
+"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -12,6 +17,19 @@ from ..capability_contracts import (
 )
 
 def _reference(payload: object, intent: CapabilitySecretIntent, *, allow_revoked: bool = False) -> datetime:
+    """校验宿主返回的 Secret 引用与申领意图完全一致，并给出其到期时刻。
+
+    Args:
+        payload: 宿主返回的 Secret 引用字典。
+        intent: 本次能力 Secret 意图。
+        allow_revoked: 是否允许引用处于已吊销状态，默认不允许。
+
+    Returns:
+        引用记录中的到期时刻。
+
+    Raises:
+        WorkspaceProtocolError: 字段集合、元数据、归属、状态或有效期不匹配时抛出。
+    """
     if type(payload) is not dict or set(payload) != _REFERENCE_FIELDS:
         raise WorkspaceProtocolError('capability Secret reference is invalid')
     metadata = payload['metadata']
@@ -34,6 +52,25 @@ def _reference(payload: object, intent: CapabilitySecretIntent, *, allow_revoked
 
 
 def claim_capability_secret(host: CapabilitySecretHost, intent: CapabilitySecretIntent, token: str) -> CapabilitySecretClaim:
+    """按意图申领能力 Secret，返回只含摘要与认领标识的凭据对象。
+
+    宿主返回冲突时说明该 Secret 已被同名意图占位：先描述引用确认有效期，
+    再解析出原令牌并用同一认领令牌重放申领，避免产生第二份密钥材料。
+
+    Args:
+        host: 宿主 Secret 能力入口。
+        intent: 能力 Secret 意图，含引用、元数据与有效期。
+        token: 待托管的令牌原文，长度 43 至 256 且不含空白字符。
+
+    Returns:
+        含引用、令牌摘要、认领标识与代次、到期时刻的申领结果。
+
+    Raises:
+        TypeError: 意图类型不精确时抛出。
+        ValueError: 令牌格式非法时抛出。
+        PluginConflictError: 冲突后仍无法解析出可用令牌时抛出。
+        WorkspaceProtocolError: 宿主响应与意图不一致或字段缺失时抛出。
+    """
     if type(intent) is not CapabilitySecretIntent:
         raise TypeError('capability Secret intent is invalid')
     if type(token) is not str or not 43 <= len(token) <= 256 or any(c.isspace() for c in token):
@@ -75,6 +112,17 @@ def claim_capability_secret(host: CapabilitySecretHost, intent: CapabilitySecret
 
 
 def delete_capability_secret(host: CapabilitySecretHost, claim: CapabilitySecretClaim) -> None:
+    """按认领标识删除能力 Secret，并要求宿主给出恰好一种终态。
+
+    Args:
+        host: 宿主 Secret 能力入口。
+        claim: 此前申领得到的凭据对象。
+
+    Raises:
+        TypeError: 凭据类型不精确时抛出。
+        WorkspaceProtocolError: 响应字段集合非法，或 deleted、replayed、stale
+            三个布尔值不全为布尔或之和不为 1 时抛出。
+    """
     if type(claim) is not CapabilitySecretClaim:
         raise TypeError('capability Secret claim is invalid')
     payload = host.host_delete_claimed_secret(_NAMESPACE, secret_key(claim.secret_ref), _claim_token(claim.secret_ref), claim.claim_id, claim.claim_generation)
@@ -85,6 +133,13 @@ def delete_capability_secret(host: CapabilitySecretHost, claim: CapabilitySecret
 
 
 def recover_capability_secret(host: CapabilitySecretHost, intent: CapabilitySecretIntent, now: datetime) -> None:
+    """回收意图对应的孤儿 Secret：已吊销或已过期则跳过，否则删除残留材料。
+
+    Args:
+        host: 宿主 Secret 能力入口。
+        intent: 能力 Secret 意图。
+        now: 当前时刻；不早于意图到期时间时直接返回。
+    """
     if type(intent) is not CapabilitySecretIntent:
         raise TypeError('capability Secret intent is invalid')
     if _expiry(now) >= intent.expires_at:

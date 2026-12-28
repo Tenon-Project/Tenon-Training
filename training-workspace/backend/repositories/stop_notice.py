@@ -1,4 +1,8 @@
-"""Validate a queued automatic warning against its current Workspace/Runtime facts."""
+"""把排队中的自动停止预警与当前工作区/运行时事实做一致性校验。
+
+入队与预警标记 CAS 之间存在竞态，因此只接受完全匹配的原始版本或恰好一次
+标记更新，其余情况一律 fail closed，避免对已变化的租约发出误导预警。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -8,6 +12,7 @@ from src.plugin_sdk.data import DataClient, DataFilter, DataQuery, RecordKey
 
 
 def _aware(value: object) -> datetime | None:
+    """把取值归一为带时区的 datetime，无法确定时区时返回 None。"""
     if isinstance(value, str):
         try:
             value = datetime.fromisoformat(value)
@@ -20,10 +25,22 @@ def current_automatic_stop_notice(
     data: DataClient, *, workspace_id: str, project_id: str, expected_version: int,
     reason: str, lease: Mapping[str, object], now: datetime,
 ) -> bool:
-    """A best-effort warning may only target its still-current active lease.
+    """尽力型预警只允许投向仍然有效的活跃租约。
 
-    The enqueue can race the notice marker CAS; accept the exact original
-    version or exactly one marker update. Other changes fail closed.
+    入队与预警标记 CAS 可能发生竞态：接受完全一致的原始版本，或恰好一次
+    标记更新；其余变化一律 fail closed。
+
+    Args:
+        data: 数据客户端，用于在事务内读取工作区与绑定事实。
+        workspace_id: 目标工作区标识。
+        project_id: 目标项目标识，用于核对归属未变。
+        expected_version: 入队时观察到的工作区版本号。
+        reason: 预警原因，限 idle_timeout 与 max_runtime。
+        lease: 入队时的租约快照。
+        now: 当前判定时刻。
+
+    Returns:
+        事实仍然一致返回 True；任一条件不满足返回 False。
     """
     if type(data) is not DataClient or reason not in {"idle_timeout", "max_runtime"}:
         return False

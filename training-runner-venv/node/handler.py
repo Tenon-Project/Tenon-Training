@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from utils.plugin_manager import NodePluginBase
 
 
+# 各动作的字段白名单、允许的信号集合、数据集规模上限，以及插件内部使用的占位符与文件名常量。
 _BUILDING_CACHES: set[str] = set()
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _PYTHON_VERSION_RE = re.compile(r"^3(?:\.\d{1,2}){0,2}$")
@@ -91,21 +92,52 @@ _PREPARATION_LOG_RECEIPT = "preparation-log-receipt.json"
 
 
 def _object(payload: object, label: str) -> dict[str, object]:
-    """把 payload 转换为字符串键对象。"""
+    """把 payload 转换为字符串键对象。
+
+    Args:
+        payload: 待转换的原始载荷。
+        label: 用于错误信息的载荷名。
+
+    Returns:
+        字符串键字典。
+
+    Raises:
+        ValueError: 载荷不是映射时抛出。
+    """
     if not isinstance(payload, Mapping):
         raise ValueError(f"{label} payload must be an object")
     return {str(key): value for key, value in payload.items()}
 
 
 def _reject_unknown(data: Mapping[str, object], allowed: frozenset[str], label: str) -> None:
-    """拒绝未声明字段。"""
+    """拒绝未声明字段。
+
+    Args:
+        data: 已转换为字符串键的载荷。
+        allowed: 允许的字段名集合。
+        label: 用于错误信息的载荷名。
+
+    Raises:
+        ValueError: 存在白名单之外的字段时抛出。
+    """
     unknown = set(data) - allowed
     if unknown:
         raise ValueError(f"unknown {label} fields: {', '.join(sorted(unknown))}")
 
 
 def _required_text(data: Mapping[str, object], key: str) -> str:
-    """读取必填文本。"""
+    """读取必填文本。
+
+    Args:
+        data: 载荷字典。
+        key: 字段名。
+
+    Returns:
+        去除首尾空白后的文本。
+
+    Raises:
+        ValueError: 文本为空或含 NUL 字符时抛出。
+    """
     value = str(data.get(key) or "").strip()
     if not value or "\x00" in value:
         raise ValueError(f"{key} is required")
@@ -113,7 +145,18 @@ def _required_text(data: Mapping[str, object], key: str) -> str:
 
 
 def _token(data: Mapping[str, object], key: str) -> str:
-    """读取安全 token。"""
+    """读取安全 token。
+
+    Args:
+        data: 载荷字典。
+        key: 字段名。
+
+    Returns:
+        通过白名单校验的 token。
+
+    Raises:
+        ValueError: token 为空、含非法字符或为路径片段时抛出。
+    """
     value = _required_text(data, key)
     if not _TOKEN_RE.fullmatch(value) or value in {".", ".."} or ".." in value:
         raise ValueError(f"{key} is invalid")
@@ -121,7 +164,18 @@ def _token(data: Mapping[str, object], key: str) -> str:
 
 
 def _optional_url(data: Mapping[str, object], key: str) -> str:
-    """读取可选 HTTP(S) URL。"""
+    """读取可选 HTTP(S) URL。
+
+    Args:
+        data: 载荷字典。
+        key: 字段名。
+
+    Returns:
+        URL 字符串；未提供时为空串。
+
+    Raises:
+        ValueError: 非空值不是 HTTP(S) 协议时抛出。
+    """
     value = str(data.get(key) or "").strip()
     if value and not (value.startswith("https://") or value.startswith("http://")):
         raise ValueError(f"{key} must be HTTP(S)")
@@ -129,7 +183,19 @@ def _optional_url(data: Mapping[str, object], key: str) -> str:
 
 
 def _optional_hash(data: Mapping[str, object], key: str, *, required: bool = False) -> str:
-    """读取可选 SHA256。"""
+    """读取可选 SHA256。
+
+    Args:
+        data: 载荷字典。
+        key: 字段名。
+        required: 是否必填。
+
+    Returns:
+        小写十六进制摘要；未提供且非必填时为空串。
+
+    Raises:
+        ValueError: 必填项缺失或格式不是 64 位十六进制时抛出。
+    """
     value = str(data.get(key) or "").strip().lower()
     if required and not value:
         raise ValueError(f"{key} is required")
@@ -139,7 +205,18 @@ def _optional_hash(data: Mapping[str, object], key: str, *, required: bool = Fal
 
 
 def _relative_path(value: object, field: str) -> str:
-    """校验插件业务相对路径。"""
+    """校验插件业务相对路径。
+
+    Args:
+        value: 待校验的原始值。
+        field: 用于错误信息的字段名。
+
+    Returns:
+        去除首尾空白后的相对路径。
+
+    Raises:
+        ValueError: 路径为空、含 NUL 或反斜杠、为绝对路径或含空段与点段时抛出。
+    """
     text = str(value or "").strip()
     parts = text.split("/") if text else []
     if not text or "\x00" in text or "\\" in text or text.startswith("/") or any(part in {"", ".", ".."} for part in parts):
@@ -148,7 +225,17 @@ def _relative_path(value: object, field: str) -> str:
 
 
 def _parse_code_ref(value: object) -> dict[str, str]:
-    """解析可选代码快照引用。"""
+    """解析可选代码快照引用。
+
+    Args:
+        value: 原始引用；None 或空字典表示无代码快照。
+
+    Returns:
+        含快照标识、预签名地址、内容哈希、归档格式与对象键的字典。
+
+    Raises:
+        ValueError: 存在未声明字段或归档格式不受支持时抛出。
+    """
     if value in (None, {}):
         return {}
     data = _object(value, "code_repo_ref")
@@ -166,6 +253,20 @@ def _parse_code_ref(value: object) -> dict[str, str]:
 
 
 def _parse_dataset_refs(value: object) -> tuple[dict[str, object], ...]:
+    """严格解析数据集版本引用，支持逐文件与分卷 tar 归档两种形态。
+
+    逐文件形态要求每个文件都有预签名地址与摘要；分卷形态要求卷序号连续、
+    卷名符合约定且总量受上限约束。两种形态都校验总字节数不超过数据集上限。
+
+    Args:
+        value: 原始引用列表；None 或空列表表示无数据集。
+
+    Returns:
+        数据集引用字典元组。
+
+    Raises:
+        ValueError: 版本数超上限、版本重复、字段缺失、路径不安全或总量越限时抛出。
+    """
     if value in (None, []):
         return ()
     if not isinstance(value, list) or len(value) > _MAX_DATASET_VERSIONS:
@@ -252,6 +353,17 @@ def _parse_dataset_refs(value: object) -> tuple[dict[str, object], ...]:
 
 
 def _parse_progress_token(data: Mapping[str, object]) -> str:
+    """读取可选的进度令牌，给定时必须是 32 位小写十六进制。
+
+    Args:
+        data: 载荷字典。
+
+    Returns:
+        进度令牌；未提供时为空串。
+
+    Raises:
+        ValueError: 令牌格式不是 32 位小写十六进制时抛出。
+    """
     token = str(data.get("progress_token") or "")
     if token and re.fullmatch(r"[0-9a-f]{32}", token) is None:
         raise ValueError("progress_token is invalid")
@@ -259,6 +371,17 @@ def _parse_progress_token(data: Mapping[str, object]) -> str:
 
 
 def _attempt_binding(data: Mapping[str, object]) -> dict[str, object]:
+    """解析可选的派发尝试绑定，要求标识与代次成对出现。
+
+    Args:
+        data: 载荷字典。
+
+    Returns:
+        含尝试标识与代次的字典；两者都缺失时为空字典。
+
+    Raises:
+        ValueError: 标识格式或代次取值不合法时抛出。
+    """
     if "attempt_id" not in data and "attempt_generation" not in data:
         return {}
     attempt = data.get("attempt_id")
@@ -271,7 +394,20 @@ def _attempt_binding(data: Mapping[str, object]) -> dict[str, object]:
 
 
 def parse_prepare_payload(payload: object) -> dict[str, object]:
-    """严格解析 prepare payload。"""
+    """严格解析 prepare payload。
+
+    受保护输入出现时必须同时给出精确的项目标识与派发尝试绑定；
+    给出依赖清单时必须同时提供 wheelhouse 或 venv 归档，禁止直连公网装包。
+
+    Args:
+        payload: 原始载荷。
+
+    Returns:
+        规范化后的准备参数字典。
+
+    Raises:
+        ValueError: 存在未声明字段、必填项缺失、URL 与摘要不配对或约束不满足时抛出。
+    """
     data = _object(payload, "prepare")
     _reject_unknown(data, _PREPARE_FIELDS, "prepare")
     input_refs = data.get("input_file_refs", [])
@@ -318,7 +454,20 @@ def parse_prepare_payload(payload: object) -> dict[str, object]:
 
 
 def parse_launch_payload(payload: object) -> dict[str, object]:
-    """严格解析 launch payload。"""
+    """严格解析 launch payload。
+
+    隔离模式必须为 restricted；启用可靠输出时必须给出经认证的输出信封键；
+    用户身份只用作目录名与用户派生输入，校验强度与 token 相同。
+
+    Args:
+        payload: 原始载荷。
+
+    Returns:
+        规范化后的启动参数字典。
+
+    Raises:
+        ValueError: 存在未声明字段、参数类型或取值不合规时抛出。
+    """
     data = _object(payload, "launch")
     _reject_unknown(data, _LAUNCH_FIELDS, "launch")
     raw_args = data.get("args") or []
@@ -379,7 +528,17 @@ def parse_launch_payload(payload: object) -> dict[str, object]:
 
 
 def _parse_pid(value: object) -> int:
-    """解析 pid 或 pid:<number>。"""
+    """解析 pid 或 pid:<number>。
+
+    Args:
+        value: 原始标识，可带 pid: 前缀。
+
+    Returns:
+        正整数进程标识。
+
+    Raises:
+        ValueError: 不是纯数字或小于 1 时抛出。
+    """
     text = str(value or "").strip()
     if text.startswith("pid:"):
         text = text[4:]
@@ -389,7 +548,18 @@ def _parse_pid(value: object) -> int:
 
 
 def _expand_workspace_args(args, workspace_root: str) -> tuple[str, ...]:
-    """只展开本插件定义的 workspace 占位符，不读取任意宿主环境变量。"""
+    """只展开本插件定义的 workspace 占位符，不读取任意宿主环境变量。
+
+    Args:
+        args: 待展开的参数元组。
+        workspace_root: 工作区绝对根路径。
+
+    Returns:
+        展开后的参数元组。
+
+    Raises:
+        ValueError: 工作区根不是绝对路径或含 NUL 字符时抛出。
+    """
     root = str(workspace_root or "").strip().rstrip("/\\")
     absolute = root.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", root)) or root.startswith("\\\\")
     if not root or "\x00" in root or not absolute:
@@ -405,13 +575,26 @@ def _expand_workspace_args(args, workspace_root: str) -> tuple[str, ...]:
 
 
 
+# 匹配已被派发器绑定到具体数据集版本的 argv 元素：可选键名前缀、版本标识与相对路径后缀。
 _DATASET_BOUND_RE = re.compile(
     r"([A-Za-z0-9_.-]+=)?\{@d:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\}(.*)"
 )
 
 
 def _resolve_dataset_argument(token: str, allowed_ids, resolve_path) -> str:
-    """Resolve a dispatcher-bound dataset reference in a single argv element."""
+    """解析单个 argv 元素中由派发器绑定的数据集引用。
+
+    Args:
+        token: 单个 argv 元素。
+        allowed_ids: 本任务已准备的数据集版本标识集合。
+        resolve_path: 把版本标识与相对路径解析为绝对路径的回调。
+
+    Returns:
+        解析后的 argv 元素；不含绑定引用时原样返回。
+
+    Raises:
+        ValueError: 存在未绑定引用、格式非法、版本未准备或相对路径不安全时抛出。
+    """
     if "{dataset" in token:
         raise ValueError("unbound dataset reference")
     if "{@d" not in token:
@@ -436,6 +619,13 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
     """通过通用运行时 Port 实现 Venv Runner 节点动作。"""
 
     async def _preparation_stage(self, data: Mapping[str, object], stage: str, *, size_bytes: int | None = None) -> None:
+        """向面板回送一个准备阶段进度事件；无进度令牌或回送失败时静默跳过。
+
+        Args:
+            data: 已解析的准备参数。
+            stage: 阶段名。
+            size_bytes: 可选的阶段产物字节数，仅在校验通过时附带。
+        """
         self.runtime.assert_workload_open(str(data["job_id"]))
         token = str(data.get("progress_token") or "")
         if not token:
@@ -456,10 +646,23 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
 
     def _process_output_kwargs(self, request_id: str, job_id: str,
                                data: Mapping[str, object], stage: str) -> dict:
+        """按阶段决定准备子进程输出的回传方式与上下文。
+
+        缺少进度证明时只请求摘要输出，绝不请求任意准备子进程的原始输出；
+        依赖安装阶段单独走 installer 流，便于面板区分装包日志与构建日志。
+
+        Args:
+            request_id: 请求标识。
+            job_id: 任务标识。
+            data: 已解析的准备参数。
+            stage: 阶段名。
+
+        Returns:
+            传给 Runtime Port 进程调用输出的关键字参数。
+        """
         token = str(data.get("progress_token") or "")
         if not token:
-            # Compatibility with missing progress proof: never request raw
-            # arbitrary preparation subprocess output.
+            # 缺少进度证明时的兼容处理：绝不请求任意准备子进程的原始输出。
             return {"output_action": "output", "output_summary": True,
                     "output_context": {"request_id": request_id, "job_id": job_id, "phase": "prepare"}}
         context = {"request_id": request_id, "job_id": job_id, "phase": "preparation.process",
@@ -471,7 +674,18 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         return {"output_action": "output", "output_context": context, "output_summary": True}
 
     async def handle_prepare(self, payload: dict[str, object]) -> dict[str, object]:
-        """准备代码工作区和 Python 环境。"""
+        """准备代码工作区和 Python 环境。
+
+        依次交付代码快照、数据集与受保护输入文件，再按缓存键租用环境缓存：
+        命中则复用，未命中且已有构建在进行时改租私有缓存避免互相踩踏。
+        失败路径尽力回送 failed 状态，并按缓存完整性决定是否丢弃租约。
+
+        Args:
+            payload: 原始准备载荷。
+
+        Returns:
+            含成功标记、是否复用缓存与准备日志是否完整的字典。
+        """
         try:
             data = parse_prepare_payload(payload)
         except Exception as exc:
@@ -551,7 +765,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 try:
                     self.runtime.release_cache(job_id, cache_id, discard=not self._cache_ready(cache_id, str(data["python_version"])))
                 except Exception:
-                    # Fail closed: keep the lease if cleanup cannot safely remove it.
+                    # 失败关闭：清理无法安全移除租约时保留租约不动。
                     pass
             if failure is not None:
                 try:
@@ -560,12 +774,23 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                     await self._send_state(request_id, job_id, "failed", "prepare", error=str(failure),
                                            preparation_logs_incomplete=preparation_logs_incomplete)
                 except Exception:
-                    # The original action failure remains authoritative even
-                    # if the advisory asynchronous state update is unavailable.
+                    # 即使建议性的异步状态回传不可用，
+                    # 原始动作失败仍然是权威结论。
                     pass
 
     async def handle_launch(self, payload: dict[str, object]) -> dict[str, object]:
-        """启动训练进程。"""
+        """启动训练进程。
+
+        解析入口命令与参数、注入工作区与 GPU 环境变量、按需创建平台用户并把
+        隔离规格交给 Runtime Port，最后同步回传 pid 供派发层确认进程身份。
+        失败时释放平台用户引用并回送 failed 状态。
+
+        Args:
+            payload: 原始启动载荷。
+
+        Returns:
+            含成功标记与进程标识的字典。
+        """
         try:
             data = parse_launch_payload(payload)
         except Exception as exc:
@@ -640,9 +865,9 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             environment["SM_WORKLOAD_ID"] = job_id
             isolation = dict(data["isolation"])
             artifact_env = {
-                # Signed managed-cache launch requires a private systemd mount
-                # namespace (PrivateTmp=yes); native/shared fallback is denied.
-                # Keep AF_UNIX paths short for multiprocessing.resource_sharer.
+                # 签名的受管缓存启动要求私有 systemd 挂载命名空间（PrivateTmp=yes），
+                # 原生或共享回退一律拒绝。AF_UNIX 路径要保持简短，
+                # 以适配 multiprocessing.resource_sharer。
                 "TMPDIR": "/tmp", "TMP": "/tmp", "TEMP": "/tmp",
                 "SM_WORKSPACE_ROOT": workspace_root,
                 "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
@@ -721,12 +946,27 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             raise failure
 
     async def _release_platform_user(self, user_identity: str, job_id: str) -> None:
-        """幂等释放平台用户引用，成功后移除恢复记录。"""
+        """幂等释放平台用户引用，成功后移除恢复记录。
+
+        Args:
+            user_identity: 平台用户身份标识。
+            job_id: 任务标识，作为引用计数的引用名。
+        """
         await self.runtime.release_temporary_user(user_identity, ref=job_id)
         self.runtime.remove("retained", job_id, _USER_REFERENCE_FILE)
 
     async def handle_signal(self, payload: dict[str, object]) -> dict[str, object]:
-        """向插件拥有的训练进程发送信号。"""
+        """向插件拥有的训练进程发送信号。
+
+        Args:
+            payload: 原始信号载荷。
+
+        Returns:
+            含成功标记、进程标识与信号名的字典。
+
+        Raises:
+            ValueError: 字段未声明、信号不受支持或进程标识非法时抛出。
+        """
         data = _object(payload, "signal")
         _reject_unknown(data, _SIGNAL_FIELDS, "signal")
         request_id = _token(data, "request_id")
@@ -744,7 +984,17 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         return {"ok": True, "status": "signalled", "pid": pid, "signal": signal_name}
 
     async def handle_probe(self, payload: dict[str, object]) -> dict[str, object]:
-        """探测插件拥有的训练进程。"""
+        """探测插件拥有的训练进程。
+
+        Args:
+            payload: 原始探测载荷。
+
+        Returns:
+            含状态、退出码、结束时刻以及可选资源与可靠输出字段的字典。
+
+        Raises:
+            ValueError: 字段未声明或进程标识非法时抛出。
+        """
         data = _object(payload, "probe")
         _reject_unknown(data, _PROBE_FIELDS, "probe")
         request_id = _token(data, "request_id")
@@ -780,15 +1030,41 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             raise
 
     async def handle_output_ack(self, payload: dict[str, object]) -> dict[str, object]:
+        """节点宿主可靠输出快车道未实现，本插件不提供该动作。
+
+        Args:
+            payload: 原始载荷，不使用。
+
+        Raises:
+            RuntimeError: 恒定抛出，表明该快车道不可用。
+        """
         raise RuntimeError("node host reliable output fast lane unavailable")
 
     async def handle_cancel_prepare(self, payload: dict[str, object]) -> dict[str, object]:
-        # New nodes intercept this signed action in the host supervision port,
-        # outside the serial plugin worker. An older runtime must not fake proof.
+        """节点宿主取消快车道未实现，本插件不提供该动作。
+
+        Args:
+            payload: 原始载荷，不使用。
+
+        Raises:
+            RuntimeError: 恒定抛出，表明该快车道不可用。
+        """
+        # 新节点在宿主监督端口内拦截该签名动作，位于串行插件 worker 之外。
+        # 旧运行时不得伪造证明。
         raise RuntimeError("node host cancellation fast lane unavailable")
 
     async def handle_cleanup(self, payload: dict[str, object]) -> dict[str, object] | None:
-        """清理插件工作负载。"""
+        """清理插件工作负载。
+
+        Args:
+            payload: 原始清理载荷。
+
+        Returns:
+            带派发尝试绑定时返回含清理标记与尝试字段的字典；否则返回 None。
+
+        Raises:
+            ValueError: 字段未声明或保留标记类型非法时抛出。
+        """
         data = _object(payload, "cleanup")
         _reject_unknown(data, _CLEANUP_FIELDS, "cleanup")
         request_id = _token(data, "request_id")
@@ -812,8 +1088,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             if user_identity:
                 await self._release_platform_user(user_identity, job_id)
             if attempt:
-                # Only the host supervisor can seal the exact durable cleanup
-                # proof. Never send an earlier independent completion event.
+                # 只有宿主监督者能出具精确的持久清理证明，
+                # 因此绝不提前发送独立的完成事件。
                 return {"ok": True, "cleaned": True, "job_id": job_id, **attempt}
             await self._send_state(
                 request_id,
@@ -827,7 +1103,17 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             raise
 
     def _stored_user_identity(self, job_id: str) -> str:
-        """优先从清理恢复记录读取本任务的平台用户身份。"""
+        """优先从清理恢复记录读取本任务的平台用户身份。
+
+        Args:
+            job_id: 任务标识。
+
+        Returns:
+            平台用户身份标识；未记录时为空串。
+
+        Raises:
+            ValueError: 已记录的身份格式不合法时抛出。
+        """
         for scope, filename in (("retained", _USER_REFERENCE_FILE), ("workload", "runtime.json")):
             if not self.runtime.exists(scope, job_id, filename):
                 continue
@@ -840,6 +1126,18 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         return ""
 
     async def handle_collect(self, payload: dict[str, object]) -> dict[str, object]:
+        """上传任务产物，仅允许直传 TensorBoard 事件文件。
+
+        Args:
+            payload: 原始收集载荷。
+
+        Returns:
+            含上传回执列表的字典。
+
+        Raises:
+            ValueError: 字段未声明、目录不是 tb-logs 或文件不是事件文件时抛出。
+            RuntimeError: 上传失败时抛出，且失败原因不泄漏细节。
+        """
         data = _object(payload, "collect")
         _reject_unknown(data, frozenset({"request_id", "job_id", "directory", "files"}), "collect")
         request_id, job_id = _token(data, "request_id"), _token(data, "job_id")
@@ -860,22 +1158,68 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         return {"receipts": receipts}
 
     async def handle_stage_input_begin(self, payload: dict[str, object]) -> dict[str, object]:
+        """宿主受保护输入暂存端口未实现，本插件不提供该动作。
+
+        Args:
+            payload: 原始载荷，不使用。
+
+        Raises:
+            RuntimeError: 恒定抛出，表明该端口不可用。
+        """
         raise RuntimeError("host guarded input staging port unavailable")
 
     async def handle_stage_input_chunk(self, payload: dict[str, object]) -> dict[str, object]:
+        """宿主受保护输入暂存端口未实现，本插件不提供该动作。
+
+        Args:
+            payload: 原始载荷，不使用。
+
+        Raises:
+            RuntimeError: 恒定抛出，表明该端口不可用。
+        """
         raise RuntimeError("host guarded input staging port unavailable")
 
     async def handle_stage_input_finish(self, payload: dict[str, object]) -> dict[str, object]:
+        """宿主受保护输入暂存端口未实现，本插件不提供该动作。
+
+        Args:
+            payload: 原始载荷，不使用。
+
+        Raises:
+            RuntimeError: 恒定抛出，表明该端口不可用。
+        """
         raise RuntimeError("host guarded input staging port unavailable")
 
     async def handle_collect_manifest(self, payload: dict[str, object]) -> dict[str, object]:
+        """宿主受保护产物清单端口未实现，本插件不提供该动作。
+
+        Args:
+            payload: 原始载荷，不使用。
+
+        Raises:
+            RuntimeError: 恒定抛出，表明该端口不可用。
+        """
         raise RuntimeError("host guarded artifact manifest port unavailable")
 
     async def handle_collect_chunk(self, payload: dict[str, object]) -> dict[str, object]:
+        """宿主受保护产物分块端口未实现，本插件不提供该动作。
+
+        Args:
+            payload: 原始载荷，不使用。
+
+        Raises:
+            RuntimeError: 恒定抛出，表明该端口不可用。
+        """
         raise RuntimeError("host guarded artifact chunk port unavailable")
 
     async def _prepare_code(self, job_id: str, raw_code_ref: object, *, data: Mapping[str, object]) -> None:
-        """把可选代码快照交付到插件工作区。"""
+        """把可选代码快照交付到插件工作区。
+
+        Args:
+            job_id: 任务标识。
+            raw_code_ref: 代码快照引用；为空时直接返回。
+            data: 已解析的准备参数，用于回送阶段进度。
+        """
         code_ref = dict(raw_code_ref) if isinstance(raw_code_ref, Mapping) else {}
         if not code_ref:
             return
@@ -915,7 +1259,12 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         self.runtime.remove("workload", job_id, "code.archive")
 
     async def _prepare_datasets(self, job_id: str, refs) -> None:
-        """把短期预签名文件物化到插件拥有的任务工作区。"""
+        """把短期预签名文件物化到插件拥有的任务工作区。
+
+        Args:
+            job_id: 任务标识。
+            refs: 数据集版本引用元组。
+        """
         for ref in refs or ():
             version_id = str(ref["version_id"])
             root = f"workspace/datasets/{version_id}"
@@ -933,7 +1282,16 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 )
 
     async def _prepare_dataset_archive(self, job_id: str, ref, root: str) -> None:
-        """Verify trusted raw tar volumes in private staging before exposing a dataset."""
+        """在私有暂存区校验可信的原始 tar 分卷，校验通过后才暴露为数据集。
+
+        Args:
+            job_id: 任务标识。
+            ref: 分卷形态的数据集引用。
+            root: 数据集最终发布目录的相对路径。
+
+        Raises:
+            ValueError: 路径逃逸工作负载目录、目标已存在、分卷摘要或大小不符时抛出。
+        """
         version_id = str(ref["version_id"])
         base = f"dataset-archives/{version_id}"
         staging = f"{base}/staging"
@@ -978,7 +1336,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             self.runtime.assert_workload_open(job_id)
             if self.runtime.exists("workload", job_id, root):
                 raise ValueError("dataset archive destination already exists")
-            # Receipt first, then atomic move; staged data is never a completed dataset.
+            # 先写回执再原子移动；暂存数据永远不算已完成的数据集。
             self.runtime.write_json("workload", job_id, receipt, identity)
             self.runtime.move("workload", job_id, staging, "workload", job_id, root)
             published = True
@@ -987,14 +1345,27 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 self.runtime.remove("workload", job_id, base)
 
     def _resolve_dataset_args(self, job_id: str, args, dataset_version_ids) -> tuple[str, ...]:
+        """把 argv 中已绑定的数据集引用替换为工作区内的绝对路径。
+
+        Args:
+            job_id: 任务标识。
+            args: 待解析的 argv 可迭代对象。
+            dataset_version_ids: 本任务已准备的数据集版本标识。
+
+        Returns:
+            解析后的 argv 元组。
+
+        Raises:
+            ValueError: 数据集目录不可用或路径逃逸其已准备目录时抛出。
+        """
         def resolve_path(version_id: str, suffix: str) -> str:
             root = f"workspace/datasets/{version_id}"
             relative = root + suffix
             if not self.runtime.exists("workload", job_id, root):
                 raise ValueError("prepared dataset directory is unavailable")
-            # The present Runtime Port resolves symlinks and confines the plugin
-            # root, so also require an exact lexical job-local dataset path.
-            # This rejects links to another workload or a sibling dataset.
+            # 当前 Runtime Port 会解析符号链接并把插件限制在根目录内，
+            # 因此还要要求逐词法匹配的任务内数据集路径，
+            # 以拒绝指向其它工作负载或兄弟数据集的链接。
             job_root = self.runtime.resolve_path("workload", job_id, "").replace("\\", "/").rstrip("/")
             dataset_root = self.runtime.resolve_path("workload", job_id, root).replace("\\", "/")
             expected_root = job_root + "/" + root
@@ -1131,6 +1502,16 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             return False
 
     def _read_preparation_log_receipt(self, job_id: str, request_id: str, cache_id: str) -> bool:
+        """读取准备日志回执，判断本次准备是否已确证日志不完整。
+
+        Args:
+            job_id: 任务标识。
+            request_id: 请求标识。
+            cache_id: 环境缓存标识。
+
+        Returns:
+            回执与三者匹配且标记为不完整时返回 True，否则返回 False。
+        """
         if not self.runtime.exists("workload", job_id, _PREPARATION_LOG_RECEIPT):
             return False
         value = self.runtime.read_json("workload", job_id, _PREPARATION_LOG_RECEIPT)
@@ -1140,7 +1521,18 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
 
     def _record_preparation_log_receipt(self, job_id: str, request_id: str, cache_id: str,
                                         incomplete: bool) -> bool:
-        # A retry of the same prepare must not clear an earlier proven loss.
+        """写入准备日志回执，并保留此前已确证的日志缺失结论。
+
+        Args:
+            job_id: 任务标识。
+            request_id: 请求标识。
+            cache_id: 环境缓存标识。
+            incomplete: 本轮是否观察到日志被截断。
+
+        Returns:
+            合并后的不完整结论。
+        """
+        # 同一 prepare 的重放不得清除此前已确证的日志缺失。
         incomplete = incomplete is True or self._read_preparation_log_receipt(job_id, request_id, cache_id)
         self.runtime.write_json("workload", job_id, _PREPARATION_LOG_RECEIPT, {
             "job_id": job_id, "request_id": request_id, "cache_id": cache_id,
@@ -1217,9 +1609,9 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         else:
             source_relative = ""
         self.runtime.assert_workload_open(job_id)
-        # Atomic replacement in cache scope preserves the destination lease.
+        # 在 cache 作用域内做原子替换，可以保留目标目录的租约。
         self.runtime.move("cache", temporary_id, source_relative, "cache", cache_id, "")
-        # An archive is input only; the plugin exclusively publishes readiness after proof.
+        # 归档只是输入；就绪标记只能由插件在校验通过后独占发布。
         if self.runtime.exists("cache", cache_id, "runtime.json"):
             self.runtime.remove("cache", cache_id, "runtime.json")
         python_version = str(data["python_version"])
@@ -1348,7 +1740,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             job_id, request_id, temporary_id, result.get("output_truncated") is True,
         )
         if result["exit_code"] != 0:
-            # Never fall back after dependency / integrity failure.
+            # 依赖或完整性失败后绝不做任何回退。
             raise self._process_failure("package install", result)
         await self._preparation_stage(data, "pip_complete")
         return preparation_logs_incomplete

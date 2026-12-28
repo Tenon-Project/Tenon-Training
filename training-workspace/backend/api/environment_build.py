@@ -1,4 +1,4 @@
-"""Administrator-only catalog and redacted incremental build feedback."""
+"""管理员专用的可信基础镜像目录与脱敏后的增量构建反馈路由。"""
 from src.plugin_sdk.optional_member import has_optional_member
 import json
 import re
@@ -14,18 +14,21 @@ from ..services.environment_worker import STAGES, builder_request
 from . import _helpers as H
 
 
+# 受支持的构建架构，以及 BuildKit 步骤行与三段式版本号的白名单正则。
 _ARCHES = ("x86_64", "arm64", "loongarch64")
 _STEP = re.compile(r"BuildKit #[0-9]{1,5} (?:DONE(?: [0-9.]+s)?|CACHED|ERROR)")
 _VERSION = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}")
 
 
 def _admin(request):
+    """校验请求方为已登录的系统管理员。"""
     actor = H.require_actor(request)
     if not actor.is_superuser:
         raise WorkspaceForbidden("仅系统管理员可以查看工作区构建")
 
 
 def _number(value, minimum, maximum):
+    """把查询参数解析为限定区间内的整数，非法取值一律拒绝。"""
     if type(value) is not str or not value.isascii() or not value.isdigit() or len(value) > 3:
         raise WorkspaceValidationError("构建查询参数无效")
     value = int(value)
@@ -35,6 +38,7 @@ def _number(value, minimum, maximum):
 
 
 def _build_id(value):
+    """把构建标识规范化为 UUID 字符串，非法取值拒绝。"""
     try:
         return str(UUID(str(value)))
     except (ValueError, TypeError):
@@ -42,6 +46,7 @@ def _build_id(value):
 
 
 def environment_build_detail(request, build_id, *args, **kwargs):
+    """返回单次构建的详情，与当前草稿配置对照展示。"""
     try:
         _admin(request)
         if request.GET:
@@ -56,6 +61,20 @@ def environment_build_detail(request, build_id, *args, **kwargs):
 
 
 def environment_build_logs(request, build_id, *args, **kwargs):
+    """按架构与尝试序号增量拉取脱敏后的构建日志行。
+
+    Args:
+        request: 须携带 arch、attempt、cursor 三个查询参数的 GET 请求。
+        build_id: 构建标识。
+
+    Returns:
+        含日志行、下一游标与是否结束的响应；行内容受白名单正则约束。
+
+    Raises:
+        WorkspaceValidationError: 查询参数缺失、重复或越界时抛出。
+        WorkspaceDependencyUnavailable: 构建日志服务不可用时抛出。
+        WorkspaceProtocolError: 构建任务标识不一致或日志格式非法时抛出。
+    """
     try:
         _admin(request)
         bid = _build_id(build_id)
@@ -77,7 +96,7 @@ def environment_build_logs(request, build_id, *args, **kwargs):
                                    params=(("cursor", str(cursor)),))
         terminal = task.fields["state"] in ("succeeded", "failed")
         if response.status_code == 404 and cursor == 0:
-            # A queued attempt may not have reached the builder yet.
+            # 已入队的尝试可能尚未抵达构建器。
             return H.success({"lines": [], "next_cursor": 0, "done": terminal})
         if response.status_code == 409:
             raise WorkspaceValidationError("日志位置已变化，请重新读取")
@@ -99,6 +118,19 @@ def environment_build_logs(request, build_id, *args, **kwargs):
 
 
 def environment_catalog(request, *args, **kwargs):
+    """列出可信基础镜像目录，可按架构与版本号关键字过滤并分页。
+
+    Args:
+        request: GET 请求，可选 arch、kind、q、page 查询参数且不可重复。
+
+    Returns:
+        含各架构版本清单的响应；带查询参数时额外返回过滤后的分页条目。
+
+    Raises:
+        WorkspaceValidationError: 查询参数非法或重复时抛出。
+        WorkspaceDependencyUnavailable: 镜像目录服务不可用时抛出。
+        WorkspaceProtocolError: 目录响应结构或版本号格式非法时抛出。
+    """
     try:
         _admin(request)
         query = request.GET

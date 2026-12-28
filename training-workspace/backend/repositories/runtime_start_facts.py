@@ -1,3 +1,7 @@
+"""运行时启动失败后的事实回收：撤销凭据授权、释放绑定与预留，并统计待清理范围。
+
+所有写操作都在调用方传入的事务内完成，分页读取时严格校验集合完整性。
+"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -7,6 +11,7 @@ from src.plugin_sdk.data import DataFilter, DataQuery, DataSort, PageDTO, Record
 
 
 def _rows(repository, filters, *, maximum=100):
+    """按过滤条件单页读取记录，集合不完整时拒绝继续。"""
     page = repository.list(DataQuery(filters=tuple(filters), ordering=(DataSort('id'),), page_size=maximum))
     if type(page) is not PageDTO or page.total != len(page.records) or page.total > maximum:
         raise ValueError('runtime start fact set is incomplete')
@@ -14,6 +19,7 @@ def _rows(repository, filters, *, maximum=100):
 
 
 def _owned_binding(transaction, workspace_id: str, operation_id: str) -> RecordDTO | None:
+    """取出归属本次启动操作且运行时绑定唯一的工作区绑定记录。"""
     rows = _rows(transaction.repository('WorkspaceRuntimeBinding'), [DataFilter('workspace_id', 'eq', workspace_id)], maximum=1)
     if not rows or rows[0].fields.get('runtime_operation_id') != operation_id:
         return None
@@ -21,6 +27,14 @@ def _owned_binding(transaction, workspace_id: str, operation_id: str) -> RecordD
 
 
 def revoke_start_grants(transaction, *, workspace_id: str, operation_id: str, now: datetime) -> None:
+    """撤销本次启动操作产生的能力与凭据授权，标记原因为启动失败。
+
+    Args:
+        transaction: 已开启的数据事务。
+        workspace_id: 目标工作区标识。
+        operation_id: 本次启动操作标识。
+        now: 撤销时刻。
+    """
     binding = _owned_binding(transaction, workspace_id, operation_id)
     lease_id = binding.fields.get('lease_id') if binding is not None else None
     for model in ('WorkspaceCapabilityGrant', 'WorkspaceCredentialGrant'):
@@ -40,6 +54,18 @@ def revoke_start_grants(transaction, *, workspace_id: str, operation_id: str, no
 
 
 def release_start_facts(transaction, *, workspace_id: str, operation_id: str, now: datetime, confirmed_lease_id: str | None) -> None:
+    """释放本次启动操作占用的运行时绑定与存储预留。
+
+    Args:
+        transaction: 已开启的数据事务。
+        workspace_id: 目标工作区标识。
+        operation_id: 本次启动操作标识。
+        now: 释放时刻。
+        confirmed_lease_id: 已确认的租约标识，与绑定不一致时拒绝释放。
+
+    Raises:
+        ValueError: 绑定的当前租约与确认租约不一致时抛出。
+    """
     binding = _owned_binding(transaction, workspace_id, operation_id)
     if binding is not None:
         current_lease = binding.fields.get('lease_id')
@@ -55,6 +81,19 @@ def release_start_facts(transaction, *, workspace_id: str, operation_id: str, no
 
 
 def pending_runtime_workspace_ids(data_scope, workspace_ids: tuple[str, ...]) -> frozenset[str]:
+    """在给定的工作区范围内筛出仍有待清理运行时事实的工作区。
+
+    Args:
+        data_scope: 数据访问范围，用于分页读取操作与绑定记录。
+        workspace_ids: 待筛查的工作区标识元组，上限一万且不得重复。
+
+    Returns:
+        仍需清理的工作区标识冻结集合。
+
+    Raises:
+        ValueError: 入参类型、规模、唯一性或 UUID 形状非法，或分页期间
+            事实集合发生变化、结果越界时抛出。
+    """
     if type(workspace_ids) is not tuple or len(workspace_ids) > 10000 or len(set(workspace_ids)) != len(workspace_ids):
         raise ValueError('pending runtime workspace scope is invalid')
     if any(type(value) is not str or str(UUID(value)) != value for value in workspace_ids):
@@ -89,6 +128,18 @@ def pending_runtime_workspace_ids(data_scope, workspace_ids: tuple[str, ...]) ->
 
 
 def pending_failed_runtime_count(data_scope, *, owner_user_id: int) -> int:
+    """统计指定用户名下因启动失败而仍待清理运行时的工作区数量。
+
+    Args:
+        data_scope: 数据访问范围，用于分页读取工作区记录。
+        owner_user_id: 工作区归属用户标识。
+
+    Returns:
+        待清理的工作区数量。
+
+    Raises:
+        ValueError: 归属用户标识非法，或分页期间集合变化、结果越界时抛出。
+    """
     if type(owner_user_id) is not int or owner_user_id < 1:
         raise ValueError('pending runtime owner is invalid')
     workspace_ids: list[str] = []

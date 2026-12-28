@@ -1,3 +1,8 @@
+"""工作区运行时操作仓储：为启动、停止与续期汇聚持久事实并同步运行时绑定。
+
+启动路径固定环境版本、资源快照与 Git 绑定，停止路径把绑定检查点写回操作结果，
+续期路径按同步时间挑选待刷新绑定；所有写入都以乐观版本或幂等键约束并发。
+"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -17,6 +22,17 @@ from src.plugin_sdk.data import (
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
+    """把无关联的 RecordDTO 摊平为普通字典，并保留乐观版本字段。
+
+    Args:
+        value: 数据网关返回的记录 DTO。
+
+    Returns:
+        含 id 与全部业务字段的字典；DTO 带版本号时写入 sync_version 或 version。
+
+    Raises:
+        ValueError: DTO 类型不精确或携带关联数据时抛出。
+    """
     if type(value) is not RecordDTO or value.relations:
         raise ValueError("workspace runtime operation 响应无效")
     result = dict(value.fields)
@@ -30,12 +46,36 @@ def _record(value: RecordDTO) -> dict[str, object]:
 
 
 def _version(value: RecordDTO, field: str) -> int:
+    """读取记录的正整数乐观版本号。
+
+    Args:
+        value: 数据网关返回的记录 DTO。
+        field: 用于错误信息的字段描述。
+
+    Returns:
+        记录的版本号。
+
+    Raises:
+        ValueError: 版本号不是正整数时抛出。
+    """
     if type(value.version) is not int or value.version < 1:
         raise ValueError(f"{field} version 无效")
     return value.version
 
 
 def _one(repository, *filters: DataFilter) -> RecordDTO | None:
+    """按过滤条件取唯一一条记录，响应形状异常时直接失败。
+
+    Args:
+        repository: 数据网关仓储对象。
+        filters: 过滤条件集合。
+
+    Returns:
+        唯一匹配的记录；无匹配时返回 None。
+
+    Raises:
+        ValueError: 分页响应形状不合法或匹配到多条记录时抛出。
+    """
     page = repository.list(DataQuery(
         filters=tuple(filters), ordering=(DataSort("id"),), page=1, page_size=1,
     ))
@@ -45,14 +85,38 @@ def _one(repository, *filters: DataFilter) -> RecordDTO | None:
 
 
 class WorkspaceRuntimeOperationRepository:
+    """工作区运行时操作仓储：为启动、停止与续期提供持久事实与绑定写入。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定数据网关客户端。
+
+        Args:
+            data: 插件 SDK 数据网关客户端。
+
+        Raises:
+            TypeError: 客户端不是精确 DataClient 类型时抛出。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def facts(self, *, workspace_id: str, operation_id: str, kind: str) -> tuple[dict[str, object], dict[str, object]]:
+        """读取工作区与操作记录，校验操作归属该工作区且种类与期望一致。
+
+        Args:
+            workspace_id: 工作区标识。
+            operation_id: 操作标识。
+            kind: 期望的操作种类。
+
+        Returns:
+            二元组：工作区记录字典与操作记录字典。
+
+        Raises:
+            LookupError: 工作区或操作不可用，或操作不属于该工作区时抛出。
+            TypeError: 操作种类与期望不一致时抛出。
+        """
         workspace = self.__data.repository("Workspace").get(key=RecordKey(workspace_id))
         operation = self.__data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
         if workspace is None or operation is None or operation.fields.get("workspace_id") != workspace_id:
@@ -62,6 +126,17 @@ class WorkspaceRuntimeOperationRepository:
         return _record(workspace), _record(operation)
 
     def binding(self, workspace_id: str) -> dict[str, object] | None:
+        """读取工作区当前的运行时绑定行。
+
+        Args:
+            workspace_id: 工作区标识。
+
+        Returns:
+            绑定记录字典；尚无绑定时返回 None。
+
+        Raises:
+            ValueError: 分页响应形状不合法时抛出。
+        """
         row = _one(
             self.__data.repository("WorkspaceRuntimeBinding"),
             DataFilter("workspace_id", "eq", workspace_id),
@@ -69,6 +144,19 @@ class WorkspaceRuntimeOperationRepository:
         return _record(row) if row is not None else None
 
     def start_target(self, workspace_id: str, binding: Mapping[str, object] | None) -> str | None:
+        """解析启动操作的目标标识，区分「仅创建资源」与「需要真正启动」两种目标。
+
+        Args:
+            workspace_id: 工作区标识。
+            binding: 现有运行时绑定；为 None 时回落到预留记录取操作标识。
+
+        Returns:
+            需要执行启动时返回 start 操作标识；目标只是创建时返回 None。
+
+        Raises:
+            LookupError: 预留记录不可用时抛出。
+            ValueError: 操作归属不符、种类非法或启动目标无法唯一解析时抛出。
+        """
         operation_id = binding.get('runtime_operation_id') if binding is not None else None
         if operation_id is None:
             reservation = _one(self.__data.repository('WorkspaceReservation'), DataFilter('workspace_id', 'eq', workspace_id))
@@ -90,6 +178,17 @@ class WorkspaceRuntimeOperationRepository:
         return operation.key.id
 
     def latest_failed_operation_kind(self, workspace_id: str) -> str | None:
+        """读取工作区最近一次失败操作的种类，用于区分失败原因分支。
+
+        Args:
+            workspace_id: 工作区标识。
+
+        Returns:
+            最近失败操作的种类；无失败操作时返回 None。
+
+        Raises:
+            ValueError: 分页响应形状不合法或种类不在允许集合内时抛出。
+        """
         page = self.__data.repository("WorkspaceOperation").list(DataQuery(
             filters=(
                 DataFilter("workspace_id", "eq", workspace_id),
@@ -116,6 +215,18 @@ class WorkspaceRuntimeOperationRepository:
     def has_resumable_start_binding(
         self, *, workspace: Mapping[str, object], operation: Mapping[str, object]
     ) -> bool:
+        """判断是否存在可续跑的启动绑定：同操作、同资源池且已持有租约与放置。
+
+        Args:
+            workspace: 工作区字段映射。
+            operation: 启动操作字段映射。
+
+        Returns:
+            存在可续跑的绑定返回 True，否则返回 False。
+
+        Raises:
+            ValueError: 分页响应形状不合法时抛出。
+        """
         row = _one(
             self.__data.repository("WorkspaceRuntimeBinding"),
             DataFilter("workspace_id", "eq", workspace["id"]),
@@ -128,7 +239,19 @@ class WorkspaceRuntimeOperationRepository:
         return row is not None
 
     def runtime_spec_facts(self, workspace: Mapping[str, object], *, operation_id: str | None = None) -> dict[str, object]:
-        """读取固定启动输入，避免重试期间混用新环境版本。"""
+        """读取固定启动输入，避免重试期间混用新环境版本。
+
+        Args:
+            workspace: 工作区字段映射。
+            operation_id: 启动操作标识；提供时以该操作冻结的环境版本与资源快照为准。
+
+        Returns:
+            含构建摘要、资源快照、运行时模板、预留、Git 绑定与推理提供方的字典。
+
+        Raises:
+            ValueError: 操作归属不符或推理提供方响应不合法时抛出。
+            LookupError: 模板、预留或 Git 绑定不可用时抛出。
+        """
         operation = (self.__data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
                      if operation_id else None)
         if operation is not None and operation.fields.get("workspace_id") != workspace["id"]:
@@ -152,9 +275,8 @@ class WorkspaceRuntimeOperationRepository:
             raise LookupError("Workspace Runtime template, reservation or Git binding is unavailable")
         providers_page = self.__data.repository("WorkspaceInferenceProvider").list(DataQuery(
             filters=(DataFilter("state", "eq", "active"),),
-            # These fields are explicitly declared in the plugin model's
-            # access contract.  Do not request an undeclared ordering and do
-            # not turn a permission failure into a silently empty AI catalog.
+            # 这些字段在插件模型的访问契约中已显式声明。
+            # 不要请求未声明的排序，也不要把权限失败静默成空的 AI 目录。
             ordering=(DataSort("created_at"), DataSort("id")), page=1, page_size=128,
         ))
         if (
@@ -180,6 +302,18 @@ class WorkspaceRuntimeOperationRepository:
         }
 
     def git_binding(self, workspace: Mapping[str, object]) -> dict[str, object]:
+        """读取工作区当前生效的 Git 绑定行。
+
+        Args:
+            workspace: 工作区字段映射。
+
+        Returns:
+            Git 绑定记录字典。
+
+        Raises:
+            LookupError: 绑定不可用时抛出。
+            ValueError: 分页响应形状不合法时抛出。
+        """
         git = _one(
             self.__data.repository("WorkspaceGitBinding"),
             DataFilter("workspace_id", "eq", workspace["id"]),
@@ -190,7 +324,21 @@ class WorkspaceRuntimeOperationRepository:
         return _record(git)
 
     def begin_git_key_cleanup(self, workspace: Mapping[str, object]) -> dict[str, object]:
-        """先封住绑定写入，再返回必须回收的材料位置。"""
+        """先封住绑定写入，再返回必须回收的材料位置。
+
+        已处于 revoking / revoked 时不再改写状态；pending / revoking / revoked
+        状态下补齐缺失的私钥与 known-hosts 引用位置，使回收动作可重试且不重复。
+
+        Args:
+            workspace: 工作区字段映射。
+
+        Returns:
+            更新后的 Git 绑定记录字典；无需变更时返回原记录。
+
+        Raises:
+            LookupError: 绑定不可用时抛出。
+            ValueError: 部署密钥状态非法或乐观版本冲突时抛出。
+        """
         with self.__data.transaction() as transaction:
             bindings = transaction.repository('WorkspaceGitBinding')
             git = _one(bindings, DataFilter('workspace_id', 'eq', workspace['id']),
@@ -213,7 +361,17 @@ class WorkspaceRuntimeOperationRepository:
         return _record(updated)
 
     def extension_runtime_facts(self, workspace: Mapping[str, object]) -> dict[str, tuple[dict[str, object], ...]]:
-        """返回启动时需要重放的受信扩展事实，不包含下载 URL 或密钥内容。"""
+        """返回启动时需要重放的受信扩展事实，不包含下载 URL 或密钥内容。
+
+        Args:
+            workspace: 工作区字段映射。
+
+        Returns:
+            以 sources、policies、installations 为键的分组记录元组字典。
+
+        Raises:
+            ValueError: 任一分组分页响应不合法或超过条数上限时抛出。
+        """
         def rows(model: str, *filters: DataFilter) -> tuple[dict[str, object], ...]:
             page = self.__data.repository(model).list(DataQuery(
                 filters=filters, ordering=(DataSort("id"),), page=1, page_size=500,
@@ -234,6 +392,19 @@ class WorkspaceRuntimeOperationRepository:
         workspace_id: str,
         project_id: str,
     ) -> dict[str, object]:
+        """收集部署密钥迁移所需事实：绑定代次、当前密钥状态与待撤销的历史凭据授权。
+
+        Args:
+            workspace_id: 工作区标识。
+            project_id: 项目标识。
+
+        Returns:
+            含绑定标识与版本、部署密钥状态以及历史凭据授权元组的字典。
+
+        Raises:
+            LookupError: 生效中的 Git 绑定不可用时抛出。
+            ValueError: 分页不完整、总数漂移或历史授权字段非法时抛出。
+        """
         binding = _one(
             self.__data.repository("WorkspaceGitBinding"),
             DataFilter("workspace_id", "eq", workspace_id),
@@ -305,6 +476,16 @@ class WorkspaceRuntimeOperationRepository:
         expected_version: int,
         now: datetime,
     ) -> None:
+        """按乐观版本撤销历史凭据授权，并记录迁移到 SSH 部署密钥的原因。
+
+        Args:
+            grant_id: 凭据授权标识。
+            expected_version: 期望的授权版本号。
+            now: 撤销时刻。
+
+        Raises:
+            ValueError: 版本不匹配或更新结果未体现撤销时刻时抛出。
+        """
         updated = self.__data.repository("WorkspaceCredentialGrant").update(
             RecordKey(grant_id),
             UpdateRecord({
@@ -326,6 +507,17 @@ class WorkspaceRuntimeOperationRepository:
         workspace_id: str,
         expected_version: int,
     ) -> None:
+        """把部署密钥状态从 active 推进到 verified；已是 verified 时幂等返回。
+
+        Args:
+            binding_id: 绑定标识，用于校验绑定身份未变。
+            workspace_id: 工作区标识。
+            expected_version: 期望的绑定版本号。
+
+        Raises:
+            LookupError: 绑定行消失时抛出。
+            ValueError: 绑定身份或版本变化、状态不是 active 时抛出。
+        """
         repository = self.__data.repository("WorkspaceGitBinding")
         row = _one(
             repository,
@@ -362,6 +554,21 @@ class WorkspaceRuntimeOperationRepository:
         summary: Mapping[str, object],
         now: datetime,
     ) -> dict[str, object]:
+        """在事务内确认启动仍是当前意图，并写入或更新运行时绑定行。
+
+        Args:
+            workspace: 工作区字段映射。
+            operation: 启动操作字段映射。
+            pool: 资源池字段映射。
+            summary: 控制面返回的租约与放置摘要。
+            now: 同步时刻。
+
+        Returns:
+            写入后的绑定记录字典。
+
+        Raises:
+            ValueError: 启动已不是当前意图，或绑定被另一条存活绑定占用时抛出。
+        """
         workspace_id = str(workspace["id"])
         with self.__data.transaction() as transaction:
             operations = transaction.repository('WorkspaceOperation')
@@ -411,6 +618,19 @@ class WorkspaceRuntimeOperationRepository:
         operation_id: str,
         checkpoint: Mapping[str, object],
     ) -> Mapping[str, object]:
+        """把停止绑定检查点写入操作结果；已存在检查点时原样返回而不覆盖。
+
+        Args:
+            operation_id: 操作标识。
+            checkpoint: 停止绑定检查点。
+
+        Returns:
+            生效的停止绑定检查点字典。
+
+        Raises:
+            LookupError: 操作不可用时抛出。
+            ValueError: 已有检查点不是映射结构时抛出。
+        """
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
             row = operations.get(key=RecordKey(operation_id))
@@ -432,6 +652,17 @@ class WorkspaceRuntimeOperationRepository:
             return dict(checkpoint)
 
     def renewal_facts(self, *, workspace_id: str) -> tuple[dict[str, object], dict[str, object]]:
+        """读取租约续期所需的工作区与运行时绑定记录。
+
+        Args:
+            workspace_id: 工作区标识。
+
+        Returns:
+            二元组：工作区记录字典与绑定记录字典。
+
+        Raises:
+            LookupError: 工作区或绑定不可用时抛出。
+        """
         workspace = self.__data.repository("Workspace").get(key=RecordKey(workspace_id))
         binding = _one(
             self.__data.repository("WorkspaceRuntimeBinding"),
@@ -450,6 +681,22 @@ class WorkspaceRuntimeOperationRepository:
         expected_version: int,
         now: datetime,
     ) -> bool:
+        """在事务内推进绑定的同步时间，表示一次租约续期成功。
+
+        Args:
+            workspace_id: 工作区标识。
+            lease_id: 期望的租约标识。
+            placement_version: 期望的放置版本。
+            expected_version: 期望的绑定版本号。
+            now: 同步时刻。
+
+        Returns:
+            绑定已更新返回 True；当前版本落后于期望值时返回 False。
+
+        Raises:
+            LookupError: 绑定消失时抛出。
+            ValueError: 绑定状态、租约或放置版本不匹配时抛出。
+        """
         with self.__data.transaction() as transaction:
             repository = transaction.repository("WorkspaceRuntimeBinding")
             row = _one(repository, DataFilter("workspace_id", "eq", workspace_id))
@@ -471,6 +718,17 @@ class WorkspaceRuntimeOperationRepository:
             return True
 
     def renewal_tasks(self, *, limit: int) -> tuple[dict[str, object], ...]:
+        """挑选待续期的活跃绑定，按同步时间从旧到新排序并受上限约束。
+
+        Args:
+            limit: 本次返回的绑定数量上限。
+
+        Returns:
+            待续期任务字典元组；无候选时为空元组。
+
+        Raises:
+            ValueError: 工作区或绑定的分页响应不合法、总数超限时抛出。
+        """
         workspace_repository = self.__data.repository("Workspace")
         workspace_rows: list[RecordDTO] = []
         for page_number in (1, 2):

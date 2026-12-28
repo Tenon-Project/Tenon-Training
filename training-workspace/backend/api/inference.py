@@ -1,3 +1,8 @@
+"""工作区推理服务与扩展治理的 HTTP 路由。
+
+覆盖推理服务商、用户与平台凭据、并发池成员、会话与用量查询，
+以及扩展策略、来源目录与安装申请；所有写操作都带审计记录。
+"""
 from __future__ import annotations
 
 import json
@@ -9,6 +14,7 @@ from ..exceptions import TrainingWorkspaceError, WorkspaceValidationError
 from . import _helpers as H
 
 
+# 各端点允许的请求体字段白名单，未知字段一律拒绝。
 _PROVIDER_FIELDS = {"provider", "idempotency_key"}
 _PROVIDER_UPDATE_FIELDS = {"provider", "state", "expected_version"}
 _CREDENTIAL_FIELDS = {"provider_id", "api_key", "idempotency_key"}
@@ -19,10 +25,12 @@ _INSTALL_FIELDS = {"extension", "idempotency_key"}
 
 
 def _workspace(actor, project_id: str, workspace_id: str) -> dict[str, object]:
+    """按项目与工作区标识取出当前用户有权访问的工作区。"""
     return H.access_service().get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
 
 
 def list_providers(request: HttpRequest) -> JsonResponse:
+    """列出当前用户可见的推理服务商。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -33,6 +41,7 @@ def list_providers(request: HttpRequest) -> JsonResponse:
 
 
 def create_provider(request: HttpRequest) -> JsonResponse:
+    """创建推理服务商配置并记录审计，成功返回 201。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_PROVIDER_FIELDS, required=_PROVIDER_FIELDS)
@@ -44,6 +53,7 @@ def create_provider(request: HttpRequest) -> JsonResponse:
 
 
 def update_provider(request: HttpRequest, provider_id) -> JsonResponse:
+    """按期望版本号更新服务商配置与启用状态，并记录审计。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_PROVIDER_UPDATE_FIELDS, required=_PROVIDER_UPDATE_FIELDS)
@@ -55,6 +65,7 @@ def update_provider(request: HttpRequest, provider_id) -> JsonResponse:
 
 
 def save_user_credential(request: HttpRequest) -> JsonResponse:
+    """保存当前用户的私有服务商凭据，成功返回 201 并记录审计。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_CREDENTIAL_FIELDS, required=_CREDENTIAL_FIELDS)
@@ -66,6 +77,7 @@ def save_user_credential(request: HttpRequest) -> JsonResponse:
 
 
 def list_user_credentials(request: HttpRequest) -> JsonResponse:
+    """列出当前用户的私有凭据，可按服务商过滤。"""
     try:
         actor = H.require_actor(request)
         provider_id = request.GET.get("provider_id")
@@ -77,6 +89,7 @@ def list_user_credentials(request: HttpRequest) -> JsonResponse:
 
 
 def revoke_user_credential(request: HttpRequest, credential_id) -> JsonResponse:
+    """按期望版本号吊销用户私有凭据，并记录审计。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed={"expected_version"}, required={"expected_version"})
@@ -88,6 +101,7 @@ def revoke_user_credential(request: HttpRequest, credential_id) -> JsonResponse:
 
 
 def save_platform_credential(request: HttpRequest) -> JsonResponse:
+    """保存平台级共享服务商凭据，成功返回 201 并记录审计。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_CREDENTIAL_FIELDS, required=_CREDENTIAL_FIELDS)
@@ -99,6 +113,7 @@ def save_platform_credential(request: HttpRequest) -> JsonResponse:
 
 
 def list_platform_credentials(request: HttpRequest) -> JsonResponse:
+    """列出平台级共享凭据，可按服务商过滤。"""
     try:
         actor = H.require_actor(request)
         provider_id = request.GET.get("provider_id")
@@ -115,6 +130,7 @@ def list_platform_credentials(request: HttpRequest) -> JsonResponse:
 
 
 def create_pool_member(request: HttpRequest) -> JsonResponse:
+    """新增推理并发池成员，配置优先级与速率上限，成功返回 201 并记录审计。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_POOL_FIELDS, required=_POOL_FIELDS)
@@ -126,6 +142,7 @@ def create_pool_member(request: HttpRequest) -> JsonResponse:
 
 
 def list_pool_members(request: HttpRequest, provider_id) -> JsonResponse:
+    """列出指定服务商下的并发池成员。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -136,6 +153,7 @@ def list_pool_members(request: HttpRequest, provider_id) -> JsonResponse:
 
 
 def list_workspace_sessions(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """列出指定工作区已开启的推理会话。"""
     try:
         actor = H.require_actor(request)
         workspace = _workspace(actor, str(project_id), str(workspace_id))
@@ -145,6 +163,7 @@ def list_workspace_sessions(request: HttpRequest, project_id, workspace_id) -> J
 
 
 def list_all_sessions(request: HttpRequest) -> JsonResponse:
+    """列出当前用户有权访问的全部推理会话。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -155,6 +174,7 @@ def list_all_sessions(request: HttpRequest) -> JsonResponse:
 
 
 def open_workspace_session(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """为工作区开启推理会话，按凭据来源选择平台或用户凭据，成功返回 201。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_SESSION_FIELDS, required=_SESSION_FIELDS)
@@ -167,6 +187,7 @@ def open_workspace_session(request: HttpRequest, project_id, workspace_id) -> Js
 
 
 def list_workspace_usage(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """列出指定工作区的推理用量记录。"""
     try:
         actor = H.require_actor(request)
         workspace = _workspace(actor, str(project_id), str(workspace_id))
@@ -176,6 +197,7 @@ def list_workspace_usage(request: HttpRequest, project_id, workspace_id) -> Json
 
 
 def list_all_usage(request: HttpRequest) -> JsonResponse:
+    """列出当前用户有权访问的全部推理用量记录。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -186,6 +208,7 @@ def list_all_usage(request: HttpRequest) -> JsonResponse:
 
 
 def set_extension_policy(request: HttpRequest) -> JsonResponse:
+    """保存项目的扩展安装策略，生成新修订号并记录审计，成功返回 201。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_POLICY_FIELDS, required=_POLICY_FIELDS)
@@ -197,6 +220,7 @@ def set_extension_policy(request: HttpRequest) -> JsonResponse:
 
 
 def list_extension_policies(request: HttpRequest) -> JsonResponse:
+    """列出当前用户可见的扩展安装策略。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -207,6 +231,7 @@ def list_extension_policies(request: HttpRequest) -> JsonResponse:
 
 
 def list_extension_sources(request: HttpRequest) -> JsonResponse:
+    """列出可用的扩展来源目录。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -217,6 +242,7 @@ def list_extension_sources(request: HttpRequest) -> JsonResponse:
 
 
 def request_workspace_extension(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """为工作区提交扩展安装申请，异步执行，受理返回 202 并记录审计。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_INSTALL_FIELDS, required=_INSTALL_FIELDS)
@@ -229,6 +255,7 @@ def request_workspace_extension(request: HttpRequest, project_id, workspace_id) 
 
 
 def list_workspace_extensions(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """列出指定工作区的扩展安装记录及其状态。"""
     try:
         actor = H.require_actor(request)
         workspace = _workspace(actor, str(project_id), str(workspace_id))
@@ -238,6 +265,7 @@ def list_workspace_extensions(request: HttpRequest, project_id, workspace_id) ->
 
 
 def list_extension_catalog(request: HttpRequest, project_id) -> JsonResponse:
+    """列出指定项目策略允许安装的扩展目录。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):

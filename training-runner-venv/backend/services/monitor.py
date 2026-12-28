@@ -1,4 +1,4 @@
-"""monitor — venv process state polling plus log flushing."""
+"""监控服务 — venv 进程状态轮询与日志落盘。"""
 from __future__ import annotations
 
 import time
@@ -10,6 +10,7 @@ from typing import Callable, Optional
 from src.plugin_sdk import Log
 
 
+# 执行状态枚举与终态集合，以及轮询与心跳的默认间隔秒数。
 STATE_PREPARING = "preparing"
 STATE_RUNNING = "running"
 STATE_PAUSED = "paused"
@@ -39,6 +40,7 @@ _SHORT_JOB_EMPTY_LOG_WINDOW_MS = 300_000
 # 运行时长上限看门狗：到期后先请求优雅终止，宽限内未退出再强制终止；强制终止后
 # 仍未观察到终态（节点失联或进程无法结束）时按超时失败结算，避免任务永久停留
 # 在运行态并占住资源分配。
+# 运行时长上限看门狗的宽限与重试间隔，以及进程丢失时的失败分类与原因文案。
 RUNTIME_LIMIT_KILL_GRACE_SECONDS = 30
 RUNTIME_LIMIT_KILL_RETRY_SECONDS = 120
 RUNTIME_LIMIT_FAILURE_TYPE = "timeout"
@@ -135,6 +137,14 @@ def _probe_reports_process_lost(probe: Mapping[str, object]) -> bool:
 
 
 def _runtime_limit_reason(ctx: MonitorContext) -> str:
+    """生成运行时长超限的失败原因文案。
+
+    Args:
+        ctx: 当前执行的监控上下文。
+
+    Returns:
+        含上限秒数的中文失败原因。
+    """
     return f"任务超过运行时长上限（{ctx.timeout_seconds} 秒），已终止"
 
 
@@ -173,22 +183,27 @@ def _apply_runtime_limit(
 
 
 def add_active_exec(handle_id: str) -> None:
+    """把执行句柄登记到活跃执行注册表。"""
     from . import state_cache
     state_cache.add_active_exec(handle_id)
 
 
 def remove_active_exec(handle_id: str) -> None:
+    """把执行句柄从活跃执行注册表移除。"""
     from . import state_cache
     state_cache.remove_active_exec(handle_id)
 
 
 def list_active_execs() -> list:
+    """列出当前注册表中的全部活跃执行句柄。"""
     from . import state_cache
     return state_cache.list_active_execs()
 
 
 @dataclass
 class MonitorDeps:
+    """单次轮询所需的外部依赖集合，便于纯函数测试注入替身。"""
+
     venv_probe: Callable[[str, str], dict]
     venv_logs: Callable[[str, str, int, int], dict]
     publish_event: Callable[[str, dict], None]
@@ -205,6 +220,8 @@ class MonitorDeps:
 
 @dataclass
 class MonitorContext:
+    """单个训练执行的监控上下文，跨轮询与 Panel 重启保留关键时间点。"""
+
     job_id: str
     handle_id: str
     node_uuid: str
@@ -235,7 +252,19 @@ class MonitorContext:
 
 
 def validate_quiescence(receipt, *, job_id, handle_id):
-    """Validate the exact authenticated workload proof shape, never infer absence."""
+    """校验经认证的负载静默证明结构，绝不从缺失推断静默。
+
+    Args:
+        receipt: 节点返回的终态回执。
+        job_id: 期望的任务标识。
+        handle_id: 期望的执行句柄标识；为 None 时不校验句柄一致。
+
+    Returns:
+        静默证明字典；回执未声明静默时返回 None。
+
+    Raises:
+        ValueError: 静默声明字段或证明字段与回执不一致时抛出。
+    """
     if "workload_quiescent" not in receipt and "quiescence_receipt" not in receipt:
         return None
     if receipt.get("workload_quiescent") is not True:
@@ -266,6 +295,21 @@ def poll_once(
     heartbeat_interval_seconds: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     empty_log_grace_seconds: int = 0,
 ) -> dict:
+    """执行一次进程状态轮询：探测状态、拉取日志、发布事件与心跳并返回本轮结论。
+
+    终态处理分两条路径：可靠输出路径要求 Core 侧完成持久化封装并给出终态 ACK，
+    未确认前保留执行租约且不做破坏性清理；普通路径按宽限规则等待日志落盘后再
+    提交终态。运行时长上限由看门狗在轮询内推进 TERM 与 KILL。
+
+    Args:
+        ctx: 当前执行的监控上下文。
+        deps: 本次轮询的依赖集合。
+        heartbeat_interval_seconds: 心跳最小间隔秒数。
+        empty_log_grace_seconds: 终态零字节日志的等待宽限秒数；0 表示不等待。
+
+    Returns:
+        本轮结论字典，含状态、退出码、状态迁移、日志落盘结果、心跳与终态提交标记。
+    """
     outcome = {"state": ctx.last_state, "exit_code": None, "transitions": [], "log_flush_results": [], "heartbeat_emitted": False, "terminal_committed": False}
     try:
         probe = deps.venv_probe(ctx.node_uuid, ctx.process_id) or {}
@@ -274,8 +318,8 @@ def poll_once(
         if not (ctx.reliable_output and ctx.reliable_terminal_receipt):
             return outcome
         probe = dict(ctx.reliable_terminal_receipt)
-    # Only a previously authenticated terminal receipt for this handle
-    # can survive loss of the Node's volatile PID registry.
+    # 只有此前已认证、且归属本执行句柄的终态回执，
+    # 才能在节点易失的 PID 注册表丢失后继续生效。
     if (ctx.reliable_output and ctx.reliable_terminal_receipt
             and _probe_reports_process_lost(probe)):
         probe = dict(ctx.reliable_terminal_receipt)
@@ -305,7 +349,7 @@ def poll_once(
             and (ctx.reliable_terminal_final_seq is None or ctx.reliable_terminal_final_seq == final_seq)
         )
         outcome["reliable_output_final_seq"] = final_seq if valid_receipt else ctx.reliable_terminal_final_seq
-        # A failed or incomplete response cannot authorize destructive cleanup.
+        # 失败或不完整的响应不能授权破坏性清理。
         outcome["reliable_output_ack_pending"] = True
         sealed = None
         if valid_receipt and deps.seal_reliable_output is not None:
@@ -339,9 +383,8 @@ def poll_once(
             except Exception:
                 Log.warning("[training-runner-venv] durable output seal deferred")
         if sealed is not None:
-            # A terminal ack in Core is itself backed by the exact authenticated
-            # node RPC (including late replay). It may be newer than the probe;
-            # it is never larger than the committed contiguous cursor.
+            # Core 侧的终态 ACK 本身由经认证的节点 RPC（含迟到重放）背书，
+            # 它可能比本次探测更新，但绝不会超过已提交的连续游标。
             progress = sealed["terminal_ack_sequence"]
             ctx.reliable_terminal_receipt = {
                 "status": raw_status or ("timeout" if timed_out else new_state), "exit_code": exit_code,
@@ -374,9 +417,8 @@ def poll_once(
                             "retaining execution and artifacts pending verified recovery")
                 ctx.reliable_terminal_stalled = True
             outcome["reliable_output_stalled"] = ctx.reliable_terminal_stalled
-            # The process exited, but its durable output is not settled. Keep
-            # the guarded execution lease alive without reporting new resource
-            # readings or reissuing training commands.
+            # 进程已退出，但其持久输出尚未结算。保持受保护 executions 租约存活，
+            # 同时不再上报新的资源读数，也不再重发训练命令。
             now = deps.clock()
             if now - ctx.last_heartbeat_ts >= heartbeat_interval_seconds:
                 _emit_heartbeat(ctx, deps)
@@ -438,15 +480,14 @@ def poll_once(
             _emit_artifact_ready(ctx, deps, item)
 
     protected_capture_failed = ctx.reliable_output and new_state in TERMINAL_STATES and bool(outcome.get("logs_incomplete"))
-    # Only an authenticated successful process can stage artifacts with a
-    # capture failure; a contradictory exit result must fail immediately.
+    # 只有已认证且成功退出的进程才能在捕获失败的同时暂存产物；
+    # 与之矛盾的退出结果必须立即判失败。
     if protected_capture_failed and new_state == STATE_COMPLETED and exit_code != 0:
         new_state = STATE_FAILED
         outcome["state"] = new_state
     elif protected_capture_failed and new_state == STATE_FAILED and exit_code == 0 and not timed_out and not lost:
-        # The Node can classify a capture exception as failed after an actual
-        # exit(0). Preserve any legitimate declared outputs; Core still records
-        # a capture failure instead of a successful training result.
+        # 节点可能在实际 exit(0) 之后才把捕获异常归类为 failed。
+        # 保留其中合法的已声明产物；Core 仍按捕获失败而非训练成功记录结果。
         new_state = STATE_COMPLETED
         outcome["state"] = new_state
     if new_state != ctx.last_state or new_state in TERMINAL_STATES:
@@ -476,6 +517,14 @@ def poll_once(
 
 
 def _parse_probe_state(probe: dict) -> tuple[str, Optional[int]]:
+    """把节点探测结果归一为内部执行状态与退出码。
+
+    Args:
+        probe: 节点动作返回的探测结果，可能带统一信封。
+
+    Returns:
+        二元组：内部状态字符串与退出码（无退出码时为 None）。
+    """
     if not isinstance(probe, dict):
         return STATE_PREPARING, None
     # 节点动作结果可能被宿主包在统一信封里（action/ok/request_id/result）；
@@ -540,6 +589,22 @@ def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps, new_state: str,
                         exit_code, *, stdout_tail: str = '', stderr_tail: str = '',
                         logs_incomplete: bool = False, failure_type: str = '',
                         failure_reason: str = '') -> bool:
+    """发布状态变更事件并持久化执行状态；事件发布失败时返回 False。
+
+    Args:
+        ctx: 当前执行的监控上下文。
+        deps: 本次轮询的依赖集合。
+        new_state: 本轮解析出的状态。
+        exit_code: 本轮退出码。
+        stdout_tail: 终态标准输出尾部文本。
+        stderr_tail: 终态标准错误尾部文本。
+        logs_incomplete: 日志是否捕获不完整。
+        failure_type: 失败类型，如 timeout、infrastructure、logs_incomplete。
+        failure_reason: 失败原因文案。
+
+    Returns:
+        事件发布成功返回 True；发布失败返回 False，由调用方保留原状态待重试。
+    """
     payload = {
         "handle_id": ctx.handle_id,
         "job_id": ctx.job_id,
@@ -589,6 +654,12 @@ def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps, new_state: str,
 
 
 def _emit_heartbeat(ctx: MonitorContext, deps: MonitorDeps) -> None:
+    """发布执行心跳事件，并在有可用采样时附带最近一次资源用量。
+
+    Args:
+        ctx: 当前执行的监控上下文。
+        deps: 本次轮询的依赖集合。
+    """
     payload = {
         "handle_id": ctx.handle_id,
         "job_id": ctx.job_id,
@@ -602,6 +673,7 @@ def _emit_heartbeat(ctx: MonitorContext, deps: MonitorDeps) -> None:
         Log.debug(f"[training-runner-venv] heartbeat publish failed: {exc}")
 
 
+# 探测结果中允许承载进程资源用量的字段白名单。
 _RESOURCE_PROBE_FIELDS = frozenset({
     "resource_scope", "cpu_usage_pct", "memory_used_bytes", "memory_limit_bytes",
     "disk_read_bytes", "disk_write_bytes", "network_rx_bytes", "network_tx_bytes",
@@ -609,7 +681,22 @@ _RESOURCE_PROBE_FIELDS = frozenset({
 
 
 def validate_resource_probe_envelope(result, *, plugin_id, action, request_id, pid, require_proof):
-    """Only the exact synchronous node operation may carry workload resource accounting."""
+    """只有精确匹配的同步节点动作才允许携带进程资源计量。
+
+    Args:
+        result: 节点动作返回的信封结果。
+        plugin_id: 期望的插件标识。
+        action: 期望的动作名。
+        request_id: 期望的请求标识。
+        pid: 期望的进程标识。
+        require_proof: 为真时校验失败直接抛错，为假时剔除未验证的资源字段。
+
+    Returns:
+        校验通过的原结果，或剔除资源字段后的结果。
+
+    Raises:
+        RuntimeError: require_proof 为真且信封校验不通过时抛出。
+    """
     proof = result.get("result") if isinstance(result, Mapping) else None
     verified = (
         isinstance(result, Mapping) and result.get("ok") is True
@@ -623,7 +710,7 @@ def validate_resource_probe_envelope(result, *, plugin_id, action, request_id, p
         raise RuntimeError("reliable output probe proof invalid")
     if not isinstance(result, Mapping):
         return result
-    # Preserve legacy state compatibility, not unverified resource fields.
+    # 保留旧版状态字段的兼容性，但不保留未经校验的资源字段。
     sanitized = {key: value for key, value in result.items() if key not in _RESOURCE_PROBE_FIELDS}
     if isinstance(proof, Mapping):
         sanitized["result"] = {key: value for key, value in proof.items() if key not in _RESOURCE_PROBE_FIELDS}
@@ -639,7 +726,7 @@ def _extract_probe_resource(probe: dict) -> dict | None:
     if not isinstance(probe, dict):
         return None
     if "result" in probe:
-        # The dispatch caller validates the exact request/pid before returning this envelope.
+        # 派发调用方已在校验过精确的请求与 pid 后才返回该信封。
         nested = probe.get("result")
         if (not isinstance(nested, Mapping) or probe.get("ok") is not True
                 or probe.get("plugin_id") != "training-runner-venv"
@@ -670,6 +757,13 @@ def _finite_or_none(value) -> float | None:
 
 
 def _emit_artifact_ready(ctx: MonitorContext, deps: MonitorDeps, flush_meta: dict) -> None:
+    """为一次日志落盘发布产物就绪事件，供 Core 记录对象存储位置。
+
+    Args:
+        ctx: 当前执行的监控上下文。
+        deps: 本次轮询的依赖集合。
+        flush_meta: 落盘元数据，含 stream、object_key、size 与 offset。
+    """
     try:
         deps.publish_event("runner.exec.artifact_ready", {
             "handle_id": ctx.handle_id,
@@ -685,6 +779,15 @@ def _emit_artifact_ready(ctx: MonitorContext, deps: MonitorDeps, flush_meta: dic
 
 
 def _coerce_int(value, default=0):
+    """把输入尽力转为整数，无法转换时返回默认值。
+
+    Args:
+        value: 待转换的原始值。
+        default: 转换失败时返回的默认值。
+
+    Returns:
+        转换后的整数或默认值。
+    """
     if value is None:
         return default
     if isinstance(value, bool):
@@ -696,6 +799,14 @@ def _coerce_int(value, default=0):
 
 
 def _as_bytes(value) -> bytes:
+    """把输入归一为字节串，字符串按 UTF-8 编码且非法字节以替换符处理。
+
+    Args:
+        value: 待归一的原始值。
+
+    Returns:
+        字节串；类型不支持时返回空字节串。
+    """
     if value is None:
         return b""
     if isinstance(value, (bytes, bytearray)):
@@ -706,6 +817,7 @@ def _as_bytes(value) -> bytes:
 
 
 def reset_registry() -> None:
+    """清空活跃执行注册表，供插件停用或测试复位使用。"""
     from . import state_cache
     try:
         state_cache.clear_active_execs()

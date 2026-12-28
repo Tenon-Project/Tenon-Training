@@ -1,3 +1,8 @@
+"""工作区环境配置仓储：维护全局草稿头、版本历史与各架构镜像固定。
+
+每个版本都固化不可变摘要，回滚与应用均以请求标识做幂等，
+摘要校验贯穿来源版本、构建产物与当前生效映射三处。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -12,11 +17,13 @@ from ..services.environment import AppliedEnvironment, EnvironmentRecipe, Enviro
 
 
 def _head(repo):
+    """取出全局作用域的环境草稿头记录，不存在时返回 None。"""
     rows = repo.list(DataQuery(filters=(DataFilter("scope", "eq", "global"),), page=1, page_size=1))
     return rows.records[0] if rows.records else None
 
 
 def _draft(row):
+    """把草稿头记录投影为对外草稿视图；记录缺失时给出空草稿形态。"""
     if row is None:
         return {"draft_seq": 0, "draft": None, "draft_hash": "", "active_revision_id": None}
     return {
@@ -28,13 +35,18 @@ def _draft(row):
 
 
 class EnvironmentRepository:
+    """环境配置仓储，封装草稿读写、版本解析、应用与回滚。"""
+
     def __init__(self, data: DataClient):
+        """绑定数据客户端。"""
         self.data = data
 
     def read(self):
+        """读取当前全局草稿及其生效版本标识。"""
         return _draft(_head(self.data.repository("WorkspaceEnvHead")))
 
     def history(self):
+        """返回最近三个环境版本的摘要，供历史对比展示。"""
         rows = self.data.repository("WorkspaceEnvRevision").list(DataQuery(
             ordering=(DataSort("seq", "desc"),), page_size=3,
         ))
@@ -47,6 +59,18 @@ class EnvironmentRepository:
 
     @staticmethod
     def _resolve(source, revision_id):
+        """把版本记录与其架构映射解析为已应用环境快照。
+
+        Args:
+            source: 数据客户端或事务句柄。
+            revision_id: 环境版本标识。
+
+        Returns:
+            含版本标识、资源配置与各架构目标的快照。
+
+        Raises:
+            WorkspaceConflictError: 版本不存在或架构映射不完整时抛出。
+        """
         revision = source.repository("WorkspaceEnvRevision").get(key=RecordKey(revision_id))
         if revision is None:
             raise WorkspaceConflictError("环境版本不存在")
@@ -61,13 +85,14 @@ class EnvironmentRepository:
                                     str(row.fields["source_revision_id"])) for row in rows.records))
 
     def current(self):
+        """返回当前生效的环境快照；尚未应用任何版本时返回 None。"""
         head = self.read()
         if not head["active_revision_id"]:
             return None
         return self._resolve(self.data, head["active_revision_id"])
 
     def current_details(self):
-        """Admin-facing exact active mapping and resource-only eligibility."""
+        """返回管理员视角的精确生效映射，并判断是否仅为资源调整。"""
         current = self.current()
         if current is None:
             return {"targets": [], "active_recipe_hash": None, "resource_only": False}
@@ -76,7 +101,7 @@ class EnvironmentRepository:
         try:
             active_recipe = EnvironmentRecipe.parse(revision.fields["config_json"])
         except Exception:
-            active_recipe = None  # signed import lacks any exact recipe
+            active_recipe = None  # 签名导入不带任何精确配方
         try:
             draft_recipe = EnvironmentRecipe.parse(head["draft"])
         except Exception:
@@ -89,10 +114,11 @@ class EnvironmentRepository:
                 "resource_only": resource_only}
 
     def _target_details(self, snapshot):
+        """展开快照中各架构目标的明细，含镜像摘要与来源版本信息。"""
         targets = []
         for target in snapshot.targets:
-            # Display the immutable pin even when a later scan blocks this artifact.
-            # Admission still revalidates the artifact and source at actual start.
+            # 即使后续扫描拦截了该产物，也要展示其不可变固定摘要。
+            # 实际启动时准入仍会重新校验产物与来源。
             rows = self.data.repository("WorkspaceEnvTarget").list(DataQuery(filters=(
                 DataFilter("revision_id", "eq", snapshot.revision_id),
                 DataFilter("arch", "eq", target.arch),
@@ -111,6 +137,17 @@ class EnvironmentRepository:
         return targets
 
     def revision_details(self, revision_id):
+        """返回指定环境版本的完整配置与架构目标明细。
+
+        Args:
+            revision_id: 环境版本标识。
+
+        Returns:
+            含序号、类型、配置、摘要与架构目标的字典。
+
+        Raises:
+            WorkspaceNotFound: 版本不存在或已超出历史保留范围时抛出。
+        """
         recent = self.history()
         if not any(row["id"] == revision_id for row in recent):
             raise WorkspaceNotFound("环境版本不存在或已超出历史保留范围")
@@ -125,11 +162,20 @@ class EnvironmentRepository:
                 "targets":self._target_details(snapshot)}
 
     def artifact_digest(self, artifact_id, arch):
-        """Resolve a published historical pin for in-flight starts, never arbitrary builds.
+        """为在途启动解析已发布的历史固定摘要，绝不接受任意构建产物。
 
-        A target references its immutable originating revision. History retention
-        is an admin display limit, not a license to discard pins still needed by
-        an architecture, running workspace or unresolved operation.
+        目标引用其不可变的来源版本。历史保留只是管理员展示上限，
+        不构成丢弃某架构、运行中工作区或未决操作所需固定的许可。
+
+        Args:
+            artifact_id: 运行时模板版本标识。
+            arch: 目标架构。
+
+        Returns:
+            该架构对应的镜像摘要。
+
+        Raises:
+            WorkspaceConflictError: 镜像未应用于任何版本或来源不可用时抛出。
         """
         rows = self.data.repository("WorkspaceEnvTarget").list(DataQuery(filters=(
             DataFilter("artifact_id", "eq", artifact_id),
@@ -142,6 +188,18 @@ class EnvironmentRepository:
                                                    str(row.fields["source_revision_id"])))
 
     def published_digest(self, artifact_id, architectures):
+        """在当前生效环境中匹配指定架构的已校验镜像摘要。
+
+        Args:
+            artifact_id: 运行时模板版本标识。
+            architectures: 允许的架构集合。
+
+        Returns:
+            匹配到的镜像摘要。
+
+        Raises:
+            WorkspaceConflictError: 尚未应用环境或无匹配记录时抛出。
+        """
         current = self.current()
         if current is None:
             raise WorkspaceConflictError("尚未应用工作区环境")
@@ -152,6 +210,21 @@ class EnvironmentRepository:
         raise WorkspaceConflictError("当前环境没有匹配的已校验构建记录")
 
     def finish_build_attempt(self, *, attempt_id, builder_job_id, artifact_id, expected_digest, manifest):
+        """校验清单与产物证据后把构建尝试结算为成功，返回确认后的摘要。
+
+        Args:
+            attempt_id: 构建尝试标识。
+            builder_job_id: 构建器任务标识，须与记录一致。
+            artifact_id: 产物标识。
+            expected_digest: 期望的镜像摘要。
+            manifest: 镜像清单原文。
+
+        Returns:
+            经清单校验确认的镜像摘要。
+
+        Raises:
+            WorkspaceConflictError: 构建任务不匹配、不在校验阶段或产物不可用时抛出。
+        """
         digest = verify_image_manifest(expected_digest, manifest)
         with self.data.transaction() as tx:
             attempts = tx.repository("WorkspaceEnvAttempt")
@@ -179,6 +252,24 @@ class EnvironmentRepository:
 
     def apply_verified(self, *, actor_id, request_id, build_id, expected_hash,
                        base_revision_id, accepted, confirm_partial):
+        """把已校验的构建产物或纯资源调整应用为新的环境版本。
+
+        Args:
+            actor_id: 发起应用的管理员标识。
+            request_id: 请求标识，用作幂等键。
+            build_id: 构建标识；为 None 表示仅调整资源。
+            expected_hash: 期望的草稿摘要。
+            base_revision_id: 作为父版本的生效版本标识。
+            accepted: 部分应用时接受的架构集合。
+            confirm_partial: 是否确认接受部分应用。
+
+        Returns:
+            新建或复用的环境版本标识。
+
+        Raises:
+            WorkspaceConflictError: 请求内容不一致、配置已更新、构建结果不适用、
+                镜像摘要或来源证据无效时抛出。
+        """
         with self.data.transaction() as tx:
             revisions = tx.repository("WorkspaceEnvRevision")
             existing = revisions.list(DataQuery(
@@ -215,8 +306,8 @@ class EnvironmentRepository:
                 if not build or build.fields["state"] not in ("partial", "succeeded"):
                     raise WorkspaceConflictError("构建结果不适用于当前配置")
                 if build.fields["input_hash"] != expected_hash:
-                    # Supplement a previously failed architecture without
-                    # overwriting resource changes made since its build.
+                    # 为先前失败的架构补做构建，
+                    # 同时不覆盖其构建之后发生的资源调整。
                     frozen = EnvironmentRecipe.parse(build.fields["input_json"])
                     if frozen.digest != recipe.digest or frozen.architectures != recipe.architectures:
                         raise WorkspaceConflictError("构建配方已变化，请重新构建")
@@ -275,8 +366,8 @@ class EnvironmentRepository:
                 if (not artifact or artifact.fields["vulnerability_state"] != "clean"
                         or artifact.fields["rollout_state"] == "blocked"):
                     raise WorkspaceConflictError("架构镜像不可用")
-                # Pin the digest in every immutable revision, including
-                # inherited architectures and pure resource adjustments.
+                # 在每个不可变版本中固定摘要，
+                # 继承而来的架构与纯资源调整同样适用。
                 selected_digest = latest[item.arch]["image_digest"] if item.arch in artifacts else self._target_digest(tx, item)
                 if artifact.fields["image_digest"] != selected_digest:
                     raise WorkspaceConflictError("架构镜像摘要已变化")
@@ -290,6 +381,21 @@ class EnvironmentRepository:
             return rid
 
     def rollback(self, *, actor_id, request_id, base_revision_id, target_id, expected_hash):
+        """回滚到最近三个版本内的目标版本，并同步草稿与生效指针。
+
+        Args:
+            actor_id: 发起回滚的管理员标识。
+            request_id: 请求标识，用作幂等键。
+            base_revision_id: 当前生效版本标识。
+            target_id: 回滚目标版本标识。
+            expected_hash: 期望的草稿摘要。
+
+        Returns:
+            新建或复用的回滚版本标识。
+
+        Raises:
+            WorkspaceConflictError: 无可回滚版本、版本已变化或回滚镜像不可用时抛出。
+        """
         with self.data.transaction() as tx:
             revisions = tx.repository("WorkspaceEnvRevision")
             rows = revisions.list(DataQuery(ordering=(DataSort("seq", "desc"),), page_size=3)).records
@@ -335,6 +441,19 @@ class EnvironmentRepository:
 
     @staticmethod
     def _target_digest(tx, target):
+        """解析架构目标的可信镜像摘要，交叉校验来源版本、构建记录与产物。
+
+        Args:
+            tx: 已开启的数据事务。
+            target: 待解析的架构目标。
+
+        Returns:
+            该目标的可信镜像摘要。
+
+        Raises:
+            WorkspaceConflictError: 来源不可用、旧版签名镜像失效、
+                构建记录缺失或产物证据不完整时抛出。
+        """
         source = tx.repository("WorkspaceEnvRevision").get(key=RecordKey(target.source_revision_id))
         artifact = tx.repository("WorkspaceRuntimeTemplateVersion").get(key=RecordKey(target.artifact_id))
         source_pins = tx.repository("WorkspaceEnvTarget").list(DataQuery(filters=(
@@ -372,6 +491,19 @@ class EnvironmentRepository:
         return digest
 
     def save(self, actor_id, expected, config):
+        """保存环境草稿，按草稿序号做乐观并发控制；摘要未变时幂等返回。
+
+        Args:
+            actor_id: 发起保存的管理员标识。
+            expected: 客户端持有的草稿序号。
+            config: 新的草稿配置。
+
+        Returns:
+            保存后的草稿视图。
+
+        Raises:
+            WorkspaceConflictError: 草稿序号不匹配或写入后摘要不符时抛出。
+        """
         EnvironmentRecipe.parse(config)
         encoded = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         digest = hashlib.sha256(encoded.encode()).hexdigest()

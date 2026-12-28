@@ -29,6 +29,7 @@ from ..state import WORKSPACE_STATES
 from ..capability_contracts import CapabilitySecretIntent
 
 
+# 单项查询的页大小上限、活动授权条数上限、作用域数量上限与作用域允许集合。
 _MAX_PAGE_SIZE = 2
 _MAX_ACTIVE_GRANTS = 100
 _MAX_SCOPE_COUNT = 8
@@ -42,6 +43,18 @@ _ALLOWED_SCOPES = frozenset({
 
 
 def _uuid(value: object, *, field: str) -> str:
+    """把入参规范化为小写规范 UUID 字符串。
+
+    Args:
+        value: 待校验的原始值。
+        field: 用于错误信息的字段名。
+
+    Returns:
+        规范化后的 UUID 字符串。
+
+    Raises:
+        ValueError: 不是字符串、无法解析或大小写不规范时抛出。
+    """
     if type(value) is not str:
         raise ValueError(f"{field} 无效")
     try:
@@ -54,18 +67,53 @@ def _uuid(value: object, *, field: str) -> str:
 
 
 def _positive_int(value: object, *, field: str) -> int:
+    """校验入参为正整数。
+
+    Args:
+        value: 待校验的原始值。
+        field: 用于错误信息的字段名。
+
+    Returns:
+        原值本身。
+
+    Raises:
+        ValueError: 不是整数或小于一时抛出。
+    """
     if type(value) is not int or value < 1:
         raise ValueError(f"{field} 无效")
     return value
 
 
 def _nonnegative_int(value: object, *, field: str) -> int:
+    """校验入参为非负整数。
+
+    Args:
+        value: 待校验的原始值。
+        field: 用于错误信息的字段名。
+
+    Returns:
+        原值本身。
+
+    Raises:
+        ValueError: 不是整数或小于一时抛出。
+    """
     if type(value) is not int or value < 0:
         raise ValueError(f"{field} 无效")
     return value
 
 
 def _token_hash(value: object) -> str:
+    """校验令牌摘要为 64 位小写十六进制字符串。
+
+    Args:
+        value: 待校验的摘要值。
+
+    Returns:
+        原摘要字符串。
+
+    Raises:
+        ValueError: 长度或字符集不符合 SHA-256 十六进制形式时抛出。
+    """
     if (
         type(value) is not str
         or len(value) != 64
@@ -76,12 +124,34 @@ def _token_hash(value: object) -> str:
 
 
 def _state(value: object) -> str:
+    """校验工作区状态落在声明的状态枚举内。
+
+    Args:
+        value: 待校验的状态字符串。
+
+    Returns:
+        原状态字符串。
+
+    Raises:
+        ValueError: 状态不在枚举内时抛出。
+    """
     if type(value) is not str or value not in WORKSPACE_STATES:
         raise ValueError("workspace state 无效")
     return value
 
 
 def _scopes(value: object) -> tuple[str, ...]:
+    """校验作用域列表非空、不重复、有序且全部在允许集合内。
+
+    Args:
+        value: 待校验的作用域列表。
+
+    Returns:
+        作用域元组。
+
+    Raises:
+        ValueError: 数量越界、存在重复或顺序非字典序时抛出。
+    """
     if type(value) is not list or not 1 <= len(value) <= _MAX_SCOPE_COUNT:
         raise ValueError("capability scopes 无效")
     scopes = tuple(value)
@@ -94,12 +164,36 @@ def _scopes(value: object) -> tuple[str, ...]:
 
 
 def _input_scopes(value: object) -> tuple[str, ...]:
+    """校验调用方传入的作用域为精确 tuple 后再做集合校验。
+
+    Args:
+        value: 待校验的作用域输入。
+
+    Returns:
+        作用域元组。
+
+    Raises:
+        TypeError: 输入不是精确 tuple 时抛出。
+        ValueError: 集合校验不通过时抛出。
+    """
     if type(value) is not tuple:
         raise TypeError("capability scopes 必须是精确 tuple")
     return _scopes(list(value))
 
 
 def _aware_datetime(value: object, *, field: str) -> datetime:
+    """把入参解析为带时区的 datetime，字符串必须与其自身回写形式一致。
+
+    Args:
+        value: datetime 实例或规范化时间字符串。
+        field: 用于错误信息的字段名。
+
+    Returns:
+        带时区的 datetime。
+
+    Raises:
+        ValueError: 类型不符、字符串无法解析或不含时区偏移时抛出。
+    """
     if type(value) is datetime:
         parsed = value
     elif type(value) is str and value == value.strip():
@@ -114,6 +208,19 @@ def _aware_datetime(value: object, *, field: str) -> datetime:
 
 
 def _bounded_text(value: object, *, field: str, maximum: int) -> str:
+    """校验文本非空、首尾无空白、长度受限且不含控制字符。
+
+    Args:
+        value: 待校验的文本。
+        field: 用于错误信息的字段名。
+        maximum: 允许的最大长度。
+
+    Returns:
+        原文本。
+
+    Raises:
+        ValueError: 任一条件不满足时抛出。
+    """
     if (
         type(value) is not str
         or not value
@@ -131,12 +238,36 @@ def _nullable_bounded_text(
     field: str,
     maximum: int,
 ) -> str | None:
+    """校验可为空的受限文本，None 直接放行。
+
+    Args:
+        value: 待校验的文本或 None。
+        field: 用于错误信息的字段名。
+        maximum: 允许的最大长度。
+
+    Returns:
+        原文本；入参为 None 时返回 None。
+
+    Raises:
+        ValueError: 非 None 且文本校验不通过时抛出。
+    """
     if value is None:
         return None
     return _bounded_text(value, field=field, maximum=maximum)
 
 
 def _secret_ref(value: object) -> str:
+    """校验 SecretRef 为固定前缀的两段式 plugin-secret 引用，且与自身回写形式一致。
+
+    Args:
+        value: 待校验的引用字符串。
+
+    Returns:
+        原引用字符串。
+
+    Raises:
+        ValueError: 协议、主机、路径段数或键长度不合法时抛出。
+    """
     text = _bounded_text(value, field="secret_ref", maximum=500)
     parsed = urlsplit(text)
     parts = tuple(unquote(part) for part in parsed.path.split("/") if part)
@@ -155,6 +286,19 @@ def _secret_ref(value: object) -> str:
 
 
 def _single(page: object, *, field: str) -> RecordDTO | None:
+    """断言分页响应至多一条记录，并返回该记录。
+
+    Args:
+        page: 数据网关返回的分页响应。
+        field: 用于错误信息的查询名。
+
+    Returns:
+        唯一记录；无匹配时返回 None。
+
+    Raises:
+        TypeError: 响应不是 PageDTO 时抛出。
+        ValueError: 总数与记录数不自洽或命中多条时抛出。
+    """
     if type(page) is not PageDTO:
         raise TypeError(f"{field} 查询响应无效")
     if page.total < len(page.records) or page.total > 1:
@@ -167,6 +311,19 @@ def _single(page: object, *, field: str) -> RecordDTO | None:
 
 
 def _records(page: object, *, field: str) -> tuple[RecordDTO, ...]:
+    """断言分页响应完整且未超活动授权上限，并返回全部记录。
+
+    Args:
+        page: 数据网关返回的分页响应。
+        field: 用于错误信息的查询名。
+
+    Returns:
+        记录元组。
+
+    Raises:
+        TypeError: 响应不是 PageDTO 时抛出。
+        ValueError: 总数与记录数不自洽、超出上限或含非 RecordDTO 项时抛出。
+    """
     if type(page) is not PageDTO:
         raise TypeError(f"{field} 查询响应无效")
     if page.total != len(page.records) or page.total > _MAX_ACTIVE_GRANTS:
@@ -178,6 +335,8 @@ def _records(page: object, *, field: str) -> tuple[RecordDTO, ...]:
 
 @dataclass(frozen=True)
 class WorkspaceOwnedRecord:
+    """未被软删除的工作区归属事实，用于能力签发前的身份校验。"""
+
     workspace_id: str
     project_id: str
     owner_user_id: int
@@ -186,6 +345,18 @@ class WorkspaceOwnedRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "WorkspaceOwnedRecord":
+        """从记录 DTO 构造归属事实。
+
+        Args:
+            record: 数据网关返回的工作区记录。
+
+        Returns:
+            归属事实对象。
+
+        Raises:
+            TypeError: 记录不是精确 RecordDTO 时抛出。
+            ValueError: 工作区已软删除或字段非法时抛出。
+        """
         if type(record) is not RecordDTO:
             raise TypeError("workspace record 无效")
         fields = record.fields
@@ -205,6 +376,8 @@ class WorkspaceOwnedRecord:
 
 @dataclass(frozen=True)
 class WorkspaceCapabilityGrantRecord:
+    """未撤销的能力授权记录，含令牌摘要、Secret 认领标识与租约绑定字段。"""
+
     grant_id: str
     workspace_id: str
     project_id: str
@@ -223,6 +396,18 @@ class WorkspaceCapabilityGrantRecord:
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "WorkspaceCapabilityGrantRecord":
+        """从记录 DTO 构造授权记录，并校验摘要前缀与两处版本号一致。
+
+        Args:
+            record: 数据网关返回的授权记录。
+
+        Returns:
+            授权记录对象。
+
+        Raises:
+            TypeError: 记录不是精确 RecordDTO 时抛出。
+            ValueError: 授权已撤销、摘要前缀不匹配、版本不自洽或字段非法时抛出。
+        """
         if type(record) is not RecordDTO:
             raise TypeError("capability grant record 无效")
         fields = record.fields
@@ -264,6 +449,8 @@ class WorkspaceCapabilityGrantRecord:
 
 @dataclass(frozen=True)
 class CapabilitySecretCleanup:
+    """待清理的 Secret 事实：已吊销但 Secret 材料尚未删除的授权项。"""
+
     grant_id: str
     secret_ref: str
     token_hash: str
@@ -274,6 +461,17 @@ class CapabilitySecretCleanup:
 
     @classmethod
     def from_dto(cls, row: RecordDTO) -> 'CapabilitySecretCleanup':
+        """从记录 DTO 构造清理事实，要求授权已吊销且 Secret 尚未删除。
+
+        Args:
+            row: 数据网关返回的授权记录。
+
+        Returns:
+            清理事实对象。
+
+        Raises:
+            ValueError: 授权未吊销、Secret 已删除或字段非法时抛出。
+        """
         fields = row.fields
         if fields['revoked_at'] is None or fields['secret_deleted_at'] is not None:
             raise ValueError('capability Secret cleanup state differs')
@@ -288,12 +486,16 @@ class CapabilitySecretCleanup:
 
 @dataclass(frozen=True)
 class CapabilityCleanupBatch:
+    """一轮 Secret 清理批次：待清理项与可选的续跑游标。"""
+
     items: tuple[CapabilitySecretCleanup, ...]
     next_cursor: str | None
 
 
 @dataclass(frozen=True)
 class CapabilityOrphanCleanup:
+    """一轮孤儿回收项：失败或取消的启动操作及其尚未提交的 Secret 意图。"""
+
     operation_id: str
     version: int
     intents: tuple[CapabilitySecretIntent, ...]
@@ -301,11 +503,24 @@ class CapabilityOrphanCleanup:
 
 @dataclass(frozen=True)
 class CapabilityOrphanBatch:
+    """一轮孤儿回收批次：待回收项与可选的续跑游标。"""
+
     items: tuple[CapabilityOrphanCleanup, ...]
     next_cursor: str | None
 
 
 def _secret_checkpoint(operation: RecordDTO) -> tuple[dict[str, object], dict[str, CapabilitySecretIntent], tuple[str, ...]]:
+    """读取启动操作结果中的 Secret 意图检查点，并校验其归属与提交顺序。
+
+    Args:
+        operation: 启动操作的记录 DTO。
+
+    Returns:
+        三元组：结果字典、按受众索引的意图字典、已提交受众元组。
+
+    Raises:
+        ValueError: 检查点结构、提交列表或意图归属不合法时抛出。
+    """
     result = operation.fields['result_json']
     if type(result) is not dict:
         raise ValueError('capability operation checkpoint is invalid')
@@ -328,6 +543,18 @@ def _validate_revoked_update(
     revoked_at: datetime,
     reason: str,
 ) -> None:
+    """校验撤销更新只改动了 revoked_at 与 revoke_reason，其余字段完全一致。
+
+    Args:
+        original: 更新前的授权记录。
+        updated: 数据网关返回的更新结果。
+        revoked_at: 期望的撤销时刻。
+        reason: 期望的撤销原因。
+
+    Raises:
+        TypeError: 更新结果不是 RecordDTO 时抛出。
+        ValueError: 版本未恰好加一、身份字段漂移或响应为新建时抛出。
+    """
     if type(updated) is not RecordDTO:
         raise TypeError("capability revoke 响应无效")
     fields = updated.fields
@@ -374,6 +601,14 @@ class WorkspaceCapabilityRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """绑定数据网关客户端。
+
+        Args:
+            data: 插件 SDK 数据网关客户端。
+
+        Raises:
+            TypeError: 客户端不是精确 DataClient 类型时抛出。
+        """
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
@@ -385,6 +620,19 @@ class WorkspaceCapabilityRepository:
         workspace_id: object,
         owner_user_id: object,
     ) -> WorkspaceOwnedRecord | None:
+        """按项目、工作区与归属用户三重过滤取出未删除的工作区。
+
+        Args:
+            project_id: 项目标识。
+            workspace_id: 工作区标识。
+            owner_user_id: 归属用户标识。
+
+        Returns:
+            归属事实对象；无匹配时返回 None。
+
+        Raises:
+            ValueError: 标识格式或字段非法时抛出。
+        """
         normalized_project_id = _uuid(project_id, field="project_id")
         normalized_workspace_id = _uuid(workspace_id, field="workspace_id")
         normalized_owner_user_id = _positive_int(
@@ -410,6 +658,17 @@ class WorkspaceCapabilityRepository:
         self,
         token_hash: object,
     ) -> WorkspaceCapabilityGrantRecord | None:
+        """按令牌摘要取出未撤销的授权记录。
+
+        Args:
+            token_hash: 令牌原文的 SHA-256 十六进制摘要。
+
+        Returns:
+            授权记录对象；无匹配时返回 None。
+
+        Raises:
+            ValueError: 摘要格式非法或命中多条时抛出。
+        """
         normalized_token_hash = _token_hash(token_hash)
         record = _single(
             self.__data.repository("WorkspaceCapabilityGrant").list(DataQuery(
@@ -425,7 +684,18 @@ class WorkspaceCapabilityRepository:
         return WorkspaceCapabilityGrantRecord.from_dto(record) if record is not None else None
 
     def git_runtime_is_active(self, grant: WorkspaceCapabilityGrantRecord) -> bool:
-        """停止请求已记录时即拒绝新的 Git 操作，无需等待运行时回收。"""
+        """停止请求已记录时即拒绝新的 Git 操作，无需等待运行时回收。
+
+        Args:
+            grant: 待判定的能力授权记录。
+
+        Returns:
+            工作区仍处于期望运行且状态为 running 或 idle 时返回 True。
+
+        Raises:
+            TypeError: 授权记录类型不精确时抛出。
+            ValueError: 工作区查询响应不唯一时抛出。
+        """
         if type(grant) is not WorkspaceCapabilityGrantRecord:
             raise TypeError("workspace Git grant is invalid")
         record = _single(
@@ -454,6 +724,20 @@ class WorkspaceCapabilityRepository:
         fencing_epoch: object,
         secret_ref: object | None = None,
     ) -> WorkspaceCapabilityGrantRecord | None:
+        """按工作区、租约与围栏代次取出未撤销的授权，可选再限定 SecretRef。
+
+        Args:
+            workspace_id: 工作区标识。
+            lease_id: 租约标识。
+            fencing_epoch: 围栏代次。
+            secret_ref: 限定 SecretRef，可选。
+
+        Returns:
+            授权记录对象；无匹配时返回 None。
+
+        Raises:
+            ValueError: 标识格式非法或命中多条时抛出。
+        """
         normalized_workspace_id = _uuid(workspace_id, field="workspace_id")
         normalized_lease_id = _uuid(lease_id, field="lease_id")
         normalized_epoch = _positive_int(fencing_epoch, field="fencing_epoch")
@@ -479,6 +763,25 @@ class WorkspaceCapabilityRepository:
         return WorkspaceCapabilityGrantRecord.from_dto(record) if record is not None else None
 
     def _lock_start(self, transaction, *, normalized_workspace_id: str, normalized_project_id: str, normalized_user_id: int, normalized_operation_id: str, normalized_lease_id: str) -> RecordDTO:
+        """在事务内锁定启动前置条件：操作、工作区、运行时绑定与代码访问策略。
+
+        代码访问策略以「原值回写」的方式触发一次乐观锁写入，
+        从而把并发的成员权限变更挤到本次签发之前。
+
+        Args:
+            transaction: 当前数据事务。
+            normalized_workspace_id: 规范化后的工作区标识。
+            normalized_project_id: 规范化后的项目标识。
+            normalized_user_id: 规范化后的归属用户标识。
+            normalized_operation_id: 规范化后的启动操作标识。
+            normalized_lease_id: 规范化后的租约标识。
+
+        Returns:
+            推进后的启动操作记录。
+
+        Raises:
+            ValueError: 启动操作、工作区状态、运行时绑定或代码访问策略不再满足前提时抛出。
+        """
         operations = transaction.repository('WorkspaceOperation')
         operation = operations.get(key=RecordKey(normalized_operation_id), select=('workspace_id', 'kind', 'state', 'result_json'))
         if operation is None or any(operation.fields[key] != value for key, value in {'workspace_id': normalized_workspace_id, 'kind': 'start', 'state': 'running'}.items()):
@@ -510,6 +813,18 @@ class WorkspaceCapabilityRepository:
         return operations.update(operation.key, UpdateRecord({'state': 'running'}), expected_version=operation.version)
 
     def reserve_secret_intent(self, intent: CapabilitySecretIntent) -> CapabilitySecretIntent:
+        """在启动操作检查点中预留某受众的 Secret 意图，重复预留返回原意图。
+
+        Args:
+            intent: 待预留的 Secret 意图。
+
+        Returns:
+            生效的意图对象；已有同受众意图时返回原意图。
+
+        Raises:
+            TypeError: 意图类型不精确时抛出。
+            ValueError: 启动前提不满足，或已有意图的元数据与到期时间不一致时抛出。
+        """
         if type(intent) is not CapabilitySecretIntent:
             raise TypeError('capability Secret intent is invalid')
         with self.__data.transaction() as transaction:
@@ -531,6 +846,23 @@ class WorkspaceCapabilityRepository:
 
     def _commit_secret_intent(self, transaction, operation: RecordDTO, *, audience: str, project_id: str,
         user_id: int, lease_id: str, fencing_epoch: int, secret_ref: str, scopes: tuple[str, ...], expires_at: datetime) -> None:
+        """把某受众的 Secret 意图标记为已提交，全部受众提交后把清理状态置为 complete。
+
+        Args:
+            transaction: 当前数据事务。
+            operation: 启动操作的记录 DTO。
+            audience: 受众标识。
+            project_id: 项目标识，必须与预留意图一致。
+            user_id: 归属用户标识，必须与预留意图一致。
+            lease_id: 租约标识，必须与预留意图一致。
+            fencing_epoch: 围栏代次，必须与预留意图一致。
+            secret_ref: SecretRef，必须与预留意图一致。
+            scopes: 作用域元组，必须与预留意图一致。
+            expires_at: 到期时刻，必须与预留意图一致。
+
+        Raises:
+            ValueError: 意图缺失或任一绑定字段与预留意图不一致时抛出。
+        """
         result, intents, committed = _secret_checkpoint(operation)
         intent = intents.get(audience)
         if intent is None or (intent.project_id, intent.user_id, intent.lease_id, intent.fencing_epoch, intent.secret_ref, intent.scopes, intent.expires_at) != (project_id, user_id, lease_id, fencing_epoch, secret_ref, scopes, expires_at):
@@ -543,6 +875,17 @@ class WorkspaceCapabilityRepository:
         }), expected_version=operation.version)
 
     def pending_orphan_cleanup(self, *, after_id: str | None = None) -> CapabilityOrphanBatch:
+        """挑选待孤儿回收的启动操作，并把清理状态推进为 watch 以防并发重复处理。
+
+        Args:
+            after_id: 续跑游标，仅在给定后按标识大于该值过滤。
+
+        Returns:
+            孤儿回收批次；仍有剩余记录时带续跑游标。
+
+        Raises:
+            ValueError: 分页响应不自洽，或检查点已无待回收意图时抛出。
+        """
         filters = [DataFilter('kind', 'eq', 'start'), DataFilter('state', 'in', ('failed', 'cancelled')),
             DataFilter('capability_cleanup_state', 'in', ('pending', 'watch'))]
         if after_id is not None:
@@ -563,6 +906,19 @@ class WorkspaceCapabilityRepository:
         return CapabilityOrphanBatch(tuple(pending), page.records[-1].key.id if page.total > len(page.records) else None)
 
     def complete_orphan_cleanup(self, item: CapabilityOrphanCleanup, *, now: datetime) -> bool:
+        """在意图全部过期后把孤儿回收状态置为 complete。
+
+        Args:
+            item: 待落地的孤儿回收项。
+            now: 当前时刻；仍有意图未到期时不动状态。
+
+        Returns:
+            已置为 complete 返回 True；因未到期而跳过时返回 False。
+
+        Raises:
+            TypeError: 回收项类型不精确时抛出。
+            ValueError: 操作已变化或检查点版本不匹配时抛出。
+        """
         if type(item) is not CapabilityOrphanCleanup:
             raise TypeError('orphan capability checkpoint is invalid')
         now = _aware_datetime(now, field='now')
@@ -599,6 +955,35 @@ class WorkspaceCapabilityRepository:
         revoked_at: object,
         idempotency_key: object,
     ) -> tuple[WorkspaceCapabilityGrantRecord, tuple[str, ...], bool]:
+        """在事务内提交 Secret 意图并替换同受众的活动授权，重复调用返回原授权。
+
+        SecretRef 必须与启动操作的受众后缀严格对应，幂等键必须与租约加围栏代次
+        推导出的期望值一致；同受众旧授权以 superseded_epoch 原因逐条 CAS 撤销。
+
+        Args:
+            workspace_id: 工作区标识。
+            project_id: 项目标识。
+            user_id: 归属用户标识。
+            operation_id: 启动操作标识。
+            scopes: 作用域元组。
+            token_hash: 令牌摘要。
+            secret_ref: SecretRef。
+            secret_claim_id: Secret 认领标识。
+            secret_claim_generation: Secret 认领代次。
+            lease_id: 租约标识。
+            fencing_epoch: 围栏代次。
+            audience: 受众，限 runtime 与 inference。
+            expires_at: 到期时刻。
+            revoked_at: 旧授权的撤销时刻。
+            idempotency_key: 幂等键。
+
+        Returns:
+            三元组：生效的授权记录、被取代的 SecretRef 元组、是否为重放命中。
+
+        Raises:
+            ValueError: 字段校验、SecretRef 或幂等键一致性校验、重放字段漂移或
+                创建响应不一致时抛出。
+        """
         normalized_workspace_id = _uuid(workspace_id, field="workspace_id")
         normalized_project_id = _uuid(project_id, field="project_id")
         normalized_user_id = _positive_int(user_id, field="user_id")
@@ -759,6 +1144,24 @@ class WorkspaceCapabilityRepository:
         code_access_version: int | None = None,
         lease_id: str | None = None,
     ) -> tuple[str, ...]:
+        """在事务内撤销工作区的全部（或指定租约的）活动授权，返回被吊销的 SecretRef。
+
+        给定 code_access_version 时先核对代码访问策略的期望版本仍然一致，
+        并以原值回写触发乐观锁，避免与并发的成员权限变更相互覆盖。
+
+        Args:
+            workspace_id: 工作区标识。
+            revoked_at: 撤销时刻。
+            reason: 撤销原因，最长 120 字符。
+            code_access_version: 关联的代码访问版本号，可选。
+            lease_id: 限定只撤销该租约的授权，可选。
+
+        Returns:
+            被吊销授权对应的 SecretRef 排序去重元组。
+
+        Raises:
+            ValueError: 字段非法、代码访问版本已变化或撤销响应不一致时抛出。
+        """
         normalized_workspace_id = _uuid(workspace_id, field="workspace_id")
         normalized_revoked_at = _aware_datetime(revoked_at, field="revoked_at")
         normalized_reason = _bounded_text(
@@ -810,6 +1213,23 @@ class WorkspaceCapabilityRepository:
             return tuple(sorted({active.secret_ref for active in active_records}))
 
     def pending_secret_cleanup(self, *, now: datetime, workspace_id: str | None = None, lease_id: str | None = None, after_id: str | None = None) -> CapabilityCleanupBatch:
+        """挑选待清理 Secret 的授权：已撤销的与已到期的各取一批后合并排序。
+
+        未撤销但已到期的记录先以 expired 原因补写撤销时刻，再纳入清理批次，
+        单批上限 100 条，超出部分通过游标续跑。
+
+        Args:
+            now: 当前时刻，用于过期判定与补写撤销时刻。
+            workspace_id: 限定工作区，可选。
+            lease_id: 限定租约，可选。
+            after_id: 续跑游标，可选。
+
+        Returns:
+            清理批次；仍有剩余候选时带续跑游标。
+
+        Raises:
+            ValueError: 分页响应不自洽或候选中出现重复授权时抛出。
+        """
         now = _aware_datetime(now, field='now')
         filters = [DataFilter('secret_deleted_at', 'is_null', True), DataFilter('secret_claim_generation', 'gt', 0)]
         if workspace_id is not None:
@@ -843,6 +1263,16 @@ class WorkspaceCapabilityRepository:
         return CapabilityCleanupBatch(tuple(pending), pending[-1].grant_id if has_more and pending else None)
 
     def complete_secret_cleanup(self, item: CapabilitySecretCleanup, *, now: datetime) -> None:
+        """标记 Secret 材料已删除；已标记过时幂等返回。
+
+        Args:
+            item: 清理事实对象。
+            now: 删除完成时刻。
+
+        Raises:
+            TypeError: 清理事实类型不精确时抛出。
+            ValueError: 对应授权不可用，或认领字段与当前记录不一致时抛出。
+        """
         if type(item) is not CapabilitySecretCleanup:
             raise TypeError('capability cleanup record is invalid')
         repository = self.__data.repository('WorkspaceCapabilityGrant')

@@ -1,4 +1,8 @@
-"""venv_spec — build node-side venv launch payloads from RunnerPort DTOs."""
+"""由 RunnerPort DTO 构造节点侧 venv 启动载荷的规格构建层。
+
+集中承载 Python 版本、依赖来源、缓存键、环境变量白名单与隔离参数的解析与校验，
+把上层任务模型翻译成节点可直接执行的冻结规格对象。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -42,8 +46,10 @@ MANDATORY_ENV_ALLOWLIST = (
     ENV_ATTEMPT_ID_KEY,
     ENV_TRACKING_TOKEN_KEY,
 )
+# 节点侧标签取值，用于把节点资源归位到本插件。
 LABEL_PLUGIN_VALUE = "training-runner-venv"
 
+# Python 版本、任务标识、摘要与审批 ID 的取值约束正则。
 _PYTHON_VERSION_RE = re.compile(r"^3(?:\.\d{1,2}){0,2}$")
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _CACHE_HASH_RE = re.compile(r"^[A-Fa-f0-9]{64}$")
@@ -52,6 +58,8 @@ _FALLBACK_APPROVAL_ID_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
 
 @dataclass(frozen=True)
 class VenvIsolationSpec:
+    """venv 任务的节点侧隔离规格，描述资源上限与环境变量白名单。"""
+
     mode: str
     #: deprecated：节点侧从未使用该值（实际任务用户由 workload_id 派生），
     #: 下个版本移除。保留字段以维持 payload 兼容。
@@ -66,6 +74,7 @@ class VenvIsolationSpec:
     allow_insecure_fallback: bool = False
 
     def to_node_payload(self) -> dict:
+        """序列化为节点 launch 载荷中的 isolation 段。"""
         return {
             "mode": self.mode,
             "run_as_user": self.run_as_user,
@@ -82,7 +91,7 @@ class VenvIsolationSpec:
 
 @dataclass(frozen=True)
 class VenvRunSpec:
-    """Complete node-side venv execution specification."""
+    """节点侧 venv 执行的完整规格，覆盖依赖来源、入口、资源与隔离配置。"""
 
     job_id: str
     project_id: str
@@ -111,6 +120,7 @@ class VenvRunSpec:
     code_repo_ref: Mapping[str, str] | None = None
 
     def to_node_payload(self) -> dict:
+        """序列化为节点 launch 载荷，仅在有值时附带可选字段以兼容旧节点。"""
         return {
             "job_id": self.job_id,
             "project_id": self.project_id,
@@ -140,6 +150,20 @@ class VenvRunSpec:
 
 
 def build_venv_run_spec(job, allocation, *, requirements_url: str | None = None) -> VenvRunSpec:
+    """把任务与资源分配对象合成为节点侧 venv 运行规格。
+
+    Args:
+        job: 训练任务模型，提供入口、参数、环境变量与数据集引用。
+        allocation: Gang 调度分配结果，必须恰好含一个单节点分配。
+        requirements_url: 显式指定的依赖清单预签名 URL，优先于环境预设。
+
+    Returns:
+        冻结的 VenvRunSpec，可直接序列化为节点 launch 载荷。
+
+    Raises:
+        ValueError: 非单节点分配、含 rendezvous 多机 DDP，或任一依赖字段
+            缺失、格式非法时抛出。
+    """
     if len(allocation.assignments) != 1:
         raise ValueError(f"当前仅支持单节点 (assignments={len(allocation.assignments)})")
     assignment = allocation.assignments[0]
@@ -210,6 +234,7 @@ def _strict_bool_falsy_ok(value: object, default: bool) -> bool:
 
 
 def _resolve_python_version(env_spec: Mapping) -> str:
+    """从环境预设解析 Python 版本，兼容 python 旧键名并校验格式。"""
     value = str(env_spec.get("python_version") or env_spec.get("python") or "").strip()
     if not value:
         raise ValueError("env_preset_version_spec.python_version 缺失")
@@ -219,6 +244,18 @@ def _resolve_python_version(env_spec: Mapping) -> str:
 
 
 def _resolve_requirements_url(env_spec: Mapping, explicit_url: str | None) -> str:
+    """解析依赖清单下载 URL，无包可装时允许留空。
+
+    Args:
+        env_spec: 环境预设版本规格。
+        explicit_url: 显式传入的预签名 URL，优先级最高。
+
+    Returns:
+        HTTP(S) 形式的依赖清单 URL；确认无需安装依赖时返回空串。
+
+    Raises:
+        ValueError: 需要下载依赖却缺少 URL，或 URL 不是 HTTP(S) 形式时抛出。
+    """
     value = str(
         explicit_url
         or env_spec.get("requirements_url")
@@ -239,6 +276,19 @@ def _resolve_requirements_url(env_spec: Mapping, explicit_url: str | None) -> st
 
 
 def _resolve_requirements_sha256(env_spec: Mapping, job, *, has_requirements_url: bool = True) -> str:
+    """按预设、任务复现包、内联文本逐级解析依赖清单摘要。
+
+    Args:
+        env_spec: 环境预设版本规格。
+        job: 训练任务模型，用于回退读取复现包内的摘要。
+        has_requirements_url: 是否确实存在依赖清单 URL。
+
+    Returns:
+        小写十六进制摘要；内联文本时按文本实时计算；确认无依赖时返回空串。
+
+    Raises:
+        ValueError: 摘要格式非法，或需要校验却缺失摘要时抛出。
+    """
     candidates = (
         env_spec.get("requirements_sha256"),
         env_spec.get("requirements_hash"),
@@ -264,6 +314,7 @@ def _resolve_requirements_sha256(env_spec: Mapping, job, *, has_requirements_url
 
 
 def _resolve_wheelhouse_url(env_spec: Mapping) -> str:
+    """解析离线 wheel 仓库 URL，未配置时返回空串。"""
     value = str(
         env_spec.get("wheelhouse_url")
         or env_spec.get("wheelhouse_presigned_url")
@@ -277,6 +328,7 @@ def _resolve_wheelhouse_url(env_spec: Mapping) -> str:
 
 
 def _resolve_wheelhouse_sha256(env_spec: Mapping) -> str:
+    """解析离线 wheel 仓库摘要，配置了 URL 却缺摘要时报错。"""
     value = str(env_spec.get("wheelhouse_sha256") or "").strip()
     if value:
         if not _CACHE_HASH_RE.fullmatch(value):
@@ -288,6 +340,7 @@ def _resolve_wheelhouse_sha256(env_spec: Mapping) -> str:
 
 
 def _resolve_venv_archive_url(env_spec: Mapping) -> str:
+    """解析预置 venv 归档 URL，兼容多个历史键名，未配置时返回空串。"""
     value = str(
         env_spec.get("venv_archive_url")
         or env_spec.get("venv_package_url")
@@ -303,6 +356,7 @@ def _resolve_venv_archive_url(env_spec: Mapping) -> str:
 
 
 def _resolve_venv_archive_sha256(env_spec: Mapping) -> str:
+    """按多个候选键解析预置 venv 归档摘要，配置了 URL 却缺摘要时报错。"""
     candidates = (
         env_spec.get("venv_archive_sha256"),
         env_spec.get("venv_package_sha256"),
@@ -320,6 +374,7 @@ def _resolve_venv_archive_sha256(env_spec: Mapping) -> str:
 
 
 def _has_venv_archive(env_spec: Mapping) -> bool:
+    """判断环境预设是否配置了预置 venv 归档。"""
     return bool(
         env_spec.get("venv_archive_url")
         or env_spec.get("venv_package_url")
@@ -329,15 +384,25 @@ def _has_venv_archive(env_spec: Mapping) -> bool:
 
 
 def _has_wheelhouse(env_spec: Mapping) -> bool:
+    """判断环境预设是否配置了离线 wheel 仓库。"""
     return bool(env_spec.get("wheelhouse_url") or env_spec.get("wheelhouse_presigned_url"))
 
 
 def _cache_key(python_version: str, requirements_sha256: str) -> str:
+    """由 Python 版本与依赖摘要派生可复用的 venv 缓存键。"""
     digest = hashlib.sha256(f"{python_version}:{requirements_sha256}".encode("utf-8")).hexdigest()
     return f"venv-{python_version}-{digest[:24]}"
 
 
 def _build_env(job) -> Tuple[Tuple[str, str], ...]:
+    """组装任务环境变量，屏蔽对 SM_ 保留前缀系统变量的覆盖。
+
+    Args:
+        job: 训练任务模型，提供任务标识与用户自定义环境变量。
+
+    Returns:
+        按写入顺序去重后的环境变量键值对元组。
+    """
     out: list[tuple[str, str]] = [
         (ENV_JOB_ID_KEY, job.job_id),
         (ENV_WORKLOAD_ID_KEY, job.job_id),
@@ -386,6 +451,18 @@ def _internal_system_env_vars(job) -> Tuple[Tuple[str, str], ...]:
 
 
 def _build_isolation(job) -> VenvIsolationSpec:
+    """从环境预设构造隔离规格，校验模式并按任务补齐超参数白名单。
+
+    Args:
+        job: 训练任务模型，提供任务标识与环境预设。
+
+    Returns:
+        冻结的 VenvIsolationSpec，资源上限均已落到合法区间内。
+
+    Raises:
+        ValueError: 隔离模式不是 restricted、开关类型非法、弱隔离缺少审批、
+            资源参数越界或环境变量白名单含非法变量名时抛出。
+    """
     env_spec = job.env_preset_version_spec or {}
     raw = env_spec.get("isolation") if isinstance(env_spec.get("isolation"), Mapping) else {}
     mode = str(raw.get("mode") or "restricted").strip().lower()
@@ -468,6 +545,7 @@ def _positive_int(value: object, field_name: str) -> int:
 
 
 def _bounded_int(value, default: int, *, minimum: int, maximum: int) -> int:
+    """把隔离资源参数解析为整数并夹到指定闭区间内。"""
     if value in (None, ""):
         result = default
     else:
@@ -481,6 +559,7 @@ def _bounded_int(value, default: int, *, minimum: int, maximum: int) -> int:
 
 
 def _strict_bool(value, field_name: str, *, default: bool = False) -> bool:
+    """严格布尔解析：仅接受布尔值，缺省用默认值，其他类型直接报错。"""
     if value is None:
         return default
     if isinstance(value, bool):
@@ -489,6 +568,17 @@ def _strict_bool(value, field_name: str, *, default: bool = False) -> bool:
 
 
 def _env_allowlist(value) -> Tuple[str, ...]:
+    """解析环境变量白名单，校验变量名形状并强制补入必备项。
+
+    Args:
+        value: 预设声明的变量名数组，为空时使用必备白名单。
+
+    Returns:
+        去重后的变量名元组，末尾保证含全部必备项。
+
+    Raises:
+        ValueError: 入参不是数组，或含空名与不合法规则的变量名时抛出。
+    """
     if value in (None, ""):
         return MANDATORY_ENV_ALLOWLIST
     if not isinstance(value, (list, tuple)):
