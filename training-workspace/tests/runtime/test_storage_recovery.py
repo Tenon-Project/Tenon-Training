@@ -132,6 +132,13 @@ def test_recovery_plan_uses_agent_script_without_secrets_or_ide():
     assert plan.storage_recovery and plan.argv[-3:] == ("python3", "-I", "/opt/tenon-storage-recovery.py")
     assert not any(arg.startswith("VSCODE_OPTIONS=") for arg in plan.argv)
     assert not any("tenon-build" in arg for arg in plan.argv)
+    assert "SM_WORKSPACE_TMP_BIND=1" not in plan.argv
+    assert any(arg.startswith("/tmp:rw,noexec,nosuid,nodev") for arg in plan.argv)
+    from dataclasses import replace
+    with pytest.raises(RuntimePolicyError, match="tmp mount binding"):
+        DockerRuntimePlanCompiler(policy).compile(
+            command, replace(mount, runtime_tmp_path=f"/srv/control/runtime-tmp/{WORKSPACE_ID}"),
+        )
     assert "sm.workspace.storage_recovery=true" in plan.argv
     assert "SM_EGRESS_ALLOWED_HOSTS=" in plan.egress_proxy_argv
     assert not plan.secret_mounts and not plan.broker_argv

@@ -86,7 +86,7 @@
       </div>
 
       <div v-else-if="!loadError && items.length === 0" class="experiment-reports-panel__empty">
-        <v-icon icon="mdi-file-document-outline" size="40" class="text-medium-emphasis" />
+        <StateIllustration name="no-experiment-reports" :width="140" />
         <div class="text-subtitle-1 font-weight-medium mt-2">
           {{ t('training_core.experimentDetail.reports.emptyTitle', '还没有实验报告') }}
         </div>
@@ -183,6 +183,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { formatDistinctRunDisplayName } from '../utils/runTracking.ts'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import ExperimentReportContent from './ExperimentReportContent.vue'
@@ -626,8 +627,6 @@ defineExpose({ refresh: () => load() })
   flex-direction: column;
   align-items: center;
   padding: 40px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.3);
-  border-radius: 8px;
   text-align: center;
 }
 

@@ -58,12 +58,12 @@ def test_private_editor_entry_is_the_normal_user_surface_and_hides_runtime_contr
     source = (FRONTEND_DIR / "WorkspacePrivateEditorEntry.vue").read_text(encoding="utf-8")
     progress = (FRONTEND_DIR / "components" / "EditorOpenProgressDialog.vue").read_text(encoding="utf-8")
 
-    assert "defineProps<{ projectId: string; repositoryId?: string; embedded?: boolean }>()" in source
+    assert "defineProps<{ projectId: string; repositoryId?: string; embedded?: boolean; takeEditorTab?: () => Window | null }>()" in source
     assert "workspaceEndpoints.privateEditor" in source
     assert "workspaceEndpoints.privateEditorTicket" in source
     assert "workspaceEndpoints.start" not in source
     assert "workspaceEndpoints.ideTicket" not in source
-    assert "client.get(workspaceEndpoints.privateEditor(props.projectId, selectedRepository()), { signal: controller.signal })" in source
+    assert "client.get(workspaceEndpoints.privateEditor(props.projectId, stoppingId ? undefined : selectedRepository()), { signal: controller.signal })" in source
     assert "workspaceEndpoints.workspaces(props.projectId)" not in source
     assert "exchangeWorkspaceSession" in source
     assert "创建工作区" not in source
@@ -181,7 +181,7 @@ def test_session_exchange_never_puts_ticket_in_url_or_browser_storage():
         encoding="utf-8"
     )
 
-    assert "document.createElement('form')" in source
+    assert "navigationDocument.createElement('form')" in source
     assert "form.method = 'post'" in source
     assert "ticket.name = 'ticket'" in source
     assert "form.submit()" in source

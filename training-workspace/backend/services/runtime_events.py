@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from src.plugin_sdk.errors import PluginError
+from src.plugin_sdk.errors import PluginError, PluginPermissionError
 from src.plugin_sdk.time import ensure_aware_datetime, parse_datetime_value
 
 from .training_submission import SNAPSHOT_RESPONSE_FIELDS
@@ -252,6 +252,7 @@ class WorkspaceRuntimeEventService:
         git_ssh_action: Callable[[Mapping[str, object], Mapping[str, object], Mapping[str, object]], object]
         | None = None,
         native_stop_action: Callable[[Mapping[str, object], str, Mapping[str, object]], object] | None = None,
+        dispatch_recovery_measurement: Callable[[Mapping[str, object], Mapping[str, object]], None] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         storage_accounting: WorkspaceStorageAccountingService | None = None,
     ) -> None:
@@ -263,7 +264,7 @@ class WorkspaceRuntimeEventService:
             raise TypeError("repository must be WorkspaceRuntimeEventRepository")
         if not callable(clock):
             raise TypeError("clock must be callable")
-        for callback in (training_read, prepare_code_upload, complete_code_upload, inference_broker_action, extension_receipt, git_ssh_action, native_stop_action):
+        for callback in (training_read, prepare_code_upload, complete_code_upload, inference_broker_action, extension_receipt, git_ssh_action, native_stop_action, dispatch_recovery_measurement):
             if callback is not None and not callable(callback):
                 raise TypeError("code upload callback must be callable")
         self._repository = repository
@@ -277,6 +278,7 @@ class WorkspaceRuntimeEventService:
         self._extension_receipt = extension_receipt
         self._git_ssh_action = git_ssh_action
         self._native_stop_action = native_stop_action
+        self._dispatch_recovery_measurement = dispatch_recovery_measurement
         self._clock = clock
         if (
             storage_accounting is not None
@@ -401,6 +403,12 @@ class WorkspaceRuntimeEventService:
             )
         except (LookupError, PluginError, TypeError, ValueError) as error:
             raise WorkspaceConflictError(str(error)) from error
+        if self._dispatch_recovery_measurement is not None and (result.get("recovery_probe") or result.get("recovery_tail")):
+            try:
+                self._dispatch_recovery_measurement(event, result)
+            except Exception:
+                # The accepted usage and outbox are already durable; periodic tasks remain authoritative.
+                pass
         return {
             "accepted": True,
             "logical_bytes_used": logical_bytes,
@@ -474,12 +482,20 @@ class WorkspaceRuntimeEventService:
             except (ValueError, KeyError, TypeError) as error:
                 raise WorkspaceConflictError("training operation unavailable") from error
         if name == "training_read":
-            if self._training_read is None or set(action_input) - {"kind", "page", "id"}:
+            if self._training_read is None or set(action_input) - {"kind", "page", "id", "after_seq", "offset"}:
                 raise WorkspaceValidationError("training query is invalid")
             context = self._runtime_context(event)
-            result = self._training_read(context["actor"], {
-                "project_id": context["project_id"], "workspace_id": context["workspace_id"], "query": action_input,
-            })
+            value = {"project_id": context["project_id"], "workspace_id": context["workspace_id"], "query": action_input}
+            if action_input.get("kind") in ("project_stream", "job_log_stream"):
+                value["runtime_binding"] = {key: event[key] for key in ("workspace_id", "lease_id", "fencing_epoch", "placement_version")}
+            try:
+                result = self._training_read(context["actor"], value)
+            except PluginPermissionError:
+                if action_input.get("kind") in ("project_stream", "job_log_stream"):
+                    # Propagate only a fixed, safe denial (never remote exception details).
+                    # The extension terminates this event stream instead of retrying forever.
+                    return {"denied": True}
+                raise
             if type(result) is not dict:
                 raise WorkspaceProtocolError("training response is invalid")
             return result

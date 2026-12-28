@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
@@ -164,9 +165,7 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
     @retry="emit('retry')"
   />
   <div v-else-if="items.length === 0" class="project-activity-table__empty">
-    <span class="project-activity-table__empty-icon" aria-hidden="true">
-      <v-icon :icon="kind === 'experiments' ? 'mdi-flask-outline' : 'mdi-play-circle-outline'" size="28" />
-    </span>
+    <StateIllustration :name="kind === 'experiments' ? 'no-experiments' : 'no-training-jobs'" :width="164" />
     <p>{{ t(`training_core.projectDetail.${kind}.empty`) }}</p>
     <slot name="empty-action" />
   </div>
@@ -392,16 +391,6 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
   text-align: center;
   color: rgba(var(--v-theme-on-surface), 0.62);
 }
-.project-activity-table__empty-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 52px;
-  height: 52px;
-  border-radius: 14px;
-  background: rgba(var(--v-theme-surface-variant), 0.45);
-  color: rgba(var(--v-theme-on-surface), 0.56);
-}
 .project-activity-table__empty p { margin: 2px 0 0; font-size: 13.5px; }
 
 .project-activity-table__cards-wrap {
@@ -421,7 +410,7 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
   border-radius: 10px;
   background: rgb(var(--v-theme-surface));
   cursor: pointer;
-  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+  transition: transform 150ms ease;
 }
 .project-activity-table__card:hover {
   border-color: rgba(var(--v-theme-primary), 0.42);

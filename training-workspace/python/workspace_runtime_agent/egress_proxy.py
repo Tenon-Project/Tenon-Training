@@ -5,6 +5,7 @@ import asyncio
 import ipaddress
 import os
 import re
+import socket
 from dataclasses import dataclass
 from typing import Mapping
 from urllib.parse import urlsplit
@@ -18,6 +19,15 @@ _MAXIMUM_HEADER_BYTES = 16 * 1024
 _MAXIMUM_TLS_RECORD_BYTES = 64 * 1024
 _CHUNK_BYTES = 64 * 1024
 _INGRESS_TARGET = re.compile(r"^sm-ws-[0-9a-f-]{36}-[1-9][0-9]*$")
+# Public-web grants are separate from the administrator’s explicit host×port
+# allowlist, and never make a literal IP, local hostname or raw tunnel public.
+def _public_web_hostname(host: str) -> bool:
+    return (
+        _HOSTNAME.fullmatch(host) is not None
+        and _ip_text(host) is None
+        and not host.endswith((".localhost", ".local", ".internal", ".test", ".invalid", ".example"))
+    )
+
 
 
 class EgressRejected(ValueError):
@@ -82,6 +92,7 @@ class EgressPolicy:
     host_gateway_map: tuple[tuple[str, str], ...]
     bytes_per_second: int
     maximum_connections: int
+    public_web: bool = False
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "EgressPolicy":
@@ -140,6 +151,11 @@ class EgressPolicy:
             environment.get("SM_EGRESS_HOST_GATEWAY_MAP", ""),
             allowed_hosts=frozenset(hosts),
         )
+        public_web = environment.get("SM_EGRESS_PUBLIC_WEB", "")
+        if public_web not in {"", "1"} or (
+            public_web == "1" and (not hosts or environment.get("SM_EGRESS_MODE") == "egress_only")
+        ):
+            raise ValueError("SM_EGRESS_PUBLIC_WEB is invalid")
         return cls(
             allowed_hosts=frozenset(hosts),
             allowed_ports=frozenset(ports),
@@ -147,6 +163,7 @@ class EgressPolicy:
             host_gateway_map=host_gateway_map,
             bytes_per_second=bps,
             maximum_connections=connections,
+            public_web=public_web == "1",
         )
 
     @staticmethod
@@ -260,6 +277,7 @@ class ConnectTarget:
     host: str
     port: int
     raw_tunnel: bool = False
+    public_web: bool = False
 
 
 @dataclass(frozen=True)
@@ -267,15 +285,15 @@ class ForwardTarget:
     host: str
     port: int
     request: bytes
+    public_web: bool = False
 
 
 def parse_forward_request(request: bytes, policy: EgressPolicy) -> ForwardTarget:
     """Parse one explicitly mapped local HTTP proxy request.
 
-    Runtime code uploads to a loopback-only development storage origin over
-    plain HTTP.  The normal egress contract remains TLS CONNECT; this narrow
-    exception is accepted only for a compiler-provided host-gateway mapping on
-    port 80 and rewrites the absolute-form request target to origin-form.
+    Existing explicitly mapped local development storage requests are
+    preserved. Opted-in public web allows only GET/HEAD on plaintext port 80,
+    with a validated public DNS destination; other methods can use HTTPS.
     """
     if not isinstance(request, bytes) or not request.endswith(b"\r\n\r\n"):
         raise EgressRejected("proxy request framing is invalid")
@@ -308,16 +326,18 @@ def parse_forward_request(request: bytes, policy: EgressPolicy) -> ForwardTarget
     if not _valid_hostname(host):
         raise EgressRejected("proxy host is invalid")
     try:
-        port = parsed.port or 80
+        port = parsed.port if parsed.port is not None else 80
     except ValueError as error:
         raise EgressRejected("proxy port is invalid") from error
-    if (
-        host not in policy.allowed_hosts
-        or port not in policy.allowed_ports
-        or port != 80
-        or host not in dict(policy.host_gateway_map)
-    ):
+    mapped_local = (
+        host in policy.allowed_hosts and port in policy.allowed_ports
+        and port == 80 and host in dict(policy.host_gateway_map)
+    )
+    public_web = not mapped_local and policy.public_web and port == 80 and _public_web_hostname(host)
+    if not mapped_local and not public_web:
         raise EgressRejected("plaintext proxy target is outside the mapped allowlist")
+    if public_web and method not in {"GET", "HEAD"}:
+        raise EgressRejected("public plaintext HTTP permits GET/HEAD only")
     headers: list[tuple[str, str]] = []
     host_header: str | None = None
     for line in lines[1:]:
@@ -328,7 +348,7 @@ def parse_forward_request(request: bytes, policy: EgressPolicy) -> ForwardTarget
         normalized = value.strip()
         if (
             not name
-            or any(existing == key for existing, _ in headers)
+            or any(existing.lower() == key for existing, _ in headers)
             or (not normalized and key != "expect")
             or any(ord(character) < 32 or ord(character) == 127 for character in line)
         ):
@@ -338,12 +358,18 @@ def parse_forward_request(request: bytes, policy: EgressPolicy) -> ForwardTarget
             # safe to discard this hop-by-hop hint; forwarding an empty header
             # only makes strict HTTP upstreams reject the request.
             continue
+        if public_web and (
+            key in {"upgrade", "transfer-encoding", "proxy-authorization"}
+            or (key == "content-length" and normalized != "0")
+            or (key == "connection" and normalized.lower() not in {"close", "keep-alive"})
+        ):
+            raise EgressRejected("public plaintext HTTP does not permit a body or protocol upgrade")
         if key == "host":
             host_header = normalized.lower()
         if key not in {"proxy-connection", "connection"}:
             headers.append((name, normalized))
     expected_host = host if port == 80 else f"{host}:{port}"
-    if host_header != expected_host:
+    if host_header != expected_host and not (public_web and host_header == f"{host}:80"):
         raise EgressRejected("proxy Host header differs")
     path = parsed.path or "/"
     if not path.startswith("/"):
@@ -356,7 +382,7 @@ def parse_forward_request(request: bytes, policy: EgressPolicy) -> ForwardTarget
         + ["Connection: close"]
         + ["", ""]
     ).encode("ascii")
-    return ForwardTarget(host=host, port=port, request=outbound)
+    return ForwardTarget(host=host, port=port, request=outbound, public_web=public_web)
 
 
 def parse_connect_request(request: bytes, policy: EgressPolicy) -> ConnectTarget:
@@ -409,6 +435,8 @@ def parse_connect_request(request: bytes, policy: EgressPolicy) -> ConnectTarget
     if headers.get("host", authority).lower() != authority:
         raise EgressRejected("CONNECT Host header differs")
     if host not in policy.allowed_hosts or port not in policy.allowed_ports:
+        if policy.public_web and port == 443 and _public_web_hostname(host):
+            return ConnectTarget(host=host, port=port, public_web=True)
         raise EgressRejected("CONNECT target is outside the allowlist")
     target = ConnectTarget(host=host, port=port)
     return ConnectTarget(
@@ -487,6 +515,50 @@ def require_tls_server_name(record: bytes, target: "ConnectTarget") -> None:
         raise EgressRejected("TLS server name differs from CONNECT host")
 
 
+async def _open_public_web_connection(host: str, port: int):
+    """Resolve once, reject non-public answers and connect to the numeric IP.
+
+    This check is scoped to the new grant; explicitly allowed local Panel and
+    Git destinations are unaffected.
+    """
+    if not _public_web_hostname(host) or port not in {80, 443}:
+        raise EgressRejected("invalid public web destination")
+    loop = asyncio.get_running_loop()
+    addresses = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM,
+                                       proto=socket.IPPROTO_TCP)
+    if not addresses:
+        raise EgressRejected("Public web DNS returned no addresses")
+    candidates = []
+    for family, _, _, _, sockaddr in addresses:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            raise EgressRejected("Public web DNS returned an unsupported address")
+        address = ipaddress.ip_address(sockaddr[0])
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        blocked_ipv6 = isinstance(address, ipaddress.IPv6Address) and (
+            address.is_site_local or address.sixtofour is not None or address.teredo is not None
+            or address in ipaddress.IPv6Network("64:ff9b::/96")
+            or address in ipaddress.IPv6Network("64:ff9b:1::/48")
+        )
+        # Azure fabric reports this address as globally routable, but within
+        # an Azure host it is a platform-only endpoint. It must not be reached
+        # through the generic public DNS grant.
+        if (not address.is_global or address.is_multicast or address.is_reserved
+                or address.is_loopback or blocked_ipv6 or str(address) == "168.63.129.16"):
+            raise EgressRejected("Public web DNS returned a non-public address")
+        candidates.append((family, sockaddr[0]))
+    last_error = None
+    for family, address in dict.fromkeys(candidates):
+        try:
+            return await asyncio.open_connection(
+                address, port, family=family,
+                flags=socket.AI_NUMERICHOST | socket.AI_NUMERICSERV,
+            )
+        except OSError as error:
+            last_error = error
+    raise EgressRejected("Public web endpoint unavailable") from last_error
+
+
 class EgressProxy:
     def __init__(self, policy: EgressPolicy) -> None:
         self._policy = policy
@@ -513,10 +585,12 @@ class EgressProxy:
                     target.host,
                     target.host,
                 )
-                upstream_reader, upstream_writer = await asyncio.wait_for(
-                    asyncio.open_connection(connect_host, target.port),
-                    10,
+                connection = (
+                    _open_public_web_connection(target.host, target.port)
+                    if target.public_web
+                    else asyncio.open_connection(connect_host, target.port)
                 )
+                upstream_reader, upstream_writer = await asyncio.wait_for(connection, 10)
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
                 if target.raw_tunnel:
@@ -538,6 +612,15 @@ class EgressProxy:
                 )
                 return
             target = parse_forward_request(request, self._policy)
+            if target.public_web:
+                upstream_reader, upstream_writer = await asyncio.wait_for(
+                    _open_public_web_connection(target.host, target.port), 10,
+                )
+                await self._write_limited(upstream_writer, target.request)
+                # Exactly one bodyless public HTTP request; never relay more
+                # client bytes after headers or permit plaintext raw tunnels.
+                await self._pump(upstream_reader, writer, limited=False)
+                return
             connect_host = dict(self._policy.host_gateway_map)[target.host]
             upstream_reader, upstream_writer = await asyncio.wait_for(
                 asyncio.open_connection(connect_host, target.port),

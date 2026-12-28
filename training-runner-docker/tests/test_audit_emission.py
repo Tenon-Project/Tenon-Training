@@ -91,8 +91,10 @@ def test_launch_emits_launch_audit(in_memory_cache):
         ],
         audit=audit,
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    do_launch(prep.handle_id, deps)
+    dispatch_id = "a" * 64
+    handle = "dispatch-" + dispatch_id
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id=handle, dispatch_id=dispatch_id, request_digest="b" * 64)
+    do_launch(prep.handle_id, deps, exec_handle_id=handle)
 
     assert "runner.docker.launch" in audit.actions()
 

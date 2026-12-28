@@ -8,7 +8,7 @@ plugin_api、runner 调用（`training.artifacts.prepare` + 节点
 覆盖点：
 1. 任务未配 `artifact_outputs` → prepare 返回空 files（不收集）。
 2. 任务配了输出但未到终态 → pending（runner 会 10s 后重试）。
-3. 任务 completed + 有 attempt → 返回预签名 PUT 计划（含 transfer_id）。
+3. 任务 completed + 有 attempt 和正式派发凭据 → 返回受控分块计划（含 transfer_id），不暴露预签名凭据。
 4. finish 的 missing 回执 → 记录 status 而非报错。
 5. finish 重复调用 → 幂等返回 finished。
 """
@@ -28,7 +28,15 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 @pytest.fixture(autouse=True)
 def _declared_submission_plugin(monkeypatch):
-    return F.bind_declared_worker_plugin(monkeypatch)
+    plugin = F.bind_declared_worker_plugin(monkeypatch)
+    from backend.services import workers_live_v3
+    from backend.services.log_ingest_v3 import LogIngestV3Service, LogIngestDependencies
+    from test_reliable_logs import Ports
+
+    ports = Ports()
+    monkeypatch.setattr(workers_live_v3, "log_ingest_service_v3", lambda active:
+        LogIngestV3Service(active.ctx.data, ports.deps(dependency_type=LogIngestDependencies)))
+    return plugin
 
 
 class _Storage:
@@ -96,15 +104,30 @@ def _runner_job(*, outputs, state: str = 'completed', runner_kind: str = 'venv')
 
     result = SubmissionService.submit(F.actor(7401), spec)
     job = F.get_model('TrainingJob').objects.get(id=result.job_id)
-    handle = f'dispatch-{uuid_mod.uuid4().hex}'
+    dispatch_id = uuid_mod.uuid4().hex + uuid_mod.uuid4().hex
+    handle = f'dispatch-{dispatch_id}'
     node_uuid = str(uuid_mod.uuid4())
     F.get_model('TrainingJob').objects.filter(id=job.id).update(
         runner_kind=runner_kind,
         runner_exec_handle=handle,
         assigned_node_uuids_json=[node_uuid],
-        state=state,
+        state='allocating' if runner_kind == 'venv' and outputs else state,
         finished_at=dj_timezone.now(),
     )
+    if runner_kind == 'venv' and outputs:
+        # Record the exact real dispatch generation while the queue is allocating,
+        # using the same repository operation as the production scheduler.
+        from backend import _get_plugin
+        from backend.scheduler.repositories import SchedulerDataRepository
+        repo = SchedulerDataRepository(_get_plugin().ctx.data)
+        entry = repo.enqueue_queue_entry(job_id=str(job.id), priority=0)
+        claimed = repo.claim_queue_entry(entry.id)
+        repo.record_venv_dispatch_identity(
+            entry_id=entry.id, job_id=str(job.id), project_id=str(project.id),
+            dispatch_id=dispatch_id, node_uuid=node_uuid, queue_entry_version=claimed.version,
+        )
+        repo.mark_queue_entry_dispatched(entry.id)
+        F.get_model('TrainingJob').objects.filter(id=job.id).update(state=state)
     # 建 attempt 行：prepare 依赖它拿 transfer_id 与投递记录。
     F.get_model('TrainingJobAttempt').objects.create(
         id=uuid_mod.uuid4(),
@@ -171,7 +194,7 @@ def test_prepare_is_pending_before_terminal_state(monkeypatch) -> None:
     assert plan['files'] == []
 
 
-def test_prepare_issues_presigned_put_plan_for_completed_job(monkeypatch) -> None:
+def test_prepare_issues_guarded_chunk_plan_for_completed_job(monkeypatch) -> None:
     """任务完成后应给出带 transfer_id 的上传计划。"""
     job, handle, node_uuid = _runner_job(
         outputs=[
@@ -188,8 +211,28 @@ def test_prepare_issues_presigned_put_plan_for_completed_job(monkeypatch) -> Non
     assert plan.get('pending') is not True
     assert plan['transfer_id']
     assert [f['path'] for f in plan['files']] == ['weights/best.pt', 'results.csv']
-    assert all(f['presigned_url'].startswith('https://s3.test/') for f in plan['files'])
+    from backend.services import guarded_artifacts
+    assert plan["protocol"] == guarded_artifacts.PROTOCOL
+    assert type(plan["attempt_generation"]) is int and plan["attempt_generation"] > 0
+    assert all("presigned_url" not in f and f["next_offset"] == 0 for f in plan["files"])
+    assert "https://s3.test/" not in str(plan)
     assert plan['working_dir'] == job.working_dir
+
+
+def test_prepare_rejects_unverified_dispatch_generation(monkeypatch):
+    from backend.exceptions import Conflict
+
+    job, handle, node_uuid = _runner_job(outputs=[('best.pt', 'best.pt', 'model', True)])
+    F.get_model('JobOutboxEvent').objects.filter(
+        aggregate_id=job.id, event_type='training.job.dispatch_identity',
+        idempotency_key='dispatch-identity:' + handle[9:],
+    ).delete()
+    storage = _Storage()
+    delivery = _wire(monkeypatch, storage)
+    with pytest.raises(Conflict, match='guarded artifact dispatch generation unverified'):
+        delivery.api_prepare_runner_artifacts(job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid)
+    assert F.get_model('TrainingJobAttempt').objects.get(job_id=job.id).artifact_delivery_json == {}
+    assert storage.objects == {}
 
 
 def test_finish_records_missing_receipt_as_status_not_error(monkeypatch) -> None:
@@ -307,27 +350,33 @@ def test_cleanup_done_records_collection_failure_reason(monkeypatch) -> None:
     assert result['detail'] == '节点产物上传失败: HTTP 503'
 
 
-def test_retry_artifact_collection_resets_failed_results(monkeypatch) -> None:
-    """失败后重试应清空结果并重新进入 Runner 恢复队列。"""
+def test_retry_artifact_collection_resumes_same_verified_transfer(monkeypatch) -> None:
+    """A pause can resume only the active exact transfer; it must not reset evidence."""
     job, handle, node_uuid = _runner_job(
-        outputs=[('best.pt', 'best.pt', 'model', True)],
+        outputs=[('best.pt', 'best.pt', 'model', True)], state='running',
     )
     delivery = _wire(monkeypatch, _Storage())
-    plan = delivery.api_prepare_runner_artifacts(
-        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
-    )
-    delivery.api_finish_runner_artifacts(
-        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
-        transfer_id=plan['transfer_id'],
-        receipts=[{'index': 0, 'status': 'failed', 'detail': '文件不存在'}],
-    )
-
+    attempt_model = F.get_model('TrainingJobAttempt')
+    from backend.repositories.job_queries import JobQueryRepository
+    dto = JobQueryRepository(delivery._data()).get(str(job.id))
+    event = {"job_id": str(job.id), "handle_id": handle, "runner_kind": "venv",
+             "node_uuid": node_uuid, "state": "completed", "exit_code": 0,
+             "finished_at": 123, "started_at": 100}
+    assert delivery.stage_process_terminal(dto, event, data=delivery._data()) is None
+    binding = dict(job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid)
+    plan = delivery.api_prepare_runner_artifacts(**binding)
+    paused = delivery.api_runner_artifact_cleanup_done(**binding, finalize_only=True, reason='timeout')
+    assert paused['publication_paused'] is True
+    before = attempt_model.objects.get(job_id=job.id).artifact_delivery_json
+    assert before['transfer_id'] == plan['transfer_id'] and 'publication_pause' in before
     result = delivery.api_retry_artifact_collection(F.actor(7401), str(job.id))
-
-    assert result == {'retried': True, 'job_id': str(job.id)}
-    attempt = F.get_model('TrainingJobAttempt').objects.get(job_id=job.id)
-    assert attempt.artifact_delivery_json == {}
-    assert attempt.artifact_cleanup_pending is True
+    assert result == {'accepted': True, 'publication_epoch': 1}
+    resumed = delivery.api_prepare_runner_artifacts(**binding)
+    assert resumed['transfer_id'] == plan['transfer_id']
+    assert resumed['publication_epoch'] == 1
+    assert resumed['attempt_generation'] == plan['attempt_generation']
+    attempt = attempt_model.objects.get(job_id=job.id)
+    assert attempt.artifact_cleanup_pending and 'publication_pause' not in attempt.artifact_delivery_json
 
 
 def test_retry_artifact_collection_rejects_fully_collected_job(monkeypatch) -> None:
@@ -342,7 +391,7 @@ def test_retry_artifact_collection_rejects_fully_collected_job(monkeypatch) -> N
     )
     delivery = _wire(monkeypatch, _Storage())
 
-    with pytest.raises(Conflict, match='均已收集完成'):
+    with pytest.raises(Conflict, match='不存在可恢复的上传'):
         delivery.api_retry_artifact_collection(F.actor(7401), str(job.id))
 
 

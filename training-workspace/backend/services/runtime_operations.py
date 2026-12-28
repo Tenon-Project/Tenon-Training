@@ -237,6 +237,7 @@ class WorkspaceRuntimeOperationService:
         capability_service,
         start_cleanup_repository: WorkspaceRuntimeStartCleanupRepository,
         delete_volume: Callable[[dict[str, object]], object] | None = None,
+        reclaim_private_points: Callable[[dict[str, object]], None] | None = None,
         revoke_deploy_key: Callable[[dict[str, object]], object] | None = None,
         revoke_legacy_credential: Callable[[dict[str, object]], object] | None = None,
         delete_secret: Callable[[str, str], object] | None = None,
@@ -271,6 +272,7 @@ class WorkspaceRuntimeOperationService:
         self._stop_runtime = stop_runtime
         self._cancel_runtime_start = cancel_runtime_start
         self._delete_volume = delete_volume
+        self._reclaim_private_points = reclaim_private_points
         self._revoke_deploy_key = revoke_deploy_key
         self._revoke_legacy_credential = revoke_legacy_credential
         self._delete_secret = delete_secret
@@ -626,6 +628,10 @@ class WorkspaceRuntimeOperationService:
             if fence is not None and any(checkpoint[field] != lease[field] for field in ('lease_id', 'fencing_epoch', 'placement_version')):
                 raise WorkspaceConflictError('stop Runtime checkpoint differs')
         reason = str((operation.get("request_json") or {}).get("reason") or "user_requested")
+        if isinstance(request, Mapping) and request.get('stop_allow_unsaved') is True:
+            if reason != 'user_requested' or type(operation.get('actor_user_id')) is not int or operation['actor_user_id'] < 1 or not authority_hash:
+                raise WorkspaceProtocolError('confirmed stop is missing its user intent')
+            reason = 'user_confirmed'
         if reason == 'membership_changed':
             reason = 'security_update'
         elif reason == 'storage_recovery_ready':
@@ -713,6 +719,8 @@ class WorkspaceRuntimeOperationService:
         if "approved_project_delete" in (operation.get("request_json") or {}):
             from .project_delete import reclaim_recovery_points
             reclaim_recovery_points(workspace, operation)
+        elif self._reclaim_private_points is not None:
+            self._reclaim_private_points(workspace)
         deleted = self._delete_volume({
             "schema_version": 1, "workspace_id": workspace["id"],
             "volume_ref": workspace["volume_ref"],
@@ -741,10 +749,13 @@ class WorkspaceRuntimeOperationService:
             raise WorkspaceProtocolError('workspace key state is invalid')
         pending = False
         failure = None
+        revoke_actor = operation["actor_user_id"]
+        if revoke_actor == 0 and (operation.get("request_json") or {}).get("reason") == "workspace_expired":
+            revoke_actor = workspace["owner_user_id"]
         for purpose in ('interactive_git', 'training_snapshot'):
             try:
                 response = self._revoke_deploy_key({
-                    'actor': {'user_id': operation['actor_user_id']}, 'project_id': workspace['project_id'],
+                    'actor': {'user_id': revoke_actor}, 'project_id': workspace['project_id'],
                     'code_repository_id': git['code_repository_id'], 'consumer_resource_id': workspace['id'],
                     'purpose': purpose, 'reason': 'workspace deleted',
                     'access': 'write' if purpose == 'interactive_git' else 'read',
@@ -989,6 +1000,10 @@ class WorkspaceRuntimeOperationService:
                 "secret_ref": panel_ca, "mount_path": "/run/secrets/panel-public-ca.pem", "mode": 0o400,
             })
         panel_url = _runtime_panel_origin(defaults["panel_public_url"])
+        # 中央代理认证由宿主按真实 Runtime lease 签发，不使用工作区/用户 API token。
+        if urlsplit(panel_url).scheme == "https" and network["dns_policy"] == "allowlist":
+            secret_files.append({"secret_ref": f"resource-secret://package-proxy/{operation_id}",
+                                 "mount_path": "/run/secrets/workspace-pip-netrc", "mode": 0o400})
         checkout_commit = str(
             git.get("last_push_commit") or git.get("initial_commit") or ""
         )
@@ -1028,6 +1043,9 @@ class WorkspaceRuntimeOperationService:
         # The code-server extension may therefore open the same project's
         # training UI, but this identifier never grants runtime control.
         plugin_environment["SM_WORKSPACE_PROJECT_ID"] = str(workspace["project_id"])
+        # Separate, signed capability; never expand the template host×port set.
+        if network["dns_policy"] == "allowlist":
+            plugin_environment["SM_WORKSPACE_PUBLIC_WEB_EGRESS"] = "1"
         if self._presign_extension_artifact is not None:
             extension_environment, extension_secrets = self._extension_environment(
                 workspace=workspace,

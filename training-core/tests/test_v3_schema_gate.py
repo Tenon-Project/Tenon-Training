@@ -30,12 +30,34 @@ def _previous_migration_stem(migrations: list[Path], migration: Path) -> str:
     return migrations[index - 1].stem
 
 
+def _remove_after_0068_additions(by_name: dict[str, dict[str, object]]) -> None:
+    """Reverse explicit, later additive migrations for the historical schema tests."""
+    # 0082: nullable multi-pool binding. 0080: native SSH synchronization.
+    by_name['Project']['fields'].pop('default_resource_pools_json')
+    if 'GitSshKey' in by_name:
+        for field in ('sync_state', 'native_key_id'):
+            by_name['GitSshKey']['fields'].pop(field)
+    # 0078/0079: project deletion intent and progress; 0077: reliable log state.
+    for model in ('ProjectDeletionIntent', 'TrainingReliableOutputCursor', 'TrainingReliableOutputReceipt'):
+        by_name.pop(model)
+    # 0076: external import target and first-branch bootstrap metadata.
+    for field in ('target_dataset_id', 'target_branch_id', 'source_version_id', 'bootstrap_main'):
+        by_name['DatasetExternalImportLease']['fields'].pop(field)
+    # 0072–0075: import target labels, dismissal and cancellation, supersession and result identity.
+    if 'DatasetImportJob' in by_name:
+        for field in ('dataset_name', 'version_label', 'dismissed', 'card_cancelled',
+                      'superseded_by_id', 'dataset_version_id', 'target_dataset_id',
+                      'target_branch_id', 'source_version_id', 'result_status'):
+            by_name['DatasetImportJob']['fields'].pop(field)
+
+
 def _models_at_0051() -> list[dict[str, object]]:
     from src.apps.plugin.core.database import normalize_database_models
     from backend.model_definitions import DATABASE_MODELS
 
     models = normalize_database_models(DATABASE_MODELS)
     by_name = {model['name']: model for model in models}
+    _remove_after_0068_additions(by_name)
     by_name.pop('DatasetBlobGrant')
     by_name.pop('DatasetUploadOperation')
     by_name.pop('ManagedCodeRepositoryOperation')
@@ -2085,6 +2107,8 @@ def test_managed_repository_and_snapshot_migrations_are_exact(tmp_path, filename
     assert assignments['OPERATIONS'] == operations
     expected = {model['name']: model for model in normalize_database_models(DATABASE_MODELS)}
     number = int(filename[:4])
+    assert number <= 68  # this table covers the historical 0052–0068 series
+    _remove_after_0068_additions(expected)
     # 0068 起调度器子包（原 training-scheduler 插件，2026-12 并入 training-core）
     # 的 15 张模型表由同一迁移链物化，快照必须包含它们的完整定义。
     if number >= 68:
@@ -2160,6 +2184,31 @@ def test_managed_repository_and_snapshot_migrations_are_exact(tmp_path, filename
     shutil.copy2(migration, directory / filename)
     assert generate_plugin_model_migration('training-core', tmp_path, expected_state) == ''
     assert list(directory.iterdir()) == [directory / filename]
+
+
+def test_project_multiple_resource_pool_migration_is_exact_and_generator_is_idempotent(tmp_path):
+    from src.apps.plugin.core.database import normalize_database_models
+    from src.apps.plugin.core.migrations import _safe_model_state, build_model_migration_operations, generate_plugin_model_migration
+    from backend.model_definitions import DATABASE_MODELS
+    from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS
+
+    migration_dir = Path(__file__).resolve().parents[1] / 'backend' / 'plugin_migrations'
+    prior, current = next(migration_dir.glob('0081_auto_*.py')), next(migration_dir.glob('0082_auto_*.py'))
+    old = _migration_assignments(prior)['PLUGIN_MODEL_STATE']
+    migration = _migration_assignments(current)
+    expected = _safe_model_state(DATABASE_MODELS + SCHEDULER_DATABASE_MODELS)
+    assert normalize_database_models(migration['PLUGIN_MODEL_STATE']) == normalize_database_models(expected)
+    assert migration['DEPENDENCIES'] == [prior.stem]
+    assert migration['OPERATIONS'] == [{'operation': 'add_field', 'model': 'Project', 'field': 'default_resource_pools_json'}]
+    assert migration['PLUGIN_MODEL_STATE'] == expected
+    assert build_model_migration_operations(old, expected) == migration['OPERATIONS']
+    project = next(model for model in expected if model['name'] == 'Project')
+    assert project['fields']['default_resource_pools_json'] == {'type': 'json', 'null': True}
+    target = tmp_path / 'backend' / 'plugin_migrations'
+    target.mkdir(parents=True)
+    shutil.copy2(current, target / current.name)
+    assert generate_plugin_model_migration('training-core', tmp_path, expected) == ''
+    assert list(target.iterdir()) == [target / current.name]
 
 
 def test_dispatch_durable_field_definitions_build_exact_django_fields():

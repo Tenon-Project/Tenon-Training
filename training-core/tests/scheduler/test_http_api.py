@@ -1102,3 +1102,215 @@ def test_gpu_inventory_returns_numeric_memory_gb():
     assert isinstance(node['total_gpus'], int)
     assert isinstance(node['idle_gpus'], int)
     assert isinstance(data['last_sync_at'], str) and data['last_sync_at']
+
+
+@pytest.mark.security
+def test_queue_detail_link_requires_job_read_and_project_membership():
+    """Real queue and detail HTTP routes: global job read and resource ACL are both mandatory."""
+    from decimal import Decimal
+    from django.utils import timezone
+
+    scheduler_read = 'plugin.training-core.training.scheduler.read'
+    job_read = 'plugin.training-core.job.read'
+    member_token = _token_with_permissions('queue-link-member', (scheduler_read, job_read))
+    scheduler_only_token = _token_with_permissions('queue-link-scheduler-only', (scheduler_read,))
+    outsider_token = _token_with_permissions('queue-link-outsider', (scheduler_read, job_read))
+    member = _user('queue-link-member')
+    scheduler_only = _user('queue-link-scheduler-only')
+    admin = _user('queue-link-system-admin')
+    group, _ = PermissionGroup.objects.get_or_create(key='super_admin', defaults={'name': 'super_admin', 'builtin': True, 'disable': False})
+    UserGroupMembership.objects.get_or_create(user=admin, group=group)
+    invalidate_user_permissions(admin.id)
+    admin_token = generate_access_token(admin.id, admin.userName)
+    project = _model('Project').objects.create(name='queue link', slug='queue-link-test', owner_user_id=member.id,
+        budget_source_user_id=member.id, created_by_id=member.id)
+    _model('ProjectMember').objects.create(project_id=project.id, user_id=member.id, role='owner')
+    _model('ProjectMember').objects.create(project_id=project.id, user_id=scheduler_only.id, role='viewer')
+    exp = _model('Experiment').objects.create(project_id=project.id, name='queue link', created_by_id=member.id)
+    env = _model('EnvPreset').objects.create(project_id=project.id, name='queue link environment')
+    version = _model('EnvPresetVersion').objects.create(preset_id=env.id, project_id=project.id, version=1,
+        kind='docker', spec_json={'kind':'docker','docker_image':'python:3.13'}, created_by_id=member.id)
+    job = _model('TrainingJob').objects.create(id=uuid.uuid4(), experiment_id=exp.id, project_id=project.id,
+        submitted_by_user_id=member.id, state='queued', gpu_request_json={'kind':'gpu','count':1,'vendor':'nvidia','model':'Tesla P4','min_memory_gb':0},
+        estimated_gpu_hours=Decimal('1'), reserved_gpu_hours=Decimal('1'), max_runtime_seconds=3600,
+        env_preset_version_id=version.id, dataset_version_ids_json=[], entrypoint='train.py', args_json=[], env_vars_json={},
+        repro_bundle_json={}, assigned_node_uuids_json=[], assigned_gpu_alloc_ids_json=[], state_changed_at=timezone.now(),
+        idempotency_key=f'queue-link-{uuid.uuid4().hex}')
+    _model('QueueEntry').objects.create(job_id=job.id, state=_model('QueueEntry').STATE_WAITING, priority=7)
+    client = Client()
+    for token, allowed in ((admin_token, True), (member_token, True), (scheduler_only_token, False)):
+        response = _get(client, '/api/plugins/training-core/queue', token)
+        assert response.status_code == 200, response.content
+        row, = response.json()['data']['list']
+        assert row['job_id'] == str(job.id)
+        assert row['can_open_job_detail'] is allowed, row
+        detail = _get(client, f'/api/plugins/training-core/jobs/{job.id}', token)
+        assert detail.status_code == (200 if allowed else 403), detail.content
+    outsider_queue = _get(client, '/api/plugins/training-core/queue', outsider_token)
+    assert outsider_queue.status_code == 200 and outsider_queue.json()['data']['list'] == []
+    outsider_detail = _get(client, f'/api/plugins/training-core/jobs/{job.id}', outsider_token)
+    assert outsider_detail.status_code == 403
+    # A queue-only observer must never receive user-controlled names, commands, raw diagnostics or project IDs.
+    observer = _get(client, '/api/plugins/training-core/queue', scheduler_only_token).json()['data']['list'][0]
+    assert not {'entrypoint','job_name','project_name','project_id','experiment_name','experiment_id','last_error','args','env_vars','repro_bundle'} & observer.keys()
+    assert observer['gpu_request'] == {'kind':'gpu','count':1,'vendor':'nvidia','model':'Tesla P4'}
+    for token in (member_token, scheduler_only_token, outsider_token):
+        assert _post(client, f'/api/plugins/training-core/queue/{job.id}/priority', {'priority': 1}, token).status_code == 403
+        assert _post(client, f'/api/plugins/training-core/queue/{job.id}/requeue', {}, token).status_code == 403
+        assert _post(client, f'/api/plugins/training-core/queue/{job.id}/cancel', {}, token).status_code == 403
+
+
+@pytest.mark.security
+def test_queue_stream_ticket_real_sse_user_scope_and_default_hidden_dashboard():
+    from urllib.parse import urlsplit
+    from src.apps.plugin.core.realtime_stream_policy import compile_effective_stream_policies
+    from training_core_manifest_utils import effective_manifest
+    scheduler_read='plugin.training-core.training.scheduler.read'
+    reader_token = _token_with_permissions('queue-sse-reader', (scheduler_read,))
+    denied_token = _token_with_permissions('queue-sse-denied', ('plugin.training-core.job.read',))
+    admin = _user('queue-sse-admin')
+    group, _ = PermissionGroup.objects.get_or_create(key='super_admin', defaults={'name':'super_admin','builtin':True,'disable':False})
+    UserGroupMembership.objects.get_or_create(user=admin,group=group)
+    invalidate_user_permissions(admin.id)
+    admin_token = generate_access_token(admin.id,admin.userName)
+    queue_path='/api/plugins/training-core/queue/telemetry-stream-ticket'
+    client=Client()
+    assert _post(client,queue_path,{},denied_token).status_code==403
+    assert _post(client,queue_path,{'user_id':admin.id},reader_token).status_code==400
+    assert _post(client,queue_path+'?project_id=x',{},reader_token).status_code==400
+    reader_response=_post(client,queue_path,{},reader_token)
+    assert reader_response.status_code==200, reader_response.content
+    ticket=reader_response.json()['data']; own_id=_user('queue-sse-reader').id
+    assert ticket['stream_id']==f'users/{own_id}/queue-telemetry'
+    parsed=urlsplit(ticket['url']); assert 'ws_ticket=' in parsed.query
+    bad_path=parsed.path.replace(f'users/{own_id}/queue-telemetry',f'users/{admin.id}/queue-telemetry')
+    assert client.get(bad_path+'?'+parsed.query).status_code==403
+    assert client.get(parsed.path+'?'+parsed.query).status_code==403
+    parsed=urlsplit(_post(client,queue_path,{},reader_token).json()['data']['url'])
+    response=client.get(parsed.path+'?'+parsed.query, HTTP_ACCEPT='text/event-stream')
+    assert response.status_code==200 and response.streaming
+    response.close()
+    # A stream is owner/path bound; consuming its ticket a second time fails.
+    assert client.get(parsed.path+'?'+parsed.query, HTTP_ACCEPT='text/event-stream').status_code==403
+    admin_response=_post(client,queue_path,{},admin_token)
+    assert admin_response.status_code==200, admin_response.content
+    assert admin_response.json()['data']['stream_id']=='queue/admin-telemetry'
+    parsed=urlsplit(admin_response.json()['data']['url'])
+    response=client.get(parsed.path+'?'+parsed.query, HTTP_ACCEPT='text/event-stream')
+    assert response.status_code==200 and response.streaming
+    response.close()
+    # Legacy dashboard metadata agrees with the modern opt-in grid. Actual HTTP loader/registry.
+    dashboard=_get(client,'/api/plugins/dashboard/layout',admin_token)
+    assert dashboard.status_code==200,dashboard.content
+    data=dashboard.json()['data']
+    widget,=[item for item in data['modules'] if item.get('component_name')=='PersonalQuotaCard' or 'PersonalQuotaCard' in item.get('module_id','')]
+    assert widget['dashboard']['default_hidden'] is True
+    layout,=[item for item in data['layout'] if item['module_id']==widget['module_id']]
+    assert layout['hidden'] is True
+    # Explicit saved choice overrides the newly hidden default without losing users' configurations.
+    update=client.put('/api/plugins/dashboard/layout',data=json.dumps({'modules':[{'module_id':widget['module_id'],'hidden':False,'size':layout['size'],'order':layout['order']}]}),content_type='application/json',HTTP_AUTHORIZATION=f'Bearer {admin_token}')
+    assert update.status_code==200,update.content
+    reloaded=_get(client,'/api/plugins/dashboard/layout',admin_token).json()['data']
+    assert next(item for item in reloaded['layout'] if item['module_id']==widget['module_id'])['hidden'] is False
+
+
+def test_persisted_v2_stream_contract_upgrade_real_loader_and_old_ticket(monkeypatch):
+    """A production-like upgrade starts with an existing v2 DB fence, not a clean DB."""
+    from copy import deepcopy
+    from urllib.parse import urlsplit
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+    from src.apps.plugin import startup
+    from src.apps.plugin.core.realtime_stream_contract import assert_stream_contract_current, persist_stream_contract
+    from src.apps.plugin.core.realtime_stream_policy import compile_effective_stream_policies, StreamPolicyError
+    from src.apps.plugin.core.realtime_stream_adapter import RealtimeStreamPortAdapter
+    from src.apps.plugin.models import PluginStreamAuthorizationContract
+    from src.apps.plugin.ports.command import ActorContext
+    from src.apps.plugin.ports.realtime import StreamSpec
+    migration_module = import_module('src.apps.plugin.migrations.0037_training_log_stream_authorization_contract')
+    # Transactional fixtures may flush durable rows between tests while the
+    # in-process plugin registry stays loaded. Restore this fixture through the
+    # real cold loader rather than fabricating a current contract.
+    if not PluginStreamAuthorizationContract.objects.filter(plugin__name='training-core').exists():
+        plugin_manager._loader.unload_plugin('training-core', sandbox_disabled=False)
+        PluginModel.objects.filter(name='training-core').update(status='enabled', error_message='')
+        plugin_manager.load_plugin('training-core')
+    registry = plugin_manager.registry
+    ctx = registry.get_context('training-core')
+    candidate_manifest = ctx.manifest
+    candidate_policy = registry.get_stream_authorization('training-core')
+    old_manifest = deepcopy(candidate_manifest)
+    old_manifest['stream_authorization'] = [dict(rule) for rule in old_manifest['stream_authorization']
+        if rule['path'] not in ('users/<positive_int:user_id>/queue-telemetry', 'queue/admin-telemetry',
+                               'jobs/<uuid:job_id>/stdout', 'jobs/<uuid:job_id>/stderr')]
+    for rule in old_manifest['stream_authorization']:
+        if rule['path'] == 'jobs/<uuid:job_id>/all':
+            rule['binding'] = 'bound_only'
+    old_policy = compile_effective_stream_policies('training-core', old_manifest,
+        effective_permissions=frozenset(ctx.permissions),
+        registered_api_names=frozenset(registry.get_all_plugin_apis()['training-core']))
+    assert set(old_policy.contract_fingerprints()) == migration_module._V2
+    assert set(candidate_policy.contract_fingerprints()) == migration_module._V3
+    contract = PluginStreamAuthorizationContract.objects.get(plugin__name='training-core')
+    # The fixture begins with current source loaded; roll only this disposable DB
+    # and pinned context back to the exact archived v2 state before testing upgrade.
+    contract.fingerprints = list(old_policy.contract_fingerprints())
+    contract.save(update_fields=['fingerprints'])
+    ctx.manifest = old_manifest
+    ctx._stream_authorization = old_policy
+    monkeypatch.setattr(startup, '_plugins_loaded', True)
+    assert_stream_contract_current(old_policy)
+    with pytest.raises(StreamPolicyError, match='removed or changed'):
+        persist_stream_contract(candidate_policy)
+    job_id = str(uuid.uuid4())
+    local = f'jobs/{job_id}/all'
+    assert old_policy.resolve(local) is None
+    assert old_policy.resolve(local, has_binding=True) == candidate_policy.resolve(local, has_binding=True)
+    user = _user('old-stream-unprivileged')
+    adapter = RealtimeStreamPortAdapter()
+    stream = 'plugin/training-core/' + local
+    actor = ActorContext(user_id=user.id)
+    adapter.open_stream('training-core', StreamSpec(stream, actor, transport='sse', shared=True))
+    try:
+        # A genuine unbound pre-upgrade ticket has no stream policy fingerprint.
+        old_ticket = adapter.issue_subscription_ticket('training-core', stream, actor)
+        before_ticket = adapter.issue_subscription_ticket('training-core', stream, actor)
+        before = urlsplit(before_ticket.url)
+        response = Client().get(before.path+'?'+before.query, HTTP_ACCEPT='text/event-stream')
+        assert response.status_code == 200 and response.streaming
+        response.close()
+        # Execute the actual RunPython migration on historical 0036 apps through
+        # Django's migration operation, rather than editing the successor fence.
+        executor = MigrationExecutor(connection)
+        historical = executor.loader.project_state([('plugin', '0036_host_grant_installation')])
+        migration = executor.loader.get_migration('plugin', '0037_training_log_stream_authorization_contract')
+        with connection.schema_editor() as editor:
+            migration.apply(historical, editor)
+        contract.refresh_from_db()
+        assert contract.fingerprints == list(candidate_policy.contract_fingerprints())
+        with pytest.raises(StreamPolicyError, match='contract changed'):
+            assert_stream_contract_current(old_policy)
+        with pytest.raises(StreamPolicyError, match='removed or changed'):
+            persist_stream_contract(old_policy)
+        # The real new loader admits the persisted successor and the HTTP path
+        # reauthorizes an unconsumed old ordinary ticket, refusing this actor.
+        ctx.manifest = candidate_manifest
+        ctx._stream_authorization = candidate_policy
+        plugin_manager._loader.unload_plugin('training-core', sandbox_disabled=False)
+        PluginModel.objects.filter(name='training-core').update(status='enabled', error_message='')
+        plugin_manager.load_plugin('training-core')
+        assert_stream_contract_current(registry.get_stream_authorization('training-core'))
+        parsed = urlsplit(old_ticket.url)
+        denied = Client().get(parsed.path+'?'+parsed.query, HTTP_ACCEPT='text/event-stream')
+        assert denied.status_code == 403 and b'stream authorization denied' in denied.content
+        token = _token_with_permissions('new-queue-stream-reader', ('plugin.training-core.training.scheduler.read',))
+        fresh = _post(Client(), '/api/plugins/training-core/queue/telemetry-stream-ticket', {}, token)
+        assert fresh.status_code == 200, fresh.content
+        parsed = urlsplit(fresh.json()['data']['url'])
+        response = Client().get(parsed.path+'?'+parsed.query, HTTP_ACCEPT='text/event-stream')
+        assert response.status_code == 200 and response.streaming
+        response.close()
+    finally:
+        ctx.manifest = candidate_manifest
+        ctx._stream_authorization = candidate_policy
+        adapter.close_stream('training-core', stream)

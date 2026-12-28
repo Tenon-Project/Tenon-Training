@@ -309,3 +309,72 @@ def test_real_stop_rejects_new_control_lease_before_dispatch(workspace_database)
         cancel=lambda command: pytest.fail('must never cancel unrelated lease'))
     with pytest.raises(WorkspaceConflictError, match='Runtime lease differs'):
         runtime.process(dispatch[-1])
+
+
+def test_real_private_editor_same_generation_concurrent_ensure_deduplicates(workspace_database, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+    from django.db import close_old_connections
+    from backend.dtos import ActorContext, RuntimePoolPolicy
+    from backend.repositories import WorkspaceAccessRepository, WorkspaceLifecycleRepository
+    from backend.services.access import WorkspaceAccessService
+    from backend.services.editor_repository import EditorRepository
+    from backend.services.lifecycle import WorkspaceLifecycleService
+
+    project, pool, template, repository = (str(uuid4()) for _ in range(4))
+    now = datetime.now(timezone.utc)
+    workspace_database["WorkspaceRuntimeTemplateVersion"].objects.create(
+        id=template, name="lineage-template", version=1, repository_version=1,
+        image_digest="sha256:" + "a" * 64, extension_digest="", architectures_json=["x86_64"],
+        runtime_defaults_json={"inodes_logical_limit": 4096}, config_schema_version=1,
+        volume_schema_version=1, attestation_hash="c" * 64,
+        signature_ref="resource-release://release-key/code-server",
+        sbom_ref="minio-object://workspace-sbom/code-server.json", verified_at=now,
+        vulnerability_state="clean", rollout_state="active")
+    selected = EditorRepository.parse({
+        "project_id": project, "repository_id": repository, "user_id": 7, "membership_version": 1,
+        "name": "classifier", "url": "ssh://git@git.example.test/team/classifier.git",
+        "web_url": "https://git.example.test/team/classifier", "default_branch": "main",
+    }, project_id=project, user_id=7)
+    pools = [{"id": pool, "name": "default", "target_kind": "fixed_node", "storage_mode": "node_local",
+              "architectures": ["x86_64"], "health": "healthy", "draining": False, "available": True}]
+    simultaneous = Barrier(2)
+    lock = Lock()
+    submitted = []
+    original = WorkspaceAccessService.create_workspace
+
+    def concurrent_create(self, actor, **kwargs):
+        with lock:
+            submitted.append(kwargs["value"]["idempotency_key"])
+        simultaneous.wait(timeout=10)
+        return original(self, actor, **kwargs)
+
+    monkeypatch.setattr(WorkspaceAccessService, "create_workspace", concurrent_create)
+
+    def ensure():
+        close_old_connections()
+        try:
+            data = DataClient(_Gateway())
+            service = WorkspaceAccessService(
+                WorkspaceAccessRepository(data),
+                lifecycle=WorkspaceLifecycleService(WorkspaceLifecycleRepository(data)),
+                resolve_project_role=lambda _actor, _project: "admin",
+                resolve_editor_repository=lambda _project, _user, _selected: selected,
+                list_runtime_pools=lambda _actor: pools,
+                runtime_pool_policy=RuntimePoolPolicy(allowed_target_kinds=frozenset({"fixed_node"}),
+                    default_pool_id=pool, allow_project_pool_selection=False),
+                require_code_access=lambda _project, _user: 1)
+            return service.ensure_private_editor(ActorContext(user_id=7, username="user-7", is_superuser=False),
+                project_id=project, repository_id=repository)
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(ensure) for _ in range(2)]
+        results = [future.result(timeout=20) for future in futures]
+    assert len(submitted) == 2 and submitted[0] == submitted[1]
+    assert results[0]["workspace"]["id"] == results[1]["workspace"]["id"]
+    assert workspace_database["Workspace"].objects.count() == 1
+    assert workspace_database["WorkspaceOperation"].objects.filter(kind="create").count() == 1
+    assert workspace_database["WorkspaceReservation"].objects.count() == 1
+    assert workspace_database["WorkspaceGitBinding"].objects.count() == 1

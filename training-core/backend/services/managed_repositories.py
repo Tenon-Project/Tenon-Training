@@ -48,6 +48,15 @@ def _enqueue(plugin, record: ManagedRepositoryOperation, *, delay: int = 0) -> N
         Log.warning(f'[training-core/managed-repository] enqueue deferred operation={record.id} error={type(error).__name__}')
 
 
+def _notify_code_updated(record: ManagedRepositoryOperation) -> None:
+    """仓库状态已提交，立即通知项目视图；持久 Outbox 仍负责补投。"""
+    try:
+        from .view_realtime_stream import publish_project_update
+        publish_project_update(record.project_id, kind='code')
+    except Exception as error:
+        Log.debug(f'[training-core/managed-repository] code view update deferred error={type(error).__name__}')
+
+
 def capabilities(actor: ActorContext, *, project_id: str) -> dict[str, object]:
     plugin = _require_plugin()
     project_id = canonical_id(project_id)
@@ -90,6 +99,7 @@ def retry(actor: ActorContext, *, project_id: str, operation_id: str, expected_v
     if not capabilities(actor, project_id=project_id)['available']:
         raise UpstreamUnavailable(code='training.repository.provider_unavailable')
     record = repository.retry(operation_id, user_id=actor.user_id, expected_version=positive(expected_version))
+    _notify_code_updated(record)
     _enqueue(plugin, record)
     return record.public()
 
@@ -126,14 +136,18 @@ def worker(plugin, payload: object) -> dict[str, object]:
         version = positive(result['membership_version'])
         if not result['ready']:
             return _requeue(plugin, repository, record)
-        return repository.complete(record, membership_version=version).public()
+        completed = repository.complete(record, membership_version=version)
+        _notify_code_updated(completed)
+        return completed.public()
     except Conflict as error:
         if error.code == 'training.repository.membership_changed':
             return _requeue(plugin, repository, record)
         if error.code == 'training.repository.operation_changed':
             return {'state': 'superseded'}
         try:
-            return repository.fail(record, code='project_unavailable' if error.code in {'training.repository.project_archived', 'training.repository.project_not_found'} else 'provisioning_failed').public()
+            failed = repository.fail(record, code='project_unavailable' if error.code in {'training.repository.project_archived', 'training.repository.project_not_found'} else 'provisioning_failed')
+            _notify_code_updated(failed)
+            return failed.public()
         except Conflict:
             return {'state': 'superseded'}
     except (TrainingCoreError, PluginError, PermissionError, LookupError, ValueError) as error:
@@ -158,7 +172,9 @@ def worker(plugin, payload: object) -> dict[str, object]:
         else:
             return _requeue(plugin, repository, record)
         try:
-            return repository.fail(record, code=reason).public()
+            failed = repository.fail(record, code=reason)
+            _notify_code_updated(failed)
+            return failed.public()
         except Conflict:
             return {'state': 'superseded'}
 
@@ -189,6 +205,7 @@ def reconcile(plugin, payload: object) -> dict[str, int]:
             continue
         candidate = repository.get(record.id)
         if candidate is not None:
+            _notify_code_updated(candidate)
             candidates.append(candidate)
             revived += 1
     for record in candidates:

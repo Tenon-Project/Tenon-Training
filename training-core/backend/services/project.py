@@ -283,6 +283,7 @@ project_list_summaries = _operations.project_list_summaries
 
 project_resource_pool_options = _operations.project_resource_pool_options
 update_project_resource_pool = _operations.update_project_resource_pool
+update_project_resource_settings = _operations.update_project_resource_settings
 
 
 get_project_for_user = _operations.get_project_for_user
@@ -318,6 +319,7 @@ __all__ = (
     'project_list_summaries',
     'project_resource_pool_options',
     'update_project_resource_pool',
+    'update_project_resource_settings',
     'get_project_for_user',
     'project_delete_preview',
     'delete_project',

@@ -11,8 +11,9 @@ from src.plugin_sdk.errors import PluginConflictError
 from src.plugin_sdk.time import system_now
 
 from ..dtos import ActorContext
+from ..resource_pool_bindings import normalize_pool_slug, normalize_pool_slugs
 from ..exceptions import (
-    ApprovalPending, ApprovalRejected, Conflict, IDORError, InsufficientUserQuota, NotFound, ValidationError,
+    ApprovalPending, ApprovalRejected, Conflict, Forbidden, IDORError, InsufficientUserQuota, NotFound, ValidationError,
 )
 from ..models import ProjectRole
 from ..repositories.project_management import (
@@ -65,6 +66,12 @@ def _require_admin(repository, project, actor: ActorContext) -> str:
     return role
 
 
+def _require_system_quota_admin(actor: ActorContext) -> None:
+    """Project administrators are not system administrators."""
+    if not actor.is_superuser:
+        raise Forbidden('仅系统管理员可以配置项目额度')
+
+
 def _require_assignable_member_role(project, user_id: int, current, role: str) -> None:
     if (project.owner_user_id == user_id or current is not None and current.role == ProjectRole.OWNER) and role != ProjectRole.OWNER:
         raise Conflict('项目所有者角色不可直接修改')
@@ -102,13 +109,15 @@ def create_project(
     facade._require_actor(actor)
     clean_name = _validated_project_name(name)
     pool_total = facade._C.to_decimal(pool_total_gpu_hours)
-    if pool_total < 0:
-        raise ValidationError('pool_total_gpu_hours 不能为负')
+    if not pool_total.is_finite() or pool_total < 0 or pool_total >= Decimal('1e12') or pool_total.as_tuple().exponent < -6:
+        raise ValidationError('配额应为非负数，整数最多 12 位，小数最多 6 位')
+    if pool_total != 0:
+        _require_system_quota_admin(actor)
     threshold = _agent_threshold(agent_auto_approve_threshold_gpu_hours)
     write_key = str(idempotency_key or '').strip() or f'project-create:{uuid.uuid4()}'
     try:
         value = repo().create_project(
-            actor_user_id=actor.user_id, enforce_quota=not actor.is_superuser,
+            actor_user_id=actor.user_id, enforce_quota=not actor.is_superuser and pool_total > 0,
             idempotency_key=write_key,
             values={
                 'name': clean_name, 'slug': slug, 'description': description,
@@ -191,82 +200,28 @@ def project_resource_pool_options(actor: ActorContext, project_id: str):
 
 
 def update_project_resource_pool(
-    actor: ActorContext,
-    project_id: str,
-    *,
-    resource_pool_slug: str | None,
+    actor: ActorContext, project_id: str, *, resource_pool_slug: str | None,
 ):
-    """原子绑定/解绑项目默认资源池，并保留 Scheduler 名称快照。"""
-
+    """Legacy singleton entry; never silently replace a multi-pool binding."""
     facade._require_actor(actor)
-    if resource_pool_slug is not None:
-        resource_pool_slug = resource_pool_slug.strip()
-        if (
-            not resource_pool_slug
-            or len(resource_pool_slug) > 64
-            or any(
-                not (character.isalnum() or character in {'_', '-'})
-                for character in resource_pool_slug
-            )
-        ):
-            raise ValidationError('资源池标识无效')
     repository = repo()
     project = repository.project(project_id)
     if project is None:
         raise NotFound('项目不存在')
     _require_admin(repository, project, actor)
-
-    pool_name = ''
-    if resource_pool_slug is not None:
-        options = list_resource_pool_assignment_options(actor)
-        option = next(
-            (item for item in options if item.slug == resource_pool_slug),
-            None,
-        )
-        if option is None or not option.enabled:
-            raise NotFound('资源池不存在、已停用或当前不可绑定')
-        pool_name = option.name
-
-    if (
-        project.default_resource_pool_slug == (resource_pool_slug or '')
-        and project.default_resource_pool_name == pool_name
-    ):
-        return project.to_dto()
-
-    changes = {
-        'default_resource_pool_slug': resource_pool_slug or '',
-        'default_resource_pool_name': pool_name,
-    }
-    try:
-        updated = repository.update_project_with_event(
-            project,
-            changes,
-            event_type='training.project.resource_pool.updated',
-            event_generation=project.version,
-            payload={
-                'project_id': project.id,
-                'previous_resource_pool_slug': project.default_resource_pool_slug,
-                'resource_pool_slug': resource_pool_slug or '',
-                'resource_pool_name': pool_name,
-            },
-        )
-    except PluginConflictError as exc:
-        raise Conflict('项目资源池已被其他请求修改，请重试') from exc
-    facade._emit_pool_audit(
-        'training.project.resource_pool.update',
-        actor,
-        (
-            f'project_id={updated.id}; previous_slug={project.default_resource_pool_slug}; '
-            f'slug={updated.default_resource_pool_slug}; name={updated.default_resource_pool_name}'
-        ),
+    if len(project.resource_pool_slugs) > 1:
+        raise Conflict('项目已绑定多个资源池，请使用多选设置页面')
+    return update_project_resource_settings(
+        actor, project_id, resource_pool_slug=resource_pool_slug,
+        expected_resource_pool_slug=project.default_resource_pool_slug or None,
     )
-    return updated.to_dto()
 
 
 def update_project_pool(
     actor: ActorContext, project_id: str, *, new_pool_total_gpu_hours: Decimal,
 ):
     facade._require_actor(actor)
+    _require_system_quota_admin(actor)
     new_total = facade._C.to_decimal(new_pool_total_gpu_hours)
     if new_total < 0:
         raise ValidationError('pool_total_gpu_hours 不能为负')
@@ -299,10 +254,130 @@ def update_project_pool(
     return project.to_dto()
 
 
+def update_project_resource_settings(
+    actor: ActorContext, project_id: str, *,
+    resource_pool_slug=_UNSET, expected_resource_pool_slug=_UNSET,
+    resource_pool_slugs=_UNSET, expected_resource_pool_slugs=_UNSET,
+    agent_auto_approve_threshold_gpu_hours=_UNSET, expected_agent_threshold=_UNSET,
+    new_pool_total_gpu_hours=_UNSET, expected_pool_total_gpu_hours=_UNSET,
+):
+    """Validate every requested change before a single optimistic transaction."""
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    pairs = (
+        (resource_pool_slug, expected_resource_pool_slug),
+        (resource_pool_slugs, expected_resource_pool_slugs),
+        (agent_auto_approve_threshold_gpu_hours, expected_agent_threshold),
+        (new_pool_total_gpu_hours, expected_pool_total_gpu_hours),
+    )
+    if any((value is _UNSET) != (expected is _UNSET) for value, expected in pairs):
+        raise ValidationError('每项配置都需要同时提供原值和新值')
+    if all(value is _UNSET for value, _ in pairs):
+        raise ValidationError('没有要保存的配置')
+    if new_pool_total_gpu_hours is not _UNSET:
+        _require_system_quota_admin(actor)
+    if resource_pool_slug is not _UNSET and resource_pool_slugs is not _UNSET:
+        raise ValidationError('不能同时提交单选和多选资源池配置')
+
+    changes = {}
+    events = []
+    if resource_pool_slug is not _UNSET or resource_pool_slugs is not _UNSET:
+        previous = project.resource_pool_slugs
+        try:
+            if resource_pool_slugs is not _UNSET:
+                target = normalize_pool_slugs(resource_pool_slugs)
+                expected = normalize_pool_slugs(expected_resource_pool_slugs)
+            else:
+                if len(previous) > 1:
+                    raise Conflict('项目已绑定多个资源池，请使用多选设置页面')
+                target = () if resource_pool_slug is None else (normalize_pool_slug(resource_pool_slug.strip()) if isinstance(resource_pool_slug, str) else normalize_pool_slug(resource_pool_slug),)
+                expected = () if expected_resource_pool_slug is None else (normalize_pool_slug(expected_resource_pool_slug.strip()) if isinstance(expected_resource_pool_slug, str) else normalize_pool_slug(expected_resource_pool_slug),)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        if target != previous:
+            if expected != previous:
+                raise Conflict('项目资源池已变更，请刷新后重试')
+            options = {} if not target else {item.slug: item for item in list_resource_pool_assignment_options(actor) if item.enabled}
+            if any(slug not in options for slug in target):
+                raise NotFound('资源池不存在、已停用或当前不可绑定')
+            snapshots = [{'slug': slug, 'name': options[slug].name} for slug in target]
+            changes.update(default_resource_pool_slug=target[0] if target else '',
+                           default_resource_pool_name=snapshots[0]['name'] if snapshots else '',
+                           default_resource_pools_json=snapshots)
+            events.append(('training.project.resource_pool.updated', {
+                'project_id': project.id, 'previous_resource_pool_slug': project.default_resource_pool_slug,
+                'resource_pool_slug': changes['default_resource_pool_slug'],
+                'resource_pool_name': changes['default_resource_pool_name'],
+                'previous_resource_pool_slugs': list(previous),
+                'resource_pool_slugs': list(target),
+                'resource_pools': snapshots,
+            }))
+
+    if agent_auto_approve_threshold_gpu_hours is not _UNSET:
+        if project.archived:
+            raise Conflict('已归档项目不能修改自动审批阈值')
+        threshold = _agent_threshold(agent_auto_approve_threshold_gpu_hours)
+        expected = _agent_threshold(expected_agent_threshold)
+        previous_threshold = project.agent_auto_approve_threshold_gpu_hours
+        if threshold != previous_threshold:
+            if expected != previous_threshold:
+                raise Conflict('自动审批阈值已变更，请刷新后重试')
+            changes['agent_auto_approve_threshold_gpu_hours'] = str(threshold) if threshold is not None else None
+            events.append(('training.project.agent_threshold.updated', {
+                'project_id': project.id, 'actor_user_id': actor.user_id,
+                'previous_threshold': str(previous_threshold) if previous_threshold is not None else None,
+                'threshold': changes['agent_auto_approve_threshold_gpu_hours'],
+            }))
+
+    if new_pool_total_gpu_hours is not _UNSET:
+        def quota(value):
+            amount = facade._C.to_decimal(value)
+            if not amount.is_finite() or amount < 0 or amount >= Decimal('1e12') or amount.as_tuple().exponent < -6:
+                raise ValidationError('配额应为非负数，整数最多 12 位，小数最多 6 位')
+            return amount
+        new_total = quota(new_pool_total_gpu_hours)
+        expected = quota(expected_pool_total_gpu_hours)
+        if new_total != project.pool_total_gpu_hours:
+            if expected != project.pool_total_gpu_hours:
+                raise Conflict('项目额度已变更，请刷新后重试')
+            committed = project.pool_used_gpu_hours + project.pool_reserved_gpu_hours
+            if new_total < committed:
+                raise Conflict('pool_total_gpu_hours 不能低于已使用与已预留额度之和：'
+                               f'new_total={new_total} committed={committed}')
+            changes.update(pool_total_gpu_hours=new_total, over_committed=False)
+            if project.over_committed:
+                events.append(('training.project.over_commit_cleared', {
+                    'project_id': project.id, 'pool_total_gpu_hours': str(new_total),
+                }))
+
+    if not changes:
+        return project.to_dto()
+    try:
+        updated = repository.update_project_with_events(
+            project, changes, events=tuple(events), event_generation=project.version,
+        )
+    except PluginConflictError as exc:
+        raise Conflict('项目配置已被其他请求修改，请刷新后重试') from exc
+    if 'default_resource_pool_slug' in changes:
+        facade._emit_pool_audit('training.project.resource_pool.update', actor,
+            f'project_id={updated.id}; previous_slugs={list(project.resource_pool_slugs)}; '
+            f'slugs={list(updated.resource_pool_slugs)}')
+    if 'pool_total_gpu_hours' in changes:
+        facade._emit_pool_audit('training.project.pool.update', actor,
+            f'project_id={updated.id}; previous_total={project.pool_total_gpu_hours}; '
+            f'total={updated.pool_total_gpu_hours}')
+    return updated.to_dto()
+
+
 def preview_project_pool_update(
     actor: ActorContext, project_id: str, *, new_pool_total_gpu_hours: Decimal,
 ) -> dict:
     facade._require_actor(actor)
+    _require_system_quota_admin(actor)
     new_total = facade._C.to_decimal(new_pool_total_gpu_hours)
     if new_total < 0:
         raise ValidationError('pool_total_gpu_hours 不能为负')
@@ -314,7 +389,7 @@ def preview_project_pool_update(
     committed = project.pool_used_gpu_hours + project.pool_reserved_gpu_hours
     user_pool = repository.user_pool(project.budget_source_user_id)
     user_remaining = None
-    user_unlimited = True
+    user_unlimited = user_pool is not None and user_pool.total_gpu_hours_per_month is None
     if user_pool is not None and user_pool.total_gpu_hours_per_month is not None:
         user_unlimited = False
         user_remaining = (
@@ -331,6 +406,7 @@ def preview_project_pool_update(
         'remaining_after_update': str(new_total - committed),
         'will_be_over_committed': new_total < committed,
         'budget_source_user_id': project.budget_source_user_id,
+        'user_pool_configured': user_pool is not None,
         'user_pool_unlimited': user_unlimited,
         'user_pool_remaining_gpu_hours': (
             str(user_remaining) if user_remaining is not None else None
@@ -471,11 +547,24 @@ def project_access_summary(actor: ActorContext, project_id: str) -> dict[str, ob
     from .project_deletion_saga import project_projections
     from .. import _get_plugin
     deletion = project_projections(_get_plugin().ctx.data, actor, (project_id,))
-    return {
+    summary = {
         'current_user_role': role,
         'can_manage_project': role in {'superuser', ProjectRole.OWNER, ProjectRole.ADMIN},
+        'can_configure_project_quota': bool(actor.is_superuser and not project.archived),
         **deletion.get(project_id, {}),
     }
+    # A project role does not grant visibility into another person's budget.
+    # System administrators and the budget owner themselves may see its balance.
+    if role and (actor.is_superuser or actor.user_id == project.budget_source_user_id):
+        pool = repository.user_pool(project.budget_source_user_id)
+        if pool is None:
+            summary['budget_source_quota'] = {'state': 'unconfigured', 'remaining_gpu_hours': None}
+        elif pool.total_gpu_hours_per_month is None:
+            summary['budget_source_quota'] = {'state': 'unlimited', 'remaining_gpu_hours': None}
+        else:
+            remaining = pool.total_gpu_hours_per_month - pool.used_this_cycle - pool.reserved_this_cycle
+            summary['budget_source_quota'] = {'state': 'limited', 'remaining_gpu_hours': str(remaining)}
+    return summary
 
 
 def list_member_candidates(
@@ -641,6 +730,7 @@ def project_list_summaries(actor: ActorContext, dtos, *, include_activity_status
             },
             'current_user_role': role,
             'can_manage_project': role in {'superuser', ProjectRole.OWNER, ProjectRole.ADMIN},
+            'can_configure_project_quota': bool(actor.is_superuser and not dto.archived),
             **deletion.get(project_id, {}),
         }
     return result
@@ -962,7 +1052,7 @@ def get_user_pool_status(actor: ActorContext, target_user_id: int) -> dict:
     pool = repo().user_pool(int(target_user_id))
     if pool is None:
         result = {
-            'user_id': int(target_user_id), 'total_gpu_hours_per_month': '0',
+            'user_id': int(target_user_id), 'configured': False, 'total_gpu_hours_per_month': '0',
             'used_this_cycle': '0', 'reserved_this_cycle': '0',
             'remaining_this_cycle': '0', 'unlimited': False, 'over_quota': False,
             'near_exhausted': True, 'usage_ratio': '1.0000', 'last_reset_at': None,
@@ -974,6 +1064,7 @@ def get_user_pool_status(actor: ActorContext, target_user_id: int) -> dict:
     )
     result = _pool_result(pool)
     result.update({
+        'configured': True,
         'username': facade._username_for_user_id(pool.user_id),
         'remaining_this_cycle': (
             str(status['remaining']) if status['remaining'] is not None else None

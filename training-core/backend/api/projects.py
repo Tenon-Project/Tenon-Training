@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from src.plugin_sdk.http import HttpRequest, JsonResponse
 
-from ..exceptions import ApprovalPending, TrainingCoreError, ValidationError
+from ..exceptions import ApprovalPending, Forbidden, TrainingCoreError, ValidationError
 from ..serializers import (
     enforce_field_shape,
     parse_decimal,
@@ -22,6 +22,7 @@ from . import _helpers as H
 def _project_dto_to_response(dto, *, actor=None, identities: dict[int, dict[str, object]] | None = None):
     created_by = user_summary(dto.created_by_id) if identities is None else identities[dto.created_by_id]
     budget_source = user_summary(dto.budget_source_user_id) if identities is None else identities[dto.budget_source_user_id]
+    default_resource_pools = [{'slug': pool.slug, 'name': pool.name} for pool in dto.resource_pool_bindings]
     default_resource_pool = None
     if dto.default_resource_pool_slug:
         default_resource_pool = {
@@ -53,6 +54,7 @@ def _project_dto_to_response(dto, *, actor=None, identities: dict[int, dict[str,
         'default_resource_pool_slug': dto.default_resource_pool_slug,
         'default_resource_pool_name': dto.default_resource_pool_name,
         'default_resource_pool': default_resource_pool,
+        'default_resource_pools': default_resource_pools,
         'created_by_id': dto.created_by_id,
         'created_by': created_by,
         'created_at': dto.created_at.isoformat() if dto.created_at else None,
@@ -92,10 +94,10 @@ def create_project(request: HttpRequest) -> JsonResponse:
         body = H.parse_request_body(
             request,
             allowed={'name', 'slug', 'description', 'pool_total_gpu_hours', 'agent_auto_approve_threshold_gpu_hours', 'default_image', 'group_id'},
-            required={'name', 'pool_total_gpu_hours'},
+            required={'name'},
         )
         name = parse_str(body['name'], 'name', max_length=200)
-        pool_total = parse_decimal(body['pool_total_gpu_hours'], 'pool_total_gpu_hours', minimum=Decimal('0'))
+        pool_total = parse_decimal(body.get('pool_total_gpu_hours', '0'), 'pool_total_gpu_hours', minimum=Decimal('0'))
         threshold = parse_optional_decimal(body, 'agent_auto_approve_threshold_gpu_hours', minimum=Decimal('0'))
         slug = parse_optional_str(body, 'slug', max_length=200) or ''
         description = parse_optional_str(body, 'description', max_length=4096) or ''
@@ -215,6 +217,53 @@ def update_resource_pool(request: HttpRequest, project_id) -> JsonResponse:
             str(project_id),
             resource_pool_slug=slug,
         )
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='settings', list_kind='project')
+        return H.json_response(_project_dto_to_response(dto, actor=actor))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def update_resource_settings(request: HttpRequest, project_id) -> JsonResponse:
+    """Save the resource/scheduling form atomically with unchanged field permissions."""
+    try:
+        actor = H.require_actor(request)
+        pairs = (
+            ('resource_pool_slug', 'expected_resource_pool_slug'),
+            ('agent_auto_approve_threshold_gpu_hours', 'expected_agent_threshold'),
+            ('pool_total_gpu_hours', 'expected_pool_total_gpu_hours'),
+            ('resource_pool_slugs', 'expected_resource_pool_slugs'),
+        )
+        body = H.parse_request_body(request, allowed={name for pair in pairs for name in pair})
+        if not body or any((new in body) != (old in body) for new, old in pairs):
+            raise ValidationError('每项配置都需要同时提供原值和新值')
+        fields = {}
+        if pairs[0][0] in body:
+            for key in pairs[0]:
+                value = parse_optional_str(body, key, max_length=64)
+                if value == '':
+                    raise ValidationError('资源池标识不能为空')
+                fields[key] = value
+        if pairs[3][0] in body:
+            if pairs[0][0] in body:
+                raise ValidationError('不能同时提交单选和多选资源池配置')
+            from ..resource_pool_bindings import normalize_pool_slugs
+            try:
+                for key in pairs[3]:
+                    if type(body[key]) is not list:
+                        raise ValueError('资源池必须使用数组')
+                    fields[key] = normalize_pool_slugs(body[key])
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+        if pairs[1][0] in body:
+            if not H.has_permission(request, 'plugin.training-core.project.write'):
+                raise Forbidden('没有修改自动审批阈值的权限')
+            for key in pairs[1]:
+                fields[key] = parse_optional_decimal(body, key, minimum=Decimal('0'))
+        if pairs[2][0] in body:
+            fields['new_pool_total_gpu_hours'] = parse_decimal(body[pairs[2][0]], pairs[2][0], minimum=Decimal('0'))
+            fields[pairs[2][1]] = parse_decimal(body[pairs[2][1]], pairs[2][1], minimum=Decimal('0'))
+        dto = project_service.update_project_resource_settings(actor, str(project_id), **fields)
         from ..services.view_realtime_stream import publish_project_update
         publish_project_update(str(project_id), kind='settings', list_kind='project')
         return H.json_response(_project_dto_to_response(dto, actor=actor))

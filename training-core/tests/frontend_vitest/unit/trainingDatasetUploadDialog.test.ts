@@ -264,6 +264,59 @@ describe('DatasetUploadDialog', () => {
       vi.unstubAllGlobals()
     }
   })
+  it.each(['existing', 'acknowledgement-lost'])('resumes a verified pack without reuploading: %s', async scenario => {
+    const sent: Blob[] = []
+    class Request {
+      upload = {}
+      status = 500
+      responseText = ''
+      onload: (() => void) | null = null
+      open() {}
+      setRequestHeader() {}
+      abort() {}
+      send(blob: Blob) { sent.push(blob); queueMicrotask(() => this.onload?.()) }
+    }
+    vi.stubGlobal('XMLHttpRequest', Request)
+    const base = createPostMock()
+    const packId = 'a'.repeat(64)
+    let prepares = 0
+    let finish!: (value: unknown) => void
+    const post = vi.fn(async (url: string, body: Record<string, unknown> = {}) => {
+      if (url.endsWith('/versions/prepare-directory-files')) {
+        prepares++
+        expect(body.pack_id).toBe(packId)
+        expect(body.files).toBeUndefined()
+        return { status: 1, data: { id: packId, size_bytes: 7,
+          ...(scenario === 'existing' || prepares > 1 ? { skip_upload: true } : { presigned_put_url: 'https://storage.example.test/upload' }) } }
+      }
+      const result = await base(url, body)
+      if (url.endsWith('/versions/prepare-directory-upload')) {
+        return { status: 1, data: { ...result.data, transport: 'packed-v1', files: [{ path: 'train.json', skip_upload: false }],
+          packs: [{ id: packId, paths: ['train.json'], size_bytes: 7, upload_required: true }] } }
+      }
+      if (url.endsWith('/versions/complete-directory-upload')) {
+        expect(body.transport).toBe('packed-v1')
+        await new Promise(resolve => { finish = resolve })
+      }
+      return result
+    })
+    const { wrapper, committed } = mountHarness({ post })
+    try {
+      await wrapper.find('[data-test="dataset-upload-name"]').setValue('续传数据')
+      await attachFile(wrapper)
+      await findButtonByText(wrapper, '上传并提交').trigger('click')
+      await vi.waitFor(() => expect(typeof finish).toBe('function'))
+      await flushPromises()
+      expect(sent).toHaveLength(scenario === 'existing' ? 0 : 1)
+      expect(prepares).toBe(scenario === 'existing' ? 1 : 2)
+      expect(wrapper.find('[data-test="progress"]').attributes('data-value')).toBe('99')
+      expect(committed).not.toHaveBeenCalled()
+      finish(undefined)
+      await settleAsyncWork()
+      expect(committed).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
   it.each(['prepare', 'complete'])('等待 %s 后台操作完成后才提交版本', async phase => {
     const base = createPostMock()
     let result: unknown = null

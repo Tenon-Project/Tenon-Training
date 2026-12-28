@@ -26,6 +26,7 @@ from ..exceptions import TrainingCoreError, UnknownFieldError
 from ._helpers import (
     error_response,
     from_exception,
+    has_permission,
     has_request_body,
     json_response,
     paginated_payload,
@@ -258,13 +259,38 @@ def _handle(callable_) -> JsonResponse:
 def list_queue(request: HttpRequest) -> JsonResponse:
     def run():
         _check_query(request, frozenset())
-        snapshot = _call_scheduler("scheduler.queue.detailed_snapshot", _actor_context(request))
+        actor = _actor_context(request)
+        # Resolve the exact detail-route permission with the authenticated host
+        # principal, including wildcards and explicit denies. Do not interpret
+        # the actor's raw permission-code list as a grant for this capability.
+        job_read_permission = "plugin.training-core.job.read"
+        can_read_jobs = has_permission(request, job_read_permission)
+        permissions = tuple(code for code in actor["permissions"] if code != job_read_permission)
+        actor["permissions"] = permissions + ((job_read_permission,) if can_read_jobs else ())
+        snapshot = _call_scheduler("scheduler.queue.detailed_snapshot", actor)
+        from ..scheduler.services.plugin_apis_v3 import redact_queue_observer_item
+        items = [
+            {**item, "can_open_job_detail": True} if can_read_jobs and item.get("can_open_job_detail") is True
+            else redact_queue_observer_item(item)
+            for item in snapshot.get("items", [])
+        ]
         return json_response(_list_payload(
-            snapshot.get("items", []),
+            items,
             total=snapshot.get("total"),
             extra={"counts_by_state": snapshot.get("counts_by_state", {})},
         ))
 
+    return _handle(run)
+
+
+def get_queue_telemetry_stream_ticket(request: HttpRequest) -> JsonResponse:
+    def run():
+        from ._helpers import require_actor
+        from ..services.queue_realtime_stream import issue_queue_telemetry_stream_ticket
+        _check_query(request, frozenset())
+        if has_request_body(request):
+            _parse_body(request, allowed=set())
+        return json_response(issue_queue_telemetry_stream_ticket(require_actor(request)))
     return _handle(run)
 
 
@@ -509,9 +535,11 @@ def _project_capacity(request: HttpRequest, project_id: str | None):
         project = get_project_for_user(require_actor(request), project_id)
         # 项目维度必须按调用者可见节点过滤；默认资源池只额外收窄节点集合。
         options["project_scoped"] = True
-        pool_slug = str(project.default_resource_pool_slug or "").strip()
-        if pool_slug:
-            options["project_pool_slug"] = pool_slug
+        slugs = project.resource_pool_slugs
+        if len(slugs) > 1:
+            options["project_pool_slugs"] = list(slugs)
+        elif slugs:
+            options["project_pool_slug"] = slugs[0]
     return _call_scheduler("scheduler.cluster.capacity", _actor_context(request), **options)
 
 
@@ -612,6 +640,7 @@ __all__ = (
     "delete_resource_pool",
     "resource_pool_capacity",
     "cluster_capacity",
+    "get_queue_telemetry_stream_ticket",
     "resource_pool_allocations",
     "set_gpu_device_state",
 )

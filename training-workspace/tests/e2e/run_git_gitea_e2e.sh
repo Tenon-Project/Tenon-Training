@@ -2,7 +2,6 @@
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-repository_root=$(CDPATH= cd -- "$script_dir/../../../.." && pwd)
 image=${SM_CODE_SERVER_E2E_IMAGE:-tenon-code-server:e2e-current}
 suffix="$$-$(date +%s)"
 network="sm-git-e2e-net-$suffix"
@@ -129,7 +128,7 @@ docker run --rm \
     --entrypoint sh \
     --mount "type=volume,source=$workspace_volume,target=/workspace" \
     "$image" -ec \
-    "mkdir -p /workspace/home /workspace/project /workspace/clone-check && chown -R $coder_uid:$coder_gid /workspace"
+    "mkdir -p /workspace/home /workspace/project && chown -R $coder_uid:$coder_gid /workspace"
 
 docker run --rm \
     --network "$network" \
@@ -174,8 +173,32 @@ docker run --rm \
         git checkout main
         git tag v0.0.1-e2e
         git push origin v0.0.1-e2e
-        git clone http://gitea:3000/e2e-admin/workspace-e2e.git /workspace/clone-check/repository
-        cd /workspace/clone-check/repository
+    '
+
+docker volume rm "$workspace_volume" >/dev/null
+if docker volume inspect "$workspace_volume" >/dev/null 2>&1; then
+    exit 1
+fi
+
+docker run --rm \
+    --network "$network" \
+    --user "$coder_uid:$coder_gid" \
+    --read-only \
+    --tmpfs /tmp:rw,nosuid,noexec,size=67108864 \
+    --security-opt no-new-privileges \
+    --cap-drop ALL \
+    --cpus 1 --memory 512m --pids-limit 128 \
+    --entrypoint sh \
+    --mount "type=bind,source=$secret_dir,target=/run/secrets,readonly" \
+    --mount "type=bind,source=$script_dir,target=/opt/e2e,readonly" \
+    -e HOME=/tmp -e GIT_CONFIG_GLOBAL=/tmp/gitconfig \
+    "$image" -ec '
+        git config --global credential.helper /opt/e2e/git-credential-fixture.sh
+        git config --global credential.useHttpPath true
+        git config --global credential.interactive never
+        git clone http://gitea:3000/e2e-admin/workspace-e2e.git /tmp/repository
+        cd /tmp/repository
+        grep -Fx "# Workspace Git E2E" README.md
         git lfs pull
         test "$(wc -c < model.bin)" -eq 32768
         git lfs ls-files | grep -F model.bin

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from src.apps.plugin import realtime_stream as host_realtime
+from src.apps.plugin.core.realtime_stream_policy import compile_effective_stream_policies
 
 pytestmark = pytest.mark.unit
 
@@ -51,20 +51,30 @@ def _make_request(*, data=None, query=None):
 
 
 def test_host_matches_all_training_core_view_telemetry_streams():
-    assert host_realtime._match_training_core_telemetry(f"experiments/{EXP_ID}/telemetry") == (
+    import yaml
+    manifest = yaml.safe_load((_TRAINING_CORE_ROOT / "plugin.yaml").read_text())
+    names = {rule["api"] for rule in manifest["stream_authorization"]}
+    manifest["plugin_apis"] = [{"name": name} for name in names]
+    policy = compile_effective_stream_policies("training-core", manifest,
+        effective_permissions=frozenset({"plugin.realtime.publish", "plugin.api", "plugin.api:training-workspace.workspace.quota.snapshot"}),
+        registered_api_names=frozenset(names))
+    def match(path):
+        result = policy.resolve(path)
+        return None if result is None else (result.api_name, dict(result.api_kwargs))
+    assert match(f"experiments/{EXP_ID}/telemetry") == (
         "training.experiment.telemetry.authorized",
         {"experiment_id": EXP_ID},
     )
-    assert host_realtime._match_training_core_telemetry(f"projects/{PROJ_ID}/telemetry") == (
+    assert match(f"projects/{PROJ_ID}/telemetry") == (
         "training.project.telemetry.authorized",
         {"project_id": PROJ_ID},
     )
-    assert host_realtime._match_training_core_telemetry("users/42/projects-telemetry") == (
+    assert match("users/42/projects-telemetry") == (
         "training.projects.telemetry.authorized",
         {"user_id": 42},
     )
-    assert host_realtime._match_training_core_telemetry("users/0/projects-telemetry") is None
-    assert host_realtime._match_training_core_telemetry("projects/not-a-uuid/telemetry") is None
+    assert match("users/0/projects-telemetry") is None
+    assert match("projects/not-a-uuid/telemetry") is None
 
 
 def test_ticket_endpoints_reject_unknown_query_and_body_fields():
@@ -255,3 +265,28 @@ def test_member_removed_outbox_still_notifies_removed_user_list_stream():
     assert "users/10/projects-telemetry" in stream_ids
     assert "users/20/projects-telemetry" in stream_ids
     assert "users/30/projects-telemetry" not in stream_ids
+
+
+def test_repopulate_on_sse_subscribe_after_shared_cache_loss():
+    shared_store = {}
+    class Namespace:
+        def get(self, *, key):
+            return shared_store.get(key.fields["scope"])
+        def set(self, *, key, value, ttl_seconds):
+            assert 0 < ttl_seconds <= 1800
+            shared_store[key.fields["scope"]] = value
+
+    plugin = SimpleNamespace(ctx=SimpleNamespace(cache=SimpleNamespace(namespace=lambda name: Namespace())))
+    _VIEW_STREAM._LOCAL_PROJECT_LIST_SUBSCRIBERS.clear()
+    try:
+        with patch.object(_VIEW_STREAM, "_plugin", return_value=plugin):
+            _VIEW_STREAM._register_list_subscriber(10, is_superuser=True)
+            _VIEW_STREAM._register_list_subscriber(20, is_superuser=False)
+            assert set(_VIEW_STREAM._active_list_subscribers()) == {(10, True), (20, False)}
+            shared_store.clear()
+            assert _VIEW_STREAM._active_list_subscribers() == []
+            # A subsequent subscription repopulates only its current identity.
+            _VIEW_STREAM._register_list_subscriber(10, is_superuser=False)
+            assert _VIEW_STREAM._active_list_subscribers() == [(10, False)]
+    finally:
+        _VIEW_STREAM._LOCAL_PROJECT_LIST_SUBSCRIBERS.clear()

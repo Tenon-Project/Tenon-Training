@@ -24,10 +24,10 @@ function verifyProof(proof){
 }
 
 const server=net.createServer(client=>{let buf='';client.on('data',data=>{buf+=data.toString();if(!buf.includes('\n'))return;const q=JSON.parse(buf.split('\n')[0]);calls.push(q);assert.equal(q.workspace_id,id);assert.equal(q.lease_id,lease);assert.equal(q.fencing_epoch,2);assert.ok(q.nonce);let value;
- if(q.type==='activity'){assert.equal(q.payload.status.unsaved_file_count,0);assert.equal(q.payload.status.git_change_count,gitUnknown?0:1);assert.equal(q.payload.status.dirty_state,gitUnknown?'unknown':'dirty');value={accepted:true};}
+ if(q.type==='activity'){assert.equal(q.payload.status.unsaved_file_count,0);assert.equal(q.payload.status.git_change_count,gitUnknown||!save?0:1);assert.equal(q.payload.status.dirty_state,gitUnknown||!save?'unknown':'dirty');value={accepted:true};}
  else {assert.equal(q.type,'action');const {name,input}=q.payload;
-   if(name==='workspace_stop_intent'){if(gitUnknown)verifyProof(input.document_proof);else assert.deepEqual(input,{});value=mode==='stale'?{ok:false,error_code:'stop_intent_stale'}:{ok:true,workspace:{state:'running',version:7},stop_intent:{workspace_version:7,token:'opaque-test-only'}};}
-   else if(name==='workspace_stop_request'){assert.deepEqual(Object.keys(input).sort(),[...(gitUnknown?['document_proof']:[]),'expected_version','idempotency_key','operation_id','stop_intent']);if(gitUnknown)verifyProof(input.document_proof);assert.equal(input.expected_version,7);assert.equal(input.stop_intent,'opaque-test-only');lastOp=input.operation_id;value={ok:true,accepted:true,operation_id:lastOp,state:mode==='succeeded'?'succeeded':'pending'};}
+   if(name==='workspace_stop_intent'){assert.deepEqual(input,{allow_unsaved:true});value=mode==='stale'?{ok:false,error_code:'stop_intent_stale'}:{ok:true,workspace:{state:'running',version:7},stop_intent:{workspace_version:7,token:'opaque-test-only'}};}
+   else if(name==='workspace_stop_request'){assert.deepEqual(Object.keys(input).sort(),['allow_unsaved','expected_version','idempotency_key','operation_id','stop_intent']);assert.equal(input.allow_unsaved,true);assert.equal(input.expected_version,7);assert.equal(input.stop_intent,'opaque-test-only');lastOp=input.operation_id;value={ok:true,accepted:true,operation_id:lastOp,state:['succeeded','edit-after-intent'].includes(mode)?'succeeded':'pending'};}
    else if(name==='workspace_stop_status'){assert.deepEqual(input,{operation_id:lastOp});if(mode==='disconnect'){client.destroy();return;}value={ok:true,state:'failed',error_code:'runtime_stop_save_blocked'};}
    else throw new Error('Unexpected action');
  }
@@ -39,17 +39,17 @@ function reset(){gitUnknown=false;initialProof=undefined;process.env.SM_WORKSPAC
 async function run(){
  await new Promise(resolve=>server.listen(socket,resolve));
  reset();confirm=false;assert.equal(await endWorkspace(),false);assert.equal(saveCalls,0);assert.equal(calls.length,0);
- reset();save=false;assert.equal(await endWorkspace(),false);assert.equal(calls.length,0);assert.match(errors[0],/未保存/);
+ reset();save=false;assert.equal(await endWorkspace(),true);assert.equal(calls.length,3);assert.match(infos.at(-1),/已结束/);
  reset();mode='stale';assert.equal(await endWorkspace(),false);assert.equal(calls.length,2);assert.match(errors[0],/状态已变化/);
  reset();mode='cross';assert.equal(await endWorkspace(),false);assert.equal(calls.length,2);assert.match(errors[0],/尚未确认/);
- reset();mode='failed';assert.equal(await endWorkspace(),false);assert.equal(calls.length,4);assert.match(errors[0],/未保存/);assert.equal(opened,0);
+ reset();mode='failed';assert.equal(await endWorkspace(),false);assert.equal(calls.length,4);assert.match(errors[0],/无法确认所有文档已保存/);assert.equal(opened,0);
  reset();mode='disconnect';assert.equal(await endWorkspace(),false);assert.equal(calls.length,4);assert.match(infos.at(-1),/确认结果前断开/);assert.equal(opened,0);
  reset();assert.equal(await endWorkspace(),true);assert.equal(calls.length,3);assert.match(infos.at(-1),/已结束/);assert.equal(opened,0);
  reset();const one=endWorkspace();const two=endWorkspace();assert.equal(await two,false);assert.equal(await one,true);assert.equal(calls.length,3);
- reset();gitUnknown=true;assert.equal(await endWorkspace(),true);assert.equal(calls.length,3);assert.ok(initialProof);assert.match(infos.at(-1),/已结束/);
- reset();gitUnknown=true;mode='edit-after-intent';assert.equal(await endWorkspace(),false);assert.equal(calls.length,2);assert.match(errors[0],/未保存/);
- reset();gitUnknown=true;mode='rotate-after-activity';assert.equal(await endWorkspace(),false);assert.equal(calls.length,1);assert.match(errors[0],/未保存/);
- console.log('Native Git unknown: fresh proof twice, document edit and identity rotation reject before stop.');
+ reset();gitUnknown=true;assert.equal(await endWorkspace(),true);assert.equal(calls.length,3);assert.equal(calls[1].payload.input.allow_unsaved,true);assert.match(infos.at(-1),/已结束/);
+ reset();gitUnknown=true;mode='edit-after-intent';assert.equal(await endWorkspace(),true);assert.equal(calls.length,3);
+ reset();gitUnknown=true;mode='rotate-after-activity';assert.equal(await endWorkspace(),false);assert.equal(calls.length,1);assert.match(errors[0],/状态已变化/);
+ console.log('Native confirmed stop: explicit warning permits unsaved risk, identity rotation rejects before stop.');
  console.log('Native stop: cancellation, unsaved, stale, wrong workspace, failed save, accepted disconnect, success, duplicate invocation all passed');
 }
 run().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>server.close(()=>fs.rmSync(dir,{recursive:true,force:true})));

@@ -22,7 +22,10 @@ def get_user_pool(request: HttpRequest) -> JsonResponse:
     """
     try:
         actor = H.require_actor(request)
-        return H.json_response(project_service.get_user_pool_status(actor, int(actor.user_id)))
+        if request.GET:
+            raise ValidationError(f'不支持的查询字段: {sorted(request.GET)}')
+        data = project_service.get_user_pool_status(actor, int(actor.user_id))
+        return H.json_response({**data, 'is_system_admin': bool(actor.is_superuser)})
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

@@ -90,13 +90,18 @@ class WorkspaceAccessRepository:
             raise ValueError('private editor Git binding scope is invalid')
         return row['code_repository_id']
 
-    def count_workspaces(self, *, project_id: str, owner_user_id: int) -> int:
-        """统计某 (project, user) 的全部工作区（含已删除墓碑）。
+    def private_editor_create_identity(self, *, project_id: str, owner_user_id: int,
+                                       repository_id: str) -> tuple[str, str]:
+        from .private_editor_lineage import private_editor_create_identity
 
-        用作私有编辑器确定性幂等键的代际判别：每删除一代，总数递增，
-        幂等键随之改变，从而避免同一键在 delete→recreate 周期内与上一代
-        已释放的 create 操作 / 存储台账幂等记录冲突；同一代内的并发
-        ensure 因新建尚未落库而读到相同总数，仍得到相同键，可幂等去重。
+        key, name, _ = private_editor_create_identity(self.__data, project_id=project_id,
+            owner_user_id=owner_user_id, repository_id=repository_id)
+        return key, name
+
+    def count_workspaces(self, *, project_id: str, owner_user_id: int) -> int:
+        """统计某 (project, user) 的全部工作区（含墓碑），仅供统计。
+
+        历史墓碑清理可能令数量回退，因此不得用于生成生命周期幂等键。
         """
         count = self.__data.repository("Workspace").count(DataQuery(
             filters=(
@@ -107,6 +112,37 @@ class WorkspaceAccessRepository:
         if type(count) is not int or count < 0:
             raise ValueError("workspace count 响应无效")
         return count
+
+    def list_running_slot_workspaces(self, *, owner_user_id: int) -> tuple[dict[str, object], ...]:
+        from .lifecycle import _RUNNING_SLOT_STATES
+        if type(owner_user_id) is not int or owner_user_id < 1:
+            raise ValueError("workspace owner is invalid")
+        result = []
+        with self.__data.transaction() as transaction:
+            number = 1
+            total = None
+            while True:
+                page = transaction.repository("Workspace").list(DataQuery(
+                    filters=(DataFilter("owner_user_id", "eq", owner_user_id),
+                             DataFilter("deleted_at", "is_null", True),
+                             DataFilter("state", "in", (*_RUNNING_SLOT_STATES, "failed"))),
+                    ordering=(DataSort("id"),), page=number, page_size=100,
+                ))
+                if type(page) is not PageDTO or not 0 <= page.total <= 10000 or (total is not None and total != page.total):
+                    raise ValueError("workspace slot set changed")
+                total = page.total
+                if len(page.records) != min(100, max(0, total - (number - 1) * 100)):
+                    raise ValueError("workspace slot set incomplete")
+                rows = [_record(row) for row in page.records]
+                if any(row.get("owner_user_id") != owner_user_id for row in rows):
+                    raise ValueError("workspace slot owner differs")
+                pending = pending_runtime_workspace_ids(transaction,
+                    tuple(str(row["id"]) for row in rows if row.get("state") == "failed"))
+                result.extend(row for row in rows if row.get("state") in _RUNNING_SLOT_STATES or row["id"] in pending)
+                if number * 100 >= total:
+                    break
+                number += 1
+        return tuple(result)
 
     def list_workspaces(
         self, *, project_id: str, owner_user_id: int | None
@@ -450,7 +486,16 @@ class WorkspaceAccessRepository:
 
     def current_recovery_restart_required(self, *, workspace_id: str, project_id: str,
                                           owner_user_id: int, expected_version: int) -> bool:
-        """Only the latest confirmed system recovery stop permits one automatic reopen."""
+        """只有系统恢复停止与同代计量已发布时，才允许自动打开原会话。"""
+        usage = self.current_recovery_restart_usage(workspace_id=workspace_id, project_id=project_id,
+            owner_user_id=owner_user_id, expected_version=expected_version)
+        return usage is not None and usage["delivered"] is True
+
+    def current_recovery_restart_usage(self, *, workspace_id: str, project_id: str,
+                                       owner_user_id: int, expected_version: int) -> dict[str, object] | None:
+        """仅返回同会话恢复停止的精确计量/outbox 身份；内部使用，不向编辑器暴露。"""
+        from .lifecycle import _stop_binding_identity, _stop_reservation_digest
+
         with self.__data.transaction() as transaction:
             workspaces = transaction.repository("Workspace")
             row = workspaces.get(key=RecordKey(workspace_id))
@@ -460,8 +505,8 @@ class WorkspaceAccessRepository:
                     or row.fields.get("state") != "stopped"
                     or row.fields.get("desired_state") != "stopped"
                     or row.fields.get("deleted_at") is not None
-                    or row.fields.get("storage_recovery_mode") is True):
-                return False
+                    or row.fields.get("storage_recovery_mode") is not False):
+                return None
             operations = transaction.repository("WorkspaceOperation")
             lifecycle = (DataFilter("workspace_id", "eq", workspace_id),
                          DataFilter("kind", "in", ("create", "start", "stop", "delete")))
@@ -470,22 +515,119 @@ class WorkspaceAccessRepository:
             if type(page) is not PageDTO or len(page.records) != min(page.total, 1):
                 raise ValueError("workspace recovery lifecycle query is invalid")
             if not page.records:
-                return False
-            fields = page.records[0].fields
+                return None
+            stop = page.records[0]
+            fields = stop.fields
             request = fields.get("request_json")
             if (fields.get("kind") != "stop" or fields.get("state") != "succeeded"
                     or fields.get("actor_user_id") != 0
                     or not isinstance(request, Mapping) or request.get("reason") != "storage_recovery_ready"):
-                return False
+                return None
             lineage = fields.get("expected_workspace_version")
             if type(lineage) is not int or lineage < 1:
-                return False
+                return None
             newer = operations.list(DataQuery(filters=(*lifecycle, DataFilter("expected_workspace_version", "gt", lineage)),
                                                page_size=1, select=("kind",)))
             if type(newer) is not PageDTO or len(newer.records) != min(newer.total, 1) or newer.records:
-                return False
+                return None
+
+            # 已成功停止的租约不可再从当前 binding 读取明文 lease_id；使用当时保存的
+            # stop_fence 与仍保留的同一 placement identity 证明 lineage。缺失旧凭据时
+            # 只允许用户显式打开，而不是猜测其恢复会话。
+            fence = request.get("stop_fence")
+            binding = _one(transaction.repository("WorkspaceRuntimeBinding"), DataFilter("workspace_id", "eq", workspace_id))
+            if (not isinstance(fence, Mapping) or type(fence.get("schema")) is not int or fence["schema"] != 1
+                    or type(fence.get("lease")) is not str or len(fence["lease"]) != 64
+                    or any(char not in "0123456789abcdef" for char in fence["lease"])
+                    or binding is None or binding.fields.get("runtime_state") != "released"
+                    or binding.fields.get("lease_id") is not None or binding.fields.get("runtime_operation_id") is not None
+                    or binding.fields.get("pool_id") != row.fields.get("runtime_pool_id")
+                    or not binding.fields.get("placement_id")
+                    or type(binding.fields.get("placement_version")) is not int or binding.fields["placement_version"] < 1
+                    or fence.get("binding_identity") != _stop_binding_identity(str(binding.key.id), binding.fields)):
+                return None
+
+            start_page = operations.list(DataQuery(filters=(DataFilter("workspace_id", "eq", workspace_id),
+                DataFilter("kind", "eq", "start")), ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")), page_size=1))
+            if type(start_page) is not PageDTO or len(start_page.records) != min(start_page.total, 1):
+                raise ValueError("workspace recovery start query is invalid")
+            if not start_page.records:
+                return None
+            start = start_page.records[0].fields
+            start_request = start.get("request_json")
+            start_lineage = start.get("expected_workspace_version")
+            started_at = parse_datetime_value(start.get("started_at"))
+            completed_at = parse_datetime_value(start.get("completed_at"))
+            if (start.get("state") != "succeeded" or type(start_lineage) is not int or not 0 < start_lineage < lineage
+                    or not isinstance(start_request, Mapping) or start_request.get("storage_recovery") is not True
+                    or started_at is None or completed_at is None or started_at > completed_at
+                    or completed_at != parse_datetime_value(row.fields.get("last_started_at"))):
+                return None
+
+            generation = row.fields.get("storage_usage_generation")
+            reserved = _one(transaction.repository("WorkspaceReservation"), DataFilter("workspace_id", "eq", workspace_id))
+            if (type(generation) is not int or generation < 1 or reserved is None
+                    or reserved.fields.get("state") != "released"
+                    # 停止时的 reservation 不因释放状态更新而改变其稳定身份。绑定
+                    # 对应的恢复 start，拒绝随后被替换的 reservation 或缺失凭据的旧记录。
+                    or reserved.fields.get("operation_id") != str(start_page.records[0].key.id)
+                    or fence.get("reservation") != _stop_reservation_digest(reserved)
+                    or type(reserved.fields.get("storage_allocation_id")) is not str
+                    or not reserved.fields["storage_allocation_id"]):
+                return None
+            usage = _one(transaction.repository("WorkspaceStorageUsage"),
+                         DataFilter("workspace_id", "eq", workspace_id), DataFilter("generation", "eq", generation))
+            outbox = _one(transaction.repository("WorkspaceStorageAccountingOutbox"),
+                          DataFilter("workspace_id", "eq", workspace_id), DataFilter("event_kind", "eq", "usage_publish"),
+                          DataFilter("generation", "eq", generation))
+            measured_at = parse_datetime_value(row.fields.get("storage_measured_at"))
+            values = {"logical_bytes": row.fields.get("storage_logical_bytes"),
+                      "physical_bytes": row.fields.get("storage_physical_bytes"),
+                      "inodes": row.fields.get("storage_inodes")}
+            if (usage is None or outbox is None or measured_at is None
+                    or usage.fields.get("source") != "runtime_agent"
+                    or parse_datetime_value(usage.fields.get("measured_at")) != measured_at
+                    # 首次计量可能在 start 完成前写入；以同一数据库的创建/开始时间
+                    # 证明它不是上一代运行时残留的旧计量。
+                    or (usage_created := parse_datetime_value(usage.fields.get("created_at"))) is None
+                    or usage_created < started_at
+                    or any(type(value) is not int or value < 0 or usage.fields.get(name) != value
+                           for name, value in values.items())):
+                return None
+            key = f"workspace-storage-publish:{workspace_id}:{generation}"
+            payload = outbox.fields.get("payload_json")
+            expected_payload = {
+                "owner_plugin_id": "training-workspace", "project_id": project_id,
+                "user_id": owner_user_id, "workspace_id": workspace_id, "resource_kind": "workspace_volume",
+                "allocation_id": reserved.fields["storage_allocation_id"], "generation": generation,
+                **values, "accounting_complete": True, "idempotency_key": key,
+            }
+            if (outbox.fields.get("idempotency_key") != key
+                    or not isinstance(payload, Mapping) or set(payload) != {*expected_payload, "measured_at"}
+                    or payload.get("accounting_complete") is not True
+                    or type(payload.get("generation")) is not int or type(payload.get("user_id")) is not int
+                    or any(type(payload.get(name)) is not int for name in values)
+                    or any(payload.get(name) != value for name, value in expected_payload.items())
+                    or parse_datetime_value(payload.get("measured_at")) != measured_at
+                    or type(outbox.version) is not int or outbox.version < 1):
+                return None
+            outbox_state = outbox.fields.get("state")
+            delivered_at = parse_datetime_value(outbox.fields.get("delivered_at"))
+            created_at = parse_datetime_value(outbox.fields.get("created_at"))
+            if (outbox_state not in {"pending", "processing", "failed", "delivered"}
+                    or created_at is None or created_at < usage_created
+                    or (outbox_state == "delivered" and (delivered_at is None or delivered_at < created_at))
+                    or (outbox_state != "delivered" and delivered_at is not None)):
+                return None
             current = workspaces.get(key=RecordKey(workspace_id))
-            return current is not None and current.version == row.version
+            if current is None or current.version != row.version:
+                return None
+            return {
+                "workspace_id": workspace_id, "stop_operation_id": str(stop.key.id),
+                "placement_version": binding.fields["placement_version"], "generation": generation,
+                "outbox_id": str(outbox.key.id), "outbox_version": outbox.version,
+                "outbox_state": outbox_state, "delivered": outbox_state == "delivered",
+            }
 
     def create_operation_state(self, workspace_id: str) -> str | None:
         """Return the terminal creation fact without leaking operation details."""

@@ -285,3 +285,52 @@ def test_preheated_database_provenance_must_match_raw_files(tmp_path):
     (db / "trivy.db").write_bytes(b"corrupt")
     with pytest.raises(ValueError):
         protocol.validate_scan_database_provenance(tmp_path)
+
+
+def test_production_snapshotter_is_explicit_copy_on_write_without_new_privilege():
+    from pathlib import Path
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    compose = yaml.safe_load((root / "deploy/workspace-image-builder/production.compose.example.yml").read_text())
+    runner = compose["services"]["workspace-buildkit"]
+    flags = [item for item in runner["command"] if item.startswith("--oci-worker-snapshotter=")]
+    assert flags == ["--oci-worker-snapshotter=overlayfs"]
+    assert not runner.get("privileged", False)
+    assert not runner.get("devices")
+    assert not any("/var/run/docker.sock" in item for item in runner["volumes"])
+
+
+def test_managed_build_preserves_immutable_base_runtime_hooks():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    docker = (root / "deploy/code-server/Dockerfile.environment").read_text()
+    service = (root / "python/workspace_image_builder/service.py").read_text()
+    assert "FROM ${WORKSPACE_BASE} AS trusted_runtime" in docker
+    assert "COPY --from=trusted_runtime --chmod=0555 /opt/tenon/bin/code-server-entrypoint" in docker
+    assert "COPY --from=trusted_runtime --chmod=0555 /opt/tenon/bin/run-startup.py" in docker
+    assert "cmp /opt/tenon/bin/code-server-entrypoint /run/tenon-base-runtime/code-server-entrypoint" in docker
+    assert "COPY --chmod=0555 entrypoint.sh" not in docker
+    assert 'ASSETS / "entrypoint.sh"' not in service
+    assert 'ASSETS / "run_startup.py"' not in service
+
+
+@pytest.mark.parametrize("kind,pin,valid", [
+    ("system", "2.43.0-1ubuntu7.3", True),
+    ("system", "1:2.43.0-1ubuntu7.3+build~noble", True),
+    ("system", "1:-unsafe", False), ("system", "1:2:3", False),
+    ("system", "1:2/../foo", False), ("system", "1:2=3", False),
+    ("system", "1:2 " , False), ("system", "1:" + "2"*127, False),
+    ("pip", "1:2.0", False), ("npm", "1:2.0", False),
+    ("extension", "1:2.0", False),
+])
+def test_system_only_epoch_pin_format(kind, pin, valid):
+    value = recipe()
+    name = "libstdc++6" if kind == "system" else "vendor.pkg"
+    value["packages"] = [{"kind": kind, "name": name, "version": pin}]
+    if valid:
+        protocol.validate(str(uuid4()) + ":arm64:1", request(value=value))
+    else:
+        with pytest.raises(ValueError):
+            protocol.validate(str(uuid4()) + ":arm64:1", request(value=value))

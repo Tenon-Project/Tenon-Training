@@ -1,5 +1,20 @@
 {
   "training_core": {
+    "personalQuota": {
+      "title": "Personal quota",
+      "period": "Current monthly GPU-hour usage",
+      "refresh": "Refresh",
+      "loading": "Loading personal quota…",
+      "loadFailed": "Could not load your quota. Refresh to retry.",
+      "total": "Monthly quota",
+      "used": "Used",
+      "reserved": "Reserved",
+      "remaining": "Remaining",
+      "unlimited": "Unlimited",
+      "unit": "GPU-hours",
+      "unconfigured": "Your personal quota is not configured. Available quota is 0.",
+      "overQuota": "Used and reserved amounts exceed the monthly quota."
+    },
     "jobDelete": {
       "action": "Permanently delete task",
       "title": "Permanently delete this task?",
@@ -51,7 +66,9 @@
     "artifactDelivery": {
       "discardUnpublished": "Discard unpublished artifacts",
       "discardConfirm": "Permanently abandon unpublished artifacts and remove original node files after security approval.",
-      "publicationPaused": "Artifact upload paused. Automatic file cleanup is blocked.",
+      "publicationPaused": "Artifact upload incomplete. Automatic cleanup paused.",
+      "recheckPublication": "Recheck",
+      "pauseReasons": {"source_missing": "Original artifact not found on the node. Restore the file and recheck.", "runtime_metadata_missing": "The node runtime record is missing; artifacts cannot be verified.", "output_not_verified": "Required artifacts have not been verified. Check the outputs."},
       "requiredFailed": "Required artifacts could not be collected. Check the output directory.",
       "outputs": "Publish artifacts",
       "inputs": "Receive artifacts",
@@ -301,6 +318,7 @@
       "dispatching": "Dispatching",
       "running": "Running",
       "finalizing": "Finalizing",
+      "artifactCollectionPaused": "Artifact collection paused",
       "completed": "Completed",
       "failed": "Failed",
       "cancelled": "Cancelled",
@@ -512,7 +530,7 @@
         "description": "Description",
         "owner": "Owner",
         "defaultImage": "Default Environment",
-        "defaultPool": "Default Resource Pool",
+        "defaultPool": "Resource pools",
         "status": "Status",
         "updatedAt": "Updated",
         "memberCount": "Members",
@@ -580,10 +598,11 @@
         "nextPage": "Next",
         "pageInfo": "{page} / {total}"
       },
-      "noDefaultPool": "No default resource pool",
+      "noDefaultPool": "No resource pool bound",
       "noDescription": "No project description"
     },
     "projectForm": {
+      "quotaAdminOnly": "The initial quota is 0. A system administrator must allocate quota before training jobs can be submitted.",
       "title": "Create Training Project",
       "subtitle": "Configure project basics, resource quota, and default runtime settings.",
       "sections": {
@@ -824,19 +843,20 @@
         "delete": "Delete"
       },
       "resourcePool": {
-        "title": "Default Resource Pool",
-        "subtitle": "Select the default resource pool for training jobs.",
-        "field": "Resource Pool",
+        "title": "Project Resource Pools",
+        "subtitle": "Select the resource pools available to training jobs in this project.",
+        "field": "Resource pools (multiple)",
         "unset": "No resource pool bound",
         "save": "Save Resource Pool",
         "empty": "No resource pool is available. Configure one in Training Scheduler first.",
         "messages": {
-          "saved": "Default resource pool saved"
+          "saved": "Resource pools saved"
         },
         "errors": {
           "loadFailed": "Resource pools could not be loaded. Try again later.",
-          "saveFailed": "The default resource pool was not saved. Please retry."
+          "saveFailed": "Resource pools were not saved. Please retry."
         },
+        "selectionInvalid": "Invalid resource pool selection or too many pools.",
         "currentBinding": "Current binding"
       },
       "experiments": {
@@ -991,8 +1011,8 @@
         "ariaLabel": "Project overview",
         "cardsAria": "Latest project information",
         "resourcePoolWarning": {
-          "title": "No default resource pool configured",
-          "description": "This project has no default resource pool. A resource must be selected when submitting a training job.",
+          "title": "No project resource pool configured",
+          "description": "This project has no bound pool; select resources according to your permissions when submitting jobs.",
           "configure": "Configure resource pool"
         },
         "identity": {
@@ -1109,7 +1129,11 @@
         "notifications": "Notification preferences",
         "integrations": "Integrations and credentials",
         "unsavedTitle": "Discard unsaved changes?",
-        "unsavedDescription": "Leaving the current settings will discard unsaved notification preference changes."
+        "unsavedDescription": "Leaving the current settings will discard unsaved changes.",
+        "confirmResources": "Confirm resource and scheduling settings",
+        "invalidResources": "Review the configuration errors before saving.",
+        "resourcesSaved": "Resource and scheduling settings saved",
+        "resourcesSaveFailed": "Saving failed. Your edits are preserved; review and try again."
       },
       "secrets": {
         "title": "Project Secrets",
@@ -2092,7 +2116,16 @@
       "budget": {
         "estimated": "Estimated",
         "projectRemaining": "Project Remaining",
-        "userRemaining": "Personal Remaining"
+        "userRemaining": "Personal Remaining",
+        "title": "Quota check",
+        "checking": "Checking project quota…",
+        "checkFailed": "Unable to check project quota. Retry.",
+        "projectInsufficient": "Insufficient project quota: {estimated} GPU·h required, {remaining} GPU·h remaining.",
+        "projectOverCommitted": "Project quota is overcommitted. Adjust the project quota first.",
+        "sourceMissing": "The budget-source user has no resource pool. Contact an administrator.",
+        "userInsufficient": "Insufficient GPU hours in the budget-source user pool. Contact an administrator.",
+        "editProject": "Adjust project quota",
+        "sourceRemaining": "Budget-source balance"
       },
       "retry": {
         "infrastructure": "Auto-retry infrastructure failures",
@@ -3323,6 +3356,12 @@
       }
     },
     "projectPool": {
+      "projectQuotaTitle": "Project quota (GPU·hours)",
+      "budgetSourceRemaining": "Budget owner remaining quota this cycle (GPU·hours)",
+      "personalRemaining": "Personal remaining quota this cycle (GPU·hours)",
+      "quotaUnlimited": "Unlimited",
+      "quotaUnconfigured": "Not configured",
+      "adminOnly": "Only system administrators can change project quota.",
       "transfer": {
         "title": "Transfer budget ownership",
         "member": "New budget owner",
@@ -3342,6 +3381,8 @@
         "cleared": "The new quota covers used plus reserved quota and will clear the overcommitted state."
       },
       "metrics": {
+        "total": "Total quota",
+        "remainingExplicit": "Remaining quota",
         "ariaLabel": "Resource pool usage",
         "used": "Used",
         "reserved": "Reserved",
@@ -3413,6 +3454,7 @@
         "cpuModelLimit": "CPU model",
         "memoryGbLimit": "Memory limit (GB)",
         "storageGbLimit": "Storage limit (GB)",
+        "storageGbLimitUnconfigured": "Not configured (workspace creation disabled)",
         "runnerKindLimit": "Runner kind limit",
         "runnerAny": "No limit",
         "runnerDocker": "Docker",
@@ -3439,6 +3481,7 @@
       "empty": "No scheduling queue entries",
       "emptyFiltered": "No queue entries match the current filters",
       "jobFallback": "Unnamed training job",
+      "restrictedJob": "Training job",
       "filters": {
         "label": "Queue filters",
         "search": "Search entrypoint or project",
@@ -3515,6 +3558,11 @@
         "nodeCount": "{count} nodes",
         "visibleCapacity": "Visible GPU capacity",
         "capacityLegend": "Free / total",
+        "gpuMemoryPerCard": "{memory} GB/card",
+        "capacityUnspecifiedModel": "{vendor} (model unavailable)",
+        "finalizingReleased": "Training process exited; compute resources released; artifact delivery and settlement pending",
+        "finalizingWaiting": "Training process exited; artifact delivery and settlement pending",
+        "artifactPaused": "Artifact collection paused; waiting to resume",
         "noPools": "No visible resource pools",
         "events": "Event trail",
         "event": "Queue event",
@@ -5583,6 +5631,7 @@
         "copyFailed": "Could not copy. Select and copy your draft in the editor."
       },
       "actions": {
+        "inferenceSource": "AI model source",
         "edit": "Edit online",
         "refresh": "Refresh",
         "retry": "Retry",
@@ -5640,7 +5689,7 @@
       },
       "empty": {
         "autoProvisionTitle": "Preparing the code repository",
-        "autoProvisionDescription": "The repository is created automatically with the project. Refresh in a moment to browse branches, commits and files; if it stays unavailable, check \"Provisioning records\" for the reason."
+        "autoProvisionDescription": "Code will appear automatically when the repository is ready."
       },
       "hints": {
         "provisioningDescription": "The repository is being created; branches and commits will be available shortly."

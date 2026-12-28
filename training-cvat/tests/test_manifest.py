@@ -29,6 +29,7 @@ def test_manifest_declares_only_scoped_training_core_apis(raw_manifest):
     expected = {
         'plugin.api:training-core.training.project.get',
         'plugin.api:training-core.training.dataset.external_tree_import.source',
+        'plugin.api:training-core.training.dataset.external_tree_import.inspect',
         'plugin.api:training-core.training.dataset.external_tree_import.start',
         'plugin.api:training-core.training.dataset.external_tree_import.finalize',
         'plugin.api:training-core.training.dataset.external_tree_import.abort',

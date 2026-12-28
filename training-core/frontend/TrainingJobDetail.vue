@@ -53,7 +53,7 @@
       <span class="training-job-detail__crumb-current">{{ t('training_core.jobDetail.breadcrumbs.detail', '任务详情') }}</span>
     </nav>
 
-    <JobDetailHeader :job-id="jobId" :name="jobDisplayName" :state="publicExecutionPhase" :archived="Boolean(job.archived_at)"
+    <JobDetailHeader :job-id="jobId" :name="jobDisplayName" :state="visibleExecutionPhase" :archived="Boolean(job.archived_at)"
       :submitted-at="formatTime(job.submitted_at)" :duration="runDurationText"
       :can-stop="canStop" :can-retry="canRetry" :can-clone="canSubmitJob"
       :can-archive="canArchive" :can-delete="canDeleteTask" :delete-block-reason="deleteBlockReason" :deleting="deletingTask"
@@ -62,7 +62,7 @@
 
     <section class="training-job-detail__lifecycle mb-4">
       <JobLifecycleRail
-        :state="publicExecutionPhase"
+        :state="visibleExecutionPhase"
         :steps="timelineSteps"
         :label="t('training_core.jobDetail.lifecycleLabel', '任务生命周期')"
       />
@@ -118,9 +118,9 @@
               </details>
             </v-alert>
             <v-alert v-if="job?.artifact_collection_paused && canReadArtifacts" type="warning" variant="tonal" density="compact" rounded="lg" class="mb-3" data-test="job-artifact-publication-paused">
-              {{ t('training_core.artifactDelivery.publicationPaused') }}
+              {{ t(artifactPauseReasonKey) }}
               <template #append>
-                <v-btn v-if="job?.artifact_collection_recoverable && canWriteArtifacts" size="small" variant="text" :loading="artifactRecoveryBusy" :disabled="artifactDiscardBusy" @click="resumeArtifactPublication">{{ t('training_core.jobDetail.artifacts.retryCollection', '重新收集') }}</v-btn>
+                <v-btn v-if="job?.artifact_collection_recoverable && canWriteArtifacts" size="small" variant="text" :loading="artifactRecoveryBusy" :disabled="artifactDiscardBusy" @click="resumeArtifactPublication">{{ t('training_core.artifactDelivery.recheckPublication') }}</v-btn>
                 <v-btn v-if="hasPermission('plugin.training-core.job.delete')" size="small" color="error" variant="text" :loading="artifactDiscardBusy" :disabled="artifactRecoveryBusy" @click="discardArtifactPublication">{{ t('training_core.artifactDelivery.discardUnpublished') }}</v-btn>
               </template>
             </v-alert>
@@ -552,7 +552,7 @@
         </v-alert>
         <JobArtifactsTable v-if="artifacts.length" :items="artifacts" :busy="artifactActionBusy" :downloading-id="downloadingArtifactId" @download="onDownloadArtifact" />
         <div v-else-if="!artifactLoadError && !artifactLoading" class="training-job-detail__results-empty">
-          <div class="training-job-detail__empty-icon"><v-icon icon="mdi-package-variant-closed" size="22" /></div>
+          <StateIllustration name="no-artifacts" :width="140" />
           <span>{{ t('training_core.jobDetail.artifacts.empty', '暂无产出物') }}</span>
         </div>
       </v-window-item>
@@ -564,7 +564,7 @@
         </v-alert>
         <JobCheckpointsTable v-if="checkpoints.length" :items="checkpoints" :can-write="canWriteArtifacts" :busy="artifactActionBusy" :downloading-id="downloadingArtifactId" :marking-id="markingCheckpointId" @download="onDownloadArtifact" @mark="onMarkCheckpoint" />
         <div v-else-if="!checkpointLoadError && !checkpointLoading" class="training-job-detail__results-empty">
-          <div class="training-job-detail__empty-icon"><v-icon icon="mdi-map-marker-check-outline" size="22" /></div>
+          <StateIllustration name="no-artifacts" :width="140" />
           <span>{{ t('training_core.jobDetail.checkpoints.empty', '暂无 Checkpoint') }}</span>
         </div>
       </v-window-item>
@@ -595,7 +595,7 @@
           </v-table>
         </div>
         <div v-else-if="!modelLoadError && !modelLoading" class="training-job-detail__results-empty">
-          <div class="training-job-detail__empty-icon"><v-icon icon="mdi-cube-outline" size="22" /></div>
+          <StateIllustration name="no-models" :width="140" />
           <span>{{ t('training_core.jobDetail.models.empty', '暂无模型版本') }}</span>
         </div>
       </v-window-item>
@@ -619,7 +619,7 @@
         <JobResourceCharts
           v-if="activeTab === 'resources'"
           :job-id="jobId"
-          :job-state="job.compute_released === true && publicExecutionPhase === 'finalizing' ? 'finalizing' : job.state"
+          :job-state="job.compute_released === true && ['finalizing', 'artifact_collection_paused'].includes(publicExecutionPhase) ? 'finalizing' : job.state"
           :cpu-only="job.gpu_request?.kind === 'cpu' || job.gpu_request?.vendor === 'cpu'"
         />
       </v-window-item>
@@ -743,6 +743,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import JobLifecycleRail from './components/JobLifecycleRail.vue'
@@ -805,6 +806,7 @@ interface TrainingJobDetailItem {
   artifact_outputs?: ArtifactOutputResult[]
   artifact_collection_paused?: boolean
   artifact_collection_recoverable?: boolean
+  artifact_collection_pause_reason?: string | null
   id: string
   experiment_id: string
   project_id: string
@@ -1310,6 +1312,14 @@ const publicExecutionPhase = computed(() => {
   const phase = job.value?.execution_phase
   return phase || String(job.value?.state || 'queued')
 })
+const visibleExecutionPhase = computed(() => publicExecutionPhase.value === 'finalizing' && job.value?.artifact_collection_paused
+  ? 'artifact_collection_paused' : publicExecutionPhase.value)
+const artifactPauseReasonKey = computed(() => {
+  const reason = job.value?.artifact_collection_pause_reason
+  return reason === 'source_missing' || reason === 'runtime_metadata_missing' || reason === 'output_not_verified'
+    ? `training_core.artifactDelivery.pauseReasons.${reason}`
+    : 'training_core.artifactDelivery.publicationPaused'
+})
 const canOpenNodeControl = computed(() => hasPermission('node.view') || hasPermission('node.edit'))
 const assignedNodeLinks = computed(() => {
   const nodes = job.value?.assigned_nodes || []
@@ -1475,7 +1485,9 @@ const timelineSteps = computed<TimelineStep[]>(() => {
     },
     {
       state: 'completed',
-      label: currentState === 'finalizing'
+      label: visibleExecutionPhase.value === 'artifact_collection_paused'
+        ? t('training_core.jobStates.artifactCollectionPaused', '产物收集暂停')
+        : currentState === 'finalizing'
         ? t('training_core.jobStates.finalizing', '收尾中')
         : t('training_core.jobDetail.steps.completed', '完成'),
       icon: 'mdi-flag-outline',

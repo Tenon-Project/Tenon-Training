@@ -90,7 +90,7 @@
           </template>
           <template #no-data>
             <div v-if="!loading && !loadError" class="training-hpo__empty">
-              <v-icon size="28" class="mb-2">mdi-tune-variant</v-icon>
+              <StateIllustration :name="search || stateFilter !== 'all' ? 'no-search-results' : 'no-hpo-studies'" :width="122" />
               <strong>{{ search || stateFilter !== 'all' ? t('training_core.hpo.noMatches', '没有匹配的优化任务') : t('training_core.hpo.empty', '暂无 HPO Study') }}</strong>
               <span>{{ search || stateFilter !== 'all' ? t('training_core.hpo.noMatchesHint', '请调整搜索或状态筛选条件。') : t('training_core.hpo.emptyHint', '创建 Study 后，真实 Trial 和优化结果会显示在这里。') }}</span>
             </div>
@@ -100,7 +100,7 @@
         <div class="training-hpo__mobile-list">
           <div v-if="loading" class="pa-2"><v-skeleton-loader type="list-item-two-line@4" /></div>
           <div v-else-if="!loadError && !filteredItems.length" class="training-hpo__empty">
-            <v-icon size="28" class="mb-2">mdi-tune-variant</v-icon>
+            <StateIllustration :name="search || stateFilter !== 'all' ? 'no-search-results' : 'no-hpo-studies'" :width="122" />
             <strong>{{ search || stateFilter !== 'all' ? t('training_core.hpo.noMatches', '没有匹配的优化任务') : t('training_core.hpo.empty', '暂无 HPO Study') }}</strong>
             <span>{{ search || stateFilter !== 'all' ? t('training_core.hpo.noMatchesHint', '请调整搜索或状态筛选条件。') : t('training_core.hpo.emptyHint', '创建 Study 后，真实 Trial 和优化结果会显示在这里。') }}</span>
           </div>
@@ -175,6 +175,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { trainingApiErrorCode, trainingApiErrorMessage, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useHpoStudyCatalog } from './composables/useHpoStudyCatalog.ts'

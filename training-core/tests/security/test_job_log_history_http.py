@@ -152,10 +152,11 @@ def test_history_http_roles_order_window_validation_and_storage_error(monkeypatc
     before_events = F.get_model('JobOutboxEvent').objects.count()
     client.failed = True
     failed = get_with_token(Client(), url, token=member_token)
-    assert failed.status_code == 200
-    failed_data = failed.json()['data']
-    assert len(failed_data['chunks']) == 2
-    assert all(item['available'] is False and item['text'] == '' for item in failed_data['chunks'])
+    assert failed.status_code == 503
+    failed_data = failed.json()
+    assert failed_data['status'] == 0
+    assert failed_data['code'] == 'training.log_storage_unavailable'
+    assert not failed_data.get('data')
     assert b'internal-storage-private-detail' not in failed.content
     assert chunks.objects.filter(job_id=submitted.job_id).count() == 3
     assert F.get_model('JobOutboxEvent').objects.count() == before_events

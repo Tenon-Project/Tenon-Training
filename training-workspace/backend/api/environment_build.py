@@ -1,4 +1,5 @@
 """Administrator-only catalog and redacted incremental build feedback."""
+from src.plugin_sdk.optional_member import has_optional_member
 import json
 import re
 from uuid import UUID
@@ -60,7 +61,7 @@ def environment_build_logs(request, build_id, *args, **kwargs):
         bid = _build_id(build_id)
         query = request.GET
         names = {"arch", "attempt", "cursor"}
-        if set(query) != names or (hasattr(query, "getlist") and any(len(query.getlist(k)) != 1 for k in names)):
+        if set(query) != names or (has_optional_member(query, lambda member: member.getlist) and any(len(query.getlist(k)) != 1 for k in names)):
             raise WorkspaceValidationError("构建查询参数无效")
         arch = query["arch"]
         if arch not in _ARCHES:

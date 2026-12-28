@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:003627df3c1e1bba0c4116afcddb314aca9594ee2328c7e876a8081a6c988b2e
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2784fca8e78c1f0625487a63bc01b0c86c5fe66c1f3f67ed6bbed48aa6f16200
 FROM ${BASE_IMAGE}
 ARG BASE_IMAGE
 
@@ -12,7 +12,8 @@ RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
     if command -v apk >/dev/null 2>&1; then \
         installed=false; \
         for attempt in 1 2 3; do \
-            if apk add --cache-dir /var/cache/apk docker-cli python-3.13 py3.13-pip openssh-client; then \
+            if apk upgrade --cache-dir /var/cache/apk \
+                && apk add --cache-dir /var/cache/apk docker-cli python-3.13 py3.13-pip openssh-client; then \
                 installed=true; \
                 break; \
             fi; \
@@ -26,6 +27,7 @@ RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
         echo "BASE_IMAGE must provide apk or apt-get" >&2; \
         exit 1; \
     fi \
+    && python3 -c 'import math, ssl; assert math.sqrt(4) == 2; print(ssl.OPENSSL_VERSION)' \
     && python3 -m pip install --break-system-packages --no-cache-dir -r /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt \
     && command -v docker >/dev/null \

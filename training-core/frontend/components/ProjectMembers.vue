@@ -43,12 +43,12 @@
       @retry="retryRead"
     />
     <div v-else-if="members.length === 0" class="project-members__empty">
-      <v-icon icon="mdi-account-group-outline" size="36" />
+      <StateIllustration name="no-users" :width="144" />
       <p class="text-body-2 text-medium-emphasis mt-2 mb-0">{{ t('training_core.projectMembers.empty', '还没有项目成员') }}</p>
     </div>
     <template v-else>
       <div v-if="filteredMembers.length === 0" class="project-members__empty-filter">
-        <v-icon icon="mdi-account-search-outline" size="30" aria-hidden="true" />
+        <StateIllustration name="no-search-results" :width="122" />
         <p>{{ t('training_core.projectMembers.emptyFilter', '没有找到匹配的成员') }}</p>
         <v-btn variant="tonal" size="small" rounded="lg" @click="memberFilter = ''">
           {{ t('training_core.projectMembers.actions.clearSearch', '清除搜索') }}
@@ -320,6 +320,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { PluginUserAvatar, resolveAvatarSeed } from '@tenon/plugin-ui'
 import UserIdentity, { type UserIdentitySnapshot } from './UserIdentity.vue'

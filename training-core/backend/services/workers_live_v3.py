@@ -277,7 +277,6 @@ def outbox_publisher_service_v3(
             # 这里在事务外入队，避免在 Outbox 发布事务里产生外部副作用。
             from .code_snapshot_bootstrap import enqueue_first_snapshot
 
-            enqueue_first_snapshot(plugin, record)
             try:
                 from .view_realtime_stream import publish_outbox_view_updates
                 publish_outbox_view_updates(
@@ -288,6 +287,7 @@ def outbox_publisher_service_v3(
                 )
             except Exception as exc:
                 Log.debug(f"[training-core/outbox] 代码就绪 SSE 推送跳过 error={type(exc).__name__}")
+            enqueue_first_snapshot(plugin, record)
             return
         if record.event_type in {
             'training.code_snapshot.source_changed',

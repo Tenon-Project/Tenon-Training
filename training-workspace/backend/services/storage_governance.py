@@ -5,7 +5,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 
-from src.plugin_sdk.time import ensure_aware_datetime
+from src.plugin_sdk.time import ensure_aware_datetime, parse_datetime_value
 
 from ..repositories.storage_governance import WorkspaceStorageGovernanceRepository
 from .lifecycle import WorkspaceConflict, WorkspaceLifecycleService
@@ -100,13 +100,7 @@ class WorkspaceStorageGovernanceService:
                 failed += 1
         for workspace in self._repository.ready_recovery(now=now, limit=limit):
             try:
-                version = int(workspace["version"])
-                self._lifecycle.request_system_stop(
-                    workspace_id=str(workspace["id"]), project_id=str(workspace["project_id"]),
-                    expected_version=version, operation_id=str(uuid.uuid4()),
-                    idempotency_key=f"storage-recovery-ready:{workspace['id']}:{version}",
-                    reason="storage_recovery_ready",
-                )
+                self._request_recovery_stop(workspace)
                 stopping += 1
             except (LookupError, TypeError, ValueError, WorkspaceConflict):
                 failed += 1
@@ -116,6 +110,40 @@ class WorkspaceStorageGovernanceService:
             "resolved": resolved,
             "failed": failed,
         }
+
+    def run_recovery_probe(self, *, probe: dict[str, object], resolve_runtime_lease) -> dict[str, int]:
+        """Never scan other workspaces or act on a replaced lease or newer generation."""
+        from src.plugin_sdk.errors import PluginError
+        now = self._clock()
+        workspace = self._repository.ready_recovery_for(probe=probe, now=now)
+        if workspace is None:
+            return {"stopping": 0}
+        try:
+            lease = resolve_runtime_lease(str(probe["workspace_id"]))
+            if (not isinstance(lease, Mapping) or lease.get("active") is not True
+                    or lease.get("workspace_id") != probe["workspace_id"]
+                    or lease.get("lease_id") != probe["lease_id"]
+                    or lease.get("placement_version") != probe["placement_version"]
+                    or type(lease.get("fencing_epoch")) is not int or lease["fencing_epoch"] < 1
+                    or (expires := parse_datetime_value(lease.get("expires_at"))) is None or expires <= now):
+                return {"stopping": 0}
+            # Recheck after the remote lookup; lifecycle stop also takes the existing stop fence and workspace CAS.
+            current = self._repository.ready_recovery_for(probe=probe, now=self._clock())
+            if current is None:
+                return {"stopping": 0}
+            self._request_recovery_stop(current)
+        except (LookupError, TypeError, ValueError, PluginError, WorkspaceConflict):
+            return {"stopping": 0}
+        return {"stopping": 1}
+
+    def _request_recovery_stop(self, workspace):
+        version = int(workspace["version"])
+        self._lifecycle.request_system_stop(
+            workspace_id=str(workspace["id"]), project_id=str(workspace["project_id"]),
+            expected_version=version, operation_id=str(uuid.uuid4()),
+            idempotency_key=f"storage-recovery-ready:{workspace['id']}:{version}",
+            reason="storage_recovery_ready",
+        )
 
     def _notify(
         self, task: Mapping[str, object], workspace: Mapping[str, object]

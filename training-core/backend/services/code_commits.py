@@ -9,6 +9,7 @@ SCM Provider 实时响应的前提下也能读出一致的引用视图；Provide
 
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import has_optional_member, read_optional_member
 import hashlib
 import re
 from datetime import datetime, timezone
@@ -124,7 +125,7 @@ def _branch_value(row) -> dict[str, object]:
     Returns:
         字段字典。
     """
-    return getattr(row, 'fields', {}) or {}
+    return read_optional_member(row, lambda member: member.fields, {}) or {}
 
 
 def _record_id(row) -> str:
@@ -138,8 +139,8 @@ def _record_id(row) -> str:
     Returns:
         主键字符串；缺失时返回空串。
     """
-    key = getattr(row, 'key', None)
-    return str(getattr(key, 'id', '') or '')
+    key = read_optional_member(row, lambda member: member.key, None)
+    return str(read_optional_member(key, lambda member: member.id, '') or '')
 
 
 def _branch_id(rows, name: str) -> str:
@@ -262,7 +263,7 @@ def _upsert_branch(
             store.update(
                 RecordKey(identifier),
                 UpdateRecord(update),
-                expected_version=getattr(row, 'version', None),
+                expected_version=read_optional_member(row, lambda member: member.version, None),
                 select=_BRANCH_FIELDS,
             )
         return identifier
@@ -322,7 +323,7 @@ def _upsert_commit(
         store.update(
             RecordKey(_record_id(row)),
             UpdateRecord(update),
-            expected_version=getattr(row, 'version', None),
+            expected_version=read_optional_member(row, lambda member: member.version, None),
             select=_COMMIT_FIELDS,
         )
         return
@@ -433,7 +434,7 @@ def _commit_payload(fields: dict[str, object]) -> dict[str, object]:
         'author_name': str(fields.get('author_name') or ''),
         'committed_at': (
             committed_at.isoformat()
-            if hasattr(committed_at, 'isoformat')
+            if has_optional_member(committed_at, lambda member: member.isoformat)
             else str(committed_at or '')
         ),
     }
@@ -573,7 +574,7 @@ def bind_snapshot_commit(
     _branch_store().update(
         RecordKey(_record_id(row)),
         UpdateRecord({'head_commit_sha': commit_sha, 'synced_at': _now()}),
-        expected_version=getattr(row, 'version', None),
+        expected_version=read_optional_member(row, lambda member: member.version, None),
         select=_BRANCH_FIELDS,
     )
 

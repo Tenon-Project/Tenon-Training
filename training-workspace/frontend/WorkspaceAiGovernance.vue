@@ -21,6 +21,8 @@ import {
   type PoolMember,
   type UserCredential,
 } from './composables/inferenceGovernanceParsers.ts'
+import WorkspaceInferenceSource from './components/WorkspaceAiGovernance/WorkspaceInferenceSource.vue'
+import { workspaceUuid } from './composables/workspaceUuid.ts'
 import WorkspaceProviderForm, { type ProviderFormSubmitPayload } from './components/WorkspaceAiGovernance/WorkspaceProviderForm.vue'
 import WorkspaceAiGovernanceMobileLists, { type GovernanceSectionTab } from './components/WorkspaceAiGovernance/WorkspaceAiGovernanceMobileLists.vue'
 
@@ -35,6 +37,8 @@ const VALID_TABS: readonly GovernanceSectionTab[] = ['providers', 'personal', 'e
 
 const route = inject(routeLocationKey, null)
 const router = inject(routerKey, null)
+const sourceProjectId = computed(() => workspaceUuid(route?.query?.projectId))
+const sourceRepositoryId = computed(() => workspaceUuid(route?.query?.repositoryId))
 const { apiCall, hasPermission, loading, notify } = useWorkspaceApi()
 const { t } = useWorkspaceI18n()
 
@@ -671,6 +675,12 @@ onMounted(load)
     <v-alert v-if="!canManage && !canManageExtensions" type="info" variant="tonal" class="mb-4">
       {{ t('training_workspace.governance.nonAdminHint', '仅管理员可管理平台模型池、扩展源与全局用量；你可在此配置个人 API Key。') }}
     </v-alert>
+
+    <WorkspaceInferenceSource
+      v-if="canUse && sourceProjectId && sourceRepositoryId"
+      :project-id="sourceProjectId" :repository-id="sourceRepositoryId"
+      :providers="providers" :credentials="userCredentials" @saved="load"
+    />
 
     <v-tabs
       v-if="availableTabs.length > 1"

@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import has_optional_member, read_optional_member
 import hashlib
 from contextlib import contextmanager
 import json
@@ -107,7 +108,7 @@ def _fields(row) -> dict[str, object]:
     Returns:
         字段字典。
     """
-    return getattr(row, 'fields', {}) or {}
+    return read_optional_member(row, lambda member: member.fields, {}) or {}
 
 
 def _record_id(row) -> str:
@@ -119,8 +120,8 @@ def _record_id(row) -> str:
     Returns:
         主键字符串。
     """
-    key = getattr(row, 'key', None)
-    return str(getattr(key, 'id', '') or '')
+    key = read_optional_member(row, lambda member: member.key, None)
+    return str(read_optional_member(key, lambda member: member.id, '') or '')
 
 
 def _require_member(actor: ActorContext, project_id: str) -> None:
@@ -293,7 +294,7 @@ def _job_payload(fields: dict[str, object], *, record_id: str = '') -> dict[str,
         响应字典。
     """
     def _iso(value: object) -> str | None:
-        return value.isoformat() if hasattr(value, 'isoformat') else None
+        return value.isoformat() if has_optional_member(value, lambda member: member.isoformat) else None
 
     return {
         'id': record_id,
@@ -577,7 +578,7 @@ def start_import(
                         'processed_files': 0,
                         'error_message': '',
                     }),
-                    expected_version=getattr(existing, 'version', None),
+                    expected_version=read_optional_member(existing, lambda member: member.version, None),
                     select=_IMPORT_FIELDS,
                 )
         except PluginConflictError:
@@ -999,7 +1000,7 @@ def _discard_empty_dataset(dataset_id: str, *, data) -> None:
     row = repo.get(key=RecordKey(dataset_id), select=('id', 'version'))
     if row is None:
         return
-    repo.delete(RecordKey(dataset_id), expected_version=getattr(row, 'version', None))
+    repo.delete(RecordKey(dataset_id), expected_version=read_optional_member(row, lambda member: member.version, None))
 
 
 def list_remote_revisions(

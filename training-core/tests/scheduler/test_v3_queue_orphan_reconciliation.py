@@ -920,8 +920,9 @@ def test_v3_queue_orphan_service_rejects_non_bool_dry_run(dry_run: object) -> No
 
 def test_v3_queue_orphan_repository_recovers_queue_and_allocations_atomically() -> None:
     _host_value, repository = _repository()
-    entry = _seed_entry(repository, "job-a", "dispatched")
+    _seed_entry(repository, "job-a", "allocating")
     _seed_two_allocations(repository, "job-a")
+    entry = _seed_entry(repository, "job-a", "dispatched")
 
     result = repository.recover_terminal_queue_orphan(
         job_id="job-a",
@@ -939,6 +940,18 @@ def test_v3_queue_orphan_repository_recovers_queue_and_allocations_atomically() 
     assert (current.state, current.last_error) == ("done", "orphan_queue_entry_recovered")
     assert current.state_changed_at is not None
     assert repository.list_active_gpu_allocations() == ()
+
+
+def test_dispatched_queue_rejects_new_resource_binding():
+    host, repository = _repository()
+    _seed_entry(repository, "job-a", "allocating")
+    repository.reserve_gpu_allocation(job_id="job-a", gpu_device_id="device-a", mig_slice_id="slice-a")
+    _seed_entry(repository, "job-a", "dispatched")
+    before = repository.list_active_gpu_allocations()
+    with pytest.raises(ValueError, match="已派发队列条目的资源绑定不可新增或恢复"):
+        repository.reserve_gpu_allocation(job_id="job-a", gpu_device_id="device-b", mig_slice_id="slice-b")
+    assert repository.list_active_gpu_allocations() == before
+    assert len(before) == 1
 
 
 @pytest.mark.parametrize(
@@ -1437,8 +1450,9 @@ def test_v3_queue_orphan_rejects_forged_queue_update_and_rolls_back_allocations(
     monkeypatch,
 ) -> None:
     host, repository = _repository()
-    entry = _seed_entry(repository, "job-a", "dispatched")
+    _seed_entry(repository, "job-a", "allocating")
     _seed_two_allocations(repository, "job-a")
+    entry = _seed_entry(repository, "job-a", "dispatched")
     current_before_recovery = repository.get_queue_entry_by_job("job-a")
     assert current_before_recovery is not None
     original_call_data = host.gateway.call_data

@@ -4,7 +4,7 @@
 """
 import pytest
 
-from training_core_test_factories import actor, bind_declared_worker_plugin, get_model, make_project
+from training_core_test_factories import actor, bind_declared_worker_plugin, get_model, make_project, make_completed_cache_source
 
 
 @pytest.fixture(autouse=True)
@@ -99,7 +99,7 @@ class TestPipelineCacheLookupSave:
             project_id=str(project.id),
             step_key='train',
             cache_key=cache_key,
-            job_id='00000000-0000-0000-0000-000000000001',
+            job_id=str(make_completed_cache_source(project).id),
             artifact_uri='s3://bucket/artifact.pt',
             cache_value={'metric': 0.95},
         )
@@ -108,6 +108,20 @@ class TestPipelineCacheLookupSave:
         assert result is not None
         assert result['artifact_uri'] == 's3://bucket/artifact.pt'
         assert result['cache_value'] == {'metric': 0.95}
+
+    def test_save_rejects_missing_or_foreign_source_without_writing_cache(self):
+        from uuid import uuid4
+        from backend.exceptions import Conflict
+        from backend.services.pipeline import compute_cache_key, lookup_cache, save_cache_entry
+
+        project, pipeline_id = self._setup_pipeline()
+        foreign = make_completed_cache_source(make_project(owner_user_id=2))
+        cache_key = compute_cache_key('train', {}, [])
+        for job_id in (str(uuid4()), str(foreign.id)):
+            with pytest.raises(Conflict, match='来源任务不存在'):
+                save_cache_entry(pipeline_id=pipeline_id, project_id=str(project.id),
+                                 step_key='train', cache_key=cache_key, job_id=job_id)
+            assert lookup_cache(pipeline_id, 'train', cache_key) is None
 
     def test_lookup_cache_miss_on_wrong_key(self):
         """错误缓存键应未命中。"""
@@ -122,7 +136,7 @@ class TestPipelineCacheLookupSave:
             project_id=str(project.id),
             step_key='train',
             cache_key=cache_key,
-            job_id='00000000-0000-0000-0000-000000000001',
+            job_id=str(make_completed_cache_source(project).id),
         )
 
         wrong_key = compute_cache_key('evaluate', {'ep': 'eval.py'}, [])
@@ -141,7 +155,7 @@ class TestPipelineCacheLookupSave:
             project_id=str(project.id),
             step_key='train',
             cache_key=cache_key,
-            job_id='00000000-0000-0000-0000-000000000001',
+            job_id=str(make_completed_cache_source(project).id),
         )
 
         assert lookup_cache(pipeline_id, 'evaluate', cache_key) is None
@@ -160,7 +174,7 @@ class TestPipelineCacheLookupSave:
             project_id=str(project.id),
             step_key='train',
             cache_key=cache_key,
-            job_id='00000000-0000-0000-0000-000000000001',
+            job_id=str(make_completed_cache_source(project).id),
             expires_in_seconds=-1,  # 已过期
         )
 
@@ -179,7 +193,7 @@ class TestPipelineCacheLookupSave:
             project_id=str(project.id),
             step_key='train',
             cache_key=cache_key,
-            job_id='00000000-0000-0000-0000-000000000001',
+            job_id=str(make_completed_cache_source(project).id),
         )
 
         result = invalidate_cache(pipeline_id=pipeline_id, step_key='train')
@@ -199,7 +213,7 @@ class TestPipelineCacheLookupSave:
             project_id=str(project.id),
             step_key='train',
             cache_key=cache_key,
-            job_id='00000000-0000-0000-0000-000000000001',
+            job_id=str(make_completed_cache_source(project).id),
         )
 
         result = invalidate_cache(pipeline_id=pipeline_id)

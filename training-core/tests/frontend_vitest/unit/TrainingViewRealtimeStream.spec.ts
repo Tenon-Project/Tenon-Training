@@ -124,6 +124,43 @@ describe('useTrainingRealtimeStream', () => {
     expect(inst.closed).toBe(true)
   })
 
+  it('首次建立订阅时允许补查状态，重连仍只走标准 catchup', async () => {
+    const onInitialOpen = vi.fn()
+    const onCatchup = vi.fn()
+    const onUpdate = vi.fn()
+    const streamId = 'projects/23631d4c-9a31-4891-ae51-71f553b22afa/telemetry'
+    const post = vi.fn(async () => ({
+      status: 1,
+      data: { stream_id: streamId, url: '/sse?ws_ticket=ok', expires_at: Math.floor(Date.now() / 1000) + 300 },
+    }))
+    const Harness = defineComponent({
+      setup() {
+        useTrainingRealtimeStream({
+          target: ref({ ticketUrl: '/ticket', expectedStreamId: streamId, eventType: 'training.project.updated' }),
+          active: ref(true),
+          kinds: ['code'],
+          onInitialOpen,
+          onCatchup,
+          onUpdate,
+        })
+        return () => h('div')
+      },
+    })
+    const wrapper = mount(Harness, { global: { provide: { httpClient: { post }, pluginSDK: { pluginId: 'training-core' } } } })
+    await flushPromises()
+    const stream = mockState.instances[0]
+    expect(onInitialOpen).toHaveBeenCalledTimes(1)
+    stream.options.onStatus?.('open')
+    expect(onInitialOpen).toHaveBeenCalledTimes(1)
+    stream.handler?.({ stream_id: stream.streamId, event_type: 'training.project.updated', data: { kind: 'code' } })
+    expect(onUpdate).toHaveBeenCalledWith('code')
+    stream.options.onStatus?.('reconnecting')
+    stream.options.onStatus?.('open')
+    expect(onCatchup).toHaveBeenCalledTimes(1)
+    expect(onInitialOpen).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('拒绝跨源票据 URL，不建立连接', async () => {
     const onUpdate = vi.fn()
     const post = vi.fn(async () => ({

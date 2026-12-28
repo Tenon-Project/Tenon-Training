@@ -101,7 +101,8 @@ describe('job result page states', () => {
     expect(wrapper.text()).not.toContain(zhCN.training_core.jobDetail.exit.cancelled)
     expect(wrapper.text()).not.toContain(zhCN.training_core.jobDetail.timeline.unifiedHelp)
     expect(wrapper.findComponent({ name: 'JobLifecycleRail' }).exists()).toBe(true)
-    expect(wrapper.findComponent({ name: 'UnifiedTimelinePanel' }).exists()).toBe(true)
+    expect(wrapper.find('[data-test="job-diagnostics-runner"]').exists()).toBe(true)
+    expect(wrapper.findComponent({ name: 'UnifiedTimelinePanel' }).exists()).toBe(false)
     expect(wrapper.find('.training-job-detail__usage-card').text()).toContain(zhCN.training_core.jobDetail.resources.exitCode)
     wrapper.unmount()
   })
@@ -155,26 +156,18 @@ describe('job result page states', () => {
     wrapper.unmount()
   })
 
-  it('wires artifact deletion through confirmation and refreshes the list only after success', async () => {
-    const artifact = { id: 'artifact-1', job_id: 'job-1', project_id: 'project-1', name: 'Model.pt', artifact_type: 'model', object_key: 'models/model.pt' }
-    const read = vi.fn().mockResolvedValueOnce({ status: 1, data: { list: [artifact] } })
-      .mockResolvedValue({ status: 1, data: { list: [] } })
-    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
-    const post = vi.fn().mockResolvedValue({ status: 1, data: { ...artifact, deleted: true } })
+  it('never exposes standalone deletion of task-owned artifacts even to a writer', async () => {
+    const artifact = { id: 'artifact-1', job_id: 'job-1', project_id: 'project-1', name: 'Model.pt', artifact_type: 'model', object_key: 'guarded/output/model.pt', source: 'runner' }
+    const read = vi.fn().mockResolvedValue({ status: 1, data: { list: [artifact] } })
+    const confirm = vi.fn(), post = vi.fn()
     const { wrapper } = await mountPage(read, true, undefined, undefined, 'failed', {
       post, confirm, permissions: ['plugin.training-core.artifact.delete'],
     })
-    await wrapper.get('button[title="删除"]').trigger('click')
-    await flushPromises()
-    expect(post).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('Model.pt')
-    await wrapper.get('button[title="删除"]').trigger('click')
-    await flushPromises()
-    expect(confirm).toHaveBeenCalledTimes(2)
-    expect(post).toHaveBeenCalledTimes(1)
-    expect(read).toHaveBeenCalledTimes(2)
-    expect(wrapper.text()).not.toContain('Model.pt')
-    expect(wrapper.text()).toContain('暂无产出物')
+    expect(wrapper.find('button[title="删除"]').exists()).toBe(false)
+    expect(wrapper.find('button[aria-label="下载"]').exists()).toBe(true)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(post).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -262,8 +255,10 @@ describe('job result page states', () => {
     } }).mockRejectedValue(new Error('unavailable'))
     const { wrapper, get } = await mountPage(async () => ({ status: 1, data: { list: [] } }), true, undefined, timelineRead, 'running')
     expect(wrapper.text()).toContain('Cleanup pending')
-    expect(wrapper.text()).toContain(zhCN.training_core.jobDetail.timeline.runnerUnbound)
-    document.dispatchEvent(new Event('visibilitychange'))
+    expect(wrapper.get('[data-test="job-diagnostics-runner"]').text()).toBe('—')
+    expect(wrapper.get('[data-test="job-stage-history"]').text()).toContain('Running')
+    // Selecting the diagnostics tab refreshes that visible surface.
+    wrapper.findComponent({ name: 'VTabs' }).vm.$emit('update:modelValue', 'timeline')
     await flushPromises()
     expect(get.mock.calls.filter(([url]) => url.endsWith('/timeline'))).toHaveLength(2)
     expect(wrapper.text()).toContain('Cleanup pending')
@@ -316,7 +311,8 @@ describe('job result page states', () => {
     expect(text).toContain(zhCN.training_core.jobDetail.diagnostics.nonzero_exit.title)
     expect(text).toContain(zhCN.training_core.jobDetail.timeline.phases.queue)
     expect(text).toContain(zhCN.training_core.jobDetail.timeline.actors.runner)
-    expect(text).toContain(zhCN.training_core.jobDetail.timeline.runnerBound)
+    expect(wrapper.get('[data-test="job-diagnostics-runner"]').text()).toBe('—')
+    expect(wrapper.get('[data-test="job-stage-history"]').text()).toContain(zhCN.training_core.jobDetail.timeline.phases.queue)
 
     const viewLogsBtn = wrapper.findAll('button').find(btn => btn.text() === zhCN.training_core.jobDetail.actions.viewLogs)
     expect(viewLogsBtn).toBeDefined()

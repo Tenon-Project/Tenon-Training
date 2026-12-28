@@ -27,6 +27,8 @@ export const workspaceEndpoints = {
   transitionRuntimeTemplateRelease: (templateId: string): string =>
     path('runtime-template-releases', templateId, 'transition'),
   projects: (): string => path('projects'),
+  myRunningWorkspaces: (): string => path("me", "running-workspaces"),
+  myWorkspaceStop: (projectId: string, workspaceId: string): string => path("me", "projects", projectId, "workspaces", workspaceId, "stop"),
   adminWorkspaces: (): string => path('admin', 'workspaces'),
   adminWorkspaceTelemetry: (): string => path('admin', 'workspaces', 'telemetry'),
   adminWorkspaceTelemetryStreamTicket: (): string =>

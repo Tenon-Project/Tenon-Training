@@ -373,3 +373,14 @@ describe('TrainingProjectsList', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 })
+
+it('ordinary creator tampering with the hidden quota draft still submits zero',async()=>{
+ const post=vi.fn().mockResolvedValue({status:1,data:{id:'created'}})
+ const wrapper=await mountProjects(vi.fn().mockResolvedValue({status:1,data:{list:[],currentPage:1,maxPage:0}}),post,true)
+ await flushPromises()
+ const dialog=wrapper.findComponent({name:'TrainingProjectFormDialog'})
+ dialog.vm.$emit('update:form',{name:'普通项目',slug:'',description:'',pool_total_gpu_hours:'999',agent_auto_approve_threshold_gpu_hours:'',default_image:'',group_id:''})
+ await flushPromises();dialog.vm.$emit('submit');await flushPromises()
+ expect(post.mock.calls[0]?.[1]).toMatchObject({pool_total_gpu_hours:'0'})
+ wrapper.unmount()
+})

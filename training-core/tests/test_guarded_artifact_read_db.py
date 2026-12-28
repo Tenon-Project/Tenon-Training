@@ -106,6 +106,11 @@ def test_actual_authenticated_http_guarded_download_ticket_and_sandbox(monkeypat
     assert issued.status_code==200,issued.content
     body=issued.json()['data'];assert body['download_mode']=='guarded_stream' and body['download_url'].startswith(path+'?download_ticket=')
     denied=get_with_token(client,path,token=other_token);assert denied.status_code in (401,403,404),denied.content
+    denied_role, denied_role_token=bootstrap_plain_user('guarded-download-member-without-read')
+    F.get_model('ProjectMember').objects.create(project_id=source.project_id,user_id=denied_role.id,role='viewer')
+    assert get_with_token(client,path,token=denied_role_token).status_code==403
+    assert post_json(client,path+'-url',{'expires_seconds':600},token=denied_role_token).status_code==403
+
     r=client.get(body['download_url'])
     assert r.status_code==200, getattr(r,'content',None)
     assert r.streaming and r['Content-Length']==str(len(raw)) and b''.join(r.streaming_content)==raw
@@ -129,6 +134,10 @@ def test_actual_authenticated_http_guarded_download_ticket_and_sandbox(monkeypat
     issued_model=post_json(client,model_path+'-url',{'expires_seconds':600},token=token)
     assert issued_model.status_code==200,issued_model.content
     model_url=issued_model.json()['data']['download_url'];assert model_url.startswith(model_path+'?download_ticket=')
+    assert get_with_token(client,model_path,token=denied_role_token).status_code==403
+    grant_permissions(other,('plugin.training-core.model.read',))
+    assert get_with_token(client,model_path,token=other_token).status_code in (403,404)
+
     model_result=client.get(model_url);assert model_result.status_code==200
     assert b''.join(model_result.streaming_content)==raw
     model_result.close()

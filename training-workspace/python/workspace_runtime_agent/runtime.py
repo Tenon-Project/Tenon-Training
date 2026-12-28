@@ -231,6 +231,7 @@ class WorkspaceVolumeMount:
     writer_epoch: int
     docker_volume_name: str = ""
     cache_hit: bool | None = None
+    runtime_tmp_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -1285,6 +1286,7 @@ class RuntimeLifecycleManager:
         self, command: RuntimeStopCommand, current, observation: RuntimeObservation
     ) -> bool:
         forced = command.reason in {
+            "user_confirmed",
             "security_update",
             "admin_forced",
             "lease_lost",
@@ -1923,6 +1925,8 @@ class DockerRuntimePlanCompiler:
         preview = dict(spec.environment).get("SM_WORKSPACE_ENV_PREVIEW") == "1"
         if "VSCODE_OPTIONS" in dict(spec.environment):
             raise RuntimePolicyError("runtime VS Code options are host-owned")
+        if "SM_WORKSPACE_TMP_BIND" in dict(spec.environment):
+            raise RuntimePolicyError("runtime temporary mount is host-owned")
         if recovery and (not self._policy.storage_recovery_script or spec.secret_files
                          or spec.network.dns_policy != "deny_all" or spec.network.allowed_hosts
                          or spec.network.allowed_ports or set(dict(spec.plugin_environment)) != {"SM_WORKSPACE_RECOVERY_LIMIT_BYTES"}
@@ -1944,6 +1948,16 @@ class DockerRuntimePlanCompiler:
             raise RuntimePolicyError("volume mount path is outside the trusted workspace root")
         if "," in mount.host_path or any(character.isspace() for character in mount.host_path):
             raise RuntimePolicyError("volume mount path contains unsafe characters")
+        if mount.runtime_tmp_path:
+            expected_tmp = root.parent / "control" / "runtime-tmp" / spec.workspace_id
+            if (
+                recovery or mount.docker_volume_name
+                or Path(mount.runtime_tmp_path) != expected_tmp
+                or not expected_tmp.is_absolute()
+                or "," in mount.runtime_tmp_path
+                or any(character.isspace() for character in mount.runtime_tmp_path)
+            ):
+                raise RuntimePolicyError("workspace tmp mount binding differs")
         io_device = Path(mount.io_device_path)
         if mount.io_device_path and (
             not mount.io_device_path.startswith("/dev/")
@@ -2120,11 +2134,6 @@ class DockerRuntimePlanCompiler:
             "memlock=0:0",
             "--network",
             network_name,
-            "--tmpfs",
-            (
-                f"/tmp:rw,noexec,nosuid,nodev,size={spec.volume.tmpfs_bytes},"
-                f"uid={spec.volume.uid},gid={spec.volume.gid},mode=1777"
-            ),
             "--env",
             "HOME=/workspace/home",
             "--env",
@@ -2152,6 +2161,18 @@ class DockerRuntimePlanCompiler:
             "--restart",
             "no",
         ]
+        if mount.runtime_tmp_path:
+            argv.extend((
+                "--mount",
+                f"type=bind,src={mount.runtime_tmp_path},dst=/tmp,bind-propagation=rprivate,bind-recursive=disabled",
+                "--env", "SM_WORKSPACE_TMP_BIND=1",
+            ))
+        else:
+            argv.extend((
+                "--tmpfs",
+                f"/tmp:rw,noexec,nosuid,nodev,size={spec.volume.tmpfs_bytes},"
+                f"uid={spec.volume.uid},gid={spec.volume.gid},mode=1777",
+            ))
         if mount.io_device_path:
             argv.extend((
                 "--device-read-bps", f"{mount.io_device_path}:{spec.io.read_bps}",
@@ -2347,6 +2368,11 @@ class DockerRuntimePlanCompiler:
             "python3",
             "/opt/tenon/bin/workspace-egress-proxy",
         )
+        # Only this normal workspace’s own egress proxy receives the signed
+        # public web capability, never storage recovery, preview or inference.
+        if (not recovery and not preview and spec.network.dns_policy == "allowlist"
+                and dict(spec.plugin_environment).get("SM_WORKSPACE_PUBLIC_WEB_EGRESS") == "1"):
+            proxy_argv = (*proxy_argv[:-3], "--env", "SM_EGRESS_PUBLIC_WEB=1", *proxy_argv[-3:])
         local_git_host_gateway_host = None
         remote_url = dict(spec.environment).get("SM_WORKSPACE_GIT_REMOTE_URL", "")
         parsed_remote = urlsplit(remote_url)

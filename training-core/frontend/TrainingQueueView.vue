@@ -84,17 +84,34 @@
     <section class="training-queue-view__table-panel d-none d-sm-block">
       <v-data-table
         v-model:expanded="expandedEntryKeys"
+        v-model:page="tablePage"
+        v-model:items-per-page="itemsPerPage"
         class="training-queue-view__table sm-list-table--page"
-        :items="filteredItems"
+        :items="presentedItems"
         :headers="headers"
         :loading="loading"
-        :show-expand="tabletViewport"
+        :show-expand="false"
         :item-value="queueTableValue"
       >
         <template #[`item.job_id`]="{ item }">
           <div class="training-queue-view__job">
-            <strong :title="queueJobTitle(item)">{{ queueJobTitle(item) }}</strong>
-            <span v-if="item.entrypoint && item.entrypoint !== queueJobTitle(item)" :title="item.entrypoint" class="text-caption text-medium-emphasis">{{ item.entrypoint }}</span>
+            <strong :title="queueJobTitle(item)">
+              <RouterLink v-if="canOpenJobDetail(item)" :to="jobDetailPath(item)" class="training-queue-view__job-link" @click.stop @keydown.enter.stop>{{ queueJobTitle(item) }}</RouterLink>
+              <template v-else>{{ queueJobTitle(item) }}</template>
+            </strong>
+            <v-tooltip
+              v-if="canOpenJobDetail(item) && item.entrypoint && item.entrypoint !== queueJobTitle(item)"
+              :text="item.entrypoint"
+              location="top"
+              :open-on-focus="true"
+              :open-on-click="true"
+              :max-width="720"
+              content-class="training-queue-view__command-tooltip"
+            >
+              <template #activator="{ props }">
+                <span v-bind="props" tabindex="0" class="training-queue-view__command text-caption text-medium-emphasis">{{ item.entrypoint }}</span>
+              </template>
+            </v-tooltip>
           </div>
         </template>
         <template #[`item.state`]="{ item }">
@@ -117,7 +134,7 @@
           <span class="training-queue-view__wait-value">{{ formatDuration(item.estimated_wait_seconds) }}</span>
         </template>
         <template #[`item.unscheduled_reason`]="{ item }">
-          <span class="training-queue-view__reason" :title="item.unscheduled_reason || undefined">{{ item.unscheduled_reason || emptyText }}</span>
+          <span class="training-queue-view__reason" :title="queueReason(item) || undefined">{{ queueReason(item) || emptyText }}</span>
         </template>
         <template #[`item.submitted_at_ts`]="{ item }">
           {{ formatTime(item.submitted_at_ts) }}
@@ -128,6 +145,7 @@
         <template #[`item.actions`]="{ item }">
           <div class="training-queue-view__row-actions">
             <v-btn
+              v-if="canOpenJobDetail(item)"
               size="small"
               variant="text"
               prepend-icon="mdi-chevron-right"
@@ -140,12 +158,13 @@
           </div>
         </template>
         <template #expanded-row="{ columns, item }">
-          <tr class="training-queue-view__tablet-expanded-row">
+          <tr v-if="canOpenJobDetail(item)" class="training-queue-view__tablet-expanded-row">
             <td :colspan="columns.length">
               <div class="training-queue-view__tablet-detail">
                 <section>
                   <h3>{{ t('training_core.queue.detail.scheduling', '调度说明') }}</h3>
-                  <p>{{ item.unscheduled_reason || t('training_core.queue.detail.noReason', '暂无调度说明') }}</p>
+                  <code v-if="item.entrypoint" class="training-queue-view__detail-command" @click.stop @keydown.enter.stop>{{ item.entrypoint }}</code>
+                  <p>{{ queueReason(item) || t('training_core.queue.detail.noReason', '暂无调度说明') }}</p>
                   <dl class="training-queue-view__detail-fields">
                     <div><dt>{{ t('training_core.queue.headers.position', '位置') }}</dt><dd>{{ item.queue_position || emptyText }}</dd></div>
                     <div><dt>{{ t('training_core.queue.headers.wait', '等待时长') }}</dt><dd>{{ formatDuration(item.wait_seconds) }}</dd></div>
@@ -184,14 +203,26 @@
                 <section v-else-if="capacityItems !== null">
                   <h3>{{ t('training_core.queue.detail.visibleCapacity', '可见 GPU 容量') }}</h3>
                   <div v-if="capacityItems.length" class="training-queue-view__capacity-list">
-                    <div v-for="pool in capacityItems" :key="pool.vendor" class="training-queue-view__capacity-item">
-                      <div class="d-flex justify-space-between ga-2"><strong>{{ pool.vendor }}</strong><span class="text-caption">{{ pool.idle_capacity }} / {{ pool.total_capacity }}</span></div>
+                    <div v-for="pool in capacityItems" :key="pool.key" class="training-queue-view__capacity-item">
+                      <div class="d-flex justify-space-between ga-2"><strong>{{ capacityLabel(pool) }}</strong><span class="text-caption">{{ pool.idle_capacity }} / {{ pool.total_capacity }}</span></div>
                       <v-progress-linear :model-value="capacityPercent(pool)" color="primary" height="5" rounded />
                     </div>
                   </div>
                   <div v-else class="text-body-2 text-medium-emphasis">{{ t('training_core.queue.detail.noPools', '暂无可见资源池') }}</div>
                 </section>
-                <div v-if="canManageQueue" class="training-queue-view__tablet-detail-actions">
+                <QueueJobLiveDetails
+                  v-if="tabletViewport && !mobileViewport && selectedEntry && sameQueueEntry(selectedEntry, item) && selectedEntry && canOpenJobDetail(selectedEntry) && canManageQueue"
+                  :key="String(selectedEntry.job_id)"
+                  :job-id="String(selectedEntry.job_id)"
+                  :job-state="selectedJob?.state || selectedEntry.state"
+                  :execution-phase="selectedEntry.execution_phase || selectedJob?.execution_phase"
+                  :compute-released="selectedEntry.compute_released === true"
+                  :cpu-only="selectedEntry.gpu_request?.kind === 'cpu' || selectedEntry.gpu_request?.vendor === 'cpu'"
+                  :authorized="canOpenJobDetail(selectedEntry) && canManageQueue"
+                  @access-denied="onLiveDetailsDenied"
+                  @click.stop @keydown.enter.stop
+                />
+                <div v-if="canManageQueue && canMutateQueueEntry(item)" class="training-queue-view__tablet-detail-actions">
                   <v-btn variant="outlined" prepend-icon="mdi-arrow-up-down" @click.stop="adjustPriority(item)">{{ t('training_core.queue.actions.priority', '调整优先级') }}</v-btn>
                   <v-btn variant="outlined" prepend-icon="mdi-reload" @click.stop="requeue(item)">{{ t('training_core.queue.actions.requeue', '重入队') }}</v-btn>
                   <v-btn color="error" variant="outlined" prepend-icon="mdi-cancel" @click.stop="cancelEntry(item)">{{ t('training_core.queue.actions.cancel', '取消排队') }}</v-btn>
@@ -209,9 +240,7 @@
             @retry="load"
           />
           <div v-else-if="!loading" class="training-queue-view__empty-state">
-            <span class="training-queue-view__empty-icon" aria-hidden="true">
-              <v-icon :icon="hasActiveFilters ? 'mdi-filter-off-outline' : 'mdi-playlist-check'" size="24" />
-            </span>
+            <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-training-jobs'" :width="128" />
             <strong>{{ hasActiveFilters ? t('training_core.queue.emptyFiltered', '没有符合当前筛选条件的队列条目') : t('training_core.queue.empty', '暂无调度队列条目') }}</strong>
             <p>{{ hasActiveFilters ? t('training_core.queue.emptyFilteredHint', '尝试放宽搜索关键字或重置筛选条件') : t('training_core.queue.emptyHint', '提交训练任务后，等待调度的任务将在此处按优先级实时排队展示') }}</p>
             <v-btn v-if="hasActiveFilters" size="small" variant="tonal" rounded="lg" class="mt-1" @click="clearFilters">
@@ -223,16 +252,16 @@
     </section>
 
     <section class="training-queue-view__mobile-list d-sm-none" aria-live="polite">
-      <div v-if="filteredItems.length" class="training-queue-view__mobile-items">
+      <div v-if="presentedItems.length" class="training-queue-view__mobile-items">
         <v-card
-          v-for="(item, index) in filteredItems"
+          v-for="(item, index) in presentedItems"
           :key="queueEntryKey(item, index)"
           variant="outlined"
           class="training-queue-view__mobile-card"
           :class="{ 'training-queue-view__mobile-card--selected': selectedEntry !== null && sameQueueEntry(selectedEntry, item) }"
-          role="button"
-          tabindex="0"
-          :aria-expanded="selectedEntry !== null && sameQueueEntry(selectedEntry, item)"
+          :role="canOpenJobDetail(item) ? 'button' : undefined"
+          :tabindex="canOpenJobDetail(item) ? 0 : undefined"
+          :aria-expanded="canOpenJobDetail(item) ? selectedEntry !== null && sameQueueEntry(selectedEntry, item) : undefined"
           :aria-label="queueJobTitle(item)"
           @click="toggleEntry(item)"
           @keydown.enter="toggleEntry(item)"
@@ -241,14 +270,16 @@
             <div class="training-queue-view__mobile-card-identity">
               <span v-if="item.queue_position" class="training-queue-view__mobile-rank">#{{ item.queue_position }}</span>
               <div class="training-queue-view__mobile-card-copy">
-                <span class="training-queue-view__mobile-job">{{ queueJobTitle(item) }}</span>
+                <RouterLink v-if="canOpenJobDetail(item)" :to="jobDetailPath(item)" class="training-queue-view__mobile-job training-queue-view__job-link" @click.stop @keydown.enter.stop>{{ queueJobTitle(item) }}</RouterLink>
+                <span v-else class="training-queue-view__mobile-job">{{ queueJobTitle(item) }}</span>
+                <span v-if="canOpenJobDetail(item) && item.entrypoint && item.entrypoint !== queueJobTitle(item)" class="training-queue-view__command text-caption text-medium-emphasis">{{ item.entrypoint }}</span>
                 <span v-if="queueProjectLabel(item) !== emptyText" class="training-queue-view__mobile-project">{{ queueProjectLabel(item) }}</span>
               </div>
             </div>
             <div class="d-flex align-center ga-2">
               <v-chip size="small" :color="stateColor(displayPhase(item))" variant="tonal">{{ stateLabel(displayPhase(item)) }}</v-chip>
               <span v-if="item.priority !== null && item.priority !== undefined" class="training-queue-view__priority-badge">{{ formatJobPriority(item.priority, t, emptyText) }}</span>
-              <v-icon :icon="selectedEntry !== null && sameQueueEntry(selectedEntry, item) ? 'mdi-chevron-up' : 'mdi-chevron-down'" aria-hidden="true" />
+              <v-icon v-if="canOpenJobDetail(item)" :icon="selectedEntry !== null && sameQueueEntry(selectedEntry, item) ? 'mdi-chevron-up' : 'mdi-chevron-down'" aria-hidden="true" />
             </div>
           </v-card-title>
           <v-card-text class="training-queue-view__mobile-card-text">
@@ -257,18 +288,19 @@
               <span>{{ formatDuration(item.wait_seconds) }}</span>
             </div>
             <div class="training-queue-view__mobile-card-meta">
-              <span>{{ item.unscheduled_reason || t('training_core.queue.detail.noReason', '暂无调度说明') }}</span>
+              <span>{{ queueReason(item) || t('training_core.queue.detail.noReason', '暂无调度说明') }}</span>
               <span v-if="item.estimated_wait_seconds !== null && item.estimated_wait_seconds !== undefined">{{ t('training_core.queue.labels.estimated', '预计') }} {{ formatDuration(item.estimated_wait_seconds) }}</span>
             </div>
 
-            <section v-if="selectedEntry !== null && sameQueueEntry(selectedEntry, item)" class="training-queue-view__mobile-inline-detail">
+            <section v-if="canOpenJobDetail(item) && selectedEntry !== null && sameQueueEntry(selectedEntry, item)" class="training-queue-view__mobile-inline-detail">
               <v-progress-linear v-if="detailLoading" indeterminate color="primary" class="mb-3" />
               <v-alert v-if="detailError" type="warning" variant="tonal" density="compact" class="mb-3">
                 {{ detailError }}
               </v-alert>
               <section class="training-queue-view__mobile-inline-section">
                 <h3>{{ t('training_core.queue.detail.scheduling', '调度说明') }}</h3>
-                <p>{{ item.unscheduled_reason || t('training_core.queue.detail.noReason', '暂无调度说明') }}</p>
+                <code v-if="item.entrypoint" class="training-queue-view__detail-command" @click.stop @keydown.enter.stop>{{ item.entrypoint }}</code>
+                <p>{{ queueReason(item) || t('training_core.queue.detail.noReason', '暂无调度说明') }}</p>
                 <dl class="training-queue-view__mobile-inline-fields">
                   <div><dt>{{ t('training_core.queue.headers.position', '位置') }}</dt><dd>{{ item.queue_position || emptyText }}</dd></div>
                   <div><dt>{{ t('training_core.queue.headers.wait', '等待时长') }}</dt><dd>{{ formatDuration(item.wait_seconds) }}</dd></div>
@@ -304,7 +336,19 @@
                 </div>
                 <div v-else class="text-body-2 text-medium-emphasis">{{ t('training_core.queue.detail.noEvents', '暂无可用事件') }}</div>
               </section>
-              <div v-if="canManageQueue" class="training-queue-view__mobile-inline-actions">
+              <QueueJobLiveDetails
+                  v-if="mobileViewport && selectedEntry && sameQueueEntry(selectedEntry, item) && selectedEntry && canOpenJobDetail(selectedEntry) && canManageQueue"
+                  :key="String(selectedEntry.job_id)"
+                  :job-id="String(selectedEntry.job_id)"
+                  :job-state="selectedJob?.state || selectedEntry.state"
+                  :execution-phase="selectedEntry.execution_phase || selectedJob?.execution_phase"
+                  :compute-released="selectedEntry.compute_released === true"
+                  :cpu-only="selectedEntry.gpu_request?.kind === 'cpu' || selectedEntry.gpu_request?.vendor === 'cpu'"
+                  :authorized="canOpenJobDetail(selectedEntry) && canManageQueue"
+                  @access-denied="onLiveDetailsDenied"
+                  @click.stop @keydown.enter.stop
+                />
+                <div v-if="canManageQueue && canMutateQueueEntry(item)" class="training-queue-view__mobile-inline-actions">
                 <v-btn variant="outlined" prepend-icon="mdi-arrow-up-down" @click.stop="adjustPriority(item)">
                   {{ t('training_core.queue.actions.priority', '调整优先级') }}
                 </v-btn>
@@ -330,17 +374,18 @@
       />
       <v-card v-else-if="!loading" variant="outlined" class="training-queue-view__mobile-empty">
         <v-card-text class="text-center text-medium-emphasis">
+          <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-training-jobs'" :width="128" class="mb-2" />
           {{ hasActiveFilters ? t('training_core.queue.emptyFiltered', '没有符合当前筛选条件的队列条目') : t('training_core.queue.empty', '暂无调度队列条目') }}
         </v-card-text>
       </v-card>
     </section>
 
-    <v-navigation-drawer v-model="detailOpen" location="right" temporary width="340" class="training-queue-view__detail-drawer">
+    <v-navigation-drawer v-if="selectedEntry && canOpenJobDetail(selectedEntry)" v-model="detailOpen" location="right" temporary width="340" class="training-queue-view__detail-drawer">
       <div class="training-queue-view__detail-header">
         <div class="training-queue-view__detail-heading">
           <strong>{{ selectedEntry ? queueJobTitle(selectedEntry) : t('training_core.queue.jobFallback', '未命名训练任务') }}</strong>
         </div>
-        <v-btn icon="mdi-close" variant="text" :aria-label="t('training_core.queue.actions.closeDetail', '关闭详情')" @click="detailOpen = false" />
+        <v-btn icon="mdi-close" variant="text" :aria-label="t('training_core.queue.actions.closeDetail', '关闭详情')" @click="closeSelection" />
       </div>
       <v-divider />
       <div v-if="selectedEntry" class="training-queue-view__detail-body">
@@ -356,7 +401,8 @@
 
         <section class="training-queue-view__detail-section">
           <h3>{{ t('training_core.queue.detail.scheduling', '调度说明') }}</h3>
-          <p>{{ selectedEntry.unscheduled_reason || t('training_core.queue.detail.noReason', '暂无调度说明') }}</p>
+          <code v-if="selectedEntry.entrypoint" class="training-queue-view__detail-command" @click.stop @keydown.enter.stop>{{ selectedEntry.entrypoint }}</code>
+          <p>{{ queueReason(selectedEntry) || t('training_core.queue.detail.noReason', '暂无调度说明') }}</p>
           <dl class="training-queue-view__detail-fields">
             <div><dt>{{ t('training_core.queue.headers.position', '位置') }}</dt><dd>{{ selectedEntry.queue_position || emptyText }}</dd></div>
             <div><dt>{{ t('training_core.queue.headers.wait', '等待时长') }}</dt><dd>{{ formatDuration(selectedEntry.wait_seconds) }}</dd></div>
@@ -384,9 +430,9 @@
         <section v-else-if="capacityItems !== null" class="training-queue-view__detail-section">
           <h3>{{ t('training_core.queue.detail.visibleCapacity', '可见 GPU 容量') }}</h3>
           <div v-if="capacityItems.length" class="training-queue-view__capacity-list">
-            <div v-for="pool in capacityItems" :key="pool.vendor" class="training-queue-view__capacity-item">
+            <div v-for="pool in capacityItems" :key="pool.key" class="training-queue-view__capacity-item">
               <div class="d-flex justify-space-between ga-2">
-                <strong>{{ pool.vendor }}</strong>
+                <strong>{{ capacityLabel(pool) }}</strong>
                 <span class="text-caption">{{ pool.idle_capacity }} / {{ pool.total_capacity }}</span>
               </div>
               <v-progress-linear :model-value="capacityPercent(pool)" color="primary" height="5" rounded />
@@ -411,14 +457,26 @@
           <div v-else class="text-body-2 text-medium-emphasis">{{ t('training_core.queue.detail.noEvents', '暂无可用事件') }}</div>
         </section>
 
-        <div class="training-queue-view__detail-actions">
-          <v-btn v-if="canManageQueue" block variant="outlined" prepend-icon="mdi-arrow-up-down" @click="adjustPriority(selectedEntry)">
+        <QueueJobLiveDetails
+                  v-if="!mobileViewport && !tabletViewport && detailOpen && selectedEntry && canOpenJobDetail(selectedEntry) && canManageQueue"
+                  :key="String(selectedEntry.job_id)"
+                  :job-id="String(selectedEntry.job_id)"
+                  :job-state="selectedJob?.state || selectedEntry.state"
+                  :execution-phase="selectedEntry.execution_phase || selectedJob?.execution_phase"
+                  :compute-released="selectedEntry.compute_released === true"
+                  :cpu-only="selectedEntry.gpu_request?.kind === 'cpu' || selectedEntry.gpu_request?.vendor === 'cpu'"
+                  :authorized="canOpenJobDetail(selectedEntry) && canManageQueue"
+                  @access-denied="onLiveDetailsDenied"
+                  @click.stop @keydown.enter.stop
+                />
+                <div class="training-queue-view__detail-actions">
+          <v-btn v-if="canManageQueue && canMutateQueueEntry(selectedEntry)" block variant="outlined" prepend-icon="mdi-arrow-up-down" @click="adjustPriority(selectedEntry)">
             {{ t('training_core.queue.actions.priority', '调整优先级') }}
           </v-btn>
-          <v-btn v-if="canManageQueue" block variant="outlined" prepend-icon="mdi-reload" @click="requeue(selectedEntry)">
+          <v-btn v-if="canManageQueue && canMutateQueueEntry(selectedEntry)" block variant="outlined" prepend-icon="mdi-reload" @click="requeue(selectedEntry)">
             {{ t('training_core.queue.actions.requeue', '重入队') }}
           </v-btn>
-          <v-btn v-if="canManageQueue" block color="error" variant="outlined" prepend-icon="mdi-cancel" @click="cancelEntry(selectedEntry)">
+          <v-btn v-if="canManageQueue && canMutateQueueEntry(selectedEntry)" block color="error" variant="outlined" prepend-icon="mdi-cancel" @click="cancelEntry(selectedEntry)">
             {{ t('training_core.queue.actions.cancel', '取消排队') }}
           </v-btn>
         </div>
@@ -477,12 +535,17 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { useTrainingRealtimeStream } from './composables/useTrainingRealtimeStream.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
+import { formatQueueGpuRequest, parseQueueCapacity, parseQueueGpuRequest, type QueueCapacityItem, type QueueGpuRequest } from './composables/queueGpuPresentation.ts'
 import { formatJobPriority } from './utils/jobPriority.ts'
 import TrainingLoadState from './components/TrainingLoadState.vue'
+import QueueJobLiveDetails from './components/QueueJobLiveDetails.vue'
 
 type QueueStateKey = 'waiting' | 'allocating' | 'ready' | 'dispatched'
 type PriorityFilter = 'all' | 'positive' | 'zero' | 'negative'
@@ -490,6 +553,7 @@ type PriorityFilter = 'all' | 'positive' | 'zero' | 'negative'
 interface QueueEntryItem {
   entry_id?: string | number | null
   job_id: string | number
+  can_open_job_detail?: boolean
   job_name?: string | null
   display_name?: string | null
   project_name?: string | null
@@ -498,6 +562,7 @@ interface QueueEntryItem {
   gpu_request?: QueueGpuRequest | null
   state: QueueStateKey | string
   execution_phase?: string | null
+  compute_released?: boolean
   queue_position?: number | string | null
   priority?: number | string | null
   wait_seconds?: number | string | null
@@ -518,14 +583,6 @@ interface QueuePriorityPayload {
   priority: number
 }
 
-interface QueueGpuRequest {
-  count?: number | string | null
-  kind?: string | null
-  vendor?: string | null
-  architecture?: string | null
-  memory_gb?: number | string | null
-}
-
 interface QueueAssignedNode {
   uuid?: string | null
   name?: string | null
@@ -536,6 +593,7 @@ interface QueueJobDetailItem {
   id?: string | null
   state?: string | null
   execution_phase?: string | null
+  compute_released?: boolean
   priority?: number | string | null
   entrypoint?: string | null
   gpu_request?: QueueGpuRequest | null
@@ -553,12 +611,6 @@ interface QueueTimelineItem {
 
 interface QueueTimelineResponse {
   timeline?: QueueTimelineItem[]
-}
-
-interface QueueCapacityItem {
-  vendor: string
-  total_capacity: number
-  idle_capacity: number
 }
 
 interface QueueStateFilterOption {
@@ -586,6 +638,16 @@ const mobileFiltersOpen = ref(false)
 const actionDialog = ref(false)
 const selectedEntry = ref<QueueEntryItem | null>(null)
 const expandedEntryKeys = ref<string[]>([])
+const tablePage = ref(1)
+const itemsPerPage = ref(10)
+let queueController: AbortController | null = null
+let detailController: AbortController | null = null
+let capacityController: AbortController | null = null
+let destroyed = false
+let refreshPending = false
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let fallbackTimer: ReturnType<typeof setInterval> | null = null
+const detailRetained = ref(false)
 const actionEntry = ref<QueueEntryItem | null>(null)
 const detailOpen = ref(false)
 const detailLoading = ref(false)
@@ -621,17 +683,19 @@ const summaryCounts = computed<Record<string, number>>(() => ({
   waiting: items.value.filter(item => displayPhase(item) === 'queued').length,
   preparing: items.value.filter(item => ['scheduling', 'initializing'].includes(displayPhase(item))).length,
   running: items.value.filter(item => displayPhase(item) === 'running').length,
+  finalizing: items.value.filter(item => displayPhase(item) === 'finalizing').length,
   attention: items.value.filter(isAttentionItem).length,
 }))
 const stateCards = computed(() => [
   { title: t('training_core.queue.summary.waiting', '等待中'), key: 'waiting', icon: 'mdi-timer-sand' },
   { title: t('training_core.queue.summary.schedulingInitializing', '调度 / 初始化'), key: 'preparing', icon: 'mdi-clock-outline' },
   { title: t('training_core.queue.summary.running', '运行中'), key: 'running', icon: 'mdi-play-circle-outline' },
+  { title: t('training_core.jobStates.finalizing', '收尾中'), key: 'finalizing', icon: 'mdi-progress-check' },
   { title: t('training_core.queue.summary.attention', '需关注'), key: 'attention', icon: 'mdi-flag-outline' },
 ])
 const stateFilterOptions = computed<QueueStateFilterOption[]>(() => [
   { title: t('training_core.queue.filters.allStates', '全部状态'), value: 'all' },
-  ...['queued', 'scheduling', 'initializing', 'running'].map(value => ({ title: stateLabel(value), value })),
+  ...['queued', 'scheduling', 'initializing', 'running', 'finalizing', 'artifact_collection_paused'].map(value => ({ title: stateLabel(value), value })),
 ])
 const projectFilterOptions = computed<QueueStateFilterOption[]>(() => {
   const projects = new Set(
@@ -652,16 +716,16 @@ const priorityFilterOptions = computed<QueuePriorityFilterOption[]>(() => [
 ])
 const headers = computed(() => {
   const allHeaders = [
-  { title: t('training_core.queue.headers.position', '顺序'), key: 'queue_position' },
-  { title: t('training_core.queue.headers.job', '任务'), key: 'job_id' },
-  { title: t('training_core.queue.headers.project', '项目 / 实验'), key: 'project' },
-  { title: t('training_core.queue.headers.state', '状态'), key: 'state' },
-  { title: t('training_core.queue.headers.priority', '优先级'), key: 'priority' },
-  { title: t('training_core.queue.headers.requestGpu', '请求 GPU'), key: 'gpu_request' },
-  { title: t('training_core.queue.headers.wait', '等待时长'), key: 'wait_seconds' },
-  { title: t('training_core.queue.headers.estimatedWait', '预计等待'), key: 'estimated_wait_seconds' },
-  { title: t('training_core.queue.headers.reason', '未调度原因'), key: 'unscheduled_reason' },
-  { title: '', key: 'actions', sortable: false, align: 'end' as const },
+  { title: t('training_core.queue.headers.position', '顺序'), key: 'queue_position', width: tabletViewport.value ? 64 : '6%' },
+  { title: t('training_core.queue.headers.job', '任务'), key: 'job_id', width: tabletViewport.value ? 220 : '19.5%' },
+  { title: t('training_core.queue.headers.project', '项目 / 实验'), key: 'project', width: tabletViewport.value ? 152 : '13.5%' },
+  { title: t('training_core.queue.headers.state', '状态'), key: 'state', width: tabletViewport.value ? 96 : '9%' },
+  { title: t('training_core.queue.headers.priority', '优先级'), key: 'priority', width: tabletViewport.value ? 76 : '7%' },
+  { title: t('training_core.queue.headers.requestGpu', '请求 GPU'), key: 'gpu_request', width: tabletViewport.value ? 100 : '9.5%' },
+  { title: t('training_core.queue.headers.wait', '等待时长'), key: 'wait_seconds', width: tabletViewport.value ? 88 : '8.5%' },
+  { title: t('training_core.queue.headers.estimatedWait', '预计等待'), key: 'estimated_wait_seconds', width: tabletViewport.value ? 88 : '8.5%' },
+  { title: t('training_core.queue.headers.reason', '未调度原因'), key: 'unscheduled_reason', width: tabletViewport.value ? 160 : '10%' },
+  { title: '', key: 'actions', width: tabletViewport.value ? 80 : '8.5%', sortable: false, align: 'end' as const },
   ]
   if (!tabletViewport.value) return allHeaders
   const tabletKeys = new Set(['queue_position', 'job_id', 'project', 'state', 'priority', 'gpu_request', 'unscheduled_reason', 'actions'])
@@ -690,6 +754,9 @@ const hasActiveFilters = computed(() => Boolean((searchQuery.value ?? '').trim()
 // 只持 `training.scheduler.read` 的观察者（内置 viewer 角色）此前会命中 403，
 // 既弹出「API错误：权限不足」提示、又在抽屉里留下永远重试失败的容量告警，故只按真实所需权限预检。
 const canReadCapacity = computed(() => hasPermission('plugin.training-core.training.scheduler.capacity.read'))
+const presentedItems = computed(() => detailRetained.value && selectedEntry.value && canOpenJobDetail(selectedEntry.value)
+  && !filteredItems.value.some(item => sameQueueEntry(item, selectedEntry.value as QueueEntryItem))
+  ? [...filteredItems.value, selectedEntry.value] : filteredItems.value)
 const selectedGpuRequest = computed(() => formatGpuRequest(selectedJob.value?.gpu_request || selectedEntry.value?.gpu_request))
 const selectedNodeSummary = computed(() => {
   const names = selectedJob.value?.assigned_nodes?.map(node => node.name?.trim()).filter(Boolean) || []
@@ -724,35 +791,130 @@ const actionConfirmLabel = computed(() => {
   return t('training_core.common.actions.confirm', '确认')
 })
 
-async function load() {
-  loading.value = true
-  errorMessage.value = ''
+function onLiveDetailsDenied(): void {
+  closeSelection()
+  void refreshQueueSnapshot(true)
+}
+
+function closeSelection(): void {
+  detailRequestId.value++
+  detailController?.abort(); detailController = null
+  capacityController?.abort(); capacityController = null
+  selectedEntry.value = null
+  selectedJob.value = null
+  selectedTimeline.value = null
+  detailRetained.value = false
+  detailOpen.value = false
+  detailLoading.value = false
+  detailError.value = ''
+  capacityItems.value = null
+  capacityLoading.value = false
+  capacityLoaded.value = false
+  if (expandedEntryKeys.value.length) expandedEntryKeys.value = []
+}
+
+async function load() { await refreshQueueSnapshot(false) }
+
+async function refreshQueueSnapshot(background = true): Promise<void> {
+  if (destroyed) return
+  if (queueController || refreshTimer !== null) {
+    refreshPending = true
+    return
+  }
+  const controller = new AbortController()
+  queueController = controller
+  if (!background) { loading.value = true; errorMessage.value = '' }
   try {
     const raw = await apiCall<unknown>(
-      c => c.get<unknown>(trainingEndpoints.queue.list()),
+      c => c.get<unknown>(trainingEndpoints.queue.list(), { signal: controller.signal }),
       { silent: true },
     )
+    if (destroyed || controller.signal.aborted) return
     const resp = parseQueueSnapshotResponse(raw)
     items.value = resp.list || []
     counts.value = resp.counts_by_state || {}
     total.value = Number.isFinite(resp.total) ? Number(resp.total) : items.value.length
-    if (selectedEntry.value && !items.value.some(item => sameQueueEntry(item, selectedEntry.value as QueueEntryItem))) {
-      detailOpen.value = false
-      selectedEntry.value = null
+    errorMessage.value = ''
+    const previous = selectedEntry.value
+    if (previous) {
+      const updated = items.value.find(item => sameQueueEntry(item, previous))
+      if (updated && canOpenJobDetail(updated)) {
+        detailRetained.value = false
+        selectedEntry.value = updated
+        if (displayPhase(previous) !== displayPhase(updated) || previous.compute_released !== updated.compute_released) {
+          void readSelectedDetail(updated, false)
+        }
+        capacityLoaded.value = false
+        void loadCapacity()
+      } else if (!updated && canOpenJobDetail(previous)) {
+        // The row may have settled and left the queue. Keep the drawer only
+        // after a fresh, independently authorized job detail verifies identity.
+        await retainCompletedSelection(previous)
+      } else if (updated || !canOpenJobDetail(previous)) {
+        closeSelection()
+      }
     }
   } catch (err: unknown) {
-    items.value = []
-    counts.value = {}
-    total.value = 0
-    selectedEntry.value = null
-    selectedJob.value = null
-    selectedTimeline.value = null
-    detailOpen.value = false
-    errorMessage.value = queueLoadErrorMessage(err)
+    if (destroyed || controller.signal.aborted) return
+    const status = trainingApiErrorStatus(err)
+    // A permission failure must never keep formerly authorized data visible.
+    if (!background || status === 401 || status === 403 || status === 404) {
+      items.value = []; counts.value = {}; total.value = 0
+      closeSelection()
+      errorMessage.value = queueLoadErrorMessage(err)
+    }
   } finally {
+    if (queueController === controller) queueController = null
     loading.value = false
+    if (refreshPending && !destroyed) {
+      refreshPending = false
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        void refreshQueueSnapshot(true)
+      }, 250)
+    }
   }
 }
+
+const queueStream = useTrainingRealtimeStream<'queue'>({
+  target: computed(() => ({
+    ticketUrl: trainingEndpoints.queue.telemetryStreamTicket(),
+    eventType: 'training.queue.updated',
+    validateData: data => data.kind === 'queue' && Object.keys(data).length === 1,
+  })),
+  active: computed(() => hasPermission('plugin.training-core.training.scheduler.read')),
+  kinds: ['queue'],
+  onUpdate: () => { void refreshQueueSnapshot(true) },
+  onCatchup: () => { void refreshQueueSnapshot(true) },
+})
+watch(queueStream.status, status => {
+  if (fallbackTimer !== null) { clearInterval(fallbackTimer); fallbackTimer = null }
+  if (status === 'open') {
+    // Also catch up the initial subscription window (no history is assumed).
+    void refreshQueueSnapshot(true)
+  } else if (status === 'failed') {
+    // Only while disconnected, slowly recover the authorized snapshot and retry a fresh ticket.
+    fallbackTimer = setInterval(() => {
+      if (destroyed || (typeof document !== 'undefined' && document.hidden)) return
+      void refreshQueueSnapshot(true)
+      void queueStream.reconnect()
+    }, 30_000)
+  }
+})
+watch(() => hasPermission('plugin.training-core.job.read'), allowed => {
+  if (!allowed) {
+    closeSelection()
+    // Re-parse through the client-side redaction boundary immediately.
+    items.value = items.value.map(item => ({ ...item, can_open_job_detail: false,
+      job_name: null, display_name: null, project_name: null, experiment_name: null,
+      entrypoint: null, last_error: null, unscheduled_reason: null,
+      gpu_request: item.gpu_request ? { ...item.gpu_request, architecture: null, memory_gb: null } : null,
+    }))
+  }
+})
+watch(() => hasPermission('plugin.training-core.training.scheduler.read'), allowed => {
+  if (!allowed) { queueController?.abort(); items.value = []; counts.value = {}; total.value = 0; closeSelection() }
+})
 
 /** 队列加载失败文案：区分权限不足、服务异常与其他失败，避免把 403 误报成普通加载失败。 */
 function queueLoadErrorMessage(err: unknown): string {
@@ -772,8 +934,8 @@ function clearFilters() {
 
 function stateColor(state: string): string {
   if (state === 'queued') return 'info'
-  if (state === 'scheduling') return 'warning'
-  if (state === 'initializing') return 'primary'
+  if (state === 'scheduling' || state === 'artifact_collection_paused') return 'warning'
+  if (state === 'initializing' || state === 'finalizing') return 'primary'
   if (state === 'running' || state === 'completed') return 'success'
   if (state === 'failed') return 'error'
   return 'grey'
@@ -782,7 +944,8 @@ function stateColor(state: string): string {
 function stateIcon(state: string): string {
   if (state === 'queued') return 'mdi-timer-sand'
   if (state === 'scheduling') return 'mdi-cog-outline'
-  if (state === 'initializing') return 'mdi-progress-clock'
+  if (state === 'initializing' || state === 'finalizing') return 'mdi-progress-clock'
+  if (state === 'artifact_collection_paused') return 'mdi-pause-circle-outline'
   if (state === 'running') return 'mdi-play-circle-outline'
   return 'mdi-help-circle-outline'
 }
@@ -816,6 +979,8 @@ function stateLabel(state: string): string {
     scheduling: t('training_core.jobStates.scheduling', '调度中'),
     initializing: t('training_core.jobStates.initializing', '初始化中'),
     running: t('training_core.jobStates.running', '运行中'),
+    finalizing: t('training_core.jobStates.finalizing', '收尾中'),
+    artifact_collection_paused: t('training_core.jobStates.artifactCollectionPaused', '产物收集暂停'),
     completed: t('training_core.jobStates.completed', '已完成'),
     failed: t('training_core.jobStates.failed', '失败'),
     cancelled: t('training_core.jobStates.cancelled', '已取消'),
@@ -824,8 +989,17 @@ function stateLabel(state: string): string {
   return labels[state] || t('training_core.queue.states.unknown', '未知状态')
 }
 
+function queueReason(item: QueueEntryItem): string | null | undefined {
+  if (displayPhase(item) === 'finalizing') return item.compute_released === true
+    ? t('training_core.queue.detail.finalizingReleased', '训练进程已退出，计算资源已释放，正在完成产物交付与结算')
+    : t('training_core.queue.detail.finalizingWaiting', '训练进程已退出，正在完成产物交付与结算')
+  if (displayPhase(item) === 'artifact_collection_paused') return t('training_core.queue.detail.artifactPaused', '产物收集暂停，等待恢复')
+  if (!canOpenJobDetail(item)) return stateLabel(displayPhase(item))
+  return item.unscheduled_reason
+}
+
 function isAttentionItem(item: QueueEntryItem): boolean {
-  return Boolean(item.last_error?.trim()) || (Number(item.attempts || 0) > 0 && item.state !== 'dispatched')
+  return displayPhase(item) === 'artifact_collection_paused' || Boolean(item.last_error?.trim()) || (Number(item.attempts || 0) > 0 && item.state !== 'dispatched')
 }
 
 /** 将秒数转为当前语言可读的排队等待时长。 */
@@ -886,6 +1060,7 @@ const canManageQueue = computed(() => hasPermission('plugin.training-core.traini
 
 /** 返回队列任务的可读标题，避免列表直接暴露内部 UUID。 */
 function queueJobTitle(item: QueueEntryItem): string {
+  if (!canOpenJobDetail(item)) return t('training_core.queue.restrictedJob', '训练任务')
   const candidates = [
     item.job_name,
     item.display_name,
@@ -896,7 +1071,19 @@ function queueJobTitle(item: QueueEntryItem): string {
   return title ? String(title).trim() : t('training_core.queue.jobFallback', '未命名训练任务')
 }
 
+function canOpenJobDetail(item: QueueEntryItem): boolean {
+  return item.can_open_job_detail === true
+    && hasPermission('plugin.training-core.job.read')
+    && typeof item.job_id === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item.job_id)
+}
+
+function jobDetailPath(item: QueueEntryItem): string {
+  return `/plugins/training-core/jobs/${encodeURIComponent(String(item.job_id))}`
+}
+
 function queueProjectLabel(item: QueueEntryItem): string {
+  if (!canOpenJobDetail(item)) return emptyText.value
   const values = [item.project_name, item.experiment_name]
     .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
     .map(value => value.trim())
@@ -904,21 +1091,25 @@ function queueProjectLabel(item: QueueEntryItem): string {
 }
 
 async function loadCapacity(): Promise<void> {
-  if (capacityLoaded.value || capacityLoading.value || !canReadCapacity.value) return
+  if (capacityLoaded.value || capacityLoading.value || !canReadCapacity.value || !selectedEntry.value || !canOpenJobDetail(selectedEntry.value)) return
+  const controller = new AbortController()
+  capacityController = controller
   capacityLoading.value = true
   capacityError.value = ''
   try {
     const raw = await apiCall<unknown>(
-      client => client.get<unknown>(trainingEndpoints.clusterCapacity.get()),
+      client => client.get<unknown>(trainingEndpoints.clusterCapacity.get(), { signal: controller.signal }),
       { silent: true },
     )
+    if (destroyed || controller.signal.aborted || capacityController !== controller) return
     capacityItems.value = parseQueueCapacity(raw)
     capacityLoaded.value = true
   } catch {
+    if (controller.signal.aborted) return
     capacityItems.value = null
     capacityError.value = t('training_core.queue.errors.capacityLoadFailed', '可见 GPU 容量暂时无法加载，请重试。')
   } finally {
-    capacityLoading.value = false
+    if (capacityController === controller) { capacityController = null; capacityLoading.value = false }
   }
 }
 
@@ -928,55 +1119,77 @@ async function retryCapacity(): Promise<void> {
   await loadCapacity()
 }
 
-async function selectEntry(item: QueueEntryItem): Promise<void> {
-  selectedEntry.value = item
-  if (tabletViewport.value) {
-    expandedEntryKeys.value = [queueTableValue(item)]
-  }
-  // 平板段（960–1199px）用展开行、移动卡段（<600px）用卡片内展开；
-  // 其余渲染表格的视口（600–959px 与 ≥1200px）用右侧临时抽屉。
-  // 修复前 600–959px 两者都不开，点「查看」详情不可达（2026-09-17 审查发现）。
-  detailOpen.value = !tabletViewport.value && !mobileViewport.value
+async function readSelectedDetail(item: QueueEntryItem, clear = true): Promise<QueueJobDetailItem | null> {
+  if (!canOpenJobDetail(item)) return null
+  detailController?.abort()
+  const controller = new AbortController()
+  detailController = controller
   detailLoading.value = true
   detailError.value = ''
-  selectedJob.value = null
-  selectedTimeline.value = null
-  const requestId = detailRequestId.value + 1
-  detailRequestId.value = requestId
+  if (clear) { selectedJob.value = null; selectedTimeline.value = null }
+  const requestId = ++detailRequestId.value
   const [jobResult, timelineResult] = await Promise.allSettled([
-    apiCall<unknown>(client => client.get<unknown>(trainingEndpoints.jobs.detail(jobKey(item))), { silent: true }),
-    apiCall<unknown>(client => client.get<unknown>(trainingEndpoints.jobs.timeline(jobKey(item))), { silent: true }),
+    apiCall<unknown>(client => client.get<unknown>(trainingEndpoints.jobs.detail(jobKey(item)), { signal: controller.signal }), { silent: true }),
+    apiCall<unknown>(client => client.get<unknown>(trainingEndpoints.jobs.timeline(jobKey(item)), { signal: controller.signal }), { silent: true }),
   ])
-  if (requestId !== detailRequestId.value) return
-  if (jobResult.status === 'fulfilled') selectedJob.value = parseQueueJobDetail(jobResult.value)
+  if (destroyed || controller.signal.aborted || requestId !== detailRequestId.value || !selectedEntry.value || !sameQueueEntry(selectedEntry.value, item)) return null
+  detailController = null
+  detailLoading.value = false
+  if ([jobResult, timelineResult].some(result => result.status === 'rejected' && [401, 403, 404].includes(trainingApiErrorStatus(result.reason) ?? 0))) {
+    closeSelection()
+    return null
+  }
+  if (jobResult.status === 'fulfilled') {
+    const detail = parseQueueJobDetail(jobResult.value)
+    if (!detail?.id || detail.id.toLowerCase() !== String(item.job_id).toLowerCase()) { closeSelection(); return null }
+    selectedJob.value = detail
+  }
   if (timelineResult.status === 'fulfilled') selectedTimeline.value = parseQueueTimelineResponse(timelineResult.value)
   if (!selectedJob.value && !selectedTimeline.value?.timeline?.length) {
     detailError.value = t('training_core.queue.detail.jobUnavailable', '任务详情暂不可用，以下仅展示队列快照。')
   }
-  detailLoading.value = false
+  return jobResult.status === 'fulfilled' ? selectedJob.value : null
+}
+
+async function retainCompletedSelection(item: QueueEntryItem): Promise<void> {
+  const detail = await readSelectedDetail(item, false)
+  if (!selectedEntry.value || !sameQueueEntry(selectedEntry.value, item)) return
+  if (!detail?.id || detail.id.toLowerCase() !== String(item.job_id).toLowerCase() || !canOpenJobDetail(item)) {
+    closeSelection(); return
+  }
+  const phase = detail.execution_phase || detail.state || item.execution_phase
+  selectedEntry.value = { ...item, state: 'done', execution_phase: phase, compute_released: detail.compute_released,
+    queue_position: null, estimated_wait_seconds: null, unscheduled_reason: stateLabel(phase || '') }
+  detailRetained.value = true
+}
+
+async function selectEntry(item: QueueEntryItem): Promise<void> {
+  if (!canOpenJobDetail(item)) return
+  if (selectedEntry.value && !sameQueueEntry(selectedEntry.value, item)) closeSelection()
+  selectedEntry.value = item
+  detailRetained.value = item.state === 'done'
+  if (tabletViewport.value) expandedEntryKeys.value = [queueTableValue(item)]
+  detailOpen.value = !tabletViewport.value && !mobileViewport.value
+  capacityLoaded.value = false
   void loadCapacity()
+  await readSelectedDetail(item)
 }
 
 function toggleEntry(item: QueueEntryItem): void {
+  if (!canOpenJobDetail(item)) return
   if (compactViewport.value && selectedEntry.value && sameQueueEntry(selectedEntry.value, item)) {
-    selectedEntry.value = null
-    detailOpen.value = false
-    detailRequestId.value += 1
+    closeSelection()
     return
   }
   void selectEntry(item)
 }
 
 function formatGpuRequest(request: QueueGpuRequest | null | undefined): string {
-  if (!request) return ''
-  // CPU 任务（kind='cpu' 或伪厂商 cpu）按节点计数展示，不显示卡数。
-  if (request.kind === 'cpu' || request.vendor === 'cpu') return 'CPU'
-  const count = request.count === null || request.count === undefined || request.count === '' ? '' : `${request.count} × `
-  const model = [request.vendor, request.architecture].filter(value => typeof value === 'string' && value.trim()).join(' ')
-  const memory = request.memory_gb === null || request.memory_gb === undefined || request.memory_gb === ''
-    ? ''
-    : ` ${request.memory_gb} GB/卡`
-  return `${count}${model}${memory}`.trim()
+  return formatQueueGpuRequest(request, memory => t('training_core.queue.detail.gpuMemoryPerCard', '{memory} GB/卡', { memory }))
+}
+
+function capacityLabel(pool: QueueCapacityItem): string {
+  return pool.model || t('training_core.queue.detail.capacityUnspecifiedModel', '{vendor}（型号未提供）', { vendor: pool.vendor })
 }
 
 function capacityPercent(pool: QueueCapacityItem): number {
@@ -1004,23 +1217,29 @@ function parseQueueEntry(value: unknown): QueueEntryItem | null {
   if (!record || (typeof record.job_id !== 'string' && typeof record.job_id !== 'number')) return null
   const state = optionalText(record.state)
   if (!state) return null
+  const authorized = record.can_open_job_detail === true && hasPermission('plugin.training-core.job.read')
+    && typeof record.job_id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(record.job_id)
+  const safeGpu = parseQueueGpuRequest(record.gpu_request)
+  if (!authorized && safeGpu) { safeGpu.architecture = null; safeGpu.memory_gb = null }
   return {
     entry_id: typeof record.entry_id === 'string' || typeof record.entry_id === 'number' ? record.entry_id : null,
     job_id: record.job_id,
-    job_name: optionalText(record.job_name),
-    display_name: optionalText(record.display_name),
-    project_name: optionalText(record.project_name),
-    experiment_name: optionalText(record.experiment_name),
-    entrypoint: optionalText(record.entrypoint),
-    gpu_request: parseQueueGpuRequest(record.gpu_request),
+    can_open_job_detail: authorized,
+    job_name: authorized ? optionalText(record.job_name) : null,
+    display_name: authorized ? optionalText(record.display_name) : null,
+    project_name: authorized ? optionalText(record.project_name) : null,
+    experiment_name: authorized ? optionalText(record.experiment_name) : null,
+    entrypoint: authorized ? optionalText(record.entrypoint) : null,
+    gpu_request: safeGpu,
     state,
     execution_phase: optionalText(record.execution_phase),
+    compute_released: typeof record.compute_released === 'boolean' ? record.compute_released : undefined,
     queue_position: optionalNumber(record.queue_position),
     priority: optionalNumber(record.priority),
     wait_seconds: optionalNumber(record.wait_seconds),
     estimated_wait_seconds: optionalNumber(record.estimated_wait_seconds),
-    unscheduled_reason: optionalText(record.unscheduled_reason),
-    last_error: optionalText(record.last_error),
+    unscheduled_reason: authorized ? optionalText(record.unscheduled_reason) : null,
+    last_error: authorized ? optionalText(record.last_error) : null,
     attempts: optionalNumber(record.attempts),
     submitted_at_ts: optionalNumber(record.submitted_at_ts),
   }
@@ -1046,15 +1265,7 @@ function parseQueueSnapshotResponse(value: unknown): QueueSnapshotResponse {
 function parseQueueJobDetail(value: unknown): QueueJobDetailItem | null {
   const record = parseRecord(value)
   if (!record) return null
-  const rawGpu = parseRecord(record.gpu_request ?? record.gpu_request_json)
-  const gpuRequest: QueueGpuRequest | null = rawGpu
-    ? {
-      count: optionalNumber(rawGpu.count),
-      vendor: optionalText(rawGpu.vendor),
-      architecture: optionalText(rawGpu.architecture),
-      memory_gb: optionalNumber(rawGpu.memory_gb),
-    }
-    : null
+  const gpuRequest = parseQueueGpuRequest(record.gpu_request ?? record.gpu_request_json)
   const assignedNodeUuids = Array.isArray(record.assigned_node_uuids)
     ? record.assigned_node_uuids.filter((value): value is string => typeof value === 'string')
     : []
@@ -1068,22 +1279,12 @@ function parseQueueJobDetail(value: unknown): QueueJobDetailItem | null {
     id: optionalText(record.id),
     state: optionalText(record.state),
     execution_phase: optionalText(record.execution_phase),
+    compute_released: typeof record.compute_released === 'boolean' ? record.compute_released : undefined,
     priority: optionalNumber(record.priority),
     entrypoint: optionalText(record.entrypoint),
     gpu_request: gpuRequest,
     assigned_node_uuids: assignedNodeUuids,
     assigned_nodes: assignedNodes,
-  }
-}
-
-function parseQueueGpuRequest(value: unknown): QueueGpuRequest | null {
-  const record = parseRecord(value)
-  if (!record) return null
-  return {
-    count: optionalNumber(record.count),
-    vendor: optionalText(record.vendor),
-    architecture: optionalText(record.architecture),
-    memory_gb: optionalNumber(record.memory_gb ?? record.min_memory_gb),
   }
 }
 
@@ -1106,25 +1307,14 @@ function parseQueueTimelineResponse(value: unknown): QueueTimelineResponse {
   return { timeline }
 }
 
-function parseQueueCapacity(value: unknown): QueueCapacityItem[] {
-  const record = parseRecord(value)
-  const totalByVendor = parseRecord(record?.total_gpus_by_vendor)
-  const freeByVendor = parseRecord(record?.free_gpus_by_vendor)
-  return Object.keys(totalByVendor || {}).map(vendor => {
-    const totalCapacity = Number(totalByVendor?.[vendor])
-    const idleCapacity = Number(freeByVendor?.[vendor] || 0)
-    if (![totalCapacity, idleCapacity].every(Number.isFinite)) return null
-    return {
-      vendor,
-      total_capacity: Math.max(0, totalCapacity),
-      idle_capacity: Math.max(0, idleCapacity),
-    }
-  }).filter((value): value is QueueCapacityItem => value !== null)
+/** 通过应用内模态确认调度变更，避免浏览器原生弹窗中断交互和审计上下文。 */
+function canMutateQueueEntry(item: QueueEntryItem | null): boolean {
+  return !!item && canOpenJobDetail(item) && ['waiting', 'allocating', 'ready', 'dispatched'].includes(item.state)
+    && !['finalizing', 'artifact_collection_paused', 'completed', 'failed', 'cancelled', 'preempted'].includes(displayPhase(item))
 }
 
-/** 通过应用内模态确认调度变更，避免浏览器原生弹窗中断交互和审计上下文。 */
 function openActionDialog(item: QueueEntryItem, action: 'priority' | 'requeue' | 'cancel') {
-  if (!canManageQueue.value) return
+  if (!canManageQueue.value || !canMutateQueueEntry(item)) return
   actionEntry.value = item
   selectedEntry.value = item
   pendingAction.value = action
@@ -1150,6 +1340,8 @@ async function confirmAction() {
   const item = actionEntry.value
   const action = pendingAction.value
   if (!item || !action || actionSubmitting.value || !canManageQueue.value) return
+  const current = items.value.find(row => jobKey(row) === jobKey(item))
+  if (!current || !canMutateQueueEntry(current)) return
   const priority = Number(pendingPriority.value)
   if (action === 'priority' && (!String(pendingPriority.value ?? '').trim() || !Number.isInteger(priority) || Math.abs(priority) > 1000)) {
     priorityError.value = t('training_core.queue.messages.invalidPriority', '优先级必须是 -1000 到 1000 之间的整数')
@@ -1204,16 +1396,24 @@ watch(expandedEntryKeys, (keys) => {
   if (!tabletViewport.value) return
   const value = keys.at(-1)
   if (value === undefined) {
-    selectedEntry.value = null
+    if (selectedEntry.value) closeSelection()
     return
   }
   const item = filteredItems.value.find(candidate => queueTableValue(candidate) === value)
-  if (item && (!selectedEntry.value || !sameQueueEntry(selectedEntry.value, item))) {
+  if (item && canOpenJobDetail(item) && (!selectedEntry.value || !sameQueueEntry(selectedEntry.value, item))) {
     void selectEntry(item)
   }
 }, { deep: true })
 
+watch(detailOpen, open => { if (!open && !mobileViewport.value && !tabletViewport.value && selectedEntry.value) closeSelection() })
+
 onBeforeUnmount(() => {
+  destroyed = true
+  queueController?.abort()
+  detailController?.abort()
+  capacityController?.abort()
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  if (fallbackTimer !== null) clearInterval(fallbackTimer)
   compactViewportQuery?.removeEventListener('change', updateViewports)
   tabletViewportQuery?.removeEventListener('change', updateViewports)
   mobileViewportQuery?.removeEventListener('change', updateViewports)
@@ -1271,7 +1471,7 @@ onBeforeUnmount(() => {
 
 .training-queue-view__summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
   margin-bottom: 16px;
 }
@@ -1320,6 +1520,10 @@ onBeforeUnmount(() => {
   --queue-accent: rgb(var(--v-theme-success));
 }
 
+.training-queue-view__metric--finalizing {
+  --queue-accent: rgb(var(--v-theme-primary));
+}
+
 .training-queue-view__metric--attention {
   --queue-accent: rgb(var(--v-theme-error));
 }
@@ -1344,18 +1548,6 @@ onBeforeUnmount(() => {
   gap: 6px;
   padding: 44px 20px;
   text-align: center;
-}
-
-.training-queue-view__empty-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  margin-bottom: 4px;
-  border-radius: 12px;
-  background: rgba(var(--v-theme-primary), 0.08);
-  color: rgb(var(--v-theme-primary));
 }
 
 .training-queue-view__empty-state strong {
@@ -1396,6 +1588,8 @@ onBeforeUnmount(() => {
 }
 
 .training-queue-view__table-panel {
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
   border-radius: var(--sm-radius, 8px);
@@ -1408,6 +1602,7 @@ onBeforeUnmount(() => {
   color: rgba(var(--v-theme-on-surface), 0.72);
   background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 26%, rgb(var(--v-theme-surface)));
   border-bottom: 1px solid rgba(var(--v-border-color), 0.16);
+  white-space: nowrap;
 }
 
 .training-queue-view__table :deep(tbody tr) {
@@ -1422,17 +1617,20 @@ onBeforeUnmount(() => {
   overflow-x: auto;
 }
 
-/* 窄屏下不再把列挤进容器：table-layout: fixed + min-width: 0 会把 10 列均分到
-   每列约 90px，长文本（未调度原因/时长）被迫折行 5 行以上。表格宽度设下限，
-   容器不足时由 .v-table__wrapper（overflow-x: auto）在面板内横向滚动。 */
+/* Explicit header widths keep unbounded commands out of intrinsic table sizing. */
 .training-queue-view__table :deep(table) {
   width: 100%;
-  min-width: 1180px;
+  min-width: 1000px;
+  table-layout: fixed;
 }
 
-.training-queue-view__table :deep(th),
-.training-queue-view__table :deep(td) {
+.training-queue-view__table :deep(.v-table__wrapper > table > thead > tr > th),
+.training-queue-view__table :deep(.v-table__wrapper > table > tbody > tr > td) {
   vertical-align: middle;
+  padding-inline: 8px;
+}
+
+.training-queue-view__table :deep(tbody td) {
   white-space: normal;
 }
 
@@ -1441,6 +1639,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 
@@ -1451,12 +1650,51 @@ onBeforeUnmount(() => {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
-.training-queue-view__job .text-caption {
+.training-queue-view__job-link {
+  color: rgb(var(--v-theme-primary));
+  text-decoration: none;
+  text-underline-offset: 2px;
+}
+
+.training-queue-view__job-link:hover {
+  text-decoration: underline;
+}
+
+.training-queue-view__job-link:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.training-queue-view__command {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.training-queue-view__command:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: -2px;
+}
+
+:global(.training-queue-view__command-tooltip) {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.training-queue-view__detail-command {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-block-end: 8px;
 }
 
 .training-queue-view__priority {
@@ -1482,9 +1720,18 @@ onBeforeUnmount(() => {
 .training-queue-view__row-actions {
   display: flex;
   justify-content: flex-end;
-  flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
+}
+
+.training-queue-view__row-actions :deep(.v-btn) {
+  min-width: 0;
+  padding-inline: 4px;
+  white-space: nowrap;
+}
+
+.training-queue-view__row-actions :deep(.v-btn__prepend) {
+  margin-inline-end: 2px;
 }
 
 .training-queue-view__gpu-request {
@@ -1627,12 +1874,14 @@ onBeforeUnmount(() => {
 
 .training-queue-view__mobile-job {
   min-width: 0;
+  white-space: normal;
   overflow-wrap: anywhere;
   font-size: 0.95rem;
   font-weight: 650;
 }
 
 .training-queue-view__mobile-project {
+  white-space: normal;
   overflow-wrap: anywhere;
   color: rgba(var(--v-theme-on-surface), 0.62);
   font-size: 0.78rem;
@@ -2062,15 +2311,6 @@ onBeforeUnmount(() => {
     min-width: 1020px;
   }
 
-  .training-queue-view__table :deep(th),
-  .training-queue-view__table :deep(td) {
-    white-space: normal;
-  }
-
-  .training-queue-view__job {
-    min-width: 118px;
-  }
-
   /* 保持 2 行截断（不能用 inline-block，会关掉 -webkit-line-clamp）。 */
   .training-queue-view__project {
     display: -webkit-box;
@@ -2087,10 +2327,6 @@ onBeforeUnmount(() => {
     max-width: 145px;
     overflow-wrap: anywhere;
     white-space: normal;
-  }
-
-  .training-queue-view__row-actions {
-    min-width: 90px;
   }
 
   .training-queue-view__row-actions :deep(.v-btn) {

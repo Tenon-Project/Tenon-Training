@@ -47,6 +47,13 @@
         @open-credentials="openCredentials"
       />
 
+      <div v-if="inferenceSourceLink && !addContext" class="d-flex justify-end mb-2">
+        <v-btn size="small" variant="text" prepend-icon="mdi-brain" data-testid="workspace-ai-source"
+          :to="inferenceSourceLink">
+          {{ t('training_core.codeWorkspace.actions.inferenceSource', 'AI 模型来源') }}
+        </v-btn>
+      </div>
+
       <div v-if="actions.repository.value && !workspace.branchesLoading.value && !workspace.branchesError.value" ref="layoutElement" class="project-code-workspace__layout" :class="{ 'project-code-workspace__layout--file': showFileLayout, 'project-code-workspace__layout--upload': addContext?.mode === 'upload' }" :style="showFileLayout ? layoutStyle : undefined">
         <CodeRepositoryTree
           v-if="showFileLayout" ref="repositoryTree" :hide-branch="!addContext"
@@ -240,7 +247,7 @@
 
     <CodeEmptyState
       v-else-if="!workspace.loading.value && !workspace.errorMessage.value && provisioningStatus"
-      :icon="provisioningStatus === 'provisioning_failed' ? 'mdi-alert-circle-outline' : 'mdi-progress-wrench'"
+      :illustration="provisioningStatus === 'provisioning_failed' ? 'error' : 'waiting'"
       :title="provisioningStatus === 'provisioning_failed'
         ? t(workspace.codePlatformUnavailable.value
           ? 'training_core.codeWorkspace.operations.errors.provider_unavailable'
@@ -286,7 +293,7 @@
 
     <CodeEmptyState
       v-else-if="!workspace.loading.value && !workspace.errorMessage.value"
-      icon="mdi-book-outline"
+      illustration="no-repository"
       :title="t('training_core.codeWorkspace.empty.autoProvisionTitle')"
       :description="t('training_core.codeWorkspace.empty.autoProvisionDescription')"
     >
@@ -316,12 +323,19 @@
     </CodeEmptyState>
 
     <!-- 创建记录只作为异常诊断入口：正常流程下仓库由系统自动开通。 -->
+    <v-dialog :model-value="actions.openingEditor.value && !actions.editorComponent.value" persistent max-width="420">
+      <v-card class="pa-6 text-center" role="status" aria-live="polite">
+        <v-progress-circular indeterminate color="primary" size="32" class="mx-auto mb-4" />
+        <p class="text-subtitle-1">{{ t('training_core.codeWorkspace.state.openingEditor') }}</p>
+        <v-card-actions class="justify-center"><v-btn variant="outlined" @click="actions.closeEditor">{{ t('training_core.common.actions.cancel', '取消') }}</v-btn></v-card-actions>
+      </v-card>
+    </v-dialog>
     <component
       :is="actions.editorComponent.value"
       v-if="actions.editorComponent.value"
       :project-id="projectId"
       :repository-id="actions.editorRepositoryId.value"
-      :navigation-window="actions.editorNavigationWindow.value"
+      :take-editor-tab="actions.takeEditorTab"
       embedded
       @close="actions.closeEditor"
     />
@@ -380,6 +394,14 @@ const actions = useCodeRepositoryActions({
   active: activeRef,
   repositories: workspace.repositories,
 })
+
+const inferenceSourceLink = computed(() => {
+  const path = actions.inferenceSourcePath.value
+  const repositoryId = workspace.selectedRepositoryId.value
+  if (!props.active || !path || !repositoryId) return null
+  return { path, query: { tab: 'personal', projectId: props.projectId, repositoryId } }
+})
+
 
 const inlineEditor = ref<InstanceType<typeof CodeInlineEditor> | null>(null)
 const repositoryTree = ref<InstanceType<typeof CodeRepositoryTree> | null>(null)
@@ -479,7 +501,10 @@ async function openTreeDirectory(path: string): Promise<void> {
   await workspace.openDirectory(path)
 }
 async function openWorkspaceEditor(): Promise<void> {
-  if (await allowNavigation()) await actions.openEditor(actions.repository.value?.id)
+  // Keep the ordinary click synchronous until the tab is reserved. Dirty-file
+  // confirmation still takes precedence over navigation.
+  if ((addContext.value || editContext.value) && !await allowNavigation()) return
+  await actions.openEditor(actions.repository.value?.id)
 }
 async function openHistory(): Promise<void> {
   if (await allowNavigation()) historyOpen.value = true
@@ -676,6 +701,12 @@ let headRefreshTimer: ReturnType<typeof setInterval> | undefined
 function refreshVisibleHead(): void {
   if (!props.active || editContext.value || addContext.value || searchDialog.value
     || document.visibilityState === 'hidden') return
+  if (!workspace.repository.value) {
+    if (!workspace.loading.value && (provisioningStatus.value !== 'provisioning_failed' || workspace.codePlatformUnavailable.value)) {
+      void workspace.load()
+    }
+    return
+  }
   void workspace.refreshHead()
 }
 onMounted(() => {

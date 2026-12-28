@@ -32,6 +32,7 @@ class PluginApiRegistrationTests(TestCase):
         "training-cvat": "training/training-cvat/backend",
         "training-runner-docker": "training/training-runner-docker/backend",
         "training-runner-venv": "training/training-runner-venv/backend",
+        "scm-gitea": "scm-gitea/backend",
     }
 
     # training-core 的 plugin_api 声明分散在主 hooks 与调度器子包 hooks。
@@ -195,6 +196,65 @@ class PluginApiRegistrationTests(TestCase):
                 f"以下 training-core API 被其他插件调用，但未被声明: {missing_list}"
             )
 
+    def _dynamic_core_callers(self) -> set[str]:
+        """Follow the concrete host stream router and original-user delegated calls."""
+        import yaml
+        from src.apps.plugin.core.realtime_stream_policy import compile_effective_stream_policies
+        manifest = yaml.safe_load((self._root() / "training/training-core/plugin.yaml").read_text())
+        names = {rule["api"] for rule in manifest["stream_authorization"]}
+        manifest["plugin_apis"] = [{"name": name} for name in names]
+        policy = compile_effective_stream_policies("training-core", manifest,
+            effective_permissions=frozenset({"plugin.realtime.publish", "plugin.api", "plugin.api:training-workspace.workspace.quota.snapshot"}),
+            registered_api_names=frozenset(names))
+
+        identity = "11111111-1111-1111-1111-111111111111"
+        paths = (f"jobs/{identity}/telemetry", f"experiments/{identity}/telemetry",
+                 f"projects/{identity}/telemetry", "users/7/projects-telemetry")
+        matched = [policy.resolve(path) for path in paths]
+        self.assertTrue(all(matched))
+        referenced = {item.api_name for item in matched}
+        self.assertEqual(len(referenced), len(paths))
+
+        # The issue/consume API name is a local constant, and the target is the
+        # plugin itself rather than a literal. Inspect actual call sites, not
+        # declarations or a hand-maintained exception list.
+        services = self._root() / "training/training-core/backend/services"
+        for filename, function_name in (("managed_repositories.py", "_call"),
+                                        ("managed_snapshot_sources.py", "resolve")):
+            tree = ast.parse((services / filename).read_text(encoding="utf-8"))
+            function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function_name)
+            calls = [n for n in ast.walk(function) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+            local_names = {n.targets[0].id: n.value.value for n in function.body
+                           if isinstance(n, ast.Assign) and len(n.targets) == 1
+                           and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant)
+                           and isinstance(n.value.value, str)}
+            delegated = [n for n in calls if n.func.attr == "call_plugin_api_delegated"
+                         and len(n.args) >= 2 and ast.unparse(n.args[0]) == "plugin.plugin_id"
+                         and isinstance(n.args[1], ast.Name)]
+            self.assertEqual(len(delegated), 1)
+            api_name = delegated[0].args[1].id
+            self.assertTrue(any(n.func.attr == "host_issue_invocation_delegation" and
+                                any(k.arg == "api_name" and ast.unparse(k.value) == api_name for k in n.keywords)
+                                for n in calls))
+            self.assertIn(api_name, local_names)
+            referenced.add(local_names[api_name])
+
+        saga = ast.parse((services / "project_deletion_saga.py").read_text(encoding="utf-8"))
+        delegate = next(n for n in saga.body if isinstance(n, ast.FunctionDef) and n.name == "_delegate")
+        self.assertTrue(any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                            and n.func.attr == "call_plugin_api_delegated" and len(n.args) >= 2
+                            and isinstance(n.args[0], ast.Constant) and n.args[0].value == "training-core"
+                            and isinstance(n.args[1], ast.Name) and n.args[1].id == "api"
+                            for n in ast.walk(delegate)))
+        constants = {n.targets[0].id: n.value.value for n in saga.body
+                     if isinstance(n, ast.Assign) and len(n.targets) == 1
+                     and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant)
+                     and isinstance(n.value.value, str)}
+        referenced.update(constants[n.args[2].id] for n in ast.walk(saga)
+                          if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_delegate"
+                          and len(n.args) == 3 and isinstance(n.args[2], ast.Name) and n.args[2].id in constants)
+        return referenced
+
     def test_training_core_declared_apis_have_callers(self) -> None:
         """区分直接调用、动态授权、进程内注册和公开接口契约。"""
         from training_core_manifest_utils import effective_manifest
@@ -203,6 +263,7 @@ class PluginApiRegistrationTests(TestCase):
         published = {api["name"] for api in effective_manifest()["plugin_apis"] if api.get("handler")}
         self.assertFalse(declared - published, "接口未绑定到运行时处理函数")
         referenced = self._inprocess_core_registry()
+        referenced.update(self._dynamic_core_callers())
         referenced.update(self._inprocess_core_calls("training/training-core/backend/api", ("_call_scheduler",)))
         referenced.update(self._inprocess_core_calls(self.TRAINING_CORE_SCHEDULER_DIR, ("call_training_core",)))
         referenced.update(self._inprocess_core_calls(self.TRAINING_CORE_AGENT_DIR, ("call_core_api", "_call_core")))

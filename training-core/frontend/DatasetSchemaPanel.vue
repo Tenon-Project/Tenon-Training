@@ -56,9 +56,7 @@
       <v-progress-circular indeterminate size="22" width="2" color="primary" />
     </div>
     <div v-else-if="!schema" class="dataset-schema-panel__empty">
-      <span class="dataset-schema-panel__empty-icon" aria-hidden="true">
-        <v-icon icon="mdi-file-tree-outline" size="22" color="primary" />
-      </span>
+      <StateIllustration name="no-data-profile" :width="130" />
       <strong class="dataset-schema-panel__empty-title">{{ t('training_core.datasetGovernance.schema.empty.title', '暂无数据结构') }}</strong>
       <p class="dataset-schema-panel__empty-desc">{{ canWrite
         ? t('training_core.datasetGovernance.schema.empty.text', '点击「自动识别结构」自动分析，或手动设置')
@@ -90,6 +88,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import DatasetSchemaEditorDialog from './components/DatasetSchemaEditorDialog.vue'
 import type { DatasetSchemaField as SchemaField, DatasetSchemaRecord as DatasetSchema } from './types/datasetSchema.ts'
@@ -363,21 +362,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 8px;
   padding: 40px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.22);
-  border-radius: 8px;
-  background: rgba(var(--v-theme-surface-variant), 0.1);
   text-align: center;
-}
-
-.dataset-schema-panel__empty-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-primary), 0.1);
-  margin-bottom: 2px;
 }
 
 .dataset-schema-panel__empty-title {

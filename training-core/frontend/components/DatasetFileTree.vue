@@ -21,7 +21,7 @@
       <template #append><v-btn size="small" variant="text" @click="refresh">{{ t('training_core.common.actions.retry') }}</v-btn></template>
     </v-alert>
     <div v-else-if="items.length === 0" class="text-center py-6 text-body-2 text-medium-emphasis">
-      <v-icon icon="mdi-file-search-outline" size="32" class="mb-2" />
+      <StateIllustration name="no-files" :width="132" />
       <p class="mb-2">{{ emptyText }}</p>
       <v-btn
         size="small"
@@ -57,6 +57,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'

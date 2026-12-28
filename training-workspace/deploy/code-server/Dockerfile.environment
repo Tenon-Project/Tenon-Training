@@ -1,4 +1,5 @@
 ARG WORKSPACE_BASE
+FROM ${WORKSPACE_BASE} AS trusted_runtime
 FROM ${WORKSPACE_BASE}
 USER root
 ENV PATH="/opt/tenon/environment/venv/bin:/opt/tenon/environment/bin:${PATH}"
@@ -8,11 +9,15 @@ RUN --mount=type=bind,source=.,target=/run/environment,ro \
     && chmod -R go-w /opt/tenon/environment \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} + \
     && test -z "$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -print -quit)"
-# Install the exact runtime hooks shipped with the coordinator, even when the
-# curated base predates environment settings. Build scripts cannot replace them.
-COPY --chmod=0555 entrypoint.sh /opt/tenon/bin/code-server-entrypoint
-COPY --chmod=0555 run_startup.py /opt/tenon/bin/run-startup.py
-RUN test -x /opt/tenon/bin/code-server-entrypoint \
+# Preserve the exact immutable, operator-admitted base runtime hooks.
+# Coordinator assets must never silently downgrade a newer base. Copy again
+# after environment installation so build scripts cannot replace these hooks.
+COPY --from=trusted_runtime --chmod=0555 /opt/tenon/bin/code-server-entrypoint /opt/tenon/bin/code-server-entrypoint
+COPY --from=trusted_runtime --chmod=0555 /opt/tenon/bin/run-startup.py /opt/tenon/bin/run-startup.py
+RUN --mount=type=bind,from=trusted_runtime,source=/opt/tenon/bin,target=/run/tenon-base-runtime,ro \
+    cmp /opt/tenon/bin/code-server-entrypoint /run/tenon-base-runtime/code-server-entrypoint \
+    && cmp /opt/tenon/bin/run-startup.py /run/tenon-base-runtime/run-startup.py \
+    && test -x /opt/tenon/bin/code-server-entrypoint \
     && test -x /opt/tenon/bin/workspace-git-https-credential \
     && test -x /opt/tenon/bin/workspace-git-ssh \
     && test -x /opt/tenon/bin/workspace-egress-proxy \

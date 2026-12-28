@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -18,6 +19,64 @@ SETUPTOOLS_BOOTSTRAP = (
 
 def command_lines(args):
     return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL).splitlines()
+
+
+def system_package_manager(os_release=Path("/etc/os-release")):
+    # Only operator-admitted runtime families are supported.
+    values = {}
+    for line in os_release.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key == "ID":
+            values[key] = value.strip().strip('"').strip("'")
+    if values.get("ID") == "ubuntu":
+        return "apt"
+    if values.get("ID") == "wolfi":
+        return "apk"
+    raise ValueError("Unsupported workspace system package manager")
+
+
+def system_package_inventory():
+    if system_package_manager() == "apt":
+        packages = command_lines(["dpkg-query", "-W", "-f=${Package}=${Version}\\n"])
+        # Native package metadata alone cannot see the base's separately
+        # verified static Git LFS release nor the independent CPython prefix.
+        return packages + command_lines(["git-lfs", "version"]) + command_lines([sys.executable, "--version"])
+    return command_lines(["apk", "info", "-v"])
+
+
+def _validate_ubuntu_package_atom(package):
+    # APT treats trailing + or - as action modifiers. No architecture switch,
+    # path, release selector, options, patterns or whitespace are admitted here.
+    if not isinstance(package, str):
+        raise ValueError("Invalid Ubuntu package atom")
+    name, sep, pin = package.partition("=")
+    if (len(name) > 214 or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", name)
+            or name.endswith(("+", "-"))):
+        raise ValueError("Invalid Ubuntu package name")
+    if sep and (len(pin) > 128 or not re.fullmatch(r"(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*", pin)
+                or pin.endswith(("+", "-"))):
+        raise ValueError("Invalid Ubuntu package pin")
+
+
+def install_system_packages(packages, apt_lists=Path("/var/lib/apt/lists")):
+    if not packages:
+        return
+    if system_package_manager() == "apk":
+        subprocess.run(["apk", "add", "--no-cache", *packages], check=True)
+        return
+    for atom in packages:
+        _validate_ubuntu_package_atom(atom)
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    # APT authenticates signed Ubuntu repository metadata. Retain explicit
+    # operator-requested package/version expressions.
+    subprocess.run(["apt-get", "-o", "APT::Update::Error-Mode=any", "update"], check=True, env=env)
+    subprocess.run(["apt-get", "install", "-y", "--no-install-recommends", "--no-remove", "--", *packages],
+                   check=True, env=env)
+    subprocess.run(["apt-get", "clean"], check=True, env=env)
+    # The base owns this OS dependency cache; never touch workspace data.
+    for entry in apt_lists.iterdir():
+        if entry.is_file() and not entry.is_symlink():
+            entry.unlink()
 
 
 def version_inventory(destination, version):
@@ -43,7 +102,7 @@ def version_inventory(destination, version):
             raise ValueError("Invalid installed extension metadata")
     lock = {
         "code_server": version,
-        "system": sorted(command_lines(["apk", "info", "-v"])),
+        "system": sorted(system_package_inventory()),
         "pip": sorted(pip, key=lambda item: item["name"].lower()),
         "npm": npm,
         "extensions": sorted(extensions, key=lambda item: item["name"].lower()),
@@ -81,8 +140,7 @@ def install(config, destination):
     system = groups["system"]
     if groups["npm"]:
         system = system + ["nodejs", "npm"]
-    if system:
-        subprocess.run(["apk", "add", "--no-cache", *system], check=True)
+    install_system_packages(system)
     if groups["pip"]:
         venv = destination / "venv"
         subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)

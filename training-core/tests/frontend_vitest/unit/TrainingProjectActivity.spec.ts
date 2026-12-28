@@ -18,8 +18,10 @@ const state = vi.hoisted(() => ({
   manage: false,
   datasetRead: false,
   jobRead: true,
+  realtime: null as null | { onInitialOpen?: () => void; onUpdate: (kind: string) => void },
 }))
 afterAll(async () => { await vi.dynamicImportSettled() })
+vi.mock('@plugin/composables/useTrainingRealtimeStream.ts', () => ({ useTrainingRealtimeStream: (options: NonNullable<typeof state.realtime>) => { state.realtime = options } }))
 vi.mock('vue-router', () => ({ useRoute: () => state.route, useRouter: () => ({ push: state.push, replace: state.replace, beforeEach: () => () => undefined }) }))
 vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
   trainingApiErrorStatus: () => null,
@@ -50,6 +52,7 @@ beforeEach(() => {
   state.manage = false
   state.datasetRead = false
   state.jobRead = true
+  state.realtime = null
   state.get.mockReset(); state.post.mockReset(); state.push.mockReset(); state.replace.mockReset()
   state.showSuccess.mockClear(); state.showError.mockClear(); state.showInfo.mockClear()
   state.confirm.mockReset(); state.confirm.mockResolvedValue(true)
@@ -293,6 +296,38 @@ describe('项目活动父页真实读取状态接线', () => {
     expect(state.get.mock.calls.every(([url]) => url.includes('code-repositories'))).toBe(true)
     wrapper.unmount()
   })
+  it('首次 SSE 连接与代码状态事件主动刷新当前代码页，后台页仅标记失效', async () => {
+    state.route!.query = { tab: 'code' }
+    const refreshed = vi.fn().mockResolvedValue(undefined)
+    const panel = defineComponent({
+      name: 'ProjectCodeWorkspace',
+      props: ['projectId', 'active'],
+      setup(_, { expose }) { expose({ refresh: refreshed }) },
+      template: '<section />',
+    })
+    const wrapper = shallowMount(TrainingProjectDetail, { global: { renderStubDefaultSlot: true, stubs: { ProjectCodeWorkspace: panel } } })
+    await flushPromises()
+    expect(state.realtime).not.toBeNull()
+    state.get.mockClear()
+    refreshed.mockClear()
+    state.realtime!.onInitialOpen?.()
+    await flushPromises()
+    expect(refreshed).toHaveBeenCalledTimes(1)
+    expect(state.get.mock.calls.every(([url]) => url.includes('code-repositories'))).toBe(true)
+    state.realtime!.onUpdate('code')
+    await flushPromises()
+    expect(refreshed).toHaveBeenCalledTimes(2)
+    state.route!.query = { tab: 'experiments' }
+    await flushPromises()
+    state.realtime!.onUpdate('code')
+    await flushPromises()
+    expect(refreshed).toHaveBeenCalledTimes(2)
+    state.route!.query = { tab: 'code' }
+    await flushPromises()
+    expect(refreshed).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
   it('keeps the code panel mounted during same-project refresh and refreshes it once', async () => {
     state.route!.query = { tab: 'code' }
     const refreshed = vi.fn().mockResolvedValue(undefined), unmounted = vi.fn()

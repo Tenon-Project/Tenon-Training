@@ -50,6 +50,39 @@ def list_projects(request: HttpRequest) -> JsonResponse:
         return H.failure(error)
 
 
+def list_my_running_workspaces(request: HttpRequest) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        if set(request.GET):
+            raise WorkspaceValidationError("workspace slot query fields are invalid")
+        response = H.success(H.access_service().list_my_running_workspaces(actor, projects=H.list_visible_projects(actor)))
+        response["Cache-Control"] = "no-store, max-age=0"
+        return response
+    except TrainingWorkspaceError as error:
+        return H.failure(error)
+
+
+def get_my_workspace_stop(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        if set(request.GET):
+            raise WorkspaceValidationError("workspace stop query fields are invalid")
+        row = H.access_service().get_workspace(actor, project_id=str(project_id), workspace_id=str(workspace_id),
+            include_stop_intent=True, owner_only=True)
+        fields = ("id", "project_id", "name", "state", "version", "dirty_state",
+                  "unsaved_file_count", "git_change_count", "active_terminal_count", "active_task_count",
+                  "debug_active", "idle_deadline", "max_run_deadline", "stop_intent")
+        response = H.success({key: row[key] for key in fields if key in row})
+        response["Cache-Control"] = "no-store, max-age=0"
+        return response
+    except TrainingWorkspaceError as error:
+        return H.failure(error)
+
+
+def stop_my_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    return _operation(request, project_id, workspace_id, "stop", owner_only=True)
+
+
 def list_admin_workspaces(request: HttpRequest) -> JsonResponse:
     """返回管理员运行管理页的跨项目聚合，避免前端并发扇出。"""
     try:
@@ -182,7 +215,16 @@ def ensure_private_editor(request: HttpRequest, project_id) -> JsonResponse:
         actor = H.require_actor(request)
         if request.GET:
             raise WorkspaceValidationError('private editor query fields are invalid')
-        body = H.parse_body(request, allowed={'repository_id', 'stop_workspace_id', 'expected_version'}, required=set())
+        body = H.parse_body(request, allowed={'repository_id', 'stop_workspace_id', 'resume_workspace_id', 'expected_version'}, required=set())
+        if 'resume_workspace_id' in body:
+            pair = {'resume_workspace_id', 'expected_version'}
+            if not pair <= set(body) <= pair | {'repository_id'} or type(body['expected_version']) is not int or body['expected_version'] < 1:
+                raise WorkspaceValidationError('invalid recovery restart')
+            repository_id = _editor_repository_id(body['repository_id']) if 'repository_id' in body else None
+            return H.success(H.access_service().resume_recovered_private_editor(
+                actor, project_id=str(project_id), repository_id=repository_id,
+                workspace_id=_editor_repository_id(body['resume_workspace_id']), expected_version=body['expected_version'],
+            ), status=201)
         if 'stop_workspace_id' in body or 'expected_version' in body:
             if set(body) != {'repository_id', 'stop_workspace_id', 'expected_version'} or type(body['expected_version']) is not int or body['expected_version'] < 1:
                 raise WorkspaceValidationError('invalid workspace switch')
@@ -308,14 +350,16 @@ def get_workspace_diagnostics(
         return H.failure(error)
 
 
-def _operation(request, project_id, workspace_id, kind: str) -> JsonResponse:
+def _operation(request, project_id, workspace_id, kind: str, *, owner_only: bool = False) -> JsonResponse:
     try:
         actor = H.require_actor(request)
         body = H.parse_body(
             request,
-            allowed=_OPERATION_FIELDS | ({'stop_intent'} if kind == 'stop' else set()),
+            allowed=_OPERATION_FIELDS | ({'stop_intent', 'allow_unsaved'} if kind == 'stop' else set()),
             required=_OPERATION_FIELDS,
         )
+        if 'allow_unsaved' in body and (type(body['allow_unsaved']) is not bool or (body['allow_unsaved'] and not body.get('stop_intent'))):
+            raise WorkspaceStopIntentStale()
         if 'stop_intent' in body and type(body['stop_intent']) is not str:
             raise WorkspaceStopIntentStale()
         method = {
@@ -331,6 +375,8 @@ def _operation(request, project_id, workspace_id, kind: str) -> JsonResponse:
             operation_id=body["operation_id"],
             idempotency_key=body["idempotency_key"],
             **({'stop_intent': body['stop_intent']} if 'stop_intent' in body else {}),
+            **({'allow_unsaved': True} if body.get('allow_unsaved') is True else {}),
+            **({"owner_only": True} if owner_only else {}),
         )
         from ..services.telemetry_stream import publish_admin_workspace_telemetry
 

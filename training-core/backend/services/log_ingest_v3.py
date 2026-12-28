@@ -531,7 +531,7 @@ class LogIngestV3Service:
                 filters=scoped_filters,
                 ordering=(DataSort('sequence','desc'),DataSort('id','desc')),
                 page=1, page_size=page_size,
-                select=('job_id','project_id','sequence','stream','stream_offset','byte_size','redacted_digest','object_key','history_only','content_text','created_at'),
+                select=('job_id','project_id','sequence','stream','stream_offset','byte_size','redacted_digest','object_key','history_only','created_at'),
             ))
             if cursor_seq is None:
                 total_receipts = int(page.total)
@@ -567,9 +567,11 @@ class LogIngestV3Service:
                 byte_truncated=True;break
             if size>max_bytes:
                 raise TrainingCoreError('历史日志分块超过读取上限', code='training.log_storage_unavailable', http_status=503)
-            hot_bytes = b'' if size == 0 else _verified_hot_log_bytes(
-                facts.get('content_text'), expected_size=size, expected_digest=d,
-            )
+            # An exact execution receipt is an audit read of the protected
+            # object, not the live job preview cache. Verify its current
+            # storage state so a missing/tombstoned object never returns 200.
+            # Empty receipts deliberately have no object.
+            hot_bytes = b'' if size == 0 else None
             needs_batch = hot_bytes is None and self.__dependencies.immutable_read_many is not None
             if needs_batch:
                 protected_specs.append((facts['object_key'], d, size))

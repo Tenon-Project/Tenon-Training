@@ -83,38 +83,122 @@ class WorkspaceStorageGovernanceRepository:
         result = []
         for row in page.records:
             workspace = _record(row)
-            target = workspace.get("desired_disk_bytes")
-            logical = workspace.get("storage_logical_bytes")
-            inodes = workspace.get("storage_inodes")
-            if (type(target) is not int or target < 1 or type(logical) is not int or logical >= target
-                    or type(inodes) is not int or not usage_is_fresh(parse_datetime_value(workspace.get("storage_measured_at")), now=now)):
-                continue
-            reservations = self.__data.repository("WorkspaceReservation").list(DataQuery(filters=(
-                DataFilter("workspace_id", "eq", workspace["id"]),), page_size=2))
-            if reservations.total != 1 or len(reservations.records) != 1:
-                continue
-            inode_limit = reservations.records[0].fields.get("disk_inodes")
-            old_limit = reservations.records[0].fields.get("disk_bytes")
-            operation_id = reservations.records[0].fields.get("operation_id")
-            if operation_id:
-                operation = self.__data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
-                if operation is not None:
-                    request = operation.fields.get("request_json") or {}
-                    if request.get("storage_quota_metric") == "referenced_bytes":
-                        from ..storage import referenced_usage_matches_backend
-                        referenced = workspace.get("storage_physical_bytes")
-                        if (type(referenced) is not int or referenced < 0 or not referenced_usage_matches_backend(
-                                parse_datetime_value(workspace.get("storage_measured_at")), request.get("storage_backend_verified_at"))):
-                            continue
-                        logical = max(logical, referenced)
-                        if logical >= target:
-                            continue
-                    baseline = request.get("recovery_minimum_decrease_from")
-                    if type(baseline) is int and logical >= baseline:
-                        continue
-            if type(inode_limit) is int and type(old_limit) is int and inodes < inode_limit and logical < old_limit:
+            if self._under_recovery_limits(self.__data, workspace, now):
                 result.append(workspace)
         return tuple(result)
+
+    @staticmethod
+    def _under_recovery_limits(data, workspace, now):
+        target = workspace.get("desired_disk_bytes")
+        logical = workspace.get("storage_logical_bytes")
+        inodes = workspace.get("storage_inodes")
+        if (type(target) is not int or target < 1 or type(logical) is not int or logical >= target
+                or type(inodes) is not int or not usage_is_fresh(parse_datetime_value(workspace.get("storage_measured_at")), now=now)):
+            return False
+        reservations = data.repository("WorkspaceReservation").list(DataQuery(filters=(
+            DataFilter("workspace_id", "eq", workspace["id"]),), page_size=2))
+        if reservations.total != 1 or len(reservations.records) != 1:
+            return False
+        inode_limit = reservations.records[0].fields.get("disk_inodes")
+        old_limit = reservations.records[0].fields.get("disk_bytes")
+        operation_id = reservations.records[0].fields.get("operation_id")
+        if operation_id:
+            operation = data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
+            if operation is not None:
+                request = operation.fields.get("request_json") or {}
+                if request.get("storage_quota_metric") == "referenced_bytes":
+                    from ..storage import referenced_usage_matches_backend
+                    referenced = workspace.get("storage_physical_bytes")
+                    if (type(referenced) is not int or referenced < 0 or not referenced_usage_matches_backend(
+                            parse_datetime_value(workspace.get("storage_measured_at")), request.get("storage_backend_verified_at"))):
+                        return False
+                    logical = max(logical, referenced)
+                    if logical >= target:
+                        return False
+                baseline = request.get("recovery_minimum_decrease_from")
+                if type(baseline) is int and logical >= baseline:
+                    return False
+        if type(inode_limit) is int and type(old_limit) is int and inodes < inode_limit and logical < old_limit:
+            return True
+        return False
+
+    @staticmethod
+    def _probe_identity(tx, workspace):
+        workspace_id = workspace["id"]
+        if (workspace.get("state") not in {"running", "idle"}
+                or workspace.get("desired_state") != "running"
+                or workspace.get("storage_recovery_mode") is not True
+                or workspace.get("deleted_at") is not None):
+            return None
+        bindings = tx.repository("WorkspaceRuntimeBinding").list(DataQuery(filters=(
+            DataFilter("workspace_id", "eq", workspace_id),), page_size=2))
+        if bindings.total != 1 or len(bindings.records) != 1:
+            return None
+        binding = bindings.records[0].fields
+        generation = workspace.get("storage_usage_generation")
+        placement = binding.get("placement_version")
+        lease = binding.get("lease_id")
+        operation_id = binding.get("runtime_operation_id")
+        if (binding.get("runtime_state") != "active" or not lease or not operation_id or not binding.get("placement_id")
+                or binding.get("pool_id") != workspace.get("runtime_pool_id")
+                or type(generation) is not int or generation < 1
+                or type(placement) is not int or placement < 1):
+            return None
+        operation = tx.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
+        if (operation is None or operation.fields.get("workspace_id") != workspace_id
+                or operation.fields.get("kind") != "start" or operation.fields.get("state") != "succeeded"
+                or not isinstance(operation.fields.get("request_json"), dict)
+                or operation.fields["request_json"].get("storage_recovery") is not True
+                or parse_datetime_value(operation.fields.get("completed_at")) is None
+                or parse_datetime_value(operation.fields.get("completed_at")) != parse_datetime_value(workspace.get("last_started_at"))):
+            return None
+        reservations = tx.repository("WorkspaceReservation").list(DataQuery(filters=(
+            DataFilter("workspace_id", "eq", workspace_id),), page_size=2))
+        if (reservations.total != 1 or len(reservations.records) != 1
+                or reservations.records[0].fields.get("operation_id") != operation_id
+                or reservations.records[0].fields.get("pool_id") != binding.get("pool_id")
+                or reservations.records[0].fields.get("released_at") is not None
+                or reservations.records[0].fields.get("state") != "reserved"):
+            return None
+        return {"workspace_id": workspace_id, "lease_id": str(lease),
+                "start_operation_id": str(operation_id), "placement_version": placement,
+                "generation": generation}
+
+    def recovery_probe_identity(self, *, workspace_id: str) -> dict[str, object] | None:
+        """Only a committed active recovery start can schedule a targeted probe."""
+        with self.__data.transaction() as tx:
+            row = tx.repository("Workspace").get(key=RecordKey(workspace_id))
+            return None if row is None else self._probe_identity(tx, _record(row))
+
+    def ready_recovery_for(self, *, probe: dict[str, object], now: datetime) -> dict[str, object] | None:
+        """Check exact trigger lineage and committed sample, then the same periodic limits."""
+        workspace_id = str(probe["workspace_id"])
+        with self.__data.transaction() as tx:
+            record = tx.repository("Workspace").get(key=RecordKey(workspace_id))
+            if record is None:
+                return None
+            workspace = _record(record)
+            if self._probe_identity(tx, workspace) != probe:
+                return None
+            start = tx.repository("WorkspaceOperation").get(key=RecordKey(str(probe["start_operation_id"])))
+            if start is None:
+                return None
+            started = parse_datetime_value(start.fields.get("started_at"))
+            measured = parse_datetime_value(workspace.get("storage_measured_at"))
+            if started is None or measured is None or measured < started:
+                return None
+            usage = tx.repository("WorkspaceStorageUsage").list(DataQuery(filters=(
+                DataFilter("workspace_id", "eq", workspace_id),
+                DataFilter("generation", "eq", probe["generation"])), page_size=2))
+            if usage.total != 1 or len(usage.records) != 1:
+                return None
+            facts = usage.records[0].fields
+            if (facts.get("source") != "runtime_agent" or parse_datetime_value(facts.get("measured_at")) != measured
+                    or (created := parse_datetime_value(facts.get("created_at"))) is None or created < started
+                    or any(facts.get(k) != workspace.get("storage_" + k)
+                           for k in ("logical_bytes", "physical_bytes", "inodes"))):
+                return None
+            return workspace if self._under_recovery_limits(tx, workspace, now) else None
 
     def mark_notified(
         self, *, task_id: str, expected_version: int, now: datetime

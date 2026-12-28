@@ -8,6 +8,7 @@ from src.plugin_sdk.errors import (
     PluginNotFoundError,
     PluginPermissionError,
     PluginQuotaError,
+    PluginQuotaUnconfiguredError,
     PluginUnavailableError,
     PluginValidationError,
 )
@@ -33,9 +34,8 @@ def call_storage_plugin_api(operation: str, callback: Callable[[], _T]) -> _T:
     try:
         return callback()
     except StorageQuotaUnconfigured as error:
-        raise PluginUnavailableError(
+        raise PluginQuotaUnconfiguredError(
             'Training storage quota is not configured',
-            code='TRAINING_STORAGE_QUOTA_UNCONFIGURED', retryable=False,
         ) from error
     except UpstreamUnavailable as error:
         raise PluginUnavailableError(

@@ -2,6 +2,7 @@ import { computed, inject, markRaw, onBeforeUnmount, ref, shallowRef, watch, typ
 import { useTrainingApi } from './useTrainingApi.ts'
 import { useTrainingI18n } from './useTrainingI18n.ts'
 import { useTrainingPermissions } from './useTrainingPermissions.ts'
+import { resolvePluginPageRoute } from './pluginPageRoute.ts'
 import { repositoryName } from './repositoryPresentation.ts'
 import { renderEditorOpeningPage } from './editorOpeningPage.ts'
 import type { CodeRepository } from './codeDeliveryParsers.ts'
@@ -23,20 +24,41 @@ export function useCodeRepositoryActions(options: {
   const hasWorkspacePermission = computed(() => hasPermission('plugin.training-workspace.workspace.write'))
   const catalogEntry = shallowRef<Record<string, unknown> | null>(null)
   const canOpenEditor = computed(() => hasWorkspacePermission.value && catalogEntry.value !== null)
+  const hasInferencePermission = computed(() => hasPermission('plugin.training-workspace.workspace.inference.use'))
+  const inferenceCatalogPath = shallowRef<string | null>(null)
+  const canConfigureInference = computed(() => canOpenEditor.value && hasInferencePermission.value && inferenceCatalogPath.value !== null)
+  const inferenceSourcePath = computed(() => canConfigureInference.value ? inferenceCatalogPath.value : null)
   const canEditFile = computed(() => hasPermission('plugin.training-core.code.file.write'))
 
   const openingEditor = ref(false)
   const editorComponent = shallowRef<Component | null>(null)
   const editorRepositoryId = ref<string | undefined>()
-  const editorNavigationWindow = shallowRef<Window | null>(null)
 
   const repository = computed(
     () => options.repositories.value.find(item => item.status === 'active') || null,
   )
-  function closeReservedTab(): void {
-    const tab = editorNavigationWindow.value
-    try { if (tab && !tab.closed && tab.location.href === 'about:blank') tab.close() } catch { /* the tab was navigated elsewhere */ }
-    editorNavigationWindow.value = null
+  let reservedEditorTab: Window | null = null
+  function releaseReservedEditorTab(): void {
+    const tab = reservedEditorTab
+    reservedEditorTab = null
+    try { if (tab && !tab.closed && tab.location.href === 'about:blank' && tab.document.documentElement.dataset.tenonEditorReservation === 'true') tab.close() } catch { /* user navigated elsewhere */ }
+  }
+  function takeEditorTab(): Window | null {
+    const tab = reservedEditorTab
+    reservedEditorTab = null
+    return tab
+  }
+  function reserveEditorTab(): Window | null {
+    let tab: Window | null = null
+    try {
+      tab = window.open('about:blank', '_blank')
+      if (!tab) return null
+      tab.opener = null
+      tab.document.documentElement.dataset.tenonEditorReservation = 'true'
+      renderEditorOpeningPage(tab, t('training_core.codeWorkspace.state.openingEditor'), t('training_core.codeWorkspace.state.openingEditorHint'), document.documentElement.lang)
+      try { window.focus() } catch { /* browser controls tab focus */ }
+      return tab
+    } catch { try { tab?.close() } catch { /* opening blocked */ }; return null }
   }
   let navigationSerial = 0
   let destroyed = false
@@ -45,6 +67,7 @@ export function useCodeRepositoryActions(options: {
   async function probeEditor(): Promise<void> {
     const request = ++catalogSerial
     catalogEntry.value = null
+    inferenceCatalogPath.value = null
     if (!hasWorkspacePermission.value || !options.active.value || !host?.listComponents || !host.loadComponent) return
     try {
       const rows = await host.listComponents('page')
@@ -58,6 +81,19 @@ export function useCodeRepositoryActions(options: {
           && typeof entry === 'string' && Boolean(entry)
       })
       if (matches.length === 1) catalogEntry.value = matches[0]
+      if (!hasInferencePermission.value) return
+      // The workspace plugin owns its AI page URL. Discover it from the same
+      // authoritative catalog and fail closed when it is absent or ambiguous.
+      const inferencePages = rows.filter((raw): raw is Record<string, unknown> => {
+        if (typeof raw !== 'object' || raw === null) return false
+        const item = raw as Record<string, unknown>
+        return (item.plugin_id ?? item.pluginId) === 'training-workspace'
+          && (item.component_name ?? item.componentName) === 'WorkspaceAiGovernance'
+      })
+      if (inferencePages.length === 1) {
+        const route = inferencePages[0].route_path ?? inferencePages[0].routePath
+        if (typeof route === 'string') inferenceCatalogPath.value = resolvePluginPageRoute(route, {})
+      }
     } catch { /* catalog unavailable: the inline editor remains available */ }
   }
 
@@ -66,15 +102,8 @@ export function useCodeRepositoryActions(options: {
     if (!project || !canOpenEditor.value || openingEditor.value || !options.active.value) return
     const request = ++navigationSerial
     openingEditor.value = true
-    let tab: Window | null = null
-    try {
-      tab = window.open('about:blank', '_blank')
-      if (tab) {
-        tab.opener = null
-        renderEditorOpeningPage(tab, t('training_core.codeWorkspace.state.openingEditor'), t('training_core.codeWorkspace.state.openingEditorHint'), document.documentElement.lang)
-      }
-      editorNavigationWindow.value = tab
-    } catch { tab?.close(); editorNavigationWindow.value = null }
+    // Reserve the destination during the click, before the asynchronous component load.
+    reservedEditorTab = reserveEditorTab()
     const current = () => !destroyed && request === navigationSerial && options.active.value && options.projectId.value === project && canOpenEditor.value
     let loadDeadline: ReturnType<typeof setTimeout> | undefined
     try {
@@ -100,7 +129,7 @@ export function useCodeRepositoryActions(options: {
     } finally {
       if (loadDeadline !== undefined) clearTimeout(loadDeadline)
       if (request === navigationSerial && !editorComponent.value) {
-        closeReservedTab()
+        releaseReservedEditorTab()
         openingEditor.value = false
       }
     }
@@ -108,9 +137,8 @@ export function useCodeRepositoryActions(options: {
 
   function closeEditor(): void {
     navigationSerial++
-    if (!editorComponent.value) closeReservedTab()
+    releaseReservedEditorTab()
     editorComponent.value = null
-    editorNavigationWindow.value = null
     editorRepositoryId.value = undefined
     openingEditor.value = false
   }
@@ -119,7 +147,7 @@ export function useCodeRepositoryActions(options: {
     return repositoryName(item.url)
   }
 
-  watch(() => [options.projectId.value, options.active.value, hasWorkspacePermission.value, repository.value?.id] as const, () => {
+  watch(() => [options.projectId.value, options.active.value, hasWorkspacePermission.value, hasInferencePermission.value, repository.value?.id] as const, () => {
     closeEditor()
     void probeEditor()
   }, { immediate: true, flush: 'sync' })
@@ -132,11 +160,13 @@ export function useCodeRepositoryActions(options: {
   return {
     canManage,
     canOpenEditor,
+    canConfigureInference,
+    inferenceSourcePath,
     canEditFile,
     openingEditor,
     editorComponent,
     editorRepositoryId,
-    editorNavigationWindow,
+    takeEditorTab,
     closeEditor,
     repository,
     openEditor,

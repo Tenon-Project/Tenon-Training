@@ -29,6 +29,13 @@ class WorkspaceConflictError(TrainingWorkspaceError):
     http_status = 409
 
 
+class WorkspaceRunningLimitReached(WorkspaceConflictError):
+    code = 'training_workspace.running_limit_reached'
+
+    def __init__(self) -> None:
+        super().__init__('running workspace limit reached')
+
+
 RUNTIME_START_FAILURE_CODES = frozenset({
     'runtime_pool_capacity_unavailable', 'runtime_pool_missing', 'runtime_pool_down',
     'runtime_pool_draining', 'runtime_pool_placement_unavailable',
@@ -87,10 +94,11 @@ class WorkspaceStopIntentStale(WorkspaceConflictError):
 
 class WorkspaceStorageQuotaExceeded(WorkspaceConflictError):
     code = "training_workspace.storage_quota_exceeded"
+    message_text = "Workspace storage quota is insufficient"
 
     def __init__(self, *, requested_bytes: int | None = None,
                  remaining_bytes: int | None = None, scope: str | None = None) -> None:
-        super().__init__("Workspace storage quota is insufficient")
+        super().__init__(self.message_text)
         self.details: dict[str, object] = {}
         if type(requested_bytes) is int and 0 < requested_bytes <= 2**53 - 1:
             self.details["requested_bytes"] = requested_bytes
@@ -105,6 +113,7 @@ class WorkspaceStorageQuotaUnavailable(WorkspaceStorageQuotaExceeded):
 
 class WorkspaceStorageQuotaUnconfigured(WorkspaceStorageQuotaExceeded):
     code = 'training_workspace.storage_quota_unconfigured'
+    message_text = 'Workspace storage quota is not configured'
 
 
 class WorkspaceCodeAccessPending(WorkspaceConflictError):
@@ -141,6 +150,7 @@ __all__ = [
     "WorkspaceConflictError",
     "WorkspaceStorageQuotaExceeded",
     "WorkspaceStorageQuotaUnavailable",
+    "WorkspaceStorageQuotaUnconfigured",
     "WorkspaceRepositoryMismatch",
     "WorkspaceRepositorySelectionRequired",
     "WorkspaceRepositoryUnavailable",

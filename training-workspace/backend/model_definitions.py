@@ -1154,6 +1154,7 @@ DATABASE_MODELS_BY_NAME["Workspace"]["access"] = {
         "max_run_deadline": ["is_null", "lte"],
         "stop_notice_sent_at": ["is_null"],
         "stopped_at": ["is_null", "lte"],
+        "expires_at": ["is_null", "lte"],
     },
     "ordering": ["id"],
     "max_page_size": 500,

@@ -37,6 +37,8 @@ def start(upload, phase='prepare', **kwargs):
 
 
 def test_prepare_persists_before_storage_and_processes_bounded_batches(upload, monkeypatch):
+    upload.files = [DatasetUploadFileSpec(path=f'images/{index}.png', size_bytes=123,
+        content_type='image/png', sha256=f'{index:064x}') for index in range(601)]
     calls = []
     monkeypatch.setattr(ds, '_cas_hit_for_file', lambda _plugin, item, **_: calls.append(item.path) or False)
     pending = start(upload)
@@ -45,15 +47,101 @@ def test_prepare_persists_before_storage_and_processes_bounded_batches(upload, m
     assert start(upload)['operation_id'] == pending['operation_id']
     payload = {'operation_id': pending['operation_id']}
     state = operations.worker(payload)
-    assert state['processed_files'] == 64
-    assert len(calls) == 64
+    assert state['processed_files'] == 512
+    assert len(calls) == 512
     while state['state'] != 'completed':
         state = operations.worker(payload)
     assert len(calls) == len(upload.files)
     assert len(state['result']['files']) == len(upload.files)
-    assert state['result']['upload_required_bytes'] == 129 * 123
+    assert state['result']['upload_required_bytes'] == 601 * 123
+    assert state['result']['prepare_files_limit'] == 64
     assert operations.worker(payload) == state
     assert len(calls) == len(upload.files)
+
+
+def test_prepare_rechecks_cumulative_quota_before_signing_session(upload, monkeypatch):
+    quota_checks = []
+    def quota(_actor, *, project_id, incoming_bytes, incoming_inodes):
+        quota_checks.append((project_id, incoming_bytes, incoming_inodes))
+        if incoming_bytes > 10_000:
+            raise ValidationError('配额不足')
+    monkeypatch.setattr(ds, '_assert_storage_quota', quota)
+    monkeypatch.setattr(ds, '_cas_hit_for_file', lambda *_args, **_kw: False)
+    state = operations.worker({'operation_id': start(upload)['operation_id']})
+    assert state['state'] == 'failed' and state['result'] is None
+    assert quota_checks[-1] == (upload.project_id, 129 * 123, 129)
+
+
+def test_prepare_12005_small_files_preserves_all_paths_and_bounded_groups(monkeypatch):
+    files = [DatasetUploadFileSpec(path=f'images/{index}.png', size_bytes=512,
+        content_type='image/png', sha256=f'{index:064x}') for index in range(12005)]
+    batches = []
+    def prepare(_actor, **kwargs):
+        group = kwargs['files']
+        batches.append(len(group))
+        return {'files': [{'path': item.path, 'sha256': item.sha256,
+            'size_bytes': item.size_bytes, 'skip_upload': False} for item in group]}
+    monkeypatch.setattr(ds, 'prepare_directory_upload', prepare)
+    monkeypatch.setattr(operations.time, 'monotonic', lambda: 0.0)
+    result = []
+    cursor, claims = 0, 0
+    while cursor < len(files):
+        processed = operations._process_web_batch(object(), ActorContext(user_id=1001),
+            project_id='project', dataset_id='dataset', phase='prepare',
+            request_data={'version': 'v1', 'session_id': 'a' * 32, 'branch_id': None},
+            files=files, cursor=cursor, result=result)
+        assert 0 < processed <= 512
+        cursor += processed
+        claims += 1
+    assert claims == 24
+    assert len(batches) == 188 and max(batches) == 64
+    assert [entry['path'] for entry in result] == [item.path for item in files]
+    assert [entry['sha256'] for entry in result] == [item.sha256 for item in files]
+
+
+def test_time_budget_commits_partial_cursor_and_can_resume(monkeypatch):
+    files = [DatasetUploadFileSpec(path=f'images/{index}.png', size_bytes=123,
+        content_type='image/png', sha256=f'{index:064x}') for index in range(130)]
+    clock = [0.0]
+    def prepare(_actor, **kwargs):
+        clock[0] += 21
+        return {'files': [{'path': item.path} for item in kwargs['files']]}
+    monkeypatch.setattr(ds, 'prepare_directory_upload', prepare)
+    monkeypatch.setattr(operations.time, 'monotonic', lambda: clock[0])
+    result = []
+    params = dict(project_id='project', dataset_id='dataset', phase='prepare',
+        request_data={'version': 'v1', 'session_id': 'a' * 32, 'branch_id': None},
+        files=files, result=result)
+    first = operations._process_web_batch(object(), ActorContext(user_id=1001), cursor=0, **params)
+    second = operations._process_web_batch(object(), ActorContext(user_id=1001), cursor=first, **params)
+    third = operations._process_web_batch(object(), ActorContext(user_id=1001), cursor=first+second, **params)
+    assert (first, second, third) == (64, 64, 2)
+    assert [entry['path'] for entry in result] == [item.path for item in files]
+
+
+def test_batch_presign_64_files_preserves_per_file_sizes_and_chunk_limit(upload, monkeypatch):
+    signed = []
+    def presign(requests, **kwargs):
+        signed.extend(requests)
+        return [SimpleNamespace(url='https://storage.example.test/upload', expires_at=1800000000)
+            for _ in requests]
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(head=lambda _: None, presigned_put_many=presign))
+    files = [DatasetUploadFileSpec(path=f'images/{index}.png', size_bytes=index+1,
+        content_type='image/png') for index in range(64)]
+    result = ds.prepare_directory_files_upload(upload.actor, project_id=upload.project_id,
+        dataset_id=upload.dataset_id, version='v1', session_id='a'*32, files=files)
+    assert len(result['files']) == len(signed) == 64
+    assert [entry['max_size_bytes'] for entry in signed] == list(range(1, 65))
+    assert len({entry['key'] for entry in signed}) == 64
+    with pytest.raises(ValidationError, match='每批文件数'):
+        ds.prepare_directory_files_upload(upload.actor, project_id=upload.project_id,
+            dataset_id=upload.dataset_id, version='v1', session_id='a'*32, files=files + [
+                DatasetUploadFileSpec(path='one-more.png', size_bytes=1, content_type='image/png')])
+    with pytest.raises(ValidationError, match='每批分块数'):
+        ds.prepare_directory_files_upload(upload.actor, project_id=upload.project_id,
+            dataset_id=upload.dataset_id, version='v1', session_id='a'*32, files=[
+                DatasetUploadFileSpec(path='large.bin', size_bytes=1024*1024*1024, content_type='application/octet-stream'),
+                DatasetUploadFileSpec(path='small.png', size_bytes=1, content_type='image/png')])
 
 
 def test_complete_uses_persisted_cursor_and_preserves_manifest(upload, monkeypatch):
@@ -89,7 +177,7 @@ def test_complete_limits_batch_bytes_for_large_images(upload, monkeypatch):
 
 def test_cached_images_do_not_consume_transfer_byte_budget(upload, monkeypatch):
     upload.files = [DatasetUploadFileSpec(path=f'images/{index}.png', size_bytes=5 * 1024 * 1024,
-        content_type='image/png', sha256=f'{index:064x}') for index in range(129)]
+        content_type='image/png', sha256=f'{index:064x}') for index in range(513)]
     session = ds._directory_session_id(project_id=upload.project_id, dataset_id=upload.dataset_id, version='v1', files=upload.files)
     calls = []
     monkeypatch.setattr(ds, '_cas_hit_for_file', lambda *_, **__: True)
@@ -101,8 +189,8 @@ def test_cached_images_do_not_consume_transfer_byte_budget(upload, monkeypatch):
     pending = start(upload, 'complete', session_id=session)
     state = operations.worker({'operation_id': pending['operation_id']})
     assert state['state'] == 'queued'
-    assert state['processed_files'] == 64
-    assert len(calls) == 64
+    assert state['processed_files'] == 512
+    assert len(calls) == 512
 
 
 def test_single_chunk_copy_stays_in_object_storage(monkeypatch):
@@ -237,17 +325,19 @@ def test_large_directory_index_respects_sdk_filter_limits_and_is_repeatable(uplo
 
 
 def test_failed_operation_retries_without_repeating_completed_files(upload, monkeypatch):
+    upload.files = [DatasetUploadFileSpec(path=f'images/{index}.png', size_bytes=123,
+        content_type='image/png', sha256=f'{index:064x}') for index in range(601)]
     monkeypatch.setattr(ds, '_cas_hit_for_file', lambda *_, **__: False)
     pending = start(upload)
     payload = {'operation_id': pending['operation_id']}
-    assert operations.worker(payload)['processed_files'] == 64
+    assert operations.worker(payload)['processed_files'] == 512
     monkeypatch.setattr(upload.plugin, 'host_check_user_permission', lambda *_: False)
     failed = operations.worker(payload)
     assert failed['state'] == 'failed'
-    assert failed['processed_files'] == 64
+    assert failed['processed_files'] == 512
     monkeypatch.setattr(upload.plugin, 'host_check_user_permission', lambda *_: True)
     assert start(upload)['operation_id'] == pending['operation_id']
-    assert operations.worker(payload)['processed_files'] == 128
+    assert operations.worker(payload)['processed_files'] == 601
 
 
 def test_live_claim_blocks_duplicates_and_expired_claim_is_recovered(upload, monkeypatch):
@@ -259,7 +349,7 @@ def test_live_claim_blocks_duplicates_and_expired_claim_is_recovered(upload, mon
     row = operations._get(pending['operation_id'])
     operations._repo().update(row.key, UpdateRecord({'claim_until': 0}), expected_version=row.version)
     assert operations.recover({})['recovered'] == 1
-    assert operations.worker({'operation_id': pending['operation_id']})['processed_files'] == 64
+    assert operations.worker({'operation_id': pending['operation_id']})['processed_files'] == len(upload.files)
 
 
 def test_recovery_budget_allows_one_batch_per_large_file(upload):
@@ -347,3 +437,270 @@ def test_error_log_text_keeps_diagnosable_type():
 
     assert text.startswith('RuntimeError: ')
     assert 'storage unavailable' in text
+
+
+def test_packed_transport_scopes_credentials_to_completed_prepare(upload, monkeypatch):
+    import hashlib
+    upload.files = [DatasetUploadFileSpec(path=f'images/{i:04}.png', size_bytes=8,
+        content_type='image/png', sha256=hashlib.sha256(i.to_bytes(8, 'big')).hexdigest()) for i in range(129)]
+    signed = []
+    def sign(requests, **kwargs):
+        signed.extend(requests)
+        return [SimpleNamespace(url='https://storage.example.test/scoped', expires_at=1800000000)]
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(head=lambda _: None, presigned_put_many=sign))
+    pending = start(upload)
+    while pending['state'] != 'completed':
+        pending = operations.worker({'operation_id': pending['operation_id']})
+        assert pending['state'] != 'failed'
+    ticket = pending['result']
+    assert ticket['transport'] == 'packed-v1' and len(ticket['packs']) == 1
+    pack = ticket['packs'][0]
+    params = dict(project_id=upload.project_id, dataset_id=upload.dataset_id, version='v1', session_id=ticket['session_id'])
+    signed_pack = operations.prepare_pack(upload.actor, pack_id=pack['id'], **params)
+    assert signed_pack['size_bytes'] == 129 * 8
+    assert signed[0]['max_size_bytes'] == 129 * 8
+    assert signed[0]['key'].endswith('/packs/' + pack['id'] + '.bin')
+    with pytest.raises(ValidationError):
+        operations.prepare_pack(upload.actor, pack_id='f'*64, **params)
+    with pytest.raises(Exception):
+        operations.prepare_pack(ActorContext(user_id=1002), pack_id=pack['id'], **params)
+    with pytest.raises(Exception):
+        start(upload, 'complete', session_id='a'*32, transport='packed-v1')
+    complete = start(upload, 'complete', session_id=ticket['session_id'], transport='packed-v1')
+    legacy = start(upload, 'complete', session_id=ticket['session_id'])
+    assert complete['operation_id'] != legacy['operation_id']
+    # Actual worker persist/manifest path, retry after a corrupt pack and cleanup only after durable completion.
+    objects = {signed[0]['key']: b'bad' * 344}
+    def read(key, *, max_bytes=None):
+        return objects[key]
+    def head(key):
+        return SimpleNamespace(size_bytes=len(objects[key])) if key in objects else None
+    def write(key, data, **kwargs):
+        objects[key] = data
+    def delete(key):
+        objects.pop(key, None)
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(head=head, read=read, write=write, delete=delete))
+    failed = operations.worker({'operation_id': complete['operation_id']})
+    assert failed['state'] == 'failed' and signed[0]['key'] in objects
+    assert not F.get_model('DatasetBlobGrant').objects.filter(project_id=upload.project_id).exists()
+    objects[signed[0]['key']] = b''.join(i.to_bytes(8,'big') for i in range(129))
+    retry = start(upload, 'complete', session_id=ticket['session_id'], transport='packed-v1')
+    assert retry['operation_id'] == complete['operation_id']
+    while retry['state'] != 'completed':
+        retry = operations.worker({'operation_id': retry['operation_id']})
+        assert retry['state'] != 'failed'
+    manifest = retry['result']
+    assert manifest['files_count'] == 129 and signed[0]['key'] not in objects
+    assert F.get_model('DatasetBlobGrant').objects.filter(project_id=upload.project_id).count() == 129
+    import json
+    raw = json.loads(objects[manifest['manifest_object_key']])
+    assert len(raw['files']) == 129
+    assert all(hashlib.sha256(objects[item['object_key']]).hexdigest() == item['blob_hash'] for item in raw['files'])
+    assert operations.worker({'operation_id': complete['operation_id']}) == retry
+    replay = operations.prepare_pack(upload.actor, pack_id=pack['id'], **params)
+    assert replay == {'id': pack['id'], 'size_bytes': 129*8, 'skip_upload': True}
+    assert len(signed) == 1 and signed[0]['key'] not in objects
+
+
+def test_packed_transport_12005_files_integrity_and_storage_request_counts(monkeypatch):
+    import hashlib
+    from collections import Counter
+    payloads = {f'images/{i:05}.png': i.to_bytes(4, 'big') * 128 for i in range(12005)}
+    files = [DatasetUploadFileSpec(path=path, size_bytes=len(data), content_type='image/png',
+        sha256=hashlib.sha256(data).hexdigest()) for path, data in payloads.items()]
+    plan = ds._directory_pack_plan(files)
+    assert plan == ds._directory_pack_plan(reversed(files))
+    assert len(plan) == 24
+    prefix = ds._directory_upload_prefix('project', 'dataset', 'v1', 'a'*32)
+    objects = {}
+    calls = Counter()
+    for identity, group in plan:
+        objects[ds._directory_pack_key(prefix, identity)] = b''.join(payloads[item.path] for item in group)
+        calls['staging_put'] += 1
+    def read(key, *, max_bytes):
+        calls['read'] += 1
+        assert len(objects[key]) <= max_bytes
+        return objects[key]
+    def head(key):
+        calls['head'] += 1
+        return SimpleNamespace(size_bytes=len(objects[key])) if key in objects else None
+    def write(key, data, **_kwargs):
+        calls['write'] += 1
+        objects[key] = data
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(read=read, head=head, write=write))
+    monkeypatch.setattr(ds, '_authorized_cas_hashes', lambda *_: frozenset())
+    monkeypatch.setattr(ds, '_record_verified_blob', lambda *_: None)
+    result = []
+    cursor = claims = 0
+    while cursor < len(files):
+        cursor += operations._process_web_batch(object(), ActorContext(user_id=1001),
+            project_id='project', dataset_id='dataset', phase='complete',
+            request_data={'version': 'v1', 'session_id': 'a'*32, 'transport': 'packed-v1'},
+            files=files, cursor=cursor, result=result)
+        claims += 1
+    assert claims == 24
+    assert calls == {'staging_put': 24, 'read': 24, 'head': 12005, 'write': 12005}
+    assert [item['path'] for item in result] == list(payloads)
+    assert all(objects[item['object_key']] == payloads[item['path']] for item in result)
+    assert sum(map(len, payloads.values())) == 6146560
+    print('PACK BENCHMARK', dict(calls), 'claims', claims, 'bytes', 6146560)
+
+
+def test_packed_transport_rejects_same_size_corruption_and_extra_bytes(monkeypatch):
+    import hashlib
+    files = [DatasetUploadFileSpec(path='a.png', size_bytes=1, content_type='image/png', sha256=hashlib.sha256(b'a').hexdigest()),
+        DatasetUploadFileSpec(path='b.png', size_bytes=1, content_type='image/png', sha256=hashlib.sha256(b'b').hexdigest())]
+    identity, group = ds._directory_pack_plan(files)[0]
+    for data in (b'ac', b'abc', b'a'):
+        monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(read=lambda *_a, **_k: data))
+        with pytest.raises(ValidationError):
+            ds._read_directory_pack(object(), prefix='safe', identity=identity, group=group)
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(read=lambda *_a, **_k: b'ab'))
+    assert ds._read_directory_pack(object(), prefix='safe', identity=identity, group=group) == {'a.png': b'a', 'b.png': b'b'}
+
+
+def test_pack_plan_mixed_zero_large_missing_hash_and_cached():
+    import hashlib
+    files = [DatasetUploadFileSpec(path='a.empty', size_bytes=0, content_type='application/octet-stream',sha256=hashlib.sha256(b'').hexdigest()),
+        DatasetUploadFileSpec(path='b.large', size_bytes=8*1024**2, content_type='application/octet-stream',sha256='b'*64),
+        DatasetUploadFileSpec(path='c.png', size_bytes=2, content_type='image/png',sha256='c'*64),
+        DatasetUploadFileSpec(path='d.legacy', size_bytes=1, content_type='application/octet-stream',sha256='')]
+    ticket = ds._directory_pack_ticket(files, [{'path': item.path,'skip_upload': item.path == 'a.empty'} for item in files])
+    assert [(item['paths'], item['size_bytes'], item['upload_required']) for item in ticket] == [(['a.empty'],0,False),(['c.png'],2,True)]
+
+
+def test_compare_legacy_and_packed_real_local_file_io(tmp_path, monkeypatch):
+    import hashlib
+    import time
+    from collections import Counter
+    payloads = {f'images/{i:05}.png': i.to_bytes(4, 'big') * 128 for i in range(12005)}
+    files = [DatasetUploadFileSpec(path=path, size_bytes=len(data), content_type='image/png',
+        sha256=hashlib.sha256(data).hexdigest()) for path, data in payloads.items()]
+    plan = ds._directory_pack_plan(files)
+    prefix = ds._directory_upload_prefix('project', 'dataset', 'v1', 'a'*32)
+    results = {}
+    for packed in (False, True):
+        root = tmp_path / str(packed); root.mkdir()
+        calls = Counter()
+        def location(key):
+            return root / hashlib.sha256(key.encode()).hexdigest()
+        def stage(key, data):
+            calls['staging_put'] += 1
+            location(key).write_bytes(data)
+        if packed:
+            for identity, group in plan:
+                stage(ds._directory_pack_key(prefix, identity), b''.join(payloads[item.path] for item in group))
+        else:
+            for item in files:
+                stage(ds._directory_chunk_key(prefix, item.path, 0), payloads[item.path])
+        def read(key, *, max_bytes):
+            calls['read'] += 1
+            with location(key).open('rb') as f:
+                return f.read(max_bytes+1)
+        def head(key):
+            calls['head'] += 1
+            try:
+                return SimpleNamespace(size_bytes=location(key).stat().st_size)
+            except FileNotFoundError:
+                return None
+        def write(key, data, **kwargs):
+            calls['write'] += 1
+            location(key).write_bytes(data)
+        def compose(destination_key, sources, **kwargs):
+            calls['compose'] += 1
+            write_data = b''.join(location(src['key']).read_bytes() for src in sources)
+            location(destination_key).write_bytes(write_data)
+        def sha256(key):
+            calls['sha256'] += 1
+            return hashlib.sha256(location(key).read_bytes()).hexdigest()
+        def delete(key):
+            calls['delete'] += 1
+            location(key).unlink(missing_ok=True)
+        def grant(*_):
+            calls['grant'] += 1
+        monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(head=head, read=read, write=write, compose=compose, sha256=sha256, delete=delete))
+        monkeypatch.setattr(ds, '_authorized_cas_hashes', lambda *_: frozenset())
+        monkeypatch.setattr(ds, '_record_verified_blob', grant)
+        cursor, claims, manifest = 0, 0, []
+        start = time.monotonic()
+        while cursor < len(files):
+            cursor += operations._process_web_batch(object(), ActorContext(user_id=1001),
+                project_id='project', dataset_id='dataset', phase='complete',
+                request_data={'version':'v1', 'session_id':'a'*32, 'transport':'packed-v1' if packed else ''},
+                files=files, cursor=cursor, result=manifest)
+            claims += 1
+        if packed:
+            for identity, _ in plan:
+                delete(ds._directory_pack_key(prefix, identity))
+        elapsed = time.monotonic() - start
+        results[packed] = manifest
+        print('PACK LOCAL FILE IO', 'packed' if packed else 'legacy', 'seconds', round(elapsed, 3), 'claims', claims, 'requests', dict(calls))
+        assert calls['grant'] == 12005 and len(manifest) == 12005
+        assert all(location(item['object_key']).read_bytes() == payloads[item['path']] for item in manifest)
+    assert results[False] == results[True]
+
+
+def test_pack_resumes_only_byte_verified_previous_transfers(upload, monkeypatch):
+    import hashlib
+    payloads = {f'images/{i:04}.png': i.to_bytes(8,'big') for i in range(513)}
+    upload.files = [DatasetUploadFileSpec(path=path, size_bytes=len(data), content_type='image/png',
+        sha256=hashlib.sha256(data).hexdigest()) for path,data in payloads.items()]
+    objects, signs, reads = {}, [], []
+    def head(key):
+        return SimpleNamespace(size_bytes=len(objects[key])) if key in objects else None
+    def read(key, *, max_bytes):
+        reads.append((key, max_bytes))
+        assert len(objects[key]) <= max_bytes
+        return objects[key]
+    def sign(requests, **kwargs):
+        signs.extend(requests)
+        return [SimpleNamespace(url='https://storage.example.test/scoped', expires_at=1800000000)]
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: SimpleNamespace(head=head, read=read, presigned_put_many=sign))
+    pending = start(upload)
+    while pending['state'] != 'completed':
+        pending = operations.worker({'operation_id': pending['operation_id']})
+        assert pending['state'] != 'failed'
+    ticket = pending['result']
+    first, second = ticket['packs']
+    params = dict(project_id=upload.project_id, dataset_id=upload.dataset_id, version='v1', session_id=ticket['session_id'])
+    for pack in (first, second):
+        assert 'presigned_put_url' in operations.prepare_pack(upload.actor, pack_id=pack['id'], **params)
+    assert reads == [] and len(signs) == 2
+    objects[signs[0]['key']] = b''.join(payloads[path] for path in first['paths'])
+    objects[signs[1]['key']] = b'X' * second['size_bytes']
+    assert operations.prepare_pack(upload.actor, pack_id=first['id'], **params) == {'id':first['id'],'size_bytes':first['size_bytes'],'skip_upload':True}
+    assert 'presigned_put_url' in operations.prepare_pack(upload.actor, pack_id=second['id'], **params)
+    assert len(signs) == 3 and len(reads) == 2
+    assert signs[-1]['key'] == signs[1]['key']
+    # Zero-length pack takes a one-byte bounded read but requires exact empty contents.
+    upload.files = [DatasetUploadFileSpec(path=f'empty/{i}', size_bytes=0,
+        content_type='application/octet-stream', sha256=hashlib.sha256(b'').hexdigest()) for i in range(17)]
+    pending = start(upload)
+    while pending['state'] != 'completed':
+        pending = operations.worker({'operation_id': pending['operation_id']})
+        assert pending['state'] != 'failed'
+    empty = pending['result']['packs'][0]
+    params['session_id'] = pending['result']['session_id']
+    assert empty['size_bytes'] == 0
+    assert 'presigned_put_url' in operations.prepare_pack(upload.actor, pack_id=empty['id'], **params)
+    assert signs[-1]['max_size_bytes'] == 1
+    objects[signs[-1]['key']] = b''
+    assert operations.prepare_pack(upload.actor, pack_id=empty['id'], **params)['skip_upload'] is True
+    assert reads[-1][1] == 1
+
+
+def test_packed_transport_never_grants_corrupt_existing_cas(monkeypatch):
+    import hashlib
+    item = DatasetUploadFileSpec(path='sample.png', size_bytes=3, content_type='image/png', sha256=hashlib.sha256(b'abc').hexdigest())
+    grants = []
+    writes = []
+    monkeypatch.setattr(ds, '_record_verified_blob', lambda *args: grants.append(args))
+    storage = SimpleNamespace(head=lambda _: SimpleNamespace(size_bytes=3),
+        sha256=lambda _: hashlib.sha256(b'bad').hexdigest(), write=lambda *a,**k: writes.append(a))
+    monkeypatch.setattr(ds, '_sdk_storage', lambda _: storage)
+    with pytest.raises(ValidationError, match='已有文件对象内容不匹配'):
+        ds._materialize_packed_file(object(), item, project_id='project', data=b'abc')
+    assert grants == writes == []
+    storage.sha256 = lambda _: item.sha256
+    result = ds._materialize_packed_file(object(), item, project_id='project', data=b'abc')
+    assert result['blob_hash'] == item.sha256 and len(grants) == 1 and not writes

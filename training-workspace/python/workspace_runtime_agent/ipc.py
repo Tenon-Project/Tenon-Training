@@ -60,6 +60,7 @@ _ACTIVITY_KINDS = frozenset(
 _STOP_REASONS = frozenset(
     {
         "user_requested",
+        "user_confirmed",
         "idle_timeout",
         "max_runtime",
         "security_update",
@@ -99,9 +100,9 @@ _MAXIMUM_TRAINING_READS_PER_OWNER = 90
 _MAXIMUM_TRAINING_READS_PER_HOST = 240
 _TRAINING_READ_KINDS = frozenset({
     'capacity', 'experiments', 'environments', 'versions', 'datasets', 'revisions',
-    'jobs', 'project_jobs', 'job_detail', 'stdout', 'stderr',
+    'jobs', 'project_jobs', 'job_detail', 'stdout', 'stderr', 'project_stream', 'job_log_stream', 'log_history',
 })
-_TRAINING_READ_PARENT_KINDS = frozenset({'versions', 'revisions', 'job_detail', 'stdout', 'stderr'})
+_TRAINING_READ_PARENT_KINDS = frozenset({'versions', 'revisions', 'job_detail', 'stdout', 'stderr', 'job_log_stream', 'log_history'})
 _MAXIMUM_ACTIVITIES_PER_WINDOW = 120
 _MAXIMUM_ACTIVITY_COUNT = 1_000_000
 _ACTIVITY_STATUS_FIELDS = frozenset(
@@ -1340,7 +1341,12 @@ class AgentRuntimeIpcManager:
         if type(kind) is not str or kind not in _TRAINING_READ_KINDS:
             return False
         parent = kind in _TRAINING_READ_PARENT_KINDS
-        if set(query) != ({'kind', 'page', 'id'} if parent else {'kind', 'page'}):
+        fields = {'kind', 'page', 'id'} if parent else {'kind', 'page'}
+        if kind == 'log_history':
+            fields |= {'after_seq', 'offset'}
+            if type(query.get('after_seq')) is not int or not -2 <= query['after_seq'] <= 2**31-1 or type(query.get('offset')) is not int or not 0 <= query['offset'] <= 2**21:
+                return False
+        if set(query) != fields:
             return False
         if type(query['page']) is not int or not 1 <= query['page'] <= 10_000:
             return False

@@ -12,6 +12,7 @@ Runner 心跳携带的容器 / 进程 CPU 与内存用量先由 hook 入队，�
 """
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import math
 from collections.abc import Mapping
 
@@ -113,7 +114,7 @@ def write_resource_samples(payload: Mapping[str, object]) -> dict[str, object]:
         )
         return {'written': 0, 'skipped_reason': 'job_not_found'}
 
-    if not job.started_at or getattr(job, 'state', '') in {'queued', 'allocating', 'dispatching', 'pending_approval'} or ts_ms < int(job.started_at.timestamp() * 1000):
+    if not job.started_at or read_optional_member(job, lambda member: member.state, '') in {'queued', 'allocating', 'dispatching', 'pending_approval'} or ts_ms < int(job.started_at.timestamp() * 1000):
         return {'written': 0, 'skipped_reason': 'not_started'}
     if job.finished_at and ts_ms > int(job.finished_at.timestamp() * 1000):
         return {'written': 0, 'skipped_reason': 'after_finish'}

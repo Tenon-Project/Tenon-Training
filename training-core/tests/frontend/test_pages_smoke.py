@@ -209,7 +209,9 @@ def test_phase_b_frontend_panels_exist_and_use_endpoints():
     assert 'TensorBoardSessionsPanel' in run_detail, 'TrainingRunDetail 必须挂载 TensorBoardSessionsPanel'
 
     job_detail = _frontend_source('TrainingJobDetail.vue')
-    assert 'UnifiedTimelinePanel' in job_detail, 'TrainingJobDetail 必须挂载 UnifiedTimelinePanel'
+    assert 'data-test="job-stage-history"' in job_detail, '任务诊断页必须展示按阶段归并的真实审计历史'
+    assert 'trainingEndpoints.jobs.timeline(jobId.value)' in job_detail
+    assert 'useJobTimeline' in job_detail
 
     endpoints_src = (FRONTEND_DIR / 'composables' / 'trainingEndpoints.ts').read_text(encoding='utf-8')
     assert 'tensorboardSessions' in endpoints_src and 'unifiedTimeline' in endpoints_src
@@ -466,7 +468,8 @@ def test_log_tail_uses_server_issued_sse_ticket_url_directly() -> None:
 
     assert 'return { url: url.href, expires_at: ticket.expires_at }' in log_tail
     assert 'ticket.stream_id !== localStreamId' in log_tail
-    assert 'const streamId = `plugin/${sdk.pluginId}/${localStreamId}`' in log_tail
+    assert 'streamId = `plugin/${sdk.pluginId}/${localStreamId}`' in log_tail
+    assert 'localStreamId = `jobs/${id}/all`' in log_tail
     assert 'url.origin !== window.location.origin' in log_tail
     assert 'url.username || url.password || url.hash' in log_tail
     assert "+ '/sse'" not in log_tail
@@ -597,7 +600,8 @@ def test_job_detail_exposes_resource_charts_tab():
         'value="resources"',
         "training_core.jobDetail.tabs.resources",
         'JobResourceCharts',
-        ':job-state="job.state"',
+        ':job-state="job.compute_released === true',
+        "'finalizing' : job.state",
     ):
         assert expected in detail
     # routeTab 白名单必须包含 resources，否则刷新后回退到概览。
@@ -615,7 +619,8 @@ def test_job_resource_charts_component_contract():
         'jobDetail.resourceCharts.empty',
         'jobDetail.resourceCharts.emptyRunning',
         'jobDetail.resourceCharts.degradedHint',
-        'jobDetail.resourceCharts.precision',
+        'jobDetail.resourceCharts.interval',
+        ':items="intervalOptions"',
     ):
         assert expected in src
     # help-id 只挂在页签上，避免同一锚点命中两个元素。
@@ -720,7 +725,8 @@ def test_experiment_detail_exposes_analysis_workbench():
         'goReports',
         'overviewMetrics',
         'recentActivities',
-        'formatGpuRequest',
+        'formatGpuSummary',
+        'gpuSummary(item.assigned_gpus, item.gpu_request',
         "activeTab === 'overview'",
         "activeTab === 'reports'",
         'UserIdentity',
@@ -1140,7 +1146,11 @@ def test_training_projects_list_uses_typed_i18n_contract():
         'v-if="canCreateProject"',
     ):
         assert expected in src
-    assert 'trainingEndpoints.userPools.me' not in src
+    # Fetch the server's quota policy for the project creation form, never infer admin from roles.
+    assert 'trainingEndpoints.userPools.me()' in src
+    assert 'canConfigureInitialQuota.value = result?.is_system_admin === true' in src
+    assert ':can-configure-quota="canConfigureInitialQuota"' in src
+    assert "canConfigureInitialQuota.value ? (form.value.pool_total_gpu_hours || '').trim() : '0'" in src
     assert '配额使用' not in src
 
 
@@ -1461,8 +1471,10 @@ def test_training_job_ui_uses_readable_identity_actions_and_diagnostics_layout()
     assert 'training-job-detail__log-preview' not in job_detail
     window_start = job_detail.index('<v-window')
     window_end = job_detail.index('</v-window>')
-    timeline_index = job_detail.index('<UnifiedTimelinePanel')
-    assert window_start < timeline_index < window_end
+    timeline_index = job_detail.index('data-test="job-stage-history"')
+    diagnostic_start = job_detail.index('<v-window-item value="timeline"')
+    diagnostic_end = job_detail.index('</v-window-item>', diagnostic_start)
+    assert window_start < diagnostic_start < timeline_index < diagnostic_end < window_end
 
     assert 'UserIdentity :user="experiment.created_by"' in experiment_detail
     assert '{{ exp.created_by_id' not in experiment_detail
@@ -1525,7 +1537,7 @@ def test_training_mutation_controls_are_permission_gated():
             "hasPermission('plugin.training-core.job.submit')",
             "hasPermission('plugin.training-core.job.cancel')",
             "hasPermission('plugin.training-core.artifact.write')",
-            "hasPermission('plugin.training-core.artifact.delete')",
+            "hasPermission('plugin.training-core.job.delete')",
             "hasPermission('plugin.training-core.project.admin')",
         ),
         'TrainingExperimentReports.vue': (
@@ -1546,6 +1558,13 @@ def test_training_mutation_controls_are_permission_gated():
         assert 'const canAdmin = ref(true)' not in source
         for marker in expected_markers:
             assert marker in source, f'{relative_path} 缺少权限门控: {marker}'
+
+    # An owned guarded artifact cannot be deleted standalone; deletion belongs
+    # to the task-level guarded approval flow, not a hidden artifact action.
+    detail = _frontend_source('TrainingJobDetail.vue')
+    assert 'trainingEndpoints.artifacts.delete(' not in detail
+    assert "canDeletePermission: computed(() => hasPermission('plugin.training-core.job.delete'))" in detail
+
 
 
 def test_job_resource_selector_uses_supported_hardware_and_placement_contract():
@@ -1701,7 +1720,9 @@ def test_code_workspace_hides_internal_snapshot_concept() -> None:
             assert '代码快照' not in node
             assert '可复现快照' not in node
 
-    walk(locale['training_core'])
+    # The submission and preparation-log flows may explicitly name immutable code sources.
+    # The repository workspace itself must not expose an internal snapshot manager.
+    walk(locale['training_core']['codeWorkspace'])
 
 
 def test_job_submit_exposes_auto_retry_policy_controls():
@@ -1853,7 +1874,8 @@ def test_env_preset_versions_exposes_wheelhouse_build_action():
         'kindLabel',
         'readSpecString',
         'training_core.envPresetVersions.wheelhouse.ready',
-        'training_core.envPresetVersions.requirementsSummary',
+        'training_core.envPresetVersions.fields.requirements',
+        'data-test="env-preset-requirements-list"',
         'training_core.envPresetVersions.actions.buildWheelhouse',
         'training_core.envPresetVersions.messages.buildSubmitted',
         'mdi-package-variant-closed',
@@ -2049,7 +2071,8 @@ def test_dataset_list_uses_typed_i18n_contract():
         'training_core.datasetList.title',
         'training_core.datasetList.searchPlaceholder',
         'training_core.datasetList.actions.browseFiles',
-        'approval.completed(item.id, response)',
+        'approval.completed(item.id, response, current)',
+        'if (!current()) return',
         'training_core.jobStates.pendingApproval',
         'training-datasets__mobile-list',
         'training-datasets__mobile-card',
@@ -2065,7 +2088,10 @@ def test_dataset_list_links_to_dataset_detail_page():
     assert 'function openDetail' in src
     assert 'dataset-name-link' in src
     assert '`/plugins/training-core/datasets/${item.id}`' in src
-    assert 'mdi-open-in-new' not in src
+    # Only the dataset-name control is an internal route. A source-provider link may open externally.
+    page = (FRONTEND_DIR / 'TrainingDatasetList.vue').read_text(encoding='utf-8')
+    controls = re.findall(r'<button[^>]*dataset-name-link[^>]*>', page)
+    assert controls and all('openDetail(item)' in control and 'target=' not in control for control in controls)
 
 
 def test_dataset_list_links_to_resource_explorer_page():
@@ -2080,8 +2106,11 @@ def test_dataset_list_links_to_resource_explorer_page():
 
 def test_dataset_list_distinguishes_filtered_empty_state_from_unfiltered_empty_state():
     src = _frontend_source('TrainingDatasetList.vue')
-    assert 'v-if="filteredDatasets.length || loading"' in src
-    assert 'v-else-if="!loadError && hasActiveFilter"' in src
+    assert 'v-if="hubEntries.length || loading"' in src
+    assert 'v-else-if="loadError"' in src
+    assert 'v-else-if="hasActiveFilter"' in src
+    assert 'StateIllustration name="no-search-results"' in src
+    assert 'StateIllustration name="no-datasets"' in src
     assert 'training_core.datasetList.empty.noMatchTitle' in src
 
 
@@ -2177,7 +2206,8 @@ def test_env_preset_list_uses_typed_i18n_contract():
         'training_core.envPresetList.filters.searchLabel',
         'training_core.envPresetList.filters.statusLabel',
         'training_core.envPresetList.messages.saved',
-        'approval.completed(item.id, response)',
+        'approval.completed(item.id, response, current)',
+        'if (!current()) return',
         'training_core.jobStates.pendingApproval',
     ):
         assert expected in src
@@ -2386,6 +2416,11 @@ def test_training_frontend_uses_unified_paginated_list_contract():
     offenders = []
     for path in FRONTEND_DIR.rglob('*.vue'):
         src = path.read_text(encoding='utf-8')
+        if path.name == 'ProjectDeletionProgress.vue':
+            # Typed non-paginated deletion receipt items (not a list API response).
+            assert 'items?: { id: string; name?: string; phase: string;' in src
+            assert 'props.progress?.items?.filter(item => item.phase === key)' in src
+            src = src.replace('props.progress?.items?.filter(item => item.phase === key)', 'receiptItems')
         for marker in ('?.items', 'data?.items', '.data.items', '?.results', 'page_size'):
             if marker in src:
                 offenders.append(f'{path.relative_to(FRONTEND_DIR)}: {marker}')
@@ -2400,4 +2435,4 @@ def test_job_submit_reuses_idempotency_key_only_for_same_payload():
     assert "const fingerprint = JSON.stringify({ expId, ...payload, idempotency_key: '' })" in src
     assert "submitIntent = { fingerprint, key: 'ui-job-' + crypto.randomUUID() }" in src
     assert 'payload.idempotency_key = submitIntent.key' in src
-    assert 'if (submitting.value) return' in src
+    assert 'if (submitting.value || dependencyBlocker.value || codeSelectionBusy.value) return' in src

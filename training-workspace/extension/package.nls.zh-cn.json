@@ -2,6 +2,7 @@
   "extension.displayName": "Tenon 工作区控制",
   "extension.description": "为 Tenon code-server 工作区提供保存、活动上报、Git 摘要和训练控制。",
   "configuration.title": "Tenon 工作区",
+  "config.openTrainingConsoleOnStartup.description": "首次打开没有恢复编辑器标签的训练工作区时，显示 Tenon 训练控制台。",
   "config.trainingDefaults.description": "合并到工作区训练提交中的个人默认值。",
   "config.stopNotice.enabled.description": "显示工作区停止倒计时提醒。",
   "command.prepareStop.title": "工作区：准备停止",
@@ -12,6 +13,6 @@
   "command.openTrainingJob.title": "工作区：打开训练任务",
   "command.reportActivity.title": "工作区：上报活动",
   "command.getDirtySummary.title": "工作区：获取未提交摘要",
-  "viewContainer.workspace.title": "Tenon 工作区",
-  "view.workspaceControl.name": "训练与运行控制"
+  "viewContainer.workspace.title": "训练控制台",
+  "view.workspaceControl.name": "训练控制台"
 }

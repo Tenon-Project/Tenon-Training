@@ -9,6 +9,7 @@
 - 单独提供受管输出 OCI 仓库，使用 TLS，配置 BuildKit/registry 客户端只允许该仓库的 push；运行 Agent 只允许该仓库的 pull。不要与共享镜像或基础镜像混用。
 - S3 按独立服务凭据授权证据桶中 `workspace/builds/*` 的写入，保留扫描报告、CycloneDX SBOM 和安装的软件版本清单。不要把这些凭据暴露给 Docker RUN。
 - 为 DNS 名称 `workspace-builder` 签发受信任服务证书；使用至少 32 位随机 ASCII Bearer token。按宿主受管镜像准入文档配置 token 与 CA。Panel/Worker 与构建服务连接的是私有 control network；构建执行节点只连接受控包代理/镜像仓库等必要出口。
+- BuildKit 执行节点默认使用 rootless overlayfs 写时复制快照器，并在目标内核和承载文件系统上实际验证多层构建；明确指定 overlayfs，禁止静默回退 native 全量复制。若当前平台不支持，先独立验证合适的写时复制承载文件系统或受控 FUSE 快照方案，不以扩大缓存配额、privileged 或开放宿主 Docker socket 代替。构建缓存保持独立限额及 GC 保留空间，构建完成和失败均须核实可回收量；无活跃构建且全部引用可回收时只回收独立构建缓存，不删除发布镜像、证据或工作区。
 - Builder 自身使用一台独立主机或容器；构建状态目录和缓存独立配置磁盘配额（当前取证需暂存导出的镜像，预留至少最大解包镜像的 2 倍空间）。严禁未经引用审计清理镜像或证据。
 
 ## 构建控制器

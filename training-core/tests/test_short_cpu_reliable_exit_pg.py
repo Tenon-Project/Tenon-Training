@@ -5,13 +5,12 @@ import subprocess,sys,time,os,base64
 import pytest
 from django.utils import timezone
 import training_core_test_factories as F
-from test_dispatch_ledger_pg import _prepare,_runner
+from test_dispatch_ledger_pg import _prepare,_runner,deliver_prepared_single_entries
 from test_job_log_export_live import guarded,_frame
 from test_reliable_exit_pg import NODE
 from backend.repositories import dispatch_ledger as ledger
 from backend.repositories.job_queries import JobQueryRepository
 from backend.repositories.log_ingest import LogIngestRepository
-from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 from backend.services.reliable_logs import ReliableLogStore,ReliableOutputScope
 pytestmark=pytest.mark.django_db(transaction=True)
 

@@ -339,34 +339,40 @@ def test_collect_logs_unknown_handle_returns_empty_not_error(in_memory_cache):
 
 
 def test_actor_context_persisted_with_exec_state(in_memory_cache):
-    """exec state cache must store actor_context for later authz checks.
-
-    The original submitter's actor_context drives subsequent docker dispatches
-    (so node ACL is enforced against the user, not the scheduler service).
-    """
-    from backend.event_handlers import (
-        configure_start_monitor,
-        handle_scheduler_job_dispatched,
-    )
+    """A formally dispatched execution stores the verified original actor."""
+    from backend.hooks import dispatch_runner_v3
     from backend.services import state_cache
-    from dataclasses import asdict
+    from runner_docker_fixture_loader import load_test_module
+    from src.plugin_sdk.runtime import bind_plugin
 
-    plugin = _StubPlugin()
-    captured = {}
+    fixtures = load_test_module("test_dispatch_v3")
+    class ActorRecordingPlugin(fixtures._DefaultExecutorPlugin):
+        def __init__(self):
+            super().__init__()
+            self.actors = []
 
-    def fake_start_monitor(plugin, exec_handle, job_id, actor):
-        captured["handle_id"] = exec_handle.handle_id
+        def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+            self.actors.append((dict(actor), node_uuid, resource, operation))
+            return super().host_dispatch_docker_action(actor, node_uuid, resource, operation, payload)
 
-    configure_start_monitor(fake_start_monitor)
-    handle_scheduler_job_dispatched(plugin, {
-        "runner_kind": "docker",
-        "runner_plugin_id": "training-runner-docker",
-        "job_spec": asdict(make_job_spec()),
-        "allocation": asdict(make_allocation()),
-        "actor_context": {"user_id": 555, "is_superuser": False, "allowed_nodes": ["node-uuid-1"]},
-    })
-    exec_id = captured.get("handle_id")
-    assert exec_id is not None
-    state = state_cache.load_exec_state(exec_id)
-    assert state["actor_context"]["user_id"] == 555
-    assert state["actor_context"]["is_superuser"] is False
+    plugin = ActorRecordingPlugin()
+    payload = fixtures._payload()
+    with bind_plugin(plugin):
+        receipt = dispatch_runner_v3(payload)
+        exec_id = receipt["exec_handle_id"]
+        state = state_cache.load_exec_state(exec_id)
+        assert state is not None
+        assert state["actor_context"] == payload["actor_context"]
+        assert state["actor_context"]["user_id"] == 42
+        assert state["actor_context"]["is_superuser"] is False
+        assert plugin.actors
+        assert all(actor == payload["actor_context"] and node == receipt["node_uuid"]
+                   for actor, node, _resource, _operation in plugin.actors)
+        # A different user cannot claim this execution under the original invocation.
+        forged = fixtures._payload()
+        forged["actor_context"]["user_id"] = 555
+        before = list(plugin.actors)
+        with pytest.raises((PermissionError, ValueError, TypeError)):
+            dispatch_runner_v3(forged)
+        assert plugin.actors == before
+        assert state_cache.load_exec_state(exec_id)["actor_context"] == payload["actor_context"]

@@ -659,7 +659,7 @@ class GatewayProxy:
 :root {{ color-scheme: dark; }} body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #1e1e1e; color: #f1f1f1; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; }}
 .terminal-page--light {{ color-scheme: light; background: #f5f7fa; color: #1f2937; }} main {{ width: min(480px, calc(100vw - 48px)); padding: 32px; border: 1px solid #454545; border-radius: 10px; background: #252526; box-shadow: 0 16px 48px #0008; }} .terminal-page--light main {{ border-color: #d1d5db; background: #fff; box-shadow: 0 16px 48px #64748b44; }}
 h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6; color: inherit; }} a {{ display: inline-block; margin-top: 20px; border-radius: 4px; padding: 9px 16px; color: #fff; background: #0e639c; text-decoration: none; }}
-</style></head><body class="terminal-page{theme_class}"><main role="alertdialog" aria-labelledby="workspace-ended-title"><h1 id="workspace-ended-title">工作区连接已关闭</h1><p>代码、Git 仓库和持久化配置已保留。</p><p>请返回面板查看状态；需要继续使用时可重新启动工作区。</p><a href="{safe_panel_url}">返回面板</a></main></body></html>"""
+</style></head><body class="terminal-page{theme_class}"><main role="alertdialog" aria-labelledby="workspace-ended-title"><h1 id="workspace-ended-title">工作区已关闭</h1><a href="{safe_panel_url}">返回面板</a></main></body></html>"""
         return web.Response(
             text=document,
             content_type="text/html",

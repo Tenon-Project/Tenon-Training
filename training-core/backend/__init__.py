@@ -198,7 +198,7 @@ def on_runner_artifact_ready(event):
 class TrainingCore(PluginService):
     plugin_id = 'training-core'
     plugin_name = 'Training Core'
-    version = '0.3.1'
+    version = '0.3.2'
     author = 'Tenon'
     description = '训练项目、实验、任务、数据集、环境、调度与 Agent 工具'
 
@@ -349,6 +349,9 @@ class TrainingCore(PluginService):
                 _reg(MANAGED_REPOSITORY_TASK, lambda payload: managed_repository_worker(self, payload))
                 _reg(MANAGED_REPOSITORY_RECONCILE, lambda payload: managed_repository_reconcile(self, payload))
                 _reg(MANAGED_REPOSITORY_BACKFILL, lambda payload: managed_repository_backfill(self, payload))
+                from .repositories.storage_accounting import StorageAccountingRepository
+                _reg('training_core.workspace_storage_metering',
+                     lambda payload: StorageAccountingRepository(self.ctx.data).migrate_workspace_allocations(payload))
                 from .services.managed_native_repository import MEMBER_TASK, PROJECT_TASK, member_worker, project_worker
                 _reg(MEMBER_TASK, lambda payload: member_worker(self, payload))
                 _reg(PROJECT_TASK, lambda payload: project_worker(self, payload))

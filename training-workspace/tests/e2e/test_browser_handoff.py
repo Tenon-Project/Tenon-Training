@@ -25,6 +25,32 @@ def test_browser_phase_context_is_atomic_and_private(tmp_path):
     assert not (tmp_path / "context.json.tmp").exists()
 
 
+def test_deletion_probe_compiles_and_reads_exact_terminal_records(tmp_path, monkeypatch, capsys):
+    import json
+    import sqlite3
+    from .test_workspace_runtime_data_plane import _workspace_deletion_probe_command
+
+    path = tmp_path / "isolated.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE plugin_training_workspace_workspace (id TEXT, state TEXT);
+            CREATE TABLE plugin_training_workspace_workspace_operation (id TEXT, state TEXT, error_code TEXT);
+            CREATE TABLE plugin_training_core_storage_allocation (workspace_id TEXT, state TEXT);
+            CREATE TABLE plugin_training_core_storage_usage_current (workspace_id TEXT, logical_bytes INTEGER, physical_bytes INTEGER, charged_logical_bytes INTEGER, allocation_id TEXT);
+            INSERT INTO plugin_training_workspace_workspace VALUES ('workspaceid','deleted');
+            INSERT INTO plugin_training_workspace_workspace_operation VALUES ('deleteid','succeeded','');
+            INSERT INTO plugin_training_core_storage_allocation VALUES ('workspaceid','released'),('other','active');
+            INSERT INTO plugin_training_core_storage_usage_current VALUES ('workspaceid',0,0,0,NULL);
+        """)
+    monkeypatch.setenv("SM_E2E_SQLITE_PATH", str(path))
+    command = _workspace_deletion_probe_command(workspace_id="workspace-id", operation_id="delete-id")
+    exec(compile(command, "<isolated-deletion-probe>", "exec"), {})
+    assert json.loads(capsys.readouterr().out) == {
+        "workspace": ["deleted"], "operation": ["succeeded", ""],
+        "active_allocations": 0, "usage": [0, 0, 0, None],
+    }
+
+
 def test_stop_version_uses_persisted_usage_rows_instead_of_generation_gap() -> None:
     """未送达的测量代次不应计作数据库写入次数。"""
     from .test_workspace_runtime_data_plane import _count_workspace_usage_records
@@ -300,3 +326,26 @@ def test_workspace_start_does_not_hide_a_second_conflict_or_other_error(response
         )
 
     assert requests == ([(7, 0), (8, 1)] if len(responses) == 2 else [(7, 0)])
+
+
+@pytest.mark.parametrize("asset_status", [200, 304])
+def test_stopped_browser_accepts_validated_asset_cache(asset_status):
+    from .browser_handoff import stopped_browser_requests_observed
+    paths = dict(terminal="/ended", panel="/projects/p/workspaces",
+                 asset="/static/WorkspaceManager.vue", listing="/admin/workspaces")
+    def row(path, status=200, method="GET", referer="-"):
+        return f'127.0.0.1 - - [28/Dec/2026:01:20:21 +0000] "{method} {path} HTTP/1.1" {status} 0 "{referer}" "Browser"\n'
+    before = row("/earlier")
+    post = row(paths["terminal"]+"?theme=dark") + row(paths["panel"]) + row(paths["asset"], asset_status) + row(paths["listing"])
+    assert stopped_browser_requests_observed(before, before+post, **paths)
+    assert not stopped_browser_requests_observed(before+post, before+post, **paths)
+    assert not stopped_browser_requests_observed(before, post, **paths)
+    for key in ("terminal", "panel", "listing"):
+        invalid = "".join(row(path, 304 if name == key else 200) for name,path in paths.items())
+        assert not stopped_browser_requests_observed(before, before+invalid, **paths)
+    invalid = row(paths["terminal"]) + row(paths["panel"]) + row(paths["asset"], 404) + row(paths["listing"])
+    assert not stopped_browser_requests_observed(before, before+invalid, **paths)
+    only_referrer = row(paths["terminal"]) + row(paths["panel"]) + row("/unrelated", 200, referer=paths["asset"]) + row(paths["listing"])
+    assert not stopped_browser_requests_observed(before, before+only_referrer, **paths)
+    wrong_method = row(paths["terminal"]) + row(paths["panel"]) + row(paths["asset"], 200, method="POST") + row(paths["listing"])
+    assert not stopped_browser_requests_observed(before, before+wrong_method, **paths)

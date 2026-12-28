@@ -55,13 +55,14 @@
       </p>
     </template>
     <div v-else class="job-metric-panel__empty" data-test="job-metrics-empty">
-      <v-icon icon="mdi-chart-line-variant" size="34" class="job-metric-panel__empty-icon" />
+      <StateIllustration name="no-training-metrics" :width="128" />
       <span>{{ t('training_core.jobDetail.metrics.empty', '暂无训练曲线。任务采集到的训练指标将在此展示。') }}</span>
     </div>
   </section>
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { useJobTelemetryStream } from '../composables/useJobTelemetryStream.ts'
@@ -279,10 +280,6 @@ onBeforeUnmount(() => {
   color: rgba(var(--v-theme-on-surface), 0.62);
   font-size: 0.875rem;
   text-align: center;
-}
-
-.job-metric-panel__empty-icon {
-  color: rgba(var(--v-theme-on-surface), 0.36);
 }
 
 .job-metric-panel__progress {

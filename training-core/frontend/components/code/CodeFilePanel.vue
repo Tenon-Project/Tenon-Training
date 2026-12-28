@@ -218,11 +218,11 @@
     </template>
 
     <div v-else-if="emptyRepository" class="code-file-panel__state">
-      <v-icon icon="mdi-folder-open-outline" size="30" aria-hidden="true" />
+      <StateIllustration name="no-files" :width="132" />
       <span>{{ t('training_core.codeSource.noCommits', '该分支尚无可用提交') }}</span>
     </div>
     <div v-else-if="treeReady && !entries.length" class="code-file-panel__state">
-      <v-icon icon="mdi-folder-open-outline" size="30" aria-hidden="true" />
+      <StateIllustration name="no-files" :width="132" />
       <span>{{ t('training_core.codeWorkspace.state.emptyDirectory') }}</span>
     </div>
 
@@ -287,6 +287,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { detectPluginEditorLanguage, tokenizePluginCodeLines } from '@tenon/plugin-ui'
 import { useTrainingI18n } from '../../composables/useTrainingI18n.ts'

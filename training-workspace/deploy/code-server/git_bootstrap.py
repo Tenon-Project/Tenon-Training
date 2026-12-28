@@ -17,12 +17,17 @@ _GIT = "/usr/bin/git"
 _RETRY_SECONDS = 2.0
 _TIMEOUT_SECONDS = 120.0
 _COMMAND_TIMEOUT_SECONDS = 20.0
+_RESUME_FETCH_TIMEOUT_SECONDS = 3.0
 _SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 
 
 class GitBootstrapError(RuntimeError):
     pass
+
+
+class GitBootstrapTimeout(GitBootstrapError):
+    """A Git child did not finish within its existing command budget."""
 
 
 @dataclass(frozen=True)
@@ -115,7 +120,8 @@ def _validate_config(environ: dict[str, str]) -> GitBootstrapConfig | None:
     )
 
 
-def _run(config: GitBootstrapConfig, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run(config: GitBootstrapConfig, *args: str, check: bool = True,
+         timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
     try:
         prefix = (_GIT, "-C", str(config.root))
         options = {}
@@ -131,11 +137,13 @@ def _run(config: GitBootstrapConfig, *args: str, check: bool = True) -> subproce
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=_COMMAND_TIMEOUT_SECONDS,
+            timeout=timeout_seconds,
             **options,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise GitBootstrapError("Workspace Git command did not complete") from error
+    except subprocess.TimeoutExpired as error:
+        raise GitBootstrapTimeout("Workspace Git command did not complete") from error
+    except OSError as error:
+        raise GitBootstrapError("Workspace Git command could not run") from error
     except subprocess.CalledProcessError as error:
         detail = " ".join((error.stderr or "").split())[:256]
         raise GitBootstrapError(
@@ -146,12 +154,24 @@ def _run(config: GitBootstrapConfig, *args: str, check: bool = True) -> subproce
 def _retry(config: GitBootstrapConfig, args: tuple[str, ...], message: str) -> subprocess.CompletedProcess[str]:
     deadline = time.monotonic() + _TIMEOUT_SECONDS
     while True:
-        result = _run(config, *args, check=False)
-        if result.returncode == 0:
-            return result
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise GitBootstrapError(message)
-        time.sleep(_RETRY_SECONDS)
+        try:
+            result = _run(config, *args, check=False,
+                          timeout_seconds=min(_COMMAND_TIMEOUT_SECONDS, remaining))
+        except GitBootstrapTimeout:
+            # Remote probe/fetch can temporarily time out during tunnel recovery.
+            # Retry within the already-existing total budget; never retry invalid
+            # local configuration or alter the runtime/lease startup deadline.
+            pass
+        else:
+            if result.returncode == 0:
+                return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GitBootstrapError(message)
+        time.sleep(min(_RETRY_SECONDS, remaining))
 
 
 def _is_ancestor(config: GitBootstrapConfig, older: str, newer: str) -> bool:
@@ -193,6 +213,30 @@ def _configure_mirror_alternate(config: GitBootstrapConfig) -> None:
     alternate.chmod(0o600)
 
 
+def _refresh_tracking_ref(config: GitBootstrapConfig) -> None:
+    """Refresh only the bound remote's tracking ref without changing local work.
+
+    A persistent workspace can be behind after another client pushes. Unlike an
+    initial checkout, resuming never merges or resets the user's branch, index,
+    dirty files or FETCH_HEAD. Startup is allowed to continue when the remote
+    is temporarily unavailable; the authenticated IDE can fetch again later.
+    """
+    refspec = f"+refs/heads/{config.branch}:refs/remotes/origin/{config.branch}"
+    try:
+        result = _run(
+            config, "-c", "core.hooksPath=/dev/null", "fetch",
+            "--no-tags", "--no-prune", "--no-prune-tags",
+            "--no-recurse-submodules", "--no-write-fetch-head",
+            "--no-auto-maintenance", "--refmap=", "origin", refspec,
+            check=False, timeout_seconds=_RESUME_FETCH_TIMEOUT_SECONDS,
+        )
+    except GitBootstrapError:
+        print("Workspace Git tracking refresh unavailable; continuing with local work", file=sys.stderr)
+        return
+    if result.returncode != 0:
+        print("Workspace Git tracking refresh unavailable; continuing with local work", file=sys.stderr)
+
+
 def bootstrap(config: GitBootstrapConfig) -> None:
     git_directory = config.root / ".git"
     if git_directory.exists() and not git_directory.is_dir():
@@ -224,6 +268,7 @@ def bootstrap(config: GitBootstrapConfig) -> None:
 
     has_head = _run(config, "rev-parse", "--verify", "HEAD", check=False).returncode == 0
     if has_head:
+        _refresh_tracking_ref(config)
         return
     remote_head = _retry(
         config,

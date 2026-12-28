@@ -958,14 +958,14 @@ class LocalLoopVolumeHelper:
 
     def run(self, request: ManagedVolumeHelperRequest) -> ManagedVolumeHelperResult:
         from .volume_helper import (
-            ManagedVolumeHelperError, PhysicalImageAllocator, SubprocessHelperCommandRunner,
+            ManagedVolumeHelperError, SparseImageAllocator, SubprocessHelperCommandRunner,
             _default_syncfs, execute_helper,
         )
         if request.data_root != str(self._layout.data_root):
             raise ManagedVolumeBackendError("managed loop volume helper root differs")
         try:
             return execute_helper(request, commands=SubprocessHelperCommandRunner(),
-                                  allocator=PhysicalImageAllocator(), syncfs=_default_syncfs)
+                                  allocator=SparseImageAllocator(), syncfs=_default_syncfs)
         except (ManagedVolumeHelperError, OSError) as error:
             raise ManagedVolumeBackendError(str(error)) from error
 
@@ -2264,6 +2264,12 @@ class PortableManagedVolumeBackend:
             )
             return True
 
+    def prepare_runtime_tmp(self, workspace_id: str, *, writer_epoch: int) -> Path | None:
+        # Legacy named-volume and loop backends cannot guarantee restricted host
+        # bind flags here. Retain their existing secure /tmp tmpfs and the IDE's
+        # quota-backed HOME TMPDIR defaults until they support an equivalent helper.
+        return None
+
     def initialize_workspace(self, workspace_id: str, *, writer_epoch: int) -> None:
         if self._docker_volume_manager is None:
             return
@@ -2301,37 +2307,24 @@ class PortableManagedVolumeBackend:
             record = self._read_record_unlocked(workspace_id)
             if record is None or record.volume_id != expected_volume_id:
                 raise ManagedVolumeBackendError("managed volume identity differs")
-            if self._replacement_path(workspace_id).exists():
+            if (record.writer_epoch or record.read_only or record.state != "formatted"
+                    or self._replacement_path(workspace_id).exists()):
                 raise ManagedVolumeBackendError("managed volume is not disposable")
+            lock_path = state_directory / "operation.lock"
+            allowed = {lock_path.name, self._record_path(workspace_id).name, self._usage_path(workspace_id).name}
+            if any(entry.name not in allowed for entry in state_directory.iterdir()):
+                raise ManagedVolumeBackendError("managed volume state contains an unknown entry")
             if self._docker_volume_manager is not None:
                 self._docker_volume_manager.remove(record)
             else:
                 result = self._run_helper("inspect", record)
                 if result.state == "mounted":
-                    mounted = replace(
-                        record,
-                        state="mounted",
-                        writer_epoch=0,
-                        loop_device=result.loop_device,
-                    )
-                    self._run_helper(
-                        "detach",
-                        mounted,
-                        read_only=mounted.read_only,
-                    )
+                    raise ManagedVolumeBackendError("mounted volume is not disposable")
                 _remove_owned_mount_directory(self._layout.mount_path(workspace_id))
                 _remove_owned_image(self._layout.image_path(expected_volume_id))
             record_path = self._record_path(workspace_id)
             record_path.unlink()
             self._usage_path(workspace_id).unlink(missing_ok=True)
-            lock_path = state_directory / "operation.lock"
-            unknown = {
-                entry.name for entry in state_directory.iterdir()
-            } - {lock_path.name}
-            if unknown:
-                raise ManagedVolumeBackendError(
-                    "managed volume state contains an unknown entry"
-                )
             lock_path.unlink()
             state_directory.rmdir()
             _fsync_directory(self._layout.state_root)

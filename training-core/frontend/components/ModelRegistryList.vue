@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, shallowRef } from 'vue'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import ModelRegistryRowActions from './ModelRegistryRowActions.vue'
@@ -238,6 +239,7 @@ function formatDate(value?: string | null): string {
           </template>
           <template #no-data>
             <div class="text-center text-medium-emphasis py-8">
+              <StateIllustration :name="hasFilters ? 'no-search-results' : 'no-models'" :width="128" />
               {{ hasFilters ? t('training_core.modelRegistry.noSearchResults') : t('training_core.modelRegistry.empty') }}
             </div>
           </template>
@@ -246,9 +248,10 @@ function formatDate(value?: string | null): string {
 
       <div class="d-lg-none model-registry-list__mobile">
         <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-3" />
-        <v-alert v-if="!loading && !visibleItems.length" type="info" variant="tonal" density="compact">
+        <div v-if="!loading && !visibleItems.length" class="text-center text-medium-emphasis py-6" role="status">
+          <StateIllustration :name="hasFilters ? 'no-search-results' : 'no-models'" :width="128" class="mb-2" />
           {{ hasFilters ? t('training_core.modelRegistry.noSearchResults') : t('training_core.modelRegistry.empty') }}
-        </v-alert>
+        </div>
         <slot name="mobile-detail" />
         <v-card
           v-for="item in visibleItems.filter(candidate => !(hideSelectedMobile && candidate.id === selectedId))"

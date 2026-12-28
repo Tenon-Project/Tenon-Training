@@ -1797,6 +1797,7 @@ def test_docker_plan_compiles_isolated_inference_broker_and_second_egress_proxy(
 
     spec = runtime_spec_payload()
     spec["plugin_environment"].update({
+        "SM_WORKSPACE_PUBLIC_WEB_EGRESS": "1",
             "SM_WORKSPACE_INFERENCE_ENDPOINT": "http://sm-inference-broker:8181/v1/workspaces/123e4567-e89b-12d3-a456-426614174001",
         "SM_WORKSPACE_INFERENCE_MODELS_JSON": "[{\"apiType\":\"chat-completions\",\"id\":\"company/gpt\",\"maxInputTokens\":32768,\"maxOutputTokens\":8192,\"name\":\"company/gpt\",\"url\":\"http://sm-inference-broker:8181/v1/workspaces/123e4567-e89b-12d3-a456-426614174001/chat/completions\"}]",
         "SM_WORKSPACE_INFERENCE_EGRESS_HOSTS": "api.example.test",
@@ -1834,6 +1835,9 @@ def test_docker_plan_compiles_isolated_inference_broker_and_second_egress_proxy(
     assert "--no-healthcheck" in plan.broker_argv
     assert "SM_EGRESS_ALLOWED_HOSTS=api.example.test" in plan.broker_egress_proxy_argv
     assert "SM_EGRESS_MODE=egress_only" in plan.broker_egress_proxy_argv
+    assert "SM_EGRESS_PUBLIC_WEB=1" in plan.egress_proxy_argv
+    assert not any("SM_EGRESS_PUBLIC_WEB" in item for item in plan.broker_egress_proxy_argv)
+    assert "SM_EGRESS_ALLOWED_PORTS=443,2222" in plan.egress_proxy_argv
     assert "--no-healthcheck" in plan.broker_egress_proxy_argv
     assert "sm.workspace.inference_egress_proxy=true" in plan.broker_egress_proxy_argv
     assert "api.example.test" not in plan.egress_proxy_argv
@@ -2665,6 +2669,23 @@ async def test_stop_save_blocked_preserves_running_record_and_writer(tmp_path, r
 
 
 @pytest.mark.asyncio
+async def test_user_confirmed_stop_retains_auditable_unsaved_risk(tmp_path):
+    from workspace_runtime_agent.runtime import RuntimeStopSaveBlocked
+    events = []
+    ipcs = FakeIpcController(events)
+    lifecycle, runtime, _, _ = manager(tmp_path, events=events, ipcs=ipcs)
+    await lifecycle.start(start_payload())
+    ipcs.fail_prepare_stop = True
+    with pytest.raises(RuntimeStopSaveBlocked):
+        await lifecycle.stop(stop_payload(reason="user_requested", idempotency_key="ordinary-stop-protected"))
+    assert runtime.observation.running is True
+    result = await lifecycle.stop(stop_payload(reason="user_confirmed", idempotency_key="explicit-stop-warning-accepted"))
+    assert result.state == "stopped"
+    assert result.forced_with_unsaved_risk is True
+    assert "ipc.prepare_stop:user_confirmed:30" in events
+
+
+@pytest.mark.asyncio
 async def test_user_requested_stop_preserves_runtime_when_editor_extension_is_unavailable(tmp_path):
     from workspace_runtime_agent.runtime import RuntimeStopSaveBlocked
     from workspace_runtime_agent.state import AgentStateStore
@@ -3089,3 +3110,19 @@ async def test_replay_verifies_live_container_before_reuse(tmp_path, fault):
     assert "runtime.stop:7" not in events
     assert events.count("runtime.start:7") == 1
     assert volumes.writer_epoch == 7
+
+
+def test_public_web_flag_rejects_preview_recovery_and_invalid_values():
+    from src.apps.core.runtime_control.contracts import ContractValidationError
+    from workspace_runtime_contracts import parse_runtime_start_command
+
+    spec = runtime_spec_payload()
+    spec["plugin_environment"]["SM_WORKSPACE_PUBLIC_WEB_EGRESS"] = "anything"
+    with pytest.raises(ContractValidationError):
+        parse_runtime_start_command(start_payload(spec=spec))
+    for marker in ("SM_WORKSPACE_ENV_PREVIEW", "SM_WORKSPACE_RECOVERY_LIMIT_BYTES"):
+        spec = runtime_spec_payload()
+        spec["network"].update(dns_policy="deny_all", allowed_hosts=[], allowed_ports=[])
+        spec["plugin_environment"] = {marker: "1", "SM_WORKSPACE_PUBLIC_WEB_EGRESS": "1"}
+        with pytest.raises(ContractValidationError):
+            parse_runtime_start_command(start_payload(spec=spec))

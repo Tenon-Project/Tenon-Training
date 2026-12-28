@@ -211,7 +211,7 @@ class WorkspaceStorageAccountingService:
         for scope, key in (("user", f"user:{identity['user_id']}"),
                            ("project", f"project:{identity['project_id']}")):
             remaining = self._quota_remaining(summary[f"{scope}_scope"], scope_key=key)
-            if remaining is not None and remaining < requested_bytes:
+            if remaining == 0:
                 return WorkspaceStorageQuotaExceeded(requested_bytes=requested_bytes,
                                                      remaining_bytes=remaining, scope=scope)
         return fallback
@@ -220,7 +220,7 @@ class WorkspaceStorageAccountingService:
         try:
             return callback(actor, payload)
         except PluginUnavailableError as error:
-            if error.code == 'TRAINING_STORAGE_QUOTA_UNCONFIGURED' and operation in {'reserve', 'commit', 'summary'}:
+            if error.code in {'PLUGIN_QUOTA_UNCONFIGURED', 'TRAINING_STORAGE_QUOTA_UNCONFIGURED'} and operation in {'reserve', 'commit', 'summary'}:
                 raise WorkspaceStorageQuotaUnconfigured(requested_bytes=requested_bytes) from error
             raise
         except PluginQuotaError as error:
@@ -685,19 +685,33 @@ class WorkspaceStorageAccountingOutboxService:
             claim = self._repository.claim(now=now)
             if claim is None:
                 break
-            try:
-                self._accounting.deliver_claim(claim)
-            except Exception as error:
-                self._repository.fail(
-                    claim,
-                    now=now,
-                    error_message=str(error),
-                )
-                failed += 1
-            else:
-                self._repository.complete(claim, now=now)
-                delivered += 1
+            result = self._deliver(claim, now=now)
+            delivered += result["delivered"]
+            failed += result["failed"]
         return {"delivered": delivered, "failed": failed}
+
+    def run_usage(self, *, workspace_id: str, generation: int, outbox_id: str,
+                  expected_version: int, workspace_version: int) -> dict[str, int]:
+        now = ensure_aware_datetime(self._clock()).astimezone(timezone.utc)
+        claim = self._repository.claim_generation(workspace_id=workspace_id, generation=generation,
+            outbox_id=outbox_id, expected_version=expected_version, workspace_version=workspace_version, now=now)
+        return {"delivered": 0, "failed": 0} if claim is None else self._deliver(claim, now=now)
+
+    def _deliver(self, claim, *, now: datetime) -> dict[str, int]:
+        from src.plugin_sdk.errors import PluginConflictError
+        try:
+            self._accounting.deliver_claim(claim)
+        except Exception as error:
+            try:
+                failed = self._repository.fail(claim, now=now, error_message=str(error))
+            except PluginConflictError:
+                failed = False
+            return {"delivered": 0, "failed": int(failed)}
+        try:
+            delivered = self._repository.complete(claim, now=now)
+        except PluginConflictError:
+            delivered = False
+        return {"delivered": int(delivered), "failed": 0}
 
 
 __all__ = [

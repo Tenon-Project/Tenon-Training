@@ -12,6 +12,7 @@ from src.plugin_sdk.time import ensure_aware_datetime
 from ..dtos import ActorContext, RuntimePoolPolicy
 from ..exceptions import (
     WorkspaceConflictError,
+    WorkspaceRunningLimitReached,
     WorkspaceStorageQuotaExceeded,
     WorkspaceStopIntentStale,
     WorkspaceRuntimeStartUnavailable,
@@ -125,6 +126,8 @@ def _operation_record(value: Mapping[str, object]) -> dict[str, object]:
 
 def _lifecycle_error(error: WorkspaceConflict):
     message = str(error)
+    if message == "running workspace limit reached":
+        return WorkspaceRunningLimitReached()
     if "invalid" in message or "must be" in message:
         return WorkspaceValidationError(message)
     return WorkspaceConflictError(message)
@@ -333,6 +336,34 @@ class WorkspaceAccessService:
             "default_pool_id": policy.default_pool_id or None,
             "allowed_target_kinds": sorted(policy.allowed_target_kinds),
         }
+
+    def list_my_running_workspaces(self, actor: ActorContext, *, projects: list[dict[str, object]]) -> dict[str, object]:
+        if not isinstance(actor, ActorContext) or actor.is_anonymous:
+            raise WorkspaceForbidden("authentication required")
+        try:
+            rows = self._repo().list_running_slot_workspaces(owner_user_id=actor.user_id)
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError("workspace slots unavailable") from error
+        names = {project["id"]: project["name"] for project in projects}
+        result = []
+        for row in rows:
+            project_id = row["project_id"]
+            # Do not disclose the name or identifier of any project whose
+            # membership has been revoked; its pending cleanup still counts.
+            allowed = project_id in names
+            if allowed:
+                try:
+                    self._role(actor, project_id)
+                except WorkspaceForbidden:
+                    allowed = False
+            result.append({
+                "id": row["id"], "project_id": project_id if allowed else None,
+                "project_name": names[project_id] if allowed else None,
+                "name": row["name"] if allowed else None,
+                "state": row["state"], "version": row["version"],
+                "can_stop": allowed and (row["state"] in {"queued", "starting", "running", "idle"} or (row["state"] == "failed" and row["desired_state"] == "stopped")),
+            })
+        return {"items": result, "limit": self._lifecycle_service().running_workspace_limit}
 
     def list_workspaces(self, actor: ActorContext, *, project_id: str) -> tuple[dict[str, object], ...]:
         project_id, role = self._role(actor, project_id)
@@ -545,14 +576,14 @@ class WorkspaceAccessService:
         except (PluginError, TypeError, ValueError) as error:
             raise WorkspaceProtocolError(str(error)) from error
 
-    def get_workspace(self, actor: ActorContext, *, project_id: str, workspace_id: str, include_stop_intent: bool = False) -> dict[str, object]:
+    def get_workspace(self, actor: ActorContext, *, project_id: str, workspace_id: str, include_stop_intent: bool = False, owner_only: bool = False) -> dict[str, object]:
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         try:
             result = self._repo().get_workspace(
                 workspace_id=workspace_id,
                 project_id=project_id,
-                owner_user_id=None if role in _ADMIN_ROLES else actor.user_id,
+                owner_user_id=None if role in _ADMIN_ROLES and not owner_only else actor.user_id,
             )
         except (PluginError, TypeError, ValueError) as error:
             raise WorkspaceProtocolError(str(error)) from error
@@ -587,13 +618,13 @@ class WorkspaceAccessService:
         result = self._attach_owner_summaries((self._storage_view(result, now=self._now()),))[0]
         if include_stop_intent and self._stop_intents is not None:
             intent = self._stop_intents.issue(workspace_id=workspace_id, project_id=project_id,
-                actor_user_id=actor.user_id, allow_project_admin=role in _ADMIN_ROLES, expected_version=result['version'])
+                actor_user_id=actor.user_id, allow_project_admin=role in _ADMIN_ROLES and not owner_only, expected_version=result['version'])
             if intent is None and result.get('state') in {'running', 'idle'}:
-                refreshed = self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+                refreshed = self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id, **({"owner_only": True} if owner_only else {}))
                 if refreshed['version'] != result['version']:
                     result = refreshed
                     intent = self._stop_intents.issue(workspace_id=workspace_id, project_id=project_id,
-                        actor_user_id=actor.user_id, allow_project_admin=role in _ADMIN_ROLES, expected_version=result['version'])
+                        actor_user_id=actor.user_id, allow_project_admin=role in _ADMIN_ROLES and not owner_only, expected_version=result['version'])
             if intent is not None:
                 result = {**result, 'stop_intent': intent}
         return result
@@ -1022,8 +1053,7 @@ class WorkspaceAccessService:
             # failed 会话不可用且不能原地启动；终态失败的 create 不能直接用同一
             # 幂等键重建。先发起删除清理（failed→deleting 为合法转移；已在
             # deleting 时按幂等键重放返回进行中的删除）。worker 完成墓碑后，
-            # create 的幂等重放将丢弃残留并以同一确定性键重建
-            # （repositories.lifecycle._is_discardable_failed_create）。
+            # 保留失败 create 与删除的审计记录，并由新 lineage 确定下一代。
             started = self._request(
                 "delete",
                 actor,
@@ -1053,29 +1083,22 @@ class WorkspaceAccessService:
         pool = self._configured_private_pool(actor, project_id)
         environment = self._environment_settings(actor, project_id, pool)
 
-        # 确定性幂等键若在整个生命周期
-        # 固定不变，跨 delete→recreate 周期复用时会与上一代已释放的 create
-        # 操作 / 存储台账幂等记录冲突（重放返回已删除工作区而非新建）。以该
-        # (project, user) 的工作区总数（含墓碑）作为代际判别：每删除一代总数
-        # 递增、键随之改变；同一代内并发 ensure 因新建未落库而读到相同总数，
-        # 仍得到相同键，可幂等去重。
-        generation = self._repo().count_workspaces(
-            project_id=project_id, owner_user_id=actor.user_id
-        )
-        key = uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"training-workspace/private-editor/{project_id}/{actor.user_id}/gen-{generation}",
-        )
+        # 新键由保留的同仓库 lineage 生成，而不是会因墓碑清理而回退的总数。
+        try:
+            key, name = self._repo().private_editor_create_identity(project_id=project_id,
+                owner_user_id=actor.user_id, repository_id=binding.repository_id)
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
         try:
             result = self.create_workspace(
                 actor,
                 project_id=project_id,
                 value={
-                    "name": f"private-editor-{actor.user_id}" + (f"-{binding.repository_id}" if repository_id and generation else ""),
+                    "name": name,
                     **environment,
                     "resource_class": "private-editor-default",
                     "repository_name": binding.name,
-                    "idempotency_key": f"private-editor:{key}",
+                    "idempotency_key": key,
                 },
                 repository_binding=binding,
             )
@@ -1130,6 +1153,45 @@ class WorkspaceAccessService:
                                   idempotency_key=f"private-editor-stop:{workspace_id}:{expected_version}")
             return {"stopping": True}
         raise WorkspaceConflictError("workspace changed")
+
+    def _require_recovery_restart(self, *, workspace_id: str, project_id: str,
+                                  owner_user_id: int, expected_version: int) -> None:
+        try:
+            confirmed = self._repo().current_recovery_restart_required(
+                workspace_id=workspace_id, project_id=project_id,
+                owner_user_id=owner_user_id, expected_version=expected_version,
+            )
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError("workspace recovery completion is invalid") from error
+        if not confirmed:
+            raise WorkspaceConflictError("workspace recovery restart is stale or accounting is pending")
+
+    def resume_recovered_private_editor(self, actor: ActorContext, *, project_id: str,
+                                        workspace_id: str, expected_version: int,
+                                        repository_id: str | None = None) -> dict[str, object]:
+        """自动恢复只接受当前用户刚确认的同一会话，不创建或选择替代会话。"""
+        project_id, existing = self._private_editor_workspace(
+            actor, project_id=project_id, repository_id=repository_id)
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        if (existing is None or existing.get("id") != workspace_id
+                or existing.get("project_id") != project_id or existing.get("owner_user_id") != actor.user_id
+                or existing.get("state") != "stopped"
+                or type(expected_version) is not int or expected_version < 1
+                or existing.get("version") != expected_version):
+            raise WorkspaceConflictError("workspace recovery restart is stale")
+        self._check_private_repository(existing, project_id, repository_id)
+        self._require_recovery_restart(workspace_id=workspace_id, project_id=project_id,
+                                       owner_user_id=actor.user_id, expected_version=expected_version)
+        started = self._request(
+            "start", actor, project_id=project_id, workspace_id=workspace_id,
+            expected_version=expected_version, operation_id=str(uuid.uuid4()),
+            idempotency_key=f"private-editor-open:{workspace_id}:{expected_version}",
+            require_recovery_restart=True,
+        )
+        workspace = started.get("workspace")
+        if not isinstance(workspace, Mapping) or workspace.get("id") != workspace_id:
+            raise WorkspaceProtocolError("private editor recovery start result is invalid")
+        return {"workspace": self._private_editor_view(workspace), "created": False}
 
     def open_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
         """按当前版本恢复本人的私有会话。"""
@@ -1443,16 +1505,28 @@ class WorkspaceAccessService:
         operation_id: str,
         idempotency_key: str,
         stop_intent: str | None = None,
+        allow_unsaved: bool = False,
+        require_recovery_restart: bool = False,
+        owner_only: bool = False,
     ) -> dict[str, object]:
+        if type(require_recovery_restart) is not bool or (require_recovery_restart and kind != "start"):
+            raise WorkspaceValidationError("invalid recovery restart")
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
-        workspace = self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        workspace = self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id, **({"owner_only": True} if owner_only else {}))
+        if owner_only and (kind != "stop" or (workspace.get("state") not in {"queued", "starting", "running", "idle"} and not (workspace.get("state") == "failed" and workspace.get("desired_state") == "stopped"))):
+            raise WorkspaceConflictError("workspace is not stoppable")
+        if owner_only and workspace.get("state") in {"running", "idle"} and stop_intent is None:
+            raise WorkspaceStopIntentStale()
         intent_proof = None
+        if type(allow_unsaved) is not bool or (allow_unsaved and (kind != 'stop' or stop_intent is None)):
+            raise WorkspaceStopIntentStale()
         if stop_intent is not None:
             if kind != 'stop' or self._stop_intents is None:
                 raise WorkspaceStopIntentStale()
             intent_proof = self._stop_intents.proof(token=stop_intent, workspace_id=workspace_id,
-                project_id=project_id, actor_user_id=actor.user_id, expected_version=expected_version)
+                project_id=project_id, actor_user_id=actor.user_id, expected_version=expected_version,
+                **({'allow_unsaved': True} if allow_unsaved else {}))
         start_environment = None
         storage_recovery = False
         desired_disk_bytes = None
@@ -1515,6 +1589,13 @@ class WorkspaceAccessService:
                     facts, actor=actor.to_plugin_payload(), allow_pristine=True,
                     allow_stale_volume_recheck=True,
                 )
+        if require_recovery_restart:
+            if storage_recovery:
+                raise WorkspaceConflictError("workspace recovery restart needs another storage recovery")
+            # 外部计量/额度读取（及应用配额）期间可能发生用户操作。提交前再次按
+            # 当前精确版本验证系统停止 lineage，随后 lifecycle 版本锁防止竞态。
+            self._require_recovery_restart(workspace_id=workspace_id, project_id=project_id,
+                                           owner_user_id=actor.user_id, expected_version=expected_version)
         method = {
             "start": self._lifecycle_service().request_start,
             "stop": self._lifecycle_service().request_stop,
@@ -1528,7 +1609,7 @@ class WorkspaceAccessService:
                 expected_version=expected_version,
                 operation_id=operation_id,
                 idempotency_key=idempotency_key,
-                allow_project_admin=role in _ADMIN_ROLES,
+                allow_project_admin=role in _ADMIN_ROLES and not owner_only,
                 **({'stop_intent': intent_proof} if intent_proof is not None else {}),
                 **({"environment_revision": start_environment,
                     "desired_disk_bytes": desired_disk_bytes,

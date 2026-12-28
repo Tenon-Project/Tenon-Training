@@ -168,18 +168,41 @@ def test_foreign_marker_and_snapshot_block_mutations(tmp_path):
         _dispatch(m,{"action":"destroy","record":r.to_json()})
 
 
+def test_legacy_volume_sheds_reservation_only_on_verified_writable_attach(tmp_path):
+    _, zfs, manager = fixture(tmp_path)
+    r = record()
+    manager.create(r)
+    name = f"{zfs.parent}/ws-{r.volume_id}"
+    props = zfs.datasets[name]
+    props["refreservation"] = str(32*MIB)
+    with pytest.raises(ManagedVolumeBackendError):
+        manager.attach(r)
+    assert props["refreservation"] == str(32*MIB)
+    props["refreservation"] = props["refquota"]
+    manager.inspect(r)
+    assert props["refreservation"] == str(64*MIB)
+    manager.attach(r)
+    assert props["refreservation"] == "none"
+    assert props["refquota"] == str(64*MIB)
+    manager.detach(r)
+    props["refreservation"] = "0"
+    zfs.sources[(name, "refreservation")] = "default"
+    assert manager.inspect(r)["refreservation"] == 0
+
+
 def test_refquota_order_and_overage(tmp_path):
     _,zfs,m=fixture(tmp_path); r=record(); m.create(r)
     name=f"{zfs.parent}/ws-{r.volume_id}"
     zfs.datasets[name]["referenced"]=str(35*MIB)
     with pytest.raises(ManagedVolumeBackendError,match="exceeds"):
         m.resize(r,32*MIB)
-    assert zfs.datasets[name]["refreservation"]==str(64*MIB)
+    assert zfs.datasets[name]["refreservation"] == "none"
     zfs.datasets[name]["referenced"]=str(8*MIB)
     m.resize(r,32*MIB)
-    assert [args[1].split("=")[0] for _,args in zfs.calls if args[0]=="set"] == ["refreservation","refquota"]
+    assert [args[1].split("=")[0] for _,args in zfs.calls if args[0]=="set"] == ["refquota"]
     m.resize(replace(r,bytes_logical_limit=32*MIB),64*MIB)
-    assert [args[1].split("=")[0] for _,args in zfs.calls if args[0]=="set"][-2:] == ["refquota","refreservation"]
+    assert zfs.datasets[name]["refreservation"] == "none"
+    assert zfs.datasets[name]["refquota"] == str(64*MIB)
 
 
 def test_shrink_failure_restores_and_crash_rehydrates(tmp_path):
@@ -192,17 +215,19 @@ def test_shrink_failure_restores_and_crash_rehydrates(tmp_path):
     zfs.fail_once="refquota"
     with pytest.raises(ManagedVolumeBackendError):
         backend._resize_unlocked(r,ManagedVolumeGeometry(32*MIB,2048))
-    assert zfs.datasets[name]["refquota"]==zfs.datasets[name]["refreservation"]==str(64*MIB)
+    assert zfs.datasets[name]["refquota"] == str(64*MIB)
+    assert zfs.datasets[name]["refreservation"] == "none"
     assert not backend._resize_journal(r.workspace_id).exists()
     # Crash after the first set and before publishing a new record.
     zfs.datasets[name]["refreservation"]=str(32*MIB)
     _atomic_json(backend._resize_journal(r.workspace_id),{"volume_id":r.volume_id,"old":64*MIB,"target":32*MIB},mode=0o600)
     backend._restore_resize(r)
-    assert zfs.datasets[name]["refreservation"]==str(64*MIB)
+    assert zfs.datasets[name]["refreservation"] == "none"
     assert not backend._resize_journal(r.workspace_id).exists()
     updated=backend._resize_unlocked(r,ManagedVolumeGeometry(32*MIB,2048))
     assert updated.storage_backend=="zfs_dataset" and updated.volume_id==r.volume_id
-    assert zfs.datasets[name]["refquota"]==zfs.datasets[name]["refreservation"]==str(32*MIB)
+    assert zfs.datasets[name]["refquota"] == str(32*MIB)
+    assert zfs.datasets[name]["refreservation"] == "none"
 
 
 def test_native_backend_lifecycle_and_replacement(tmp_path):
@@ -271,6 +296,136 @@ def test_mount_namespace_scan_rejects_foreign_mount(tmp_path):
     with pytest.raises(ManagedVolumeBackendError,match="foreign"):
         ZfsDatasetManager._no_foreign_mounts(m,"pool/workspace/ws-test",root,allow_expected=True,proc_root=proc)
 
+
+
+def _mount_scope_fixture(tmp_path, monkeypatch, keys, lines=None):
+    from collections import Counter
+    from workspace_runtime_agent import zfs_dataset
+    root, _, manager = fixture(tmp_path)
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    lines = lines or {}
+    for pid in keys:
+        process = proc / pid
+        process.mkdir()
+        (process / "mountinfo").write_text(lines.get(pid, ""))
+    opens, closes, reads = Counter(), Counter(), Counter()
+    original = Path.read_text
+
+    def open_scope(process):
+        pid = process.name
+        opens[pid] += 1
+        key = keys[pid]
+        if callable(key):
+            key = key(opens[pid])
+        if key is None:
+            return None
+        return SimpleNamespace(key=key, close=lambda: closes.update([pid]))
+
+    def read(path, *args, **kwargs):
+        if path.name == "mountinfo":
+            reads[path.parent.name] += 1
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(zfs_dataset, "_open_mount_scope", open_scope)
+    monkeypatch.setattr(Path, "read_text", read)
+    # proc enumeration order is irrelevant in production; fix deterministic
+    # order here to simulate representative/member identity races.
+    original_iterdir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda p: iter(sorted(original_iterdir(p))) if p == proc else original_iterdir(p))
+    def scan():
+        return ZfsDatasetManager._no_foreign_mounts(manager, "pool/workspace/ws-test", root,
+            allow_expected=True, proc_root=proc)
+    return scan, reads, opens, closes, root
+
+
+def test_mount_scope_shared_namespace_and_root_scans_once(tmp_path, monkeypatch):
+    same = (1, 11, 2, 21, 31)
+    scan, reads, opens, closes, root = _mount_scope_fixture(tmp_path, monkeypatch,
+        {"101":same, "102":same, "103":same, "104":same})
+    scan()
+    assert reads == {"104":1}
+    assert opens == closes
+
+
+def test_mount_scope_same_namespace_distinct_bind_root_not_deduplicated(tmp_path, monkeypatch):
+    # Same namespace and root device/inode but different root mount ID.
+    # The second chroot sees a foreign workspace bind that must not be hidden.
+    first=(1, 11, 2, 21, 31); alias=(1, 11, 2, 21, 32)
+    scan, reads, opens, closes, root = _mount_scope_fixture(tmp_path, monkeypatch,
+        {"101":first, "102":alias}, {"102":"12 1 0:22 / /foreign rw - zfs pool/workspace/ws-test rw\n"})
+    with pytest.raises(ManagedVolumeBackendError, match="foreign"):
+        scan()
+    assert reads == {"101":1,"102":1}
+    assert opens == closes
+
+
+def test_mount_scope_representative_changes_before_read_falls_back_individual(tmp_path, monkeypatch):
+    same=(1, 11, 2, 21, 31); changed=(1, 12, 2, 21, 31)
+    scan, reads, opens, closes, root = _mount_scope_fixture(tmp_path, monkeypatch,
+        {"101":same,"102":lambda n:same if n==1 else changed},
+        {"101":"12 1 0:22 / /foreign rw - zfs pool/workspace/ws-test rw\n"})
+    with pytest.raises(ManagedVolumeBackendError, match="foreign"):
+        scan()
+    assert reads["101"] == 1 and opens == closes
+
+
+def test_mount_scope_representative_changes_after_read_falls_back(tmp_path, monkeypatch):
+    same=(1, 11, 2, 21, 31); changed=(1, 12, 2, 21, 31)
+    scan, reads, opens, closes, root = _mount_scope_fixture(tmp_path, monkeypatch,
+        {"101":same,"102":lambda n:same if n<=2 else changed},
+        {"101":"12 1 0:22 / /foreign rw - zfs pool/workspace/ws-test rw\n"})
+    with pytest.raises(ManagedVolumeBackendError, match="foreign"):
+        scan()
+    assert reads == {"102":1,"101":1} and opens == closes
+
+
+def test_mount_scope_member_changes_after_dedup_scans_member(tmp_path, monkeypatch):
+    same=(1, 11, 2, 21, 31); changed_root=(1, 11, 2, 27, 31)
+    scan, reads, opens, closes, root = _mount_scope_fixture(tmp_path, monkeypatch,
+        {"101":lambda n:same if n==1 else changed_root,"102":same},
+        {"101":"12 1 0:22 / /foreign rw - zfs pool/workspace/ws-test rw\n"})
+    with pytest.raises(ManagedVolumeBackendError, match="foreign"):
+        scan()
+    assert reads == {"101":1,"102":1} and opens == closes
+
+
+def test_mount_scope_unknown_identity_still_reads_and_rejects_foreign(tmp_path, monkeypatch):
+    scan, reads, opens, closes, root = _mount_scope_fixture(tmp_path, monkeypatch,
+        {"101":None}, {"101":"12 1 0:22 / /foreign rw - zfs pool/workspace/ws-test rw\n"})
+    with pytest.raises(ManagedVolumeBackendError, match="foreign"):
+        scan()
+    assert reads == {"101":1}
+
+
+def test_mount_scope_pin_cap_falls_back_without_skipping_tasks(tmp_path, monkeypatch):
+    from workspace_runtime_agent import zfs_dataset
+    key1=(1, 11, 2, 21, 31); key2=(1, 12, 2, 21, 31)
+    monkeypatch.setattr(zfs_dataset,"_MAX_PINNED_MOUNT_SCOPES",1)
+    scan, reads, opens, closes, root = _mount_scope_fixture(tmp_path, monkeypatch,
+        {"101":key1,"102":key2,"103":key1})
+    scan()
+    assert reads == {"102":1,"103":1} and opens==closes
+
+
+def test_mount_scope_identity_requires_root_mount_id_and_closes_failed_handles(tmp_path, monkeypatch):
+    from workspace_runtime_agent import zfs_dataset
+    process=tmp_path/"123"
+    handles=iter([101,102,103,104]); closed=[]
+    # Patch only the module's OS view; pytest and other threads retain real descriptors.
+    monkeypatch.setattr(zfs_dataset,"os",SimpleNamespace(
+        O_PATH=0x200000, O_RDONLY=os.O_RDONLY, O_CLOEXEC=os.O_CLOEXEC,
+        O_DIRECTORY=os.O_DIRECTORY, open=lambda *a,**kw:next(handles),
+        close=closed.append, fstat=lambda fd:SimpleNamespace(st_dev=1,st_ino=fd)))
+    fdinfo=["pos:\t0\n"]
+    monkeypatch.setattr(zfs_dataset,"Path",lambda _:SimpleNamespace(read_text=lambda **kw:fdinfo[0]))
+    assert zfs_dataset._open_mount_scope(process) is None
+    assert closed == [102,101]
+    fdinfo[0]="pos:\t0\nmnt_id:\t78\n"
+    scope=zfs_dataset._open_mount_scope(process)
+    assert scope.key==(1,103,1,104,78)
+    scope.close()
+    assert closed==[102,101,104,103]
 
 def test_empty_never_initialized_quarantine_delete_is_guarded(tmp_path):
     root,zfs,m=fixture(tmp_path)

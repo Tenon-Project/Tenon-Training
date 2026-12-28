@@ -7,7 +7,7 @@ import pytest
 import training_core_test_factories as F
 from backend.repositories.log_ingest import LogIngestRepository
 from backend.services.framework_log_metrics import parse_framework_metrics
-from backend.services.log_ingest_v3 import LogIngestV3Service
+from backend.services.log_ingest_v3 import LogIngestDependencies, LogIngestV3Service
 from backend.services.reliable_logs import ReliableLogStore, ReliableOutputScope
 from backend.dtos import ActorContext
 from test_framework_log_metrics import PPO
@@ -47,7 +47,7 @@ def test_actual_framework_frames_are_atomic_replay_safe_and_keep_legacy_preview(
         job = _make_job(project, exp, env)
         jid = str(job.id)
         ports = Ports()
-        service = LogIngestV3Service(data, ports.deps())
+        service = LogIngestV3Service(data, ports.deps(LogIngestDependencies))
         service.open_reliable_output(ReliableOutputScope(jid,"execution-1","node-1","venv"))
         frames = [frame(jid, 0, 'stderr', 0, PPO)]  # Never parse stderr.
         # Force a CR/LF split in addition to ordinary arbitrary byte boundaries.
@@ -79,6 +79,20 @@ def test_actual_framework_frames_are_atomic_replay_safe_and_keep_legacy_preview(
         preview = service.preview_framework_metrics(admin, jid, exec_handle_id='execution-1')
         assert {(m.step,m.name,m.value) for m in preview} == expected
         assert service.backfill_framework_metrics(admin, jid, exec_handle_id='execution-1', runner_kind='venv') == 0
+        # Simulate an existing terminal job whose earlier release had not
+        # ingested metrics: its actual retained frames remain the sole source.
+        from backend.services import job_query, workers_live_v3
+        F.get_model("TrainingJob").objects.filter(id=job.id).update(state="completed")
+        F.get_model("TrainingJobMetric").objects.filter(job_id=job.id).delete()
+        before_receipts = F.get_model("TrainingReliableOutputReceipt").objects.filter(job_id=job.id).count()
+        monkeypatch.setattr(workers_live_v3, "log_ingest_service_v3", lambda plugin: service)
+        query_actor = job_query._assert_actor_authorized.__globals__["ActorContext"](1, is_superuser=True)
+        rows = job_query.job_metrics(query_actor, jid)
+        assert {(m["step"], m["name"], Decimal(m["value"])) for m in rows} == expected
+        assert all(m["recorded_at"] is None for m in rows)
+        assert not _rows(job)
+        assert F.get_model("TrainingReliableOutputReceipt").objects.filter(job_id=job.id).count() == before_receipts
+
 
 
 def test_projection_failure_rolls_back_log_receipt_and_recovers_exact_frame(monkeypatch):

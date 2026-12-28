@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import base64
 import binascii
 import difflib
@@ -394,11 +395,11 @@ def commit_files(actor, *, repository_id: str, payload: dict) -> dict:
     if any("/".join(path.split("/")[:i]) in seen for path in seen for i in range(1, len(path.split("/")))):
         raise ValidationError("File and directory paths collide")
     plugin = _get_plugin()
-    if 'plugin.source.add.commit' not in getattr(plugin.ctx, 'explicit_permissions', ()):
+    if 'plugin.source.add.commit' not in read_optional_member(plugin.ctx, lambda member: member.explicit_permissions, ()):
         raise Forbidden('Repository file upload capability is not approved')
 
     def check_access():
-        if 'plugin.source.add.commit' not in getattr(plugin.ctx, 'explicit_permissions', ()):
+        if 'plugin.source.add.commit' not in read_optional_member(plugin.ctx, lambda member: member.explicit_permissions, ()):
             raise Forbidden('Repository file upload capability is not approved')
         authorize(plugin, actor, project_id, manage=False)
         from .project_deletion_saga import assert_no_pending_intent
@@ -417,7 +418,7 @@ def commit_files(actor, *, repository_id: str, payload: dict) -> dict:
         return code_refs._repository_row(project_id, repository_id)
 
     row = check_access()
-    if not base and branch != str(getattr(row, "default_branch", "") or "main"):
+    if not base and branch != str(read_optional_member(row, lambda member: member.default_branch, '') or "main"):
         raise ValidationError("An empty repository must initialize its default branch")
     external_id = code_refs._remote_repository_id(row)
     key_id = str(uuid.uuid4())
@@ -495,7 +496,7 @@ def commit_files(actor, *, repository_id: str, payload: dict) -> dict:
         if (
             code_refs._remote_repository_id(current) != external_id
             or current.url != row.url
-            or (not base and branch != str(getattr(current, "default_branch", "") or "main"))
+            or (not base and branch != str(read_optional_member(current, lambda member: member.default_branch, '') or "main"))
         ):
             raise Conflict("Repository changed since editing")
         sha = plugin.host_commit_git_added_files(

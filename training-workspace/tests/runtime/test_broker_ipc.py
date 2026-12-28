@@ -173,10 +173,18 @@ async def test_broker_ipc_rejects_workspace_peer_and_equal_identities(ipc_root):
     reader, writer = await asyncio.open_unix_connection(mount.host_socket)
     writer.write(json.dumps(request()).encode() + b"\n")
     await writer.drain()
-    assert await asyncio.wait_for(reader.read(), timeout=2) == b""
-    writer.close()
-    await writer.wait_closed()
-    await ipc.close()
+    # Immediate rejection can close with unread bytes (ECONNRESET on Linux).
+    try:
+        assert await asyncio.wait_for(reader.read(), timeout=2) == b""
+    except ConnectionResetError:
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except ConnectionResetError:
+            pass
+        await ipc.close()
 
 
 @pytest.mark.asyncio

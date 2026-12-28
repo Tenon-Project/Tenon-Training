@@ -1,5 +1,8 @@
 ARG CODE_SERVER_BASE_IMAGE=ghcr.io/coder/code-server:4.150.0@sha256:7d9dc40e24bc3629179e3faf6902b3878b2947897e1c0ffa57e4f9b4fe201ceb
 ARG CODE_SERVER_RUNTIME_BASE_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2784fca8e78c1f0625487a63bc01b0c86c5fe66c1f3f67ed6bbed48aa6f16200
+ARG CODE_SERVER_RUNTIME_FLAVOR=wolfi
+ARG CODE_SERVER_UBUNTU_BASE_IMAGE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ARG CODE_SERVER_UBUNTU_PYTHON_IMAGE=python:3.13.18-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7
 ARG CODE_SERVER_ZH_HANS_VERSION=1.148.2026121910
 ARG CODE_SERVER_ZH_HANS_SHA256=0b75ffd83c72e0a0c4e5d9eea624c0dcdbc07b5c53c975de034e80ecaa125ffd
 # Node release-team PGP-verified SHASUMS256 (v24.24.0 security release).
@@ -184,10 +187,13 @@ RUN python3 /opt/tenon/extension/build_vsix.py \
     && sha256sum /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix \
         > /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix.sha256 \
     && cd /opt/tenon/extension \
-        && sha256sum package.json dist/extension.js dist/trainingConsole.js dist/trainingSubmissionAttempt.js \
+        && sha256sum package.json dist/extension.js dist/trainingConsole.js dist/trainingSubmissionAttempt.js dist/trainingSse.js \
             package.nls.json package.nls.zh-cn.json package.nls.zh-hans.json \
             l10n/bundle.l10n.json l10n/bundle.l10n.zh-cn.json l10n/bundle.l10n.zh-hans.json \
             media/workspace-control.svg media/training-console.js media/training-console.css \
+            media/training-log-terminal.js media/training-log-terminal.css \
+            media/vendor/xterm-5.5.0.js media/vendor/xterm-5.5.0.css media/vendor/xterm-5.5.0.LICENSE.txt \
+            media/vendor/xterm-addon-fit-0.10.0.js media/vendor/xterm-addon-fit-0.10.0.LICENSE.txt media/vendor/manifest.json \
         > /opt/tenon/extensions/tenon-workspace-control.builtin.sha256
 
 # The control extension owns the enterprise broker integration.  It must not
@@ -195,6 +201,7 @@ RUN python3 /opt/tenon/extension/build_vsix.py \
 RUN install -d -m 0555 /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/l10n \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/media \
+        /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/media/vendor \
     && install -m 0444 /opt/tenon/extension/package.json \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/package.json \
     && install -m 0444 /opt/tenon/extension/package.nls.json \
@@ -207,6 +214,8 @@ RUN install -d -m 0555 /usr/lib/code-server/lib/vscode/extensions/tenon-workspac
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingConsole.js \
     && install -m 0444 /opt/tenon/extension/dist/trainingSubmissionAttempt.js \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingSubmissionAttempt.js \
+    && install -m 0444 /opt/tenon/extension/dist/trainingSse.js \
+        /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingSse.js \
     && install -m 0444 /opt/tenon/extension/l10n/bundle.l10n.json \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/l10n/bundle.l10n.json \
     && install -m 0444 /opt/tenon/extension/l10n/bundle.l10n.zh-cn.json \
@@ -215,7 +224,12 @@ RUN install -d -m 0555 /usr/lib/code-server/lib/vscode/extensions/tenon-workspac
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/l10n/bundle.l10n.zh-hans.json \
     && install -m 0444 /opt/tenon/extension/media/workspace-control.svg \
         /opt/tenon/extension/media/training-console.js /opt/tenon/extension/media/training-console.css \
-        /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/media/
+        /opt/tenon/extension/media/training-log-terminal.js /opt/tenon/extension/media/training-log-terminal.css \
+        /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/media/ \
+    && install -m 0444 /opt/tenon/extension/media/vendor/xterm-5.5.0.js \
+        /opt/tenon/extension/media/vendor/xterm-5.5.0.css /opt/tenon/extension/media/vendor/xterm-5.5.0.LICENSE.txt \
+        /opt/tenon/extension/media/vendor/xterm-addon-fit-0.10.0.js /opt/tenon/extension/media/vendor/xterm-addon-fit-0.10.0.LICENSE.txt \
+        /opt/tenon/extension/media/vendor/manifest.json /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/media/vendor/
 
 RUN chmod 0555 \
         /opt/tenon/bin/code-server-entrypoint \
@@ -228,11 +242,12 @@ RUN chmod 0555 \
     && git config --system credential.interactive false
 RUN chmod 0555 /opt/tenon/bin/workspace-egress-proxy
 
-FROM ${CODE_SERVER_RUNTIME_BASE_IMAGE}
+FROM ${CODE_SERVER_RUNTIME_BASE_IMAGE} AS runtime-wolfi
 
 USER root
 ARG TENON_OFFLINE_DEPENDENCIES
 ARG TENON_OFFLINE_APKINDEX_SHA256
+COPY src/plugins/training/training-workspace/deploy/code-server/harden_pip_wheel.py /opt/tenon/bin/harden-pip-wheel.py
 
 # Lock the tested Wolfi ABI/dependency set. The glibc 2.44 base is required
 # for the current Python build, and its vendor advisory backport is in r39.
@@ -261,8 +276,18 @@ RUN --mount=type=bind,from=tenon-offline-input,target=/opt/tenon-offline,readonl
         libacl1=2.4.0-r6 \
         libselinux=3.12.1-r0 \
         libpcre2-8-0=10.50-r0 \
-    && rm -f /tmp/tenon-offline-apk-repositories \
+        procps=4.0.8-r0 \
+        libproc-2-0=4.0.8-r0 \
+    && /usr/bin/ps -ax -o pid=,ppid=,pcpu=,pmem=,command= >/tmp/tenon-ps-smoke \
+    && test -s /tmp/tenon-ps-smoke \
+    && rm -f /tmp/tenon-ps-smoke /tmp/tenon-offline-apk-repositories \
     && python3 -c "import math, asyncio, socket, tempfile, random, urllib.request, ssl; print('python runtime OK', ssl.OPENSSL_VERSION)" \
+    # Python APK already contains its vendor-pinned pure-Python ensurepip wheel.
+    # Offline bootstrap avoids introducing any additional package source.
+    && echo 'e51d2d930ea22da4b19fec2595e08071b4af3d8527b3bec35810e7ada1a4b095  /usr/share/python-wheels/pip-26.3.1-py3-none-any.whl' | sha256sum -c - \
+    && python3 /opt/tenon/bin/harden-pip-wheel.py /usr/share/python-wheels/pip-26.3.1-py3-none-any.whl /usr/share/python-wheels/pip-26.3.1-py3-none-any.whl \
+    && python3 -m ensurepip --default-pip \
+    && pip --version && pip3 --version && python3 -m pip --version \
     && addgroup -g 1000 coder \
     && adduser -D -u 1000 -G coder -h /home/coder coder \
     # Wolfi reserves 65532 for its non-root runtime identity.  The broker is
@@ -275,7 +300,114 @@ RUN --mount=type=bind,from=tenon-offline-input,target=/opt/tenon-offline,readonl
     fi \
     && git lfs install --system
 
+# Ubuntu uses its own signed native GNU tar; only Wolfi needs this tool from
+# the reviewed code-server upstream stage.
+COPY --from=code-server-upstream /usr/bin/tar /opt/tenon/bin/gnu-tar
+RUN rm -f /usr/bin/tar \
+    && cp /opt/tenon/bin/gnu-tar /usr/bin/tar \
+    && chmod 0555 /usr/bin/tar \
+    && rm /opt/tenon/bin/gnu-tar \
+    && tar --version | head -1
+
 COPY --from=code-server-upstream /usr/lib/*/libnss_wrapper.so /usr/lib/libnss_wrapper.so
+
+# Ubuntu is opt-in until native architecture, migration, full scan, and real
+# IDE preview acceptance. Python 3.13 is an independently pinned CPython prefix
+# (built on an older glibc); never copy Debian/Wolfi OS libraries.
+FROM ${CODE_SERVER_UBUNTU_PYTHON_IMAGE} AS ubuntu-python
+FROM ${CODE_SERVER_RUNTIME_BASE_IMAGE} AS ubuntu-git-lfs
+USER root
+# Ubuntu noble has git-lfs 3.4.1, affected by CVEs fixed in 3.8.1. Preserve
+# the reviewed static Go 3.8.1-r5 release from the signed package repository.
+RUN set -eu; apk add --no-cache git-lfs=3.8.1-r5; \
+    case "$(uname -m)" in \
+        x86_64) digest=ffa584305704b11cfdc4c7a6c6d2336ad528409fcdc604d835d97d1e1b28741f ;; \
+        aarch64) digest=8d3b6e1a9abac904fb643cc363b46e03e7c1bac6af0f649e057f06e822d76bd2 ;; \
+        *) exit 78 ;; \
+    esac; \
+    echo "$digest  /usr/bin/git-lfs" | sha256sum -c -; \
+    git-lfs version | grep -F 'git-lfs/3.8.1 '; \
+    sha256sum /usr/bin/git-lfs >/git-lfs.sha256
+
+FROM ${CODE_SERVER_UBUNTU_BASE_IMAGE} AS runtime-ubuntu
+USER root
+ARG TENON_OFFLINE_DEPENDENCIES
+ARG CODE_SERVER_UBUNTU_BASE_IMAGE
+ARG CODE_SERVER_UBUNTU_PYTHON_IMAGE
+COPY --from=ubuntu-python /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN set -eu; \
+    if [ "$TENON_OFFLINE_DEPENDENCIES" != 0 ]; then \
+        echo "Ubuntu offline build requires an independently approved signed APT repository" >&2; exit 78; \
+    fi; \
+    case "$(uname -m)" in x86_64|aarch64) ;; *) exit 78 ;; esac; \
+    . /etc/os-release; test "$ID" = ubuntu; test "$VERSION_ID" = 24.04; \
+    for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+        if [ -f "$source" ]; then sed -i 's|http://archive.ubuntu.com|https://archive.ubuntu.com|g;s|http://security.ubuntu.com|https://security.ubuntu.com|g;s|http://ports.ubuntu.com|https://ports.ubuntu.com|g' "$source"; fi; \
+    done; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates bash curl git gzip openssl openssh-client libstdc++6 procps tar libnss-wrapper \
+        libbz2-1.0 libcrypt1 libdb5.3t64 libffi8 libgdbm6t64 libgdbm-compat4t64 \
+        liblzma5 libncursesw6 libreadline8t64 libsqlite3-0 libssl3t64 libtinfo6 libuuid1 zlib1g \
+        libtk8.6 libtcl8.6 libgl1 libglib2.0-0t64; \
+    rm -rf /var/lib/apt/lists/*; \
+    /usr/bin/ps -ax -o pid=,ppid=,pcpu=,pmem=,command= >/tmp/tenon-ps-smoke; \
+    test -s /tmp/tenon-ps-smoke; rm /tmp/tenon-ps-smoke; \
+    install -d -m 0755 /opt/tenon/etc; \
+    dpkg-query -W -f='${Package}=${Version}\n' >/opt/tenon/etc/ubuntu-runtime-packages.txt; \
+    printf '%s\n%s\n' "$CODE_SERVER_UBUNTU_BASE_IMAGE" "$CODE_SERVER_UBUNTU_PYTHON_IMAGE" >/opt/tenon/etc/ubuntu-runtime-sources.txt; \
+    wrapper="$(find /usr/lib -type f -name libnss_wrapper.so -print)"; \
+    test -n "$wrapper"; install -m 0555 "$wrapper" /usr/lib/libnss_wrapper.so
+COPY --from=ubuntu-python /usr/local /usr/local
+COPY --from=ubuntu-git-lfs /usr/bin/git-lfs /usr/local/bin/git-lfs
+COPY --from=ubuntu-git-lfs /git-lfs.sha256 /opt/tenon/etc/git-lfs-upstream.sha256
+COPY src/plugins/training/training-workspace/deploy/code-server/harden_pip_wheel.py /opt/tenon/bin/harden-pip-wheel.py
+RUN set -eu; \
+    ldconfig; \
+    # Preserve legacy virtualenv interpreter paths without replacing an OS
+    # package-owned Python. The isolated /usr/local CPython always wins PATH.
+    test ! -e /usr/bin/python3.13; ln -s /usr/local/bin/python3.13 /usr/bin/python3.13; \
+    if [ ! -e /usr/bin/python3 ]; then ln -s /usr/local/bin/python3.13 /usr/bin/python3; fi; \
+    python3 -c 'import sys; assert sys.version_info[:3] == (3,13,18) and sys.base_prefix == "/usr/local"'; \
+    python3 -c "import math, asyncio, socket, tempfile, random, urllib.request, ssl, bz2, lzma, sqlite3, ctypes, zlib, readline, curses, dbm.gnu, dbm.ndbm, uuid, tkinter; print('Python runtime OK', ssl.OPENSSL_VERSION)"; \
+    find /usr/local/lib/python3.13/lib-dynload -name '*.so' -exec ldd {} \; >/tmp/python-ldd; \
+    if grep -F 'not found' /tmp/python-ldd; then exit 78; fi; rm /tmp/python-ldd; \
+    expected="$(cut -d ' ' -f 1 /opt/tenon/etc/git-lfs-upstream.sha256)"; \
+    echo "$expected  /usr/local/bin/git-lfs" | sha256sum -c -; \
+    ldd /usr/local/bin/git-lfs 2>&1 | grep -Eq 'not a dynamic executable|statically linked'; \
+    git-lfs version | grep -F 'git-lfs/3.8.1 '; \
+    curl -fsSL https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl -o /tmp/pip-26.3.1-py3-none-any.whl; \
+    echo '5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb  /tmp/pip-26.3.1-py3-none-any.whl' | sha256sum -c -; \
+    python3 /opt/tenon/bin/harden-pip-wheel.py /tmp/pip-26.3.1-py3-none-any.whl /tmp/pip-26.3.1-py3-none-any.whl; \
+    python3 -m pip install --no-index --no-deps --no-cache-dir --force-reinstall /tmp/pip-26.3.1-py3-none-any.whl; \
+    ensure=/usr/local/lib/python3.13/ensurepip; \
+    test "$(find "$ensure/_bundled" -maxdepth 1 -type f -name 'pip-*.whl' | wc -l)" -eq 1; \
+    grep -Eq '^_PIP_VERSION = "[0-9]+\.[0-9]+\.[0-9]+"$' "$ensure/__init__.py"; \
+    rm "$ensure"/_bundled/pip-*.whl; \
+    install -m 0444 /tmp/pip-26.3.1-py3-none-any.whl "$ensure/_bundled/pip-26.3.1-py3-none-any.whl"; \
+    sed -i 's/^_PIP_VERSION = .*/_PIP_VERSION = "26.3.1"/' "$ensure/__init__.py"; \
+    rm -rf "$ensure/__pycache__"; rm /tmp/pip-26.3.1-py3-none-any.whl; \
+    python3 -m venv /tmp/tenon-venv-probe; \
+    _PIP_USE_IMPORTLIB_METADATA=0 /tmp/tenon-venv-probe/bin/pip list; \
+    test ! -d /tmp/tenon-venv-probe/lib/python3.13/site-packages/pip/_vendor/pkg_resources; \
+    test ! -d /usr/local/lib/python3.13/site-packages/pip/_vendor/pkg_resources; rm -rf /tmp/tenon-venv-probe; \
+    if getent passwd 1000 >/dev/null; then \
+        test "$(getent passwd 1000 | cut -d: -f1)" = ubuntu; \
+        test "$(getent group 1000 | cut -d: -f1)" = ubuntu; \
+        groupmod -n coder ubuntu; usermod -l coder -d /home/coder -m ubuntu; \
+    else \
+        groupadd -g 1000 coder; useradd -u 1000 -g coder -d /home/coder -m -s /bin/bash coder; \
+    fi; \
+    test "$(id -u coder):$(id -g coder)" = 1000:1000; \
+    if ! getent group 65532 >/dev/null; then groupadd -g 65532 workspace-broker; fi; \
+    if ! getent passwd 65532 >/dev/null; then useradd -u 65532 -g 65532 -d /nonexistent -M -s /usr/sbin/nologin workspace-broker; fi; \
+    git lfs install --system; \
+    find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} +; \
+    test -z "$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -print -quit)"; \
+    git --version; git lfs version; ssh -V; tar --version | head -1
+
+FROM runtime-${CODE_SERVER_RUNTIME_FLAVOR}
 COPY src/plugins/training/training-workspace/deploy/code-server/etc/passwd.template /opt/tenon/etc/passwd.template
 COPY src/plugins/training/training-workspace/deploy/code-server/etc/group.template /opt/tenon/etc/group.template
 
@@ -287,8 +419,8 @@ COPY --from=code-server-upstream /usr/lib/code-server /usr/lib/code-server
 COPY --from=code-server-upstream /usr/bin/code-server /usr/bin/code-server
 COPY --from=code-server-upstream /opt/tenon /opt/tenon
 
-# Verify the Debian wrapper actually resolves the injected records under the
-# Wolfi libc, rather than merely asserting that the shared object exists.
+# Verify the selected native wrapper resolves injected records under the
+# chosen runtime libc, rather than merely asserting that the shared object exists.
 RUN printf '%s\n' 'tenon-nss-probe:x:1000:1000::/tmp:/bin/bash' > /tmp/nss-test-passwd \
     && printf '%s\n' 'tenon-nss-probe:x:1000:' > /tmp/nss-test-group \
     && chmod 0444 /tmp/nss-test-passwd /tmp/nss-test-group
@@ -323,21 +455,12 @@ COPY src/plugins/training/training-workspace/deploy/code-server/apply_renderer_l
      /tmp/renderer-lifecycle/
 RUN python3 /tmp/renderer-lifecycle/apply_renderer_lifecycle.py /usr/lib/code-server \
     && /usr/lib/code-server/lib/node --input-type=module --check < /usr/lib/code-server/lib/vscode/out/server-main.js \
+    && /usr/lib/code-server/lib/node --input-type=module --check < /usr/lib/code-server/lib/vscode/out/vs/platform/agentHost/node/agentHostMain.js \
     && /usr/lib/code-server/lib/node --input-type=module --check < /usr/lib/code-server/lib/vscode/out/vs/code/browser/workbench/workbench.js \
     && /usr/lib/code-server/lib/node --input-type=module --check < /usr/lib/code-server/lib/vscode/out/tenon-renderer-lifecycle-client.js \
     && /usr/lib/code-server/lib/node --check /usr/lib/code-server/lib/vscode/out/tenon-renderer-lifecycle-server.mjs \
     && /usr/lib/code-server/lib/node --check /usr/lib/code-server/out/node/routes/vscode.js \
     && rm -rf /tmp/renderer-lifecycle
-
-# Use GNU tar with the already installed and updated Wolfi ACL/SELinux/PCRE
-# libraries; never overwrite them with the older Debian stage copies. Unlink
-# the BusyBox tar symlink before copying to preserve the BusyBox binary.
-COPY --from=code-server-upstream /usr/bin/tar /opt/tenon/bin/gnu-tar
-RUN rm -f /usr/bin/tar \
-    && cp /opt/tenon/bin/gnu-tar /usr/bin/tar \
-    && chmod 0555 /usr/bin/tar \
-    && rm /opt/tenon/bin/gnu-tar \
-    && tar --version | head -1
 
 COPY src/plugins/training/training-workspace/deploy/code-server/security-runtime-preflight.mjs /tmp/security-runtime-preflight.mjs
 RUN /usr/lib/code-server/lib/node /tmp/security-runtime-preflight.mjs \
@@ -346,9 +469,15 @@ RUN /usr/lib/code-server/lib/node /tmp/security-runtime-preflight.mjs \
     && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/trainingConsole.js \
     && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/trainingSubmissionAttempt.js \
     && /usr/lib/code-server/lib/node --check /opt/tenon/extension/media/training-console.js \
+    && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/trainingSse.js \
+    && /usr/lib/code-server/lib/node --check /opt/tenon/extension/media/training-log-terminal.js \
+    && /usr/lib/code-server/lib/node --check /opt/tenon/extension/media/vendor/xterm-5.5.0.js \
+    && /usr/lib/code-server/lib/node --check /opt/tenon/extension/media/vendor/xterm-addon-fit-0.10.0.js \
     && cmp /opt/tenon/extension/dist/extension.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/extension.js \
     && cmp /opt/tenon/extension/dist/trainingConsole.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingConsole.js \
     && cmp /opt/tenon/extension/dist/trainingSubmissionAttempt.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingSubmissionAttempt.js \
+    && cmp /opt/tenon/extension/dist/trainingSse.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingSse.js \
+    && (cd /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control && sha256sum -c /opt/tenon/extensions/tenon-workspace-control.builtin.sha256) \
     && HOME=/tmp XDG_CONFIG_HOME=/tmp /usr/bin/code-server --version \
     && rm -rf /tmp/security-runtime-preflight.mjs /tmp/code-server
 
@@ -369,7 +498,11 @@ RUN test -z "$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -print -qui
 
 RUN git config --system credential.interactive false
 
-ENV SM_WORKSPACE_DIR=/workspace/project \
+# Both supported runtimes ship the portable C.UTF-8 locale. Without LANG,
+# VS Code's automatic terminal locale detection chooses a locale unavailable
+# to glibc and Bash/readline processes input as bytes instead of characters.
+ENV LANG=C.UTF-8 \
+    SM_WORKSPACE_DIR=/workspace/project \
     SM_WORKSPACE_HOME=/workspace/home \
     SM_CODE_SERVER_CONFIG_DIR=/workspace/code-server/config \
     SM_CODE_SERVER_USER_DATA_DIR=/workspace/code-server/user-data \
@@ -378,10 +511,17 @@ ENV SM_WORKSPACE_DIR=/workspace/project \
     SM_WORKSPACE_CAPABILITY_FILE=/run/secrets/workspace-capability \
     SM_WORKSPACE_INFERENCE_CAPABILITY_FILE=/run/secrets/workspace-inference-capability
 
-HEALTHCHECK --interval=2s --timeout=2s --start-period=10s --retries=15 \
+# Fail the image build if the pinned runtime lacks the locale (including
+# alternate architectures); checking the Python default encoding alone can
+# silently pass because Python auto-coerces C to UTF-8.
+RUN python3 -c "import locale; locale.setlocale(locale.LC_CTYPE, 'C.UTF-8'); assert locale.nl_langinfo(locale.CODESET) == 'UTF-8'"
+
+HEALTHCHECK --interval=2s --timeout=2s --start-period=10s --start-interval=1s --retries=15 \
     CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=1).read(1)"]
 
 USER coder
 
 EXPOSE 8080
 ENTRYPOINT ["/opt/tenon/bin/code-server-entrypoint"]
+# Never pass an inherited distro command (e.g. /bin/bash) to the IDE.
+CMD []

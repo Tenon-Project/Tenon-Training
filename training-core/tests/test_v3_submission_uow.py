@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+from uuid import uuid5, NAMESPACE_URL
 
 import pytest
 
-from src.plugin_sdk.data import CreateRecord
+from src.plugin_sdk.data import CreateRecord, RecordKey
 from src.plugin_sdk.testing import FakeHost
+from training_core_manifest_utils import declare_fake_guard
 from src.plugin_sdk.testing.fake_host import FakeHostGateway
 from src.plugin_sdk.errors import PluginConflictError
 
@@ -24,26 +26,30 @@ class _FailingOutboxGateway(FakeHostGateway):
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
-    return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
+    return declare_fake_guard(FakeHost(plugin_id="training-core", gateway=gateway), "ProjectDeletionIntent").declare_model(
         "Project",
         fields={
-            "id": "uuid", "budget_source_user_id": "int",
+            "id": "uuid", "budget_source_user_id": "int", "membership_version": "int",
             "pool_total_gpu_hours": "decimal", "pool_used_gpu_hours": "decimal",
             "pool_reserved_gpu_hours": "decimal", "archived": "bool",
             "over_committed": "bool", "version": "int", "idempotency_key": "str",
         },
-        operations=("list", "create", "update"),
+        operations=("get", "list", "create", "update"),
         readable_fields=(
-            "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
+            "membership_version", "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
             "pool_reserved_gpu_hours", "archived", "over_committed", "version",
         ),
         writable_fields=(
-            "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
+            "membership_version", "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
             "pool_reserved_gpu_hours", "archived", "over_committed",
         ),
         filters={"id": ("eq",)},
         version_field="version",
-        idempotency_field="idempotency_key",
+        idempotency_field="idempotency_key", defaults={"membership_version": 0},
+    ).declare_model(
+        "Experiment", fields={"id": "uuid", "project_id": "uuid"},
+        operations=("get", "create"), readable_fields=("project_id",),
+        writable_fields=("project_id",), version_field="",
     ).declare_model(
         "UserResourcePool",
         fields={
@@ -70,18 +76,18 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
     ).declare_model(
         "TrainingJob",
         fields={
-            "id": "uuid", "project_id": "uuid", "submitted_by_user_id": "int",
+            "id": "uuid", "project_id": "uuid", "experiment_id": "uuid", "submitted_by_user_id": "int",
             "state": "str", "estimated_gpu_hours": "decimal",
             "reserved_gpu_hours": "decimal", "repro_bundle_json": "json",
             "submitted_at": "datetime", "idempotency_key": "str", "version": "int",
         },
         operations=("list", "create"),
         readable_fields=(
-            "project_id", "submitted_by_user_id", "state", "estimated_gpu_hours",
+            "project_id", "experiment_id", "submitted_by_user_id", "state", "estimated_gpu_hours",
             "reserved_gpu_hours", "repro_bundle_json", "submitted_at", "idempotency_key",
         ),
         writable_fields=(
-            "project_id", "submitted_by_user_id", "state", "estimated_gpu_hours",
+            "project_id", "experiment_id", "submitted_by_user_id", "state", "estimated_gpu_hours",
             "reserved_gpu_hours", "repro_bundle_json",
         ),
         filters={"idempotency_key": ("eq",)},
@@ -112,6 +118,10 @@ def _facts(host: FakeHost, *, project_total: str = "100", user_total: str | None
         "archived": False,
         "over_committed": False,
     }), idempotency_key="project-7")
+    host.context().data.repository("Experiment").create(
+        CreateRecord({"project_id": str(project.key.id)}), idempotency_key="experiment-7",
+        key=RecordKey(_experiment_id(str(project.key.id))),
+    )
     pool = host.context().data.repository("UserResourcePool").create(CreateRecord({
         "user_id": 7,
         "total_gpu_hours_per_month": user_total,
@@ -126,6 +136,10 @@ def _facts(host: FakeHost, *, project_total: str = "100", user_total: str | None
     return str(project.key.id), str(pool.key.id)
 
 
+def _experiment_id(project_id: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"training-core-test-experiment:{project_id}"))
+
+
 def _write(project_id: str, *, key: str = "submit-1", actor: int = 7, amount: str = "4"):
     from backend.repositories.submission import SubmissionWrite
 
@@ -138,6 +152,7 @@ def _write(project_id: str, *, key: str = "submit-1", actor: int = 7, amount: st
         node_constraint={"cpu_cores": 4, "memory_gb": 32, "cpu_model": "x86"},
         job_values={
             "project_id": project_id,
+            "experiment_id": _experiment_id(project_id),
             "submitted_by_user_id": actor,
             "state": "queued",
             "estimated_gpu_hours": estimated,

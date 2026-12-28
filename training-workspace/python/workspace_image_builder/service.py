@@ -197,8 +197,6 @@ def build(directory, settings):
             root = Path(tmp)
             shutil.copyfile(ASSETS / "Dockerfile.environment", root / "Dockerfile")
             shutil.copyfile(ASSETS / "install_environment.py", root / "install_environment.py")
-            shutil.copyfile(ASSETS / "entrypoint.sh", root / "entrypoint.sh")
-            shutil.copyfile(ASSETS / "run_startup.py", root / "run_startup.py")
             (root / "recipe.json").write_bytes(canonical(recipe))
             if any(package["kind"] == "pip" for package in recipe["packages"]):
                 copy_wheelhouse(settings, root)

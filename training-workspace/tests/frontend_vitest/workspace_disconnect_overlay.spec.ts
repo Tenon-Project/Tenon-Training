@@ -52,16 +52,18 @@ describe('workspace disconnect overlay', () => {
 
     const overlay = document.getElementById('tenon-workspace-disconnected')
     expect(overlay?.getAttribute('role')).toBe('alertdialog')
-    expect(overlay?.textContent).toContain('工作区连接已关闭')
+    expect(overlay?.textContent).toContain('工作区已关闭')
     expect(overlay?.textContent).toContain('返回面板')
     expect(dialog.hidden).toBe(true)
     expect(dialog.inert).toBe(true)
     expect(dialog.classList.contains('tenon-workspace-reconnect-dialog')).toBe(true)
     expect(document.body.classList.contains('tenon-workspace-lifecycle-ended')).toBe(true)
     expect(document.body.classList.contains('tenon-panel-light')).toBe(true)
-    expect(document.documentElement.style.colorScheme).toBe('light')
+    expect(document.documentElement.style.colorScheme).not.toBe('light')
+    expect(document.body.classList.contains('vs-light')).toBe(false)
     const card = overlay?.querySelector<HTMLElement>('.tenon-workspace-disconnected__card')
-    expect(card?.textContent).toContain('工作区连接已关闭')
+    expect(card?.textContent).toContain('工作区已关闭')
+    expect(card?.querySelectorAll('p')).toHaveLength(0)
     expect(document.head.textContent).toContain('background: #ffffff')
     expect(document.head.textContent).toContain('color: #111827')
     expect(document.head.textContent).toContain('display: none !important')
@@ -69,6 +71,28 @@ describe('workspace disconnect overlay', () => {
     await vi.waitFor(() => expect(window.location.replace).toHaveBeenCalledWith(
       'http://localhost:3000/panel/plugins/training/project-1/workspaces/workspace-1/code-server/_tenon/ended?theme=light',
     ))
+  })
+
+  it('keeps the real workbench user theme and uses it for the terminal handoff', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(lifecycleResponse(410, {
+      state: 'ended', panel_url: 'https://panel.example.test/projects/project-1',
+    })))
+    window.localStorage.setItem('tenon-theme', 'light')
+    document.body.classList.remove('vs-light', 'vs-dark')
+    const workbench = document.createElement('div')
+    workbench.className = 'monaco-workbench vs-dark vscode-theme-defaults-themes-dark_modern-json'
+    document.body.append(workbench)
+    window.eval(overlaySource)
+    expect(workbench.classList.contains('vs-dark')).toBe(true)
+    expect(document.body.classList.contains('vs-light')).toBe(false)
+    const dialog = document.createElement('div')
+    dialog.className = 'monaco-dialog-modal-block'
+    dialog.textContent = 'Disconnected. Attempting to reconnect... Reload Window'
+    document.body.append(dialog)
+    await flushObserver()
+    expect(document.body.classList.contains('tenon-panel-dark')).toBe(true)
+    expect(workbench.classList.contains('vs-dark')).toBe(true)
+    await vi.waitFor(() => expect(window.location.replace).toHaveBeenCalledWith(expect.stringContaining('theme=dark')))
   })
 
   it('keeps a confirmed-ended reconnect dialog suppressed when code-server mutates its inline style', async () => {

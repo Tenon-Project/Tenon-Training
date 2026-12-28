@@ -221,7 +221,7 @@
               hide-details="auto"
               clearable
               :label="t('training_core.userPools.edit.storageGbLimit')"
-              :placeholder="t('training_core.userQuota.summary.unlimited')"
+              :placeholder="t('training_core.userPools.edit.storageGbLimitUnconfigured')"
             />
             <v-select
               v-model="draft.runnerKindLimitInput"

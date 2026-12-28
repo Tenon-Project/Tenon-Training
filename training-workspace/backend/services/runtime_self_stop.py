@@ -82,8 +82,11 @@ class WorkspaceNativeStopService:
     def handle(self, event: Mapping[str, object], name: str, value: Mapping[str, object]) -> dict[str, object]:
         if (name not in NATIVE_STOP_ACTIONS or not isinstance(value, Mapping)
                 or (set(value) != _INPUT_FIELDS[name] and (name == 'workspace_stop_status'
-                    or set(value) != _INPUT_FIELDS[name] | {'document_proof'}))):
+                    or set(value) not in (_INPUT_FIELDS[name] | {'document_proof'}, _INPUT_FIELDS[name] | {'allow_unsaved'})))):
             raise WorkspaceValidationError('native stop action fields invalid')
+        allow_unsaved = value.get('allow_unsaved', False)
+        if type(allow_unsaved) is not bool:
+            raise WorkspaceValidationError('native stop confirmation invalid')
         save_required = False
         try:
             context = self._repository.native_stop_context(event=event)
@@ -97,19 +100,20 @@ class WorkspaceNativeStopService:
             if name == 'workspace_stop_intent':
                 if not running:
                     return {'ok': False, 'error_code': 'workspace_stop_unavailable'}
-                if not saved:
+                if not saved and not allow_unsaved:
                     return {'ok': False, 'error_code': 'workspace_stop_save_required'}
                 confirmation = self._intents.issue(workspace_id=context['workspace_id'], project_id=context['project_id'],
                     actor_user_id=context['owner_user_id'], allow_project_admin=False, expected_version=context['version'], channel='runtime',
-                    document_proof=document_proof)
+                    document_proof=document_proof, **({'allow_unsaved': True} if allow_unsaved else {}))
                 if confirmation is None:
                     return {'ok': False, 'error_code': 'stop_intent_stale'}
                 return {'ok': True, 'workspace': {key: context[key] for key in _STATUS_FIELDS}, 'stop_intent': confirmation}
-            save_required = running and not saved
+            save_required = running and not saved and not allow_unsaved
             if type(value['expected_version']) is not int or value['expected_version'] < 1 or type(value['idempotency_key']) is not str:
                 raise WorkspaceValidationError('native stop request invalid')
             proof = self._intents.proof(token=value['stop_intent'], workspace_id=context['workspace_id'], project_id=context['project_id'],
-                actor_user_id=context['owner_user_id'], expected_version=value['expected_version'], channel='runtime', document_proof=document_proof)
+                actor_user_id=context['owner_user_id'], expected_version=value['expected_version'], channel='runtime', document_proof=document_proof,
+                **({'allow_unsaved': True} if allow_unsaved else {}))
             authority = _stop_hash([event['lease_id'], event['fencing_epoch'], event['placement_version']])
             if proof.get('authority_hash') is not None and proof['authority_hash'] != authority:
                 raise WorkspaceStopIntentStale()

@@ -557,12 +557,12 @@ def test_quota_reserve_typed_error_reads_only_authorized_current_scope(summary_k
     host = _host()
     project_id, workspace_id = str(uuid4()), str(uuid4())
     actor = {"user_id": 7, "username": "user-7", "is_superuser": False}
-    requested, remaining = 20 * 1024**3, 10724108856
+    requested, remaining = 20 * 1024**3, 0
     limit = 50 * 1024**3
     scopes = {"user_scope": _quota_scope("user:7", limit=limit, allocated=limit-remaining),
               "project_scope": _quota_scope(f"project:{project_id}", limit=2*limit, allocated=limit)}
     if summary_kind == "project":
-        scopes["user_scope"] = _quota_scope("user:7", limit=2*limit, allocated=limit)
+        scopes["user_scope"] = _quota_scope("user:7", limit=limit, allocated=limit-1024)
         scopes["project_scope"] = _quota_scope(f"project:{project_id}", limit=limit, allocated=limit-remaining)
     elif summary_kind == "wrong_scope":
         scopes["user_scope"]["scope_key"] = "user:999"
@@ -641,12 +641,13 @@ def test_nonquota_plugin_conflict_remains_generic_without_summary_lookup():
     assert "sensitive unknown" not in str(rejected.value)
 
 
-def test_unconfigured_quota_has_stable_safe_workspace_error():
+@pytest.mark.parametrize("code", ("TRAINING_STORAGE_QUOTA_UNCONFIGURED", "PLUGIN_QUOTA_UNCONFIGURED"))
+def test_unconfigured_quota_has_stable_safe_workspace_error(code):
     from backend.exceptions import WorkspaceStorageQuotaUnconfigured
     from src.plugin_sdk.errors import PluginUnavailableError
 
     def reserve(_actor, _payload):
-        raise PluginUnavailableError("private detail", code="TRAINING_STORAGE_QUOTA_UNCONFIGURED", retryable=False)
+        raise PluginUnavailableError("private detail", code=code, retryable=False)
 
     service = _service(_host(), reserve)
     with pytest.raises(WorkspaceStorageQuotaUnconfigured) as failure:

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import re
 from dataclasses import dataclass
 from typing import Protocol
@@ -387,12 +388,12 @@ class HuggingFaceSource:
             )
         except Exception as exc:
             raise UpstreamUnavailable(f'HuggingFace 请求失败: {exc}') from exc
-        status = int(getattr(response, 'status_code', 0) or 0)
+        status = int(read_optional_member(response, lambda member: member.status_code, 0) or 0)
         if status == 404:
             raise NotFound('HuggingFace 数据集或修订不存在')
         if status < 200 or status >= 300:
             raise UpstreamUnavailable(f'HuggingFace 返回异常状态 {status}')
-        body = getattr(response, 'text', '')
+        body = read_optional_member(response, lambda member: member.text, '')
         try:
             import json
 
@@ -565,12 +566,12 @@ class ModelScopeSource:
             )
         except Exception as exc:
             raise UpstreamUnavailable(f'ModelScope 请求失败: {exc}') from exc
-        status = int(getattr(response, 'status_code', 0) or 0)
+        status = int(read_optional_member(response, lambda member: member.status_code, 0) or 0)
         if status == 404:
             raise NotFound('ModelScope 数据集或修订不存在')
         if status < 200 or status >= 300:
             raise UpstreamUnavailable(f'ModelScope 返回异常状态 {status}')
-        body = getattr(response, 'text', '')
+        body = read_optional_member(response, lambda member: member.text, '')
         try:
             import json
 

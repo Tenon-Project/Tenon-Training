@@ -252,7 +252,12 @@ def normalized_manifest(manifest) -> dict:
 def test_manifest_loads_cleanly(manifest):
     assert manifest['id'] == 'training-core'
     assert manifest['name'] == 'Training Core'
-    assert manifest['version'] == '0.3.0'
+    assert manifest['version'] == '0.3.2'
+    import ast
+    backend = ast.parse((PLUGIN_DIR / 'backend' / '__init__.py').read_text())
+    cls = next(node for node in backend.body if isinstance(node, ast.ClassDef) and node.name == 'TrainingCore')
+    version = next(ast.literal_eval(node.value) for node in cls.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'version' for t in node.targets))
+    assert version == manifest['version']
     assert manifest.get('auto_enable') is False, (
         '训练核心默认不自动启用；管理员需显式启用'
     )
@@ -318,6 +323,12 @@ def test_wheelhouse_package_install_permission_is_upgrade_nonblocking(manifest):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_workspace_storage_metering_registered(normalized_manifest):
+    jobs = {job["id"]: job for job in normalized_manifest["scheduler_jobs"]}
+    assert jobs["workspace-storage-metering"]["schedule"] == {"interval_seconds": 300}
+
+
+@pytest.mark.django_db(transaction=True)
 def test_scheduler_jobs_declared(normalized_manifest):
     jobs = normalized_manifest.get('scheduler_jobs') or []
     ids = {job['id'] for job in jobs}
@@ -343,11 +354,15 @@ def test_scheduler_jobs_declared(normalized_manifest):
         'gpu-low-utilization-alert-scan': 300,
         'allocation-leak-scan': 300,
         'queue-orphan-scan': 300,
+        'project-deletion-reconciler': 10,
+        'pending-cancellation-reconcile': 15,
     }
     by_id = {job['id']: job for job in jobs}
     for job_id, interval in scheduler_job_intervals.items():
         assert job_id in by_id, f'缺少调度器周期任务: {job_id}'
         assert by_id[job_id]['schedule']['interval_seconds'] == interval
+        if job_id in {'project-deletion-reconciler', 'pending-cancellation-reconcile'}:
+            assert by_id[job_id].get('single_instance') is True
     for job in jobs:
         sched = job['schedule']
         # 目前只使用按间隔触发的任务，尚未启用 cron 表达式
@@ -397,9 +412,9 @@ def test_storage_quota_within_limits(normalized_manifest):
 
 def test_no_forbidden_dependencies(manifest):
     deps = manifest.get('dependencies') or []
-    assert deps == [], (
-        'training-core 不应声明插件依赖；scheduler 页面桥接通过反向依赖 + scoped plugin_api 权限完成'
-    )
+    # SCM is optional: project-native repository capabilities are unavailable without it.
+    # No mandatory plugin dependency may be introduced.
+    assert deps == [{'id': 'scm-gitea', 'version': '>=0.1.0', 'optional': True}]
 
 
 def test_frontend_menu_sections_match_training_center(manifest):
@@ -1535,3 +1550,49 @@ def test_critical_http_api_routes_declared(manifest):
     }
     missing = critical - paths
     assert not missing, f'缺少关键 HTTP API 路由声明: {sorted(missing)}'
+
+
+def test_personal_quota_is_optional_dashboard_module_and_profile_slot():
+    manifest = effective_manifest()
+    assert 'frontend.dashboard' in {item['permission'] for item in manifest['permissions'] if isinstance(item, dict)}
+    entry, = [item for item in manifest['frontend'] if item.get('name') == 'PersonalQuotaCard']
+    assert entry['type'] == 'dashboard'
+    assert entry['entry'] == 'HostSlots/PersonalQuotaCard.vue'
+    assert entry['required_permission'] == 'plugin.training-core.project.read'
+    assert entry['props'] == {'embedded': True}
+    assert entry['dashboard']['moduleType'] == 'plugin.training-core.personal-quota'
+    assert entry['dashboard']['minW'] == 4 and entry['dashboard']['minH'] == 4
+    assert entry['dashboard']['defaultW'] == 6 and entry['dashboard']['defaultH'] == 4
+    quota_slots = [item for item in manifest['host_slots'] if item.get('name') == 'PersonalQuotaCard']
+    assert [slot['slot_id'] for slot in quota_slots] == ['user.profile.tabs']
+
+
+def test_personal_quota_dashboard_registry_accepts_only_opt_in_layout():
+    from unittest.mock import patch
+    from src.apps.dashboard.modules.registry import DashboardModuleRegistry
+    from src.apps.dashboard.modules.service import _default_layout_from_definitions, _sync_plugin_dashboard_modules
+    from src.apps.dashboard.modules.validation import DashboardValidationError, sanitize_layout
+    from src.apps.plugin.core.manager import plugin_manager
+
+    entry, = [item for item in effective_manifest()['frontend'] if item.get('name') == 'PersonalQuotaCard']
+    registry = plugin_manager.registry
+    dashboard_registry = DashboardModuleRegistry()
+    with patch.object(registry, '_frontend_components', {}), patch.object(registry, '_dashboard_modules', {}):
+        registry.register_frontend_component(
+            'training-core', entry['name'], entry['type'], entry['entry'], title=entry['title'],
+            icon=entry['icon'], props=entry['props'], dashboard=entry['dashboard'],
+            required_permission=entry['required_permission'],
+        )
+        with patch.object(registry, 'get_dashboard_modules', return_value=list(registry._dashboard_modules.values())):
+            _sync_plugin_dashboard_modules(dashboard_registry)
+    definition, = dashboard_registry.list_modules()
+    assert definition['component'] == 'plugin'
+    assert definition['requiredPermission'] == 'plugin.training-core.project.read'
+    assert definition['props'] == {'embedded': True}
+    assert _default_layout_from_definitions([definition], [])['modules'] == []
+    item = {'id': 'quota-1', 'moduleType': definition['moduleType'], 'x': 2, 'y': 1, 'w': 6, 'h': 4,
+            'displayMode': 'card', 'hidden': True, 'dataConfig': {}, 'displayConfig': {}}
+    saved, = sanitize_layout({'modules': [item]}, [definition], [], allow_missing=False, strict=True)['modules']
+    assert (saved['x'], saved['y'], saved['w'], saved['h'], saved['hidden']) == (2, 1, 6, 4, True)
+    with pytest.raises(DashboardValidationError):
+        sanitize_layout({'modules': [item]}, [], [], allow_missing=False, strict=True)

@@ -1,7 +1,8 @@
 """Host-facing callbacks for the SDK V3 scheduler cycle."""
 from __future__ import annotations
 
-from .pool_scope import PoolScope, node_key, pool_scope
+from .pool_scope import PoolScope, node_key, pool_scope, project_pool_scope
+from ...resource_pool_bindings import scoped_pool_slugs
 
 from collections.abc import Callable, Mapping
 
@@ -203,29 +204,19 @@ class SchedulerHostAdapterV3:
     ) -> tuple[tuple[str, ...], PoolScope | None]:
         scope = None
         online_nodes = self._online_nodes() if catalog is None else tuple(sorted(catalog))
-        pool_slug = _text(
-            payload.get("default_resource_pool_slug", ""),
-            field_name="default_resource_pool_slug",
-            maximum=64,
-            allow_empty=True,
-        )
-        if pool_slug:
-            pool = self._repository.get_resource_pool_by_slug(pool_slug)
-            if pool is None or not pool.enabled:
-                from .scheduler_preparation_v3 import JobNotDispatchableError
-
-                raise JobNotDispatchableError("项目默认资源池不可用")
-            scope = pool_scope(self._repository, pool.id)
+        slugs = scoped_pool_slugs(payload.get("default_resource_pool_slugs"), payload.get("default_resource_pool_slug", ""))
+        if slugs:
+            scope = project_pool_scope(self._repository, slugs)
             pool_nodes = scope.nodes
             online_nodes = tuple(node for node in online_nodes if node_key(node) in pool_nodes)
             if not online_nodes:
                 from .scheduler_preparation_v3 import JobNotDispatchableError
 
-                raise JobNotDispatchableError("项目默认资源池没有在线节点")
+                raise JobNotDispatchableError("项目已绑定资源池没有在线节点可用")
             if any(node_key(node) not in pool_nodes for node in constrained_nodes):
                 from .scheduler_preparation_v3 import JobNotDispatchableError
 
-                raise JobNotDispatchableError("节点约束不属于项目默认资源池")
+                raise JobNotDispatchableError("节点约束不属于项目已绑定资源池")
         return online_nodes, scope
 
     @staticmethod

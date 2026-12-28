@@ -1,4 +1,4 @@
-"""Agent 工具操作定义（原 training-agent-optimizer，2026-12 并入 training-core）。
+"""Agent 工具操作定义。
 
 只读与分析工具经宿主 Agent 工具模块注册；所有变更类工具一律审批门控，
 由 core 的 guard 执行器重放。模块 ID 随并入改为 ``training-core``，

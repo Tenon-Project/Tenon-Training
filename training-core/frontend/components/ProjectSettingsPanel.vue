@@ -11,8 +11,8 @@
       <v-progress-linear v-if="loading" indeterminate color="primary" :aria-label="t('training_core.common.loading')" />
       <template v-else>
       <div v-show="selected === 'resources'" class="project-settings__form">
-        <ProjectResourcePoolSettings v-if="canManageResourcePool" :project-id="projectId" :ready="projectReadable && canManageResourcePool" :active="active && selected === 'resources'" :binding="resourcePoolBinding" @updated="emit('resourcePoolUpdated', $event)" />
-        <slot name="resources" />
+        <ProjectResourcePoolSettings v-if="canManageResourcePool && !resourceFormIntegrated" :project-id="projectId" :ready="projectReadable && canManageResourcePool" :active="active && selected === 'resources'" :binding="resourcePoolBinding" @updated="emit('resourcePoolUpdated', $event)" />
+        <slot name="resources" :active="active && projectReadable && selected === 'resources'" />
       </div>
       <div v-show="selected === 'notifications'" class="project-settings__form">
         <ProjectNotificationPreferences :project-id="projectId" :ready="projectReadable" :active="active && selected === 'notifications'" @dirty="notificationDirty = $event" />
@@ -44,7 +44,7 @@ import ProjectWebhookSettings from './ProjectWebhookSettings.vue'
 import ProjectSecretSettings from './ProjectSecretSettings.vue'
 import { readComponentMeta, type PluginComponentLoaderHost } from '../utils/importComponents.ts'
 type SettingsGroup = string
-const props = defineProps<{ projectId: string; projectReadable: boolean; loading: boolean; active: boolean; canManageResourcePool: boolean; resourcePoolBinding: ProjectResourcePoolBinding | null; canManageWebhooks: boolean; canReadSecrets: boolean; canWriteSecrets: boolean }>()
+const props = defineProps<{ projectId: string; projectReadable: boolean; loading: boolean; active: boolean; canManageResourcePool: boolean; resourcePoolBinding: ProjectResourcePoolBinding | null; canManageWebhooks: boolean; canReadSecrets: boolean; canWriteSecrets: boolean; canReadResourceSettings?: boolean; resourceFormIntegrated?: boolean; resourceDirty?: boolean; resourceSaving?: boolean }>()
 type NavigationAction = (current: () => boolean, authorize: (path: string) => void) => Promise<void>
 const emit = defineEmits<{ resourcePoolUpdated: [ProjectResourcePoolBinding | null]; navigationGuard: [(action: NavigationAction) => Promise<void>] }>()
 const { t } = useTrainingI18n(), { confirm, hasPermission } = useTrainingApi(), route = useRoute(), router = useRouter()
@@ -81,7 +81,7 @@ watch([() => props.projectId, () => props.projectReadable, () => props.loading, 
 onUnmounted(() => { extensionGeneration++ })
 
 const groups = computed(() => [
-  ...(props.canManageResourcePool ? [{ value: 'resources' as const, icon: 'mdi-server-outline', title: t('training_core.projectDetail.settings.resources') }] : []),
+  ...(props.canManageResourcePool || props.canReadResourceSettings ? [{ value: 'resources' as const, icon: 'mdi-server-outline', title: t('training_core.projectDetail.settings.resources') }] : []),
   { value: 'notifications' as const, icon: 'mdi-bell-outline', title: t('training_core.projectDetail.settings.notifications') },
   ...(props.canManageWebhooks || props.canReadSecrets ? [{ value: 'integrations' as const, icon: 'mdi-connection', title: t('training_core.projectDetail.settings.integrations') }] : []),
   ...visibleExtensions.value.map(({ value, title, icon }) => ({ value, title, icon })),
@@ -99,7 +99,10 @@ async function allowNavigation(to: RouteLocationNormalized, from: RouteLocationN
   if (authorizedPath === to.path) { authorizedPath = null; return true }
   const next = resolve(to.query.settingsGroup)
   const leaving = to.path !== from.path || to.query.tab !== 'settings' || next !== selected.value
-  if (!leaving || !props.active || !props.projectReadable || props.loading || selected.value !== 'notifications' || !notificationDirty.value) return true
+  if (!leaving || !props.active || !props.projectReadable || props.loading) return true
+  if (selected.value === 'resources' && props.resourceSaving) return false
+  const dirty = selected.value === 'notifications' ? notificationDirty.value : selected.value === 'resources' && props.resourceDirty
+  if (!dirty) return true
   const generation = contextGeneration, serial = ++decisionSerial
   if (!pendingDecision) pendingDecision = confirm(t('training_core.projectDetail.settings.unsavedTitle'), t('training_core.projectDetail.settings.unsavedDescription'), 'warning')
   const decision = pendingDecision

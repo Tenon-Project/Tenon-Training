@@ -116,7 +116,7 @@
     </div>
 
     <section v-else-if="!loadError && items.length === 0" class="training-reports__empty">
-      <v-icon icon="mdi-file-document-outline" size="44" />
+      <StateIllustration name="no-experiment-reports" />
       <h2>{{ t('training_core.reportWorkspace.emptyTitle', '还没有实验报告') }}</h2>
       <p>{{ t('training_core.reportWorkspace.emptyDescription', '报告会从当前项目授权的实验、Run 和指标快照生成。') }}</p>
       <v-btn v-if="canWrite" color="primary" prepend-icon="mdi-file-plus" @click="openGenerateDialog">
@@ -289,6 +289,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { formatDistinctRunDisplayName, formatRunDisplayName } from './utils/runTracking.ts'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'

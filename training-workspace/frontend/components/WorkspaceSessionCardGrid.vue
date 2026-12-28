@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import type { SessionRow, WorkspaceTelemetryItem } from '../types/workspaceSession.ts'
 import type { useWorkspaceSessionPresentation } from '../composables/useWorkspaceSessionPresentation.ts'
 import type { WorkspaceSessionAction } from './WorkspaceSessionTable.vue'
@@ -125,7 +126,7 @@ function hasWriteMenuItems(item: SessionRow): boolean {
 <template>
   <div v-if="!items.length" class="workspace-cards__empty">
     <v-card variant="outlined" class="workspace-cards__empty-card">
-      <v-icon icon="mdi-filter-off-outline" size="34" class="text-medium-emphasis mb-2" />
+      <StateIllustration name="no-search-results" :width="128" />
       <div class="text-body-2 text-medium-emphasis">
         {{ t('training_workspace.manager.table.noResults', '没有匹配的编辑会话。') }}
       </div>
@@ -396,7 +397,7 @@ function hasWriteMenuItems(item: SessionRow): boolean {
   flex-direction: column;
   gap: 12px;
   padding: 14px 16px;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: none;
 }
 .workspace-card:hover {
   border-color: rgba(var(--v-theme-primary), .36);

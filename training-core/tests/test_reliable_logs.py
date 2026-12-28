@@ -47,8 +47,8 @@ class Ports:
             self.immutable_read(key,digest,size); del self.objects[key]
         self.tombstones[key]=(digest,size)
         return {'status':'tombstoned'}
-    def deps(self):
-        return LogIngestDependencies(
+    def deps(self, dependency_type=LogIngestDependencies):
+        return dependency_type(
             storage_read=lambda key,limit:self.objects.get(key,b''),
             storage_write=self.write,storage_delete=lambda key:self.objects.pop(key,None),
             enqueue_observability=lambda *a:None,push_log=lambda *a:self.pushes.append(a),

@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -32,6 +33,7 @@ from .managed_volume_contracts import (
     ManagedVolumeLayout,
 )
 from .runtime import WorkspaceVolumeMount
+from .restricted_tmp_mount import verify_agent_alias
 
 
 _VOLUME_EXECUTOR = ThreadPoolExecutor(
@@ -319,6 +321,7 @@ class WorkspaceVolumeController:
         except (ManagedVolumeBackendError, ManagedVolumeContractError) as error:
             raise VolumeFenceError(str(error)) from error
         workspace_path = attachment.mount_path
+        runtime_tmp = None
         try:
             if recovery:
                 pass  # 恢复会话原样挂载，禁止初始化任何用户路径。
@@ -333,6 +336,19 @@ class WorkspaceVolumeController:
                     spec.volume.uid,
                     spec.volume.gid,
                 )
+            if not recovery:
+                runtime_tmp = self._managed_backend.prepare_runtime_tmp(
+                    workspace_id, writer_epoch=fencing_epoch,
+                )
+                if runtime_tmp is None:
+                    logging.getLogger(__name__).info(
+                        "Workspace runtime /tmp uses secure tmpfs fallback: restricted HOME bind unavailable"
+                    )
+                else:
+                    expected = self._layout.control_root / "runtime-tmp" / workspace_id
+                    if runtime_tmp != expected:
+                        raise VolumeFenceError("workspace tmp control path differs")
+                    verify_agent_alias(workspace_path, runtime_tmp)
         except BaseException:
             try:
                 self._managed_backend.detach(
@@ -350,6 +366,7 @@ class WorkspaceVolumeController:
             writer_epoch=fencing_epoch,
             docker_volume_name=attachment.docker_volume_name,
             cache_hit=cache_hit,
+            runtime_tmp_path="" if runtime_tmp is None else str(runtime_tmp),
         )
 
     def _release_writer(self, workspace_id: str, fencing_epoch: int) -> None:

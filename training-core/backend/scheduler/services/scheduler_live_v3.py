@@ -226,6 +226,14 @@ def promote_dispatched_job_running(
         return False
 
 
+def _queue_display_snapshot(repository):
+    try:
+        return {entry.job_id: (entry.state, entry.priority, entry.attempts, entry.last_error)
+                for entry in repository.list_management_queue_entries()}
+    except Exception:
+        return None
+
+
 def run_scheduler_tick_v3(
     plugin: object,
     payload: object = None,
@@ -240,6 +248,7 @@ def run_scheduler_tick_v3(
     if core_call is None:
         from .. import call_training_core as core_call
     repository = SchedulerDataRepository(plugin.ctx.data)
+    queue_before = _queue_display_snapshot(repository)
     adapter = SchedulerHostAdapterV3(
         plugin,
         repository,
@@ -275,6 +284,19 @@ def run_scheduler_tick_v3(
                 exec_handle_id=item.receipt.exec_handle_id,
                 runner_kind=item.receipt.runner_kind,
             )
+    # Piggyback the real scheduler mutation cycle, not a separate polling job.
+    # Only stable visible data changes justify events; wait-time ticking does not.
+    if queue_before is not None:
+        try:
+            queue_after = _queue_display_snapshot(repository)
+            if queue_after is not None:
+                changed = {job for job in queue_before.keys() | queue_after.keys()
+                           if queue_before.get(job) != queue_after.get(job)}
+                if changed:
+                    from ...services.queue_realtime_stream import publish_queue_job_updates
+                    publish_queue_job_updates(changed)
+        except Exception:
+            pass
     preparation = result.preparation.counts
     delivery = result.delivery.counts
     return {

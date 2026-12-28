@@ -17,7 +17,7 @@ from backend.model_definitions import DATABASE_MODELS_BY_NAME
 
 
 OWNER_ID = 7
-_MODELS = ('Project', 'CodeRepository', 'CodeSnapshot', 'CodeUploadPackage')
+_MODELS = ('ProjectDeletionIntent', 'Project', 'CodeRepository', 'CodeSnapshot', 'CodeUploadPackage')
 
 
 def _model_defaults(model) -> dict:

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import CvatConnectionCard from './components/CvatConnectionCard.vue'
@@ -349,7 +350,7 @@ watch(projectId, () => {
     </section>
 
     <div v-else-if="!connections.length && props.embedded" class="cvat-settings-empty text-medium-emphasis">
-      <v-icon icon="mdi-vector-polygon" size="28" />
+      <StateIllustration name="no-cvat-connections" :width="112" />
       <span>{{ t('training_cvat.connections.filters.emptyTitle', '暂无 CVAT 连接') }}</span>
     </div>
     <section v-else-if="!connections.length" class="cvat-onboarding-panel" aria-labelledby="cvat-onboarding-title">
@@ -409,7 +410,7 @@ watch(projectId, () => {
       </div>
 
       <div v-if="!filteredConnections.length" class="cvat-filter-empty" role="status">
-        <v-icon icon="mdi-filter-off-outline" size="36" color="secondary" class="mb-2" />
+        <StateIllustration name="no-search-results" :width="136" />
         <div class="text-subtitle-1">{{ t('training_cvat.connections.filters.emptyTitle', '没有匹配的连接') }}</div>
         <div class="text-body-2 text-medium-emphasis mb-3">{{ t('training_cvat.connections.filters.emptyDescription', '调整搜索词或状态筛选后重试。') }}</div>
         <v-btn variant="tonal" @click="clearFilters">{{ t('training_cvat.connections.filters.clear', '重置') }}</v-btn>
@@ -578,7 +579,7 @@ watch(projectId, () => {
 .cvat-connections--embedded .cvat-page-header { margin-bottom: 12px !important; align-items: center; gap: 12px; flex-wrap: wrap; }
 .cvat-connections--embedded :deep(.v-btn) { min-height: 32px; }
 .cvat-connections--embedded .cvat-filter-toolbar { padding: 12px; }
-.cvat-settings-empty { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 112px; }
+.cvat-settings-empty { display: flex; flex-direction: column; padding: 20px 12px; align-items: center; justify-content: center; gap: 10px; min-height: 112px; }
 @container cvat-settings (max-width: 760px) {
   .cvat-connections--embedded :deep(.cvat-connections__table) { display: none; }
   .cvat-connections--embedded .cvat-connections__mobile-list { display: grid; }

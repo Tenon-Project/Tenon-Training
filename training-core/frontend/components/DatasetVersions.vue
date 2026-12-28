@@ -38,9 +38,7 @@
       </div>
       <div v-else-if="versions.length === 0" class="dataset-versions__body">
         <div class="dataset-versions__empty">
-          <span class="dataset-versions__empty-icon" aria-hidden="true">
-            <v-icon icon="mdi-package-variant" size="22" color="primary" />
-          </span>
+          <StateIllustration name="no-datasets" :width="130" />
           <p class="dataset-versions__empty-text">{{ t('training_core.datasetVersions.empty', '此数据集还没有版本数据') }}</p>
         </div>
       </div>
@@ -151,6 +149,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
@@ -372,22 +371,9 @@ onBeforeUnmount(() => { ++loadSerial })
   justify-content: center;
   gap: 10px;
   padding: 40px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.22);
-  border-radius: 8px;
-  background: rgba(var(--v-theme-surface-variant), 0.1);
   text-align: center;
   font-size: 13px;
   color: rgba(var(--v-theme-on-surface), 0.66);
-}
-
-.dataset-versions__empty-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-primary), 0.1);
 }
 
 .dataset-versions__empty-text {

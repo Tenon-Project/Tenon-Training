@@ -1,11 +1,14 @@
-export function groupUploadFiles<T extends { file: { size: number } }>(files: readonly T[], chunkBytes: number): T[][] {
+export function groupUploadFiles<T extends { file: { size: number } }>(files: readonly T[], chunkBytes: number, advertisedFileLimit?: number): T[][] {
   if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) throw new Error('上传分块参数无效，请重试')
+  // 兼容未公布上限的旧后端；新后端支持 64 个文件、128 个分片。
+  const fileLimit = typeof advertisedFileLimit === 'number' && Number.isSafeInteger(advertisedFileLimit) && advertisedFileLimit >= 16 && advertisedFileLimit <= 64
+    ? advertisedFileLimit : 16
   const batches: T[][] = []
   let batch: T[] = [], chunks = 0
   for (const file of files) {
     const count = Math.max(1, Math.ceil(file.file.size / chunkBytes))
     if (count > 128) throw new Error('文件过大，请拆分后上传')
-    if (batch.length >= 16 || chunks + count > 128) {
+    if (batch.length >= fileLimit || chunks + count > 128) {
       batches.push(batch); batch = []; chunks = 0
     }
     batch.push(file); chunks += count
@@ -62,4 +65,30 @@ export async function runDatasetUploadPipeline<TItem, TChunk>(items: readonly TI
   } finally {
     options.signal?.removeEventListener('abort', externalAbort)
   }
+}
+
+export interface DirectoryPack {
+  id: string
+  paths: string[]
+  size_bytes: number
+  upload_required: boolean
+}
+
+export function resolveDirectoryPacks<T extends { path: string; file: { size: number }; skipUpload?: boolean }>(packs: readonly DirectoryPack[], entries: readonly T[]) {
+  const local = new Map(entries.map(entry => [entry.path, entry]))
+  const packedPaths = new Set<string>()
+  const groups = packs.map(pack => {
+    if (!/^[a-f0-9]{64}$/.test(pack.id)) throw new Error('上传文件包清单无效')
+    const parts = pack.paths.map(path => {
+      const entry = local.get(path)
+      if (!entry || packedPaths.has(path)) throw new Error('上传文件包清单无效')
+      packedPaths.add(path)
+      return entry
+    })
+    const size = parts.reduce((sum, entry) => sum + entry.file.size, 0)
+    if (!parts.length || parts.length > 512 || size !== pack.size_bytes || size > 4 * 1024 * 1024 || parts.some(entry => entry.file.size > 64 * 1024)) throw new Error('上传文件包大小无效')
+    if (!pack.upload_required && parts.some(entry => !entry.skipUpload)) throw new Error('上传文件包状态无效')
+    return { pack, parts }
+  })
+  return { groups, packedPaths }
 }

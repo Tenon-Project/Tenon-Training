@@ -148,10 +148,10 @@ def test_launch_dispatches_create_then_start(in_memory_cache):
             "req-start": [{"status": "completed", "result": {"ok": True}}],
         },
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
     rec["published"].clear()
 
-    exec_handle = do_launch(prep.handle_id, deps)
+    exec_handle = do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
     assert exec_handle.container_id == "c-xyz"
     assert exec_handle.node_uuid == "node-uuid-1"
     assert exec_handle.job_id == "job-abc-001"
@@ -161,12 +161,13 @@ def test_launch_dispatches_create_then_start(in_memory_cache):
 
     state = state_cache.load_exec_state(exec_handle.handle_id)
     assert state["container_id"] == "c-xyz"
-    assert state["last_known_state"] == "running"
+    assert state["last_known_state"] == "preparing"
+    assert state["launch_phase"] == "started"
 
     assert state_cache.load_prep_state(prep.handle_id) is None
 
     names = [n for n, _ in rec["published"]]
-    assert "runner.exec.state_changed" in names
+    assert names == []
 
 
 def test_v3_launch_defers_running_event_until_scheduler_commit(in_memory_cache):
@@ -244,34 +245,16 @@ def test_formal_docker_preparation_logs_only_confirmed_rpc_results(in_memory_cac
     assert "private-url-secret" not in str(events)
 
 
-def test_v1_launch_keeps_active_registry_failure_observable(
-    in_memory_cache,
-    monkeypatch,
-):
-    from backend.services import monitor
-    from backend.services.lifecycle import do_launch, do_prepare
+def test_v1_launch_rejected_before_node_dispatch(in_memory_cache):
+    from backend.services.lifecycle import DockerDispatchError, do_launch, do_prepare
+    from backend.services import state_cache
 
-    deps, _ = _make_deps(
-        dispatch_responses=[
-            {"request_id": "req-create", "status": "dispatched"},
-            {"request_id": "req-start", "status": "dispatched"},
-        ],
-        result_responses={
-            "req-create": [
-                {"status": "completed", "result": {"container_id": "c-v1"}}
-            ],
-            "req-start": [{"status": "completed", "result": {"ok": True}}],
-        },
-    )
+    deps, rec = _make_deps(dispatch_responses=[])
     prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    monkeypatch.setattr(
-        monitor,
-        "add_active_exec",
-        lambda _handle_id: (_ for _ in ()).throw(RuntimeError("active registry down")),
-    )
-
-    with pytest.raises(RuntimeError, match="active registry down"):
+    with pytest.raises(DockerDispatchError, match="必须通过正式 V3 派发"):
         do_launch(prep.handle_id, deps)
+    assert rec["dispatch_calls"] == []
+    assert state_cache.load_exec_state(prep.handle_id) is None
 
 
 def test_launch_accepts_node_container_summary_id(in_memory_cache):
@@ -290,9 +273,9 @@ def test_launch_accepts_node_container_summary_id(in_memory_cache):
             "req-start": [{"status": "completed", "result": {"ok": True}}],
         },
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
 
-    exec_handle = do_launch(prep.handle_id, deps)
+    exec_handle = do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
 
     assert exec_handle.container_id == "container-from-node-summary"
     start_call = rec["dispatch_calls"][-1]
@@ -337,11 +320,11 @@ def test_launch_publishes_resolved_service_endpoints(in_memory_cache):
     prep = do_prepare(
         make_job_spec(service_endpoints=(endpoint,), timeout_seconds=0),
         make_allocation(),
-        deps,
+        deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64,
     )
     rec["published"].clear()
 
-    exec_handle = do_launch(prep.handle_id, deps)
+    exec_handle = do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
 
     assert exec_handle.service_endpoints == ({
         "name": "ide",
@@ -350,9 +333,11 @@ def test_launch_publishes_resolved_service_endpoints(in_memory_cache):
         "host_port": 31000,
         "base_path": "/api/plugins/training-core/workspaces/ws-1/proxy/",
     },)
-    state_events = [payload for name, payload in rec["published"] if name == "runner.exec.state_changed"]
-    assert state_events[-1]["node_uuid"] == "node-uuid-1"
-    assert state_events[-1]["service_endpoints"] == list(exec_handle.service_endpoints)
+    from backend.services import state_cache
+    saved = state_cache.load_exec_state(exec_handle.handle_id)
+    assert saved["node_uuid"] == "node-uuid-1"
+    assert saved["service_endpoints"] == list(exec_handle.service_endpoints)
+    assert rec["published"] == []  # Scheduler has not registered the execution yet.
 
 
 def test_launch_with_secret_refs_fails_closed_when_runtime_payload_missing(in_memory_cache):
@@ -364,7 +349,7 @@ def test_launch_with_secret_refs_fails_closed_when_runtime_payload_missing(in_me
         env_vars=(("HF_TOKEN", "hf_runtime_token"),),
         secret_refs=("HF_TOKEN",),
     )
-    prep = do_prepare(job, make_allocation(), deps)
+    prep = do_prepare(job, make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
     cached = state_cache.load_prep_state(prep.handle_id)
     assert "hf_runtime_token" not in str(cached)
     cached_env = {item["key"]: item["value"] for item in cached["spec"]["env"]}
@@ -374,7 +359,7 @@ def test_launch_with_secret_refs_fails_closed_when_runtime_payload_missing(in_me
     lifecycle._RUNTIME_LAUNCH_SPECS.clear()
 
     with pytest.raises(DockerDispatchError, match="runtime Secret payload missing"):
-        do_launch(prep.handle_id, deps)
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
     assert rec["dispatch_calls"] == []
 
 
@@ -395,15 +380,15 @@ def test_launch_polling_until_completed(in_memory_cache):
             "req-start": [{"status": "completed", "result": {}}],
         },
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    exec_handle = do_launch(prep.handle_id, deps)
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    exec_handle = do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
     assert exec_handle.container_id == "c-1"
     create_polls = [r for r in rec["result_calls"] if r["request_id"] == "req-create"]
     assert len(create_polls) >= 3
 
 
 def test_launch_timeout_raises(in_memory_cache):
-    from backend.services.lifecycle import DockerDispatchError, LifecycleDeps, do_launch, do_prepare
+    from backend.services.lifecycle import DockerDispatchError, DockerDispatchUncertainError, LifecycleDeps, do_launch, do_prepare
 
     # Build deps with a clock that keeps advancing past the timeout.
     now = [1000.0]
@@ -428,13 +413,19 @@ def test_launch_timeout_raises(in_memory_cache):
         sleep=lambda s: None,
         clock=clock,
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), base_deps)
-    with pytest.raises(DockerDispatchError, match="timeout"):
-        do_launch(prep.handle_id, deps)
+    prep = do_prepare(make_job_spec(), make_allocation(), base_deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    with pytest.raises(DockerDispatchUncertainError, match="formal create and cleanup unconfirmed") as caught:
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
+    cause = caught.value.__cause__
+    details = []
+    while cause is not None:
+        details.append(f"{type(cause).__name__}: {cause}")
+        cause = cause.__cause__
+    assert 'timeout' in " | ".join(details)
 
 
 def test_launch_failed_result_raises(in_memory_cache):
-    from backend.services.lifecycle import DockerDispatchError, do_launch, do_prepare
+    from backend.services.lifecycle import DockerDispatchError, DockerDispatchUncertainError, do_launch, do_prepare
 
     deps, _rec = _make_deps(
         dispatch_responses=[{"request_id": "req-create"}],
@@ -442,40 +433,44 @@ def test_launch_failed_result_raises(in_memory_cache):
             "req-create": [{"status": "completed", "result": {"ok": False, "message": "no image"}}],
         },
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    with pytest.raises(DockerDispatchError, match="no image"):
-        do_launch(prep.handle_id, deps)
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    with pytest.raises(DockerDispatchUncertainError, match="formal create and cleanup unconfirmed") as caught:
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
+    cause = caught.value.__cause__
+    details = []
+    while cause is not None:
+        details.append(f"{type(cause).__name__}: {cause}")
+        cause = cause.__cause__
+    assert 'no image' in " | ".join(details)
 
 
-def test_launch_start_failure_rolls_back_created_container(in_memory_cache):
-    """When docker create succeeds but start fails, the created container
-    must be removed (docker rm --force) to avoid leaking on the node.
+def test_formal_launch_start_failure_preserves_container_for_signed_recovery(in_memory_cache):
+    """A formal start may have succeeded remotely; keep exact evidence for recovery.
     """
-    from backend.services.lifecycle import DockerDispatchError, do_launch, do_prepare
+    from backend.services.lifecycle import DockerDispatchUncertainError, do_launch, do_prepare
+    from backend.services import state_cache
 
     deps, rec = _make_deps(
         dispatch_responses=[
             {"request_id": "req-create"},   # create succeeds
             {"request_id": "req-start"},    # start fails
-            {"request_id": "req-remove"},   # rollback rm
         ],
         result_responses={
             "req-create": [{"status": "completed", "result": {"container_id": "c-leak"}}],
             "req-start": [{"status": "completed", "result": {"ok": False, "message": "OOM killed"}}],
-            "req-remove": [{"status": "completed", "result": {}}],
         },
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    with pytest.raises(DockerDispatchError, match="OOM killed"):
-        do_launch(prep.handle_id, deps)
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    with pytest.raises(DockerDispatchUncertainError, match="保留实际容器和日志") as caught:
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
 
-    ops = [(c["resource"], c["operation"]) for c in rec["dispatch_calls"]]
-    assert ("container", "remove") in ops, (
-        f"expected container/remove rollback after start failure, got ops={ops}"
-    )
-    remove_call = rec["dispatch_calls"][ops.index(("container", "remove"))]
-    assert remove_call["payload"]["container_id"] == "c-leak"
-    assert remove_call["payload"]["force"] is True
+    assert "OOM killed" in str(caught.value.__cause__)
+    assert [(c["resource"], c["operation"]) for c in rec["dispatch_calls"]] == [
+        ("container", "create"), ("container", "start")
+    ]
+    state = state_cache.load_exec_state(prep.handle_id)
+    assert state["container_id"] == "c-leak"
+    assert state["launch_phase"] == "start_uncertain"
 
 
 def test_launch_missing_prep_raises(in_memory_cache):
@@ -486,11 +481,23 @@ def test_launch_missing_prep_raises(in_memory_cache):
         do_launch("nonexistent-handle", deps)
 
 
-def _setup_launched(in_memory_cache, deps):
-    """Helper: prepare + launch then return exec_handle for follow-up tests."""
-    from backend.services.lifecycle import do_launch, do_prepare
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    return do_launch(prep.handle_id, deps)
+def _restore_existing_legacy_execution(in_memory_cache, deps):
+    """Seed an old execution receipt; the legacy creation path is no longer allowed."""
+    from backend.services import state_cache
+    from backend.services.docker_spec import build_docker_run_spec
+    from backend.services.lifecycle import ExecHandleData
+
+    job = make_job_spec()
+    spec = build_docker_run_spec(job, make_allocation()).to_node_payload()
+    handle = ExecHandleData("legacy-restored-exec", "c-1", "node-uuid-1", job.job_id, 1000)
+    state_cache.save_exec_state(handle.handle_id, {
+        "handle_id": handle.handle_id, "container_id": handle.container_id,
+        "node_uuid": handle.node_uuid, "job_id": handle.job_id,
+        "project_id": job.project_id, "actor_context": dict(deps.actor_context),
+        "started_at_ms": handle.started_at_ms, "last_known_state": "running",
+        "exit_code": None, "spec": spec, "service_endpoints": [],
+    })
+    return handle
 
 
 def test_signal_term_dispatches_stop(in_memory_cache):
@@ -498,15 +505,15 @@ def test_signal_term_dispatches_stop(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-stop"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     do_signal(exec_handle.handle_id, "TERM", deps)
     last = rec["dispatch_calls"][-1]
     assert (last["resource"], last["operation"]) == ("container", "stop")
@@ -518,15 +525,15 @@ def test_signal_kill_dispatches_kill(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-kill"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     do_signal(exec_handle.handle_id, "KILL", deps)
     last = rec["dispatch_calls"][-1]
     assert (last["resource"], last["operation"]) == ("container", "kill")
@@ -537,15 +544,15 @@ def test_signal_pause_dispatches_pause(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-pause"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     do_signal(exec_handle.handle_id, "PAUSE", deps)
     last = rec["dispatch_calls"][-1]
     assert (last["resource"], last["operation"]) == ("container", "pause")
@@ -556,15 +563,15 @@ def test_signal_resume_dispatches_unpause(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-resume"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     do_signal(exec_handle.handle_id, "RESUME", deps)
     last = rec["dispatch_calls"][-1]
     assert (last["resource"], last["operation"]) == ("container", "unpause")
@@ -591,12 +598,12 @@ def test_signal_on_already_terminal_state_is_idempotent(in_memory_cache):
     from backend.services import state_cache
 
     deps, rec = _make_deps(dispatch_responses=[
-        {"request_id": "req-create"},
-        {"request_id": "req-start"},
+
+
     ], result_responses={
-        "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
     })
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     state_cache.update_exec_state(exec_handle.handle_id, last_known_state="completed")
     rec["dispatch_calls"].clear()
     do_signal(exec_handle.handle_id, "TERM", deps)
@@ -608,18 +615,18 @@ def test_signal_absorbs_no_such_container_error(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-stop"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
             "req-stop": [{"status": "completed", "result": {
                 "ok": False, "message": "No such container: c-1",
             }}],
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     do_signal(exec_handle.handle_id, "TERM", deps)
 
 
@@ -629,14 +636,14 @@ def test_probe_uses_cached_terminal_state_without_dispatch(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     state_cache.update_exec_state(
         exec_handle.handle_id, last_known_state="completed", exit_code=0,
     )
@@ -652,12 +659,12 @@ def test_probe_dispatches_inspect_for_running(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-inspect"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
             "req-inspect": [{"status": "completed", "result": {
                 "State": {
                     "Status": "exited",
@@ -669,8 +676,8 @@ def test_probe_dispatches_inspect_for_running(in_memory_cache):
             }}],
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
-    rec["dispatch_calls"].clear()  # drop create+start
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
+    assert rec["dispatch_calls"] == []
     result = do_probe(exec_handle.handle_id, deps)
     assert result["state"] == "completed"
     assert result["exit_code"] == 0
@@ -692,15 +699,15 @@ def test_cleanup_removes_container_and_clears_cache(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-rm"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     do_cleanup(exec_handle.handle_id, retain_artifacts=True, deps=deps)
     last = rec["dispatch_calls"][-1]
     assert (last["resource"], last["operation"]) == ("container", "remove")
@@ -723,15 +730,15 @@ def test_cleanup_retain_artifacts_skips_workspace_remove(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-rm"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     do_cleanup(exec_handle.handle_id, retain_artifacts=True, deps=deps)
     assert not any(
         call["resource"] == "workspace"
@@ -744,16 +751,16 @@ def test_cleanup_without_retain_removes_managed_workspace(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-rm"},
             {"request_id": "req-workspace"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     do_cleanup(exec_handle.handle_id, retain_artifacts=False, deps=deps)
     workspace_call = rec["dispatch_calls"][-1]
     assert (workspace_call["resource"], workspace_call["operation"]) == (
@@ -769,20 +776,20 @@ def test_cleanup_workspace_rejection_publishes_failed_event(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-rm"},
             {"request_id": "req-workspace"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
             "req-workspace": [{
                 "status": "completed",
                 "result": {"ok": False, "message": "permission denied"},
             }],
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     rec["published"].clear()
 
     do_cleanup(exec_handle.handle_id, retain_artifacts=False, deps=deps)
@@ -803,17 +810,17 @@ def test_cleanup_workspace_failure_publishes_failed_event(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-rm"},
             {},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
         },
     )
 
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     rec["published"].clear()
 
     do_cleanup(exec_handle.handle_id, retain_artifacts=False, deps=deps)
@@ -924,16 +931,16 @@ def test_collect_logs_returns_data_chunk(in_memory_cache):
 
     deps, rec = _make_deps(
         dispatch_responses=[
-            {"request_id": "req-create"},
-            {"request_id": "req-start"},
+
+
             {"request_id": "req-logs"},
         ],
         result_responses={
-            "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
+
             "req-logs": [{"status": "completed", "result": {"data": b"abc"}}],
         },
     )
-    exec_handle = _setup_launched(in_memory_cache, deps)
+    exec_handle = _restore_existing_legacy_execution(in_memory_cache, deps)
     chunk = do_collect_logs(exec_handle.handle_id, since_offset=0, deps=deps)
     assert chunk["stream"] == "stdout"
     assert chunk["data"] == b"abc"
@@ -963,7 +970,7 @@ def test_launch_failed_status_preserves_node_message(in_memory_cache):
     节点给出的真实原因（镜像缺失、参数非法…）全部丢失，线上只剩一句
     ``docker container.create unexpected status: 'failed'``。
     """
-    from backend.services.lifecycle import DockerDispatchError, do_launch, do_prepare
+    from backend.services.lifecycle import DockerDispatchError, DockerDispatchUncertainError, do_launch, do_prepare
 
     deps, _rec = _make_deps(
         dispatch_responses=[{"request_id": "req-create"}],
@@ -974,9 +981,15 @@ def test_launch_failed_status_preserves_node_message(in_memory_cache):
             }],
         },
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    with pytest.raises(DockerDispatchError, match="no such image"):
-        do_launch(prep.handle_id, deps)
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    with pytest.raises(DockerDispatchUncertainError, match="formal create and cleanup unconfirmed") as caught:
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
+    cause = caught.value.__cause__
+    details = []
+    while cause is not None:
+        details.append(f"{type(cause).__name__}: {cause}")
+        cause = cause.__cause__
+    assert 'no such image' in " | ".join(details)
 
 
 def test_v3_launch_node_disconnect_is_uncertain_not_rejected(in_memory_cache):
@@ -1005,13 +1018,19 @@ def test_v3_launch_node_disconnect_is_uncertain_not_rejected(in_memory_cache):
             }],
         },
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    with pytest.raises(DockerDispatchUncertainError, match="节点断开"):
-        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-v3-disconnect")
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    with pytest.raises(DockerDispatchUncertainError, match="formal create and cleanup unconfirmed") as caught:
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
+    cause = caught.value.__cause__
+    details = []
+    while cause is not None:
+        details.append(f"{type(cause).__name__}: {cause}")
+        cause = cause.__cause__
+    assert '节点断开' in " | ".join(details)
 
 
-def test_v3_launch_business_rejection_stays_compensable(in_memory_cache):
-    """节点明确拒绝（镜像不存在等）仍按确定性失败处理，可安全重试。"""
+def test_formal_business_rejection_requires_cleanup_evidence(in_memory_cache):
+    """即使节点业务拒绝，也不能证明已准备的工作目录完全回收；保留恢复证据。"""
     from backend.services.lifecycle import (
         DockerDispatchError,
         DockerDispatchUncertainError,
@@ -1028,10 +1047,15 @@ def test_v3_launch_business_rejection_stays_compensable(in_memory_cache):
             }],
         },
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    with pytest.raises(DockerDispatchError, match="no image") as excinfo:
-        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-v3-rejected")
-    assert not isinstance(excinfo.value, DockerDispatchUncertainError)
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    with pytest.raises(DockerDispatchUncertainError, match="formal create and cleanup unconfirmed") as caught:
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
+    cause = caught.value.__cause__
+    details = []
+    while cause is not None:
+        details.append(f"{type(cause).__name__}: {cause}")
+        cause = cause.__cause__
+    assert 'no image' in " | ".join(details)
 
 
 def test_launch_timeout_uncertain_carries_cause_type(in_memory_cache):
@@ -1065,9 +1089,15 @@ def test_launch_timeout_uncertain_carries_cause_type(in_memory_cache):
         sleep=lambda s: None,
         clock=clock,
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), base_deps)
-    with pytest.raises(DockerDispatchUncertainError, match="DockerDispatchError"):
-        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-v3-timeout")
+    prep = do_prepare(make_job_spec(), make_allocation(), base_deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    with pytest.raises(DockerDispatchUncertainError, match="formal create and cleanup unconfirmed") as caught:
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
+    cause = caught.value.__cause__
+    details = []
+    while cause is not None:
+        details.append(f"{type(cause).__name__}: {cause}")
+        cause = cause.__cause__
+    assert 'DockerDispatchError' in " | ".join(details)
 
 
 def test_launch_unknown_poll_error_still_uncertain(in_memory_cache):
@@ -1094,6 +1124,12 @@ def test_launch_unknown_poll_error_still_uncertain(in_memory_cache):
         get_node_operation_result=exploding_result,
         publish_event=base_deps.publish_event,
     )
-    prep = do_prepare(make_job_spec(), make_allocation(), deps)
-    with pytest.raises(DockerDispatchUncertainError, match="结果不确定"):
-        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-v3-probe")
+    prep = do_prepare(make_job_spec(), make_allocation(), deps, handle_id="dispatch-" + "a" * 64, dispatch_id="a" * 64, request_digest="b" * 64)
+    with pytest.raises(DockerDispatchUncertainError, match="formal create and cleanup unconfirmed") as caught:
+        do_launch(prep.handle_id, deps, exec_handle_id="dispatch-" + "a" * 64)
+    cause = caught.value.__cause__
+    details = []
+    while cause is not None:
+        details.append(f"{type(cause).__name__}: {cause}")
+        cause = cause.__cause__
+    assert 'transport collapsed' in " | ".join(details)

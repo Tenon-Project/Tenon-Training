@@ -117,6 +117,21 @@ def test_project_delete_claim_and_real_lifecycle_are_idempotent_and_wait_for_acc
         ordered.append("terminal-zero")
         proof = {key: payload[key] for key in ("workspace_id", "project_id", "user_id", "allocation_id", "generation", "measured_at")} | payload["deletion_receipt"]
         assert terminal_storage.verify_receipt(proof, plugin=plugin)["confirmed"] is True
+        from backend.exceptions import WorkspaceForbidden
+        # Prove the real persisted receipt cannot be borrowed or fabricated.
+        for key in ("workspace_id", "project_id", "operation_id", "reservation_id", "allocation_id"):
+            with pytest.raises(WorkspaceForbidden):
+                terminal_storage.verify_receipt(proof | {key: str(uuid4())}, plugin=plugin)
+        for key, invalid in (("user_id", proof["user_id"] + 1),
+                             ("generation", proof["generation"] + 1),
+                             ("volume_ref", f"workspace-volume://{uuid4()}"),
+                             ("measured_at", "2001-01-01T00:00:00+00:00")):
+            with pytest.raises(WorkspaceForbidden):
+                terminal_storage.verify_receipt(proof | {key: invalid}, plugin=plugin)
+        with monkeypatch.context() as untrusted:
+            untrusted.setattr(terminal_storage, "get_caller_plugin_id", lambda: "other-plugin")
+            with pytest.raises(WorkspaceForbidden):
+                terminal_storage.verify_receipt(proof, plugin=plugin)
         return {"accepted": True, "stale": False, "generation": payload["generation"], "quota_state": "within_limit", "replayed": False}
     def release_allocation(actor, payload):
         ordered.append("release")
@@ -160,6 +175,11 @@ def test_unapproved_and_cross_project_are_denied_before_mutation(monkeypatch, wo
     with pytest.raises(WorkspaceForbidden):
         service.reclaim_project(request, plugin=plugin, resolve_absence=_absent, dispatch=lambda _: pytest.fail("untrusted"))
     monkeypatch.setattr(service, "get_caller_plugin_id", lambda: "training-core")
+    with monkeypatch.context() as wrong_actor:
+        wrong_actor.setattr(service, "get_actor_user_id", lambda default=None: 999)
+        with pytest.raises(WorkspaceForbidden):
+            service.reclaim_project(request, plugin=plugin, resolve_absence=_absent,
+                                    dispatch=lambda _: pytest.fail("wrong approved requester"))
     monkeypatch.setattr(service, "get_invocation_project_ids", lambda: (str(uuid4()),))
     with pytest.raises(WorkspaceForbidden):
         service.reclaim_project(request, plugin=plugin, resolve_absence=_absent, dispatch=lambda _: pytest.fail("cross-project"))
@@ -269,6 +289,28 @@ def test_failed_workspace_delete_requires_fresh_approval_and_can_be_retried(monk
     tasks.clear()
     assert service.reclaim_project(second, plugin=plugin, resolve_absence=_absent, dispatch=tasks.append)["state"] == "pending"
     assert tasks[0]["operation_id"] != task["operation_id"]
+
+
+def test_private_recovery_cleanup_requires_exact_receipt_and_preserves_other_workspace(monkeypatch, workspace_database):
+    service, data, lifecycle, plugin, project = _fixture(monkeypatch)
+    workspace = _create(lifecycle, project)
+    target = _recovery(workspace_database, workspace, state="failed")
+    other = _recovery(workspace_database, _create(lifecycle, str(uuid4())), state="failed")
+    deleting = dict(workspace, state="deleting", desired_state="deleted")
+    with pytest.raises(service.WorkspaceProtocolError):
+        service.reclaim_private_recovery_points(deleting, data=data, delete_recovery=lambda _: {})
+    calls = []
+
+    def receipt(request):
+        calls.append(request["workspace_id"])
+        return {key: request[key] for key in ("workspace_id", "volume_ref", "recovery_ref")} | {"deleted": True}
+
+    for _ in range(2):
+        service.reclaim_private_recovery_points(deleting, data=data, delete_recovery=receipt)
+    target.refresh_from_db()
+    other.refresh_from_db()
+    assert target.state == "deleted" and other.state == "failed"
+    assert calls == [workspace["id"]]
 
 
 def test_failed_recovery_without_stored_ref_uses_exact_agent_reference(monkeypatch, workspace_database):

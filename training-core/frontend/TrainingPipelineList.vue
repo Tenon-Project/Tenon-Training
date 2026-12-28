@@ -29,7 +29,7 @@
         <v-skeleton-loader type="table-row@5" class="w-100" />
       </div>
       <div v-else-if="!filteredPipelines.length" class="training-pipeline-list__empty">
-        <v-icon icon="mdi-source-branch" size="38" />
+        <StateIllustration :name="search || stateFilter !== 'all' || triggerFilter !== 'all' || ownerFilter !== 'all' ? 'no-search-results' : 'no-pipelines'" :width="152" />
         <strong>{{ search || stateFilter !== 'all' || triggerFilter !== 'all' || ownerFilter !== 'all' ? t('training_core.pipelines.noMatches', '没有匹配的流水线') : t('training_core.pipelines.noPipelines', '暂无流水线') }}</strong>
         <span>{{ search || stateFilter !== 'all' || triggerFilter !== 'all' || ownerFilter !== 'all' ? t('training_core.pipelines.noMatchesHint', '调整搜索或状态筛选后重试。') : t('training_core.pipelines.emptyHint', '创建流水线后，真实步骤、运行记录和校验结果会显示在这里。') }}</span>
       </div>
@@ -241,6 +241,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'

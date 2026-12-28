@@ -154,9 +154,7 @@
         <v-window-item value="overview" :transition="false" :reverse-transition="false">
           <section v-if="!loading && !versionsLoadError && versions.length === 0" class="dataset-detail__onboarding">
             <div class="dataset-detail__onboarding-body">
-              <div class="dataset-detail__onboarding-avatar" aria-hidden="true">
-                <v-icon color="primary" icon="mdi-package-variant-plus" />
-              </div>
+              <StateIllustration name="no-datasets" :width="98" class="mx-0" />
               <div class="min-width-0">
                 <h2 class="dataset-detail__onboarding-title">
                   {{ t('training_core.datasetDetail.overview.emptyTitle', '当前数据集还没有版本') }}
@@ -519,9 +517,7 @@
         </div>
         <div v-else-if="!selectedVersionId" class="dataset-detail__governance-body">
           <div class="dataset-detail__governance-empty">
-            <span class="dataset-detail__governance-empty-icon" aria-hidden="true">
-              <v-icon :icon="governanceTabIcon(detailTab)" size="22" color="primary" />
-            </span>
+            <StateIllustration name="no-data-profile" :width="152" />
             <p class="dataset-detail__governance-empty-text">
               {{ t('training_core.datasetDetail.governance.needVersion', '请选择一个数据集版本后查看治理详情') }}
             </p>
@@ -576,6 +572,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainingApi.ts'
@@ -2110,17 +2107,6 @@ watch(canReadGovernance, allowed => {
   color: rgb(var(--v-theme-primary));
 }
 
-.dataset-detail__onboarding-avatar {
-  flex: 0 0 44px;
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  background: rgba(var(--v-theme-primary), 0.12);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
 .dataset-detail__hub-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 336px;
@@ -2261,20 +2247,7 @@ watch(canReadGovernance, allowed => {
   justify-content: center;
   gap: 10px;
   padding: 40px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.22);
-  border-radius: 8px;
-  background: rgba(var(--v-theme-surface-variant), 0.1);
   text-align: center;
-}
-
-.dataset-detail__governance-empty-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-primary), 0.1);
 }
 
 .dataset-detail__governance-empty-text {

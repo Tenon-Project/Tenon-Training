@@ -132,6 +132,9 @@ function submit() {
           </ul>
         </section>
 
+        <v-alert type="warning" variant="tonal" density="comfortable" class="workspace-stop__alert">
+          {{ t('training_workspace.stop_dialog.unsaved_may_be_lost') }}
+        </v-alert>
         <v-checkbox
           v-if="hasUnsaved"
           v-model="acknowledged"

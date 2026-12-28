@@ -280,6 +280,9 @@ class WorkspaceLifecycleRepository:
         失败（同幂等键重放必须稳定返回原失败结果），只能由调用方显式发起
         删除后再重建；已提交存储状态的失败同样禁止丢弃。
         """
+        from .private_editor_lineage import KEY_PREFIX, private_editor_v2_record
+        if private_editor_v2_record(workspace) or str(operation.fields.get("idempotency_key")).startswith(KEY_PREFIX):
+            return False
         if operation.fields.get("state") != "failed":
             return False
         if workspace.fields.get("state") not in {"deleting", "deleted"}:
@@ -307,6 +310,9 @@ class WorkspaceLifecycleRepository:
         已终态、工作区为墓碑且存储预留已释放（或预留行不存在）时成立：
         此时残留不占任何实际资源，丢弃后以同一幂等键重建是安全的。
         """
+        from .private_editor_lineage import KEY_PREFIX, private_editor_v2_record
+        if private_editor_v2_record(workspace) or str(operation.fields.get("idempotency_key")).startswith(KEY_PREFIX):
+            return False
         if values.get("resource_class") != "private-editor-default":
             return False
         fields = workspace.fields
@@ -429,8 +435,11 @@ class WorkspaceLifecycleRepository:
         ))
         if type(page) is not PageDTO:
             raise ValueError("workspace tombstone 查询响应无效")
+        from .private_editor_lineage import private_editor_v2_record
         for item in page.records:
             fields = item.fields
+            if private_editor_v2_record(item):
+                continue
             if (
                 fields.get("name") != name
                 or fields.get("resource_class") != "private-editor-default"
@@ -529,7 +538,15 @@ class WorkspaceLifecycleRepository:
             raise TypeError("accounting_required must be a boolean")
         owner_user_id = int(values["owner_user_id"])
         idempotency_key = str(values["idempotency_key"])
+        from .private_editor_lineage import KEY_PREFIX, private_editor_create_identity, private_editor_v2_record
+        retained_lineage = idempotency_key.startswith(KEY_PREFIX)
+        if retained_lineage and (values.get("resource_class") != "private-editor-default"
+                or values.get("repository_source") != "project"):
+            raise ValueError("private editor lineage is invalid")
         with self.__data.transaction() as transaction:
+            # v2 validation/replay is serialized with actual user admission.
+            if retained_lineage:
+                self._lock_admission(transaction, owner_user_id)
             operations = transaction.repository("WorkspaceOperation")
             replay = self._operation_replay(operations, idempotency_key)
             if replay is not None:
@@ -540,6 +557,12 @@ class WorkspaceLifecycleRepository:
                 )
                 if workspace is None:
                     raise ValueError("workspace is unavailable")
+                if retained_lineage and (not private_editor_v2_record(workspace)
+                        or workspace.fields.get("owner_user_id") != owner_user_id
+                        or workspace.fields.get("project_id") != values["project_id"]
+                        or workspace.fields.get("deleted_at") is not None
+                        or workspace.fields.get("state") == "deleted"):
+                    raise ValueError("private editor lineage replay is stale")
                 reservation_repository = transaction.repository(
                     "WorkspaceReservation"
                 )
@@ -628,19 +651,31 @@ class WorkspaceLifecycleRepository:
                         )
                         return result
 
-            self._lock_admission(transaction, owner_user_id)
+            if not retained_lineage:
+                self._lock_admission(transaction, owner_user_id)
             if values.get("resource_class") == "private-editor-default":
                 self._check_private_slot(transaction, values["project_id"], owner_user_id)
-                # 私有编辑器单例重建：同 (project, owner, name) 的已删除墓碑仍占用
-                # (project_id, name) 唯一槽位，会阻断同名重建。在持有准入锁的同一
-                # 事务内先丢弃墓碑残留，释放槽位（幂等键已按代际区分，不会误伤
-                # 同周期并发 create）。
-                self._discard_tombstoned_private_editor(
-                    transaction,
-                    project_id=str(values["project_id"]),
-                    owner_user_id=owner_user_id,
-                    name=str(values["name"]),
-                )
+                if retained_lineage:
+                    key, name, predecessors = private_editor_create_identity(transaction,
+                        project_id=str(values["project_id"]), owner_user_id=owner_user_id,
+                        repository_id=str(values["code_repository_id"]))
+                    if key != idempotency_key or name != values["name"]:
+                        raise ValueError("private editor lineage changed; retry current editor")
+                    for predecessor in predecessors:
+                        if predecessor.fields.get("state") != "deleted" or predecessor.fields.get("deleted_at") is None:
+                            raise ValueError("private editor lineage already exists")
+                        prior_id = str(predecessor.key.id)
+                        reservation = _query_one(transaction.repository("WorkspaceReservation"),
+                            DataFilter("workspace_id", "eq", prior_id))
+                        if reservation is not None and (reservation.fields.get("state") != "released"
+                                or reservation.fields.get("released_at") is None):
+                            raise ValueError("workspace storage release is pending; retry after accounting completes")
+                        self._assert_storage_release_delivered(transaction, workspace_id=prior_id, reservation=reservation)
+                else:
+                    # Legacy explicit callers retain their old compatibility, but
+                    # cannot discard any v2 retained lineage.
+                    self._discard_tombstoned_private_editor(transaction,
+                        project_id=str(values["project_id"]), owner_user_id=owner_user_id, name=str(values["name"]))
             workspaces = transaction.repository("Workspace")
             retained = workspaces.count(DataQuery(filters=(
                 DataFilter("owner_user_id", "eq", owner_user_id),
@@ -952,15 +987,18 @@ class WorkspaceLifecycleRepository:
                 workspace = workspaces.get(key=RecordKey(workspace_id))
                 if workspace is None:
                     raise ValueError("workspace is unavailable")
+                request = replay.fields.get('request_json')
+                if isinstance(request, Mapping) and request.get('stop_allow_unsaved') is True and stop_intent is None:
+                    raise WorkspaceStopIntentStale()
                 if stop_intent is not None:
-                    request = replay.fields.get('request_json')
                     if (kind != 'stop' or system_reason or not isinstance(request, Mapping)
                             or replay.fields.get('actor_user_id') != actor_user_id
                             or workspace.fields.get('project_id') != project_id
                             or (workspace.fields.get('owner_user_id') != actor_user_id and not allow_project_admin)
                             or request.get('stop_intent_hash') != stop_intent.get('token_hash')
                             or request.get('stop_intent_version') != expected_version
-                            or request.get('stop_intent_channel', 'manager') != stop_intent.get('channel', 'manager')):
+                            or request.get('stop_intent_channel', 'manager') != stop_intent.get('channel', 'manager')
+                            or (request.get('stop_allow_unsaved') is True) != (stop_intent.get('allow_unsaved') is True)):
                         raise WorkspaceStopIntentStale()
                 return self._result(
                     workspace,
@@ -1007,11 +1045,36 @@ class WorkspaceLifecycleRepository:
                         or current_intent['lease_id'] != proof.get('lease_id')
                         or current_intent['placement_version'] != proof.get('placement_version')):
                     raise WorkspaceStopIntentStale()
+                allow_unsaved = stop_intent.get('allow_unsaved', False)
+                if type(allow_unsaved) is not bool or (allow_unsaved and proof.get('channel') == 'runtime' and proof.get('allow_unsaved') is not True):
+                    raise WorkspaceStopIntentStale()
                 intent_metadata = {'stop_intent_hash': token_hash, 'stop_intent_version': expected_version,
+                                   **({'stop_allow_unsaved': True} if allow_unsaved else {}),
                                    'stop_intent_authority_hash': proof['authority_hash'], 'stop_intent_channel': proof.get('channel', 'manager')}
                 expected_version = current_version
             elif current_version != expected_version:
                 raise ValueError('workspace version differs')
+
+            if kind == "delete" and operations.list(DataQuery(
+                filters=(
+                    DataFilter("workspace_id", "eq", workspace_id),
+                    DataFilter("kind", "eq", "submit_training"),
+                    DataFilter("state", "in", ("pending", "running")),
+                ), page_size=1, select=("state",),
+            )).records:
+                raise ValueError("训练提交尚未完成，请稍后再销毁工作区")
+
+            if system_reason == "workspace_expired":
+                expiry = _storage_measurement_datetime(fields.get("expires_at"))
+                stopped = _storage_measurement_datetime(fields.get("stopped_at"))
+                if (
+                    kind != "delete" or actor_user_id != 0
+                    or fields.get("state") != "expired" or fields.get("desired_state") != "stopped"
+                    or fields.get("deleted_at") is not None or expiry is None or stopped is None
+                    or not stopped < expiry <= now
+                    or pending_runtime_workspace_ids(transaction, (workspace_id,))
+                ):
+                    raise ValueError("workspace expiry is not confirmed")
 
             if kind == 'stop':
                 starts = operations.list(DataQuery(filters=(DataFilter('workspace_id', 'eq', workspace_id), DataFilter('kind', 'eq', 'start'),

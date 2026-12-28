@@ -230,3 +230,23 @@ def test_build_dispatch_and_recovery(monkeypatch, fresh):
     from backend.exceptions import WorkspaceConflictError
     with pytest.raises(WorkspaceConflictError):
         execute_change(data, 1, dict(supplement, request_id=str(uuid4()), base_revision_id=final_revision))
+
+
+@pytest.mark.parametrize("kind,pin,valid", [
+    ("system", "2.43.0-1ubuntu7.3", True),
+    ("system", "1:2.43.0-1ubuntu7.3+build~noble", True),
+    ("system", "1:-unsafe", False), ("system", "1:2:3", False),
+    ("system", "1:2/../foo", False), ("system", "1:2=3", False),
+    ("system", "1:2 " , False), ("system", "1:" + "2"*127, False),
+    ("pip", "1:2.0", False), ("npm", "1:2.0", False),
+    ("extension", "1:2.0", False),
+])
+def test_system_only_epoch_pin_format(kind, pin, valid):
+    from backend.services.environment import EnvironmentRecipe, WorkspaceValidationError
+    name = "libstdc++6" if kind == "system" else "vendor.pkg"
+    raw = config() | {"packages": [{"kind": kind, "name": name, "version": pin}]}
+    if valid:
+        EnvironmentRecipe.parse(raw)
+    else:
+        with pytest.raises(WorkspaceValidationError):
+            EnvironmentRecipe.parse(raw)

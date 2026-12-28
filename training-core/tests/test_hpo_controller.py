@@ -214,7 +214,7 @@ class TestTrialJobSubmission:
                 pass
 
             def project(self, project_id: str):
-                return SimpleNamespace(default_resource_pool_slug='p4-pool')
+                return SimpleNamespace(default_resource_pool_slug='p4-pool', resource_pool_slugs=('p4-pool',))
 
         monkeypatch.setattr(scheduler_contract, 'list_gpu_device_specs', fake_specs)
         monkeypatch.setattr(hpo_controller, 'ProjectManagementRepository', _PoolProjectRepo)

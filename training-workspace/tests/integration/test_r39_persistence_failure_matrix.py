@@ -357,17 +357,12 @@ def _seed_template(stack) -> str:
     return template_id
 
 
-def _create_body(stack, template_id: str) -> dict[str, object]:
+def _create_body(stack) -> dict[str, object]:
     return {
         "name": "r39-workspace",
         "runtime_pool_id": stack.pool_id,
-        "runtime_template_version_id": template_id,
-        "resource_class": "cpu-small",
         "repository_name": "r39-workspace",
         "idempotency_key": "r39-create-idempotency",
-        "cpu_millicores": 1000,
-        "memory_bytes": 1024,
-        "disk_bytes": 4096,
     }
 
 
@@ -403,7 +398,7 @@ def _seed_stopped_workspace(stack) -> tuple[str, str, str]:
         runtime_pool_id=stack.pool_id,
         runtime_template_version_id=str(uuid4()),
         resource_class="cpu-small",
-        volume_ref=f"workspace-volume://{uuid4()}",
+        volume_ref=f"workspace-volume://{workspace_id}",
         storage_logical_bytes=0,
         storage_physical_bytes=0,
         storage_inodes=0,
@@ -412,6 +407,7 @@ def _seed_stopped_workspace(stack) -> tuple[str, str, str]:
         storage_status="unknown",
         storage_over_limit_since=None,
         stopped_at=NOW,
+        last_started_at=NOW,
         idempotency_key="r39-existing-workspace",
     )
     stack.workspace_database["WorkspaceReservation"].objects.create(
@@ -429,6 +425,15 @@ def _seed_stopped_workspace(stack) -> tuple[str, str, str]:
         expires_at=NOW,
         released_at=None,
         idempotency_key="r39-existing-reservation",
+    )
+    stack.workspace_database["WorkspaceGitBinding"].objects.create(
+        id=uuid4(), workspace_id=workspace_id, project_id=stack.project_id,
+        code_repository_id=uuid4(), repository_version=1, state="active",
+        interactive_grant_id=uuid4(), snapshot_grant_id=uuid4(),
+        deploy_key_state="verified", ssh_clone_url="ssh://git@example.test/project/repository.git",
+        default_branch="main", interactive_private_key_secret_ref=f"workspace-git/{workspace_id}-interactive",
+        ssh_known_hosts_secret_ref=f"workspace-git/{workspace_id}-known-hosts",
+        idempotency_key="r39-existing-git-binding",
     )
     return workspace_id, reservation.reservation_id, allocation_id
 
@@ -536,7 +541,7 @@ def test_r39_create_persistence_failure_is_terminal_and_releases(
     from backend.api.workspaces import create_workspace
 
     stack = _build_stack(core_training_runtime, workspace_database)
-    template_id = _seed_template(stack)
+    _seed_template(stack)
     audit = _AuditRecorder()
     _patch_api(monkeypatch, stack, audit)
     if phase == "reserve":
@@ -547,7 +552,7 @@ def test_r39_create_persistence_failure_is_terminal_and_releases(
         stack.core_gateway.fail_on("StorageAllocation", "create")
     else:
         stack.workspace_gateway.fail_on("WorkspaceOperation", "update")
-    body = _create_body(stack, template_id)
+    body = _create_body(stack)
 
     failed = create_workspace(_request(body), stack.project_id)
 
@@ -627,11 +632,11 @@ def test_r39_create_dispatch_failure_recovers_without_duplicate_allocation(
     from backend.api.workspaces import create_workspace
 
     stack = _build_stack(core_training_runtime, workspace_database)
-    template_id = _seed_template(stack)
+    _seed_template(stack)
     audit = _AuditRecorder()
     _patch_api(monkeypatch, stack, audit)
     stack.dispatcher.failures_remaining = 1
-    body = _create_body(stack, template_id)
+    body = _create_body(stack)
 
     failed = create_workspace(_request(body), stack.project_id)
 
@@ -662,6 +667,7 @@ def test_r39_create_dispatch_failure_recovers_without_duplicate_allocation(
     local_reservation = workspace_database["WorkspaceReservation"].objects.get()
     active = list(_active_allocations(stack))
     assert len(active) == 1
+    assert active[0].logical_bytes == 0 and active[0].inodes == 0
     assert str(active[0].workspace_id) == workspace_id
     assert str(active[0].id) == str(local_reservation.storage_allocation_id)
     assert str(active[0].reservation_id) == str(
@@ -679,7 +685,7 @@ def test_r39_create_dispatch_failure_recovers_without_duplicate_allocation(
     assert str(central_reservations[0].workspace_id) == workspace_id
     assert central_reservations[0].state == "committed"
 
-    conflicting = {**body, "disk_bytes": 8192}
+    conflicting = {**body, "name": "different-workspace"}
     conflict = create_workspace(_request(conflicting), stack.project_id)
     assert conflict.status_code == 409
     assert len(_active_allocations(stack)) == 1

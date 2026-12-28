@@ -67,6 +67,7 @@ export const trainingEndpoints = {
     transferBudgetSource: (projectId: string): string => path('projects', projectId, 'budget-source', 'transfer'),
     resourcePoolOptions: (projectId: string): string => path('projects', projectId, 'resource-pool-options'),
     resourcePool: (projectId: string): string => path('projects', projectId, 'resource-pool'),
+    resourceSettings: (projectId: string): string => path('projects', projectId, 'resource-settings'),
   budgetPrecheck: (projectId: string): string => path('projects', projectId, 'pools', 'budget-precheck'),
     secrets: (projectId: string): string => path('projects', projectId, 'secrets'),
     createSecret: (projectId: string): string => path('projects', projectId, 'secrets', 'create'),
@@ -149,6 +150,7 @@ export const trainingEndpoints = {
   artifacts: {
     delete: (artifactId: string): string => path('artifacts', artifactId, 'delete'),
     downloadUrl: (artifactId: string): string => path('artifacts', artifactId, 'download-url'),
+    guardedDownload: (artifactId: string): string => path('artifacts', artifactId, 'download'),
   },
   checkpoints: {
     mark: (checkpointId: string, kind: 'latest' | 'best'): string => path('checkpoints', checkpointId, `mark-${kind}`),
@@ -223,6 +225,7 @@ export const trainingEndpoints = {
   },
   queue: {
     list: (): string => path('queue'),
+    telemetryStreamTicket: (): string => path('queue', 'telemetry-stream-ticket'),
     priority: (jobId: string): string => path('queue', jobId, 'priority'),
     requeue: (jobId: string): string => path('queue', jobId, 'requeue'),
     cancel: (jobId: string): string => path('queue', jobId, 'cancel'),
@@ -350,6 +353,7 @@ export const trainingEndpoints = {
     detail: (versionId: string): string => path('model-versions', versionId),
     transitionStage: (versionId: string): string => path('model-versions', versionId, 'transition-stage'),
     downloadUrl: (versionId: string): string => path('model-versions', versionId, 'download-url'),
+    guardedDownload: (versionId: string): string => path('model-versions', versionId, 'download'),
   },
   modelAliases: {
     list: (modelId: string): string => path('models', modelId, 'aliases'),

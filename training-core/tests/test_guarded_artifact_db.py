@@ -130,14 +130,14 @@ def test_expanded_independent_and_zip_http_downloads(monkeypatch):
 def test_real_collection_history_is_error_only_and_structured_states_remain(monkeypatch):
     from backend.artifact_delivery import ArtifactOutput
     from backend.services import artifact_delivery as delivery,guarded_artifacts as G,log_ingest,workers_live_v3
-    from backend.services.log_ingest_v3 import LogIngestV3Service
+    from backend.services.log_ingest_v3 import LogIngestDependencies, LogIngestV3Service
     from test_guarded_owned_purge_db import Ports
     actual_log=delivery._log_collection_result
     D,S,job,binding=setup(monkeypatch,[ArtifactOutput("good",".","model",True,"files","run_*.pt","glob"),
         ArtifactOutput("optional",".","other",False,"files","maybe*.txt","glob"),
         ArtifactOutput("bad","results","archive",True,"directory","","regex")])
     monkeypatch.setattr(D,"_log_collection_result",actual_log)
-    ports=Ports();service=LogIngestV3Service(D._data(),ports.deps())
+    ports=Ports();service=LogIngestV3Service(D._data(),ports.deps(LogIngestDependencies))
     monkeypatch.setattr(log_ingest,"_plugin",lambda:None)
     monkeypatch.setattr(workers_live_v3,"log_ingest_service_v3",lambda *_:service)
     plan=D.api_prepare_runner_artifacts(**binding)
@@ -228,6 +228,7 @@ def test_independent_tracking_reference_preserves_guarded_manifest_and_parts(mon
     assert b"".join(G.iter_artifact(S,artifact.object_key,job=str(job.id),project=str(job.project_id),full_digest=sha,full_size=len(raw)))==raw
 
 
+@pytest.mark.postgresql
 def test_postgres_concurrent_exact_chunk_replay(monkeypatch):
     from backend.services import guarded_artifacts as G
     from backend.exceptions import Conflict

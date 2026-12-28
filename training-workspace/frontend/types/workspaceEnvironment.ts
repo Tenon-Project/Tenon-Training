@@ -218,7 +218,11 @@ export function validateEnvironmentRecipe(
       pkg.name.length > 214 ||
       !pattern.test(pkg.name) ||
       (pkg.version !== null &&
-        !/^[0-9A-Za-z][0-9A-Za-z_.+~\-]{0,127}$/.test(pkg.version))
+        (pkg.version.length > 128 ||
+          !(pkg.kind === "system"
+            ? /^(?:[0-9]+:[0-9][0-9A-Za-z_.+~\-]*|[0-9A-Za-z][0-9A-Za-z_.+~\-]*)$/
+            : /^[0-9A-Za-z][0-9A-Za-z_.+~\-]*$/
+          ).test(pkg.version)))
     )
       return "packagesInvalid";
     const name =

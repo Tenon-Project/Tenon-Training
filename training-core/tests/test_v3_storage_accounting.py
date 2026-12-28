@@ -202,8 +202,10 @@ def test_storage_reserve_commit_publish_summary_release_is_transactional_and_ide
     assert summary["consistency"] == "transactional"
     assert summary["freshness"]["state"] == "fresh"
     assert summary["current_usage"]["logical_bytes"] == 800
-    assert summary["user_scope"]["allocated_logical_bytes"] == 1000
-    assert summary["user_scope"]["unallocated_logical_bytes"] == 0
+    for key in ("user_scope", "project_scope"):
+        assert summary[key]["billable_logical_bytes"] == 800
+        assert summary[key]["allocated_logical_bytes"] == 0
+        assert summary[key]["unallocated_logical_bytes"] == 800
     assert summary["user_scope"]["physical_bytes"] == 900
 
     released = repository.release(
@@ -238,20 +240,20 @@ def test_storage_resize_replaces_allocation_without_double_charging() -> None:
     )
     resized = repository.reserve(identity, _amount(1500), idempotency_key="reserve-resize")
     scopes = _scope_rows(host)
-    assert scopes["user:7"]["reserved_logical_bytes"] == 500
+    assert scopes["user:7"]["reserved_logical_bytes"] == 0
     replacement = repository.commit(
         identity, resized["reservation_id"], _amount(1500), idempotency_key="commit-resize",
     )
     assert replacement["allocation_id"] != old["allocation_id"]
     summary = repository.summary(identity)
-    assert summary["user_scope"]["allocated_logical_bytes"] == 1500
+    assert summary["user_scope"]["billable_logical_bytes"] == 0
     assert summary["user_scope"]["reserved_logical_bytes"] == 0
 
     old_release = repository.release(
         identity, initial["reservation_id"], idempotency_key="release-old-resize",
     )
     assert old_release["state"] == "released"
-    assert repository.summary(identity)["user_scope"]["allocated_logical_bytes"] == 1500
+    assert repository.summary(identity)["user_scope"]["billable_logical_bytes"] == 0
 
 
 def test_storage_commit_hashes_long_caller_idempotency_key_for_ledger_entries() -> None:
@@ -334,6 +336,111 @@ def test_storage_generation_conflict_stale_and_incomplete_fail_closed() -> None:
         repository.reserve(identity, _amount(10), idempotency_key="reserve-while-incomplete")
 
 
+def _metered_usage(repo, identity, capacity, used, label):
+    from backend.repositories.storage_accounting import UsageMeasurement
+
+    reserved = repo.reserve(identity, _amount(capacity), idempotency_key=f"metered-reserve-{label}")
+    allocation = repo.commit(identity, reserved["reservation_id"], _amount(capacity),
+                             idempotency_key=f"metered-commit-{label}")
+    repo.publish(identity, UsageMeasurement(
+        generation=1, logical_bytes=used, physical_bytes=used, inodes=5,
+        accounting_complete=True, measured_at=datetime.now(timezone.utc),
+        allocation_id=allocation["allocation_id"],
+    ), idempotency_key=f"metered-publish-{label}")
+    return allocation["allocation_id"]
+
+
+def test_workspace_capacity_is_not_billable_and_usage_can_decrease():
+    from backend.repositories.storage_accounting import GIB, StorageAccountingRepository, UsageMeasurement
+
+    host = _host()
+    project_id, workspace_id = _facts(host, storage_gb="1")
+    identity = _identity(project_id, workspace_id)
+    repo = StorageAccountingRepository(host.context().data)
+    aid = _metered_usage(repo, identity, 20 * GIB, 125, "primary")
+    other = _identity(project_id, str(host.gateway.next_uuid("workspace-other")))
+    _metered_usage(repo, other, 20 * GIB, 100, "other")
+    for key in ("user_scope", "project_scope"):
+        assert repo.summary(identity)[key]["billable_logical_bytes"] == 225
+    repo.publish(identity, UsageMeasurement(
+        generation=2, logical_bytes=25, physical_bytes=4096, inodes=2,
+        accounting_complete=True, measured_at=datetime.now(timezone.utc), allocation_id=aid,
+    ), idempotency_key="metered-primary-shrink")
+    for key in ("user_scope", "project_scope"):
+        assert repo.summary(identity)[key]["remaining_logical_bytes"] == GIB - 125
+
+
+@pytest.mark.parametrize("used", [None, 125, 1200])
+def test_meter_legacy_volume_releases_only_unused_capacity(used):
+    from backend.repositories.storage_accounting import StorageAccountingRepository
+
+    host = _host()
+    identity = _identity(*_facts(host))
+    repo = StorageAccountingRepository(host.context().data)
+    if used is None:
+        reservation = repo.reserve(identity, _amount(1000), idempotency_key="legacy-create")
+        repo.commit(identity, reservation["reservation_id"], _amount(1000), idempotency_key="legacy-commit")
+    else:
+        _metered_usage(repo, identity, 1000, used, "legacy")
+    rows = host.gateway.declared_v3_models
+    rows["StorageAllocation"].rows[0].update(logical_bytes=1000, inodes=100)
+    if used is not None:
+        rows["StorageUsageCurrent"].rows[0].update(charged_logical_bytes=max(0, used-1000), charged_inodes=0)
+    for scope in rows["StorageQuotaScope"].rows:
+        scope.update(allocated_logical_bytes=1000, allocated_inodes=100,
+                     unallocated_logical_bytes=max(0, (used or 0)-1000), unallocated_inodes=0)
+    assert repo.migrate_workspace_allocations({}) == {"migrated": int(used is not None)}
+    assert repo.migrate_workspace_allocations({}) == {"migrated": 0}
+    for name in ("user_scope", "project_scope"):
+        scope = repo.summary(identity)[name]
+        assert scope["billable_logical_bytes"] == (1000 if used is None else used)
+        assert scope["used_inodes"] == (100 if used is None else 5)
+    if used is None:
+        from backend.repositories.storage_accounting import UsageMeasurement
+        resize = repo.reserve(identity, _amount(1200), idempotency_key="legacy-resize")
+        resized = repo.commit(identity, resize["reservation_id"], _amount(1200),
+                              idempotency_key="legacy-resize-commit")
+        aid = resized["allocation_id"]
+        assert repo.summary(identity)["user_scope"]["billable_logical_bytes"] == 1000
+        repo.publish(identity, UsageMeasurement(
+            generation=1, logical_bytes=25, physical_bytes=4096, inodes=2,
+            accounting_complete=False, measured_at=datetime.now(timezone.utc), allocation_id=aid,
+        ), idempotency_key="legacy-incomplete")
+        assert repo.migrate_workspace_allocations({}) == {"migrated": 0}
+        assert repo.summary(identity)["user_scope"]["billable_logical_bytes"] == 1000
+        repo.publish(identity, UsageMeasurement(
+            generation=2, logical_bytes=25, physical_bytes=4096, inodes=2,
+            accounting_complete=True, measured_at=datetime.now(timezone.utc), allocation_id=aid,
+        ), idempotency_key="legacy-complete")
+        assert repo.summary(identity)["user_scope"]["billable_logical_bytes"] == 25
+
+
+def test_legacy_conflict_does_not_block_other_workspaces():
+    from uuid import uuid4
+
+    from backend.exceptions import Conflict
+    from backend.repositories.storage_accounting import StorageAccountingRepository
+
+    host = _host()
+    project_id, workspace_id = _facts(host)
+    repo = StorageAccountingRepository(host.context().data)
+    for key in (workspace_id, str(uuid4())):
+        _metered_usage(repo, _identity(project_id, key), 1000, 10, key)
+    models = host.gateway.declared_v3_models
+    allocations = models["StorageAllocation"].rows
+    for row in allocations:
+        row.update(logical_bytes=1000, inodes=100)
+    for scope in models["StorageQuotaScope"].rows:
+        scope.update(allocated_logical_bytes=2000, allocated_inodes=200)
+    first = min(str(row["id"]) for row in allocations)
+    usage = next(row for row in models["StorageUsageCurrent"].rows if str(row["allocation_id"]) == first)
+    usage["allocation_id"] = str(uuid4())
+    with pytest.raises(Conflict, match="用量与分配不匹配"):
+        repo.migrate_workspace_allocations({})
+    for row in host.gateway.declared_v3_models["StorageAllocation"].rows:
+        assert row["logical_bytes"] == (1000 if str(row["id"]) == first else 0)
+
+
 def test_storage_quota_exact_limit_allowed_but_next_reservation_rejected() -> None:
     from backend.exceptions import InsufficientUserQuota
     from backend.repositories.storage_accounting import GIB, StorageAccountingRepository
@@ -344,7 +451,7 @@ def test_storage_quota_exact_limit_allowed_but_next_reservation_rejected() -> No
     project_id, workspace_id = _facts(host, storage_gb="1")
     repository = StorageAccountingRepository(host.context().data)
     first_identity = _identity(project_id, workspace_id)
-    repository.reserve(first_identity, _amount(GIB), idempotency_key="reserve-exact-limit")
+    _metered_usage(repository, first_identity, 20 * GIB, GIB, "exact-limit")
     assert repository.summary(first_identity)["user_scope"]["quota_state"] == "over_limit"
     second_identity = _identity(project_id, str(host.gateway.next_uuid("workspace-second")))
     with pytest.raises(InsufficientUserQuota) as rejected:
@@ -362,11 +469,7 @@ def test_project_status_recomputes_quota_state_after_pool_limit_decreases() -> N
     host = _host()
     project_id, workspace_id = _facts(host, storage_gb="1")
     repository = StorageAccountingRepository(host.context().data)
-    repository.reserve(
-        _identity(project_id, workspace_id),
-        _amount(GIB // 2),
-        idempotency_key="reserve-before-limit-decrease",
-    )
+    _metered_usage(repository, _identity(project_id, workspace_id), GIB, GIB // 2, "decrease")
     pools = host.context().data.repository("UserResourcePool")
     pool = pools.list(DataQuery(
         filters=(DataFilter("user_id", "eq", 7),),
@@ -832,6 +935,7 @@ def test_storage_live_database_serializes_competing_user_and_project_reservation
                 _identity(
                     project_id,
                     f"00000000-0000-4000-8000-{index:012d}",
+                    owner="training-core",
                 ),
                 _amount(700 * 1024 * 1024),
                 idempotency_key=f"live-competing-reserve-{index}",
@@ -885,6 +989,7 @@ def test_live_summary_uses_current_user_pool_and_project_budget_without_ledger_w
     from backend.repositories.project_management import ProjectManagementRepository
 
     data = backend._get_plugin().ctx.data
+    assert StorageAccountingRepository(data).migrate_workspace_allocations({}) == {"migrated": 0}
     _summary_live_pool(data, 3, 40)
     _summary_live_pool(data, 7, 50)
     member_project = _summary_live_project(data, 7, 3, "member-storage")
@@ -899,8 +1004,7 @@ def test_live_summary_uses_current_user_pool_and_project_budget_without_ledger_w
     assert repo.summary(member)["user_scope"] is None and repo.summary(admin)["project_scope"] is None
     assert not _ledger_snapshot(data)["StorageQuotaScope"]
     for identity, amount, label in ((member, 40*GIB, "member"), (admin, 50*GIB, "admin")):
-        reserved = repo.reserve(identity, _amount(amount), idempotency_key=f"canonical-reserve-{label}")
-        repo.commit(identity, reserved["reservation_id"], _amount(amount), idempotency_key=f"canonical-commit-{label}")
+        _metered_usage(repo, identity, amount, amount, label)
     before = _ledger_snapshot(data)
     for identity in (member, admin):
         assert repo.summary(identity)["user_scope"]["quota_state"] == "over_limit"
@@ -934,7 +1038,7 @@ def test_live_summary_uses_current_user_pool_and_project_budget_without_ledger_w
         repo.summary(member)
     assert _ledger_snapshot(data) == before
     pools.update_user_pool(user_id=3, changes={"storage_gb_limit": "41"}, actor_user_id=7)
-    repo.publish(member, UsageMeasurement(generation=1, logical_bytes=1, physical_bytes=1, inodes=1,
+    repo.publish(member, UsageMeasurement(generation=2, logical_bytes=1, physical_bytes=1, inodes=1,
         accounting_complete=False, measured_at=datetime.now(timezone.utc)), idempotency_key="canonical-incomplete")
     incomplete_before = _ledger_snapshot(data)
     pools.update_user_pool(user_id=3, changes={"storage_gb_limit": "60"}, actor_user_id=7)
@@ -998,7 +1102,7 @@ def test_live_summary_remains_consistent_during_concurrent_canonical_update(monk
     project = _summary_live_project(data, 7, 7, "summary-concurrent-project")
     project_id = str(project.key.id)
     identity = _identity(project_id, "00000000-0000-4000-8000-000000000009")
-    StorageAccountingRepository(data).reserve(identity, _amount(40*GIB), idempotency_key="summary-concurrent-reserve")
+    _metered_usage(StorageAccountingRepository(data), identity, 40*GIB, 40*GIB, "concurrent")
     before = _ledger_snapshot(data)
     contract = normalize_api_v2_data_contract({"api_version": 2, "database_models": effective_manifest()["database_models"]})
     snapshot_read = Event()
@@ -1077,9 +1181,14 @@ def test_workspace_destroyed_zero_keeps_unrelated_usage_and_fences_late_reports(
         return reserved['reservation_id'], aid
     rid, aid = seed(target, 'target', 50, 80)
     _, other = seed(control, 'control', 25, 40)
+    _summary_live_pool(data, 9, 40)
+    unrelated_project = _summary_live_project(data, 9, 9, 'terminal-unrelated-project')
+    unrelated = _identity(str(unrelated_project.key.id), str(uuid4()), user_id=9)
+    seed(unrelated, 'unrelated', 17, 31)
+    unrelated_before = repo.summary(unrelated)
     if legacy_released:
         repo.release(target, rid, idempotency_key='terminal-release-target')
-        assert repo.summary(target)['user_scope']['unallocated_logical_bytes'] == 50
+        assert repo.summary(target)['user_scope']['unallocated_logical_bytes'] == 75
     zero = UsageMeasurement(generation=2, logical_bytes=0, physical_bytes=0, inodes=0,
         accounting_complete=True, measured_at=datetime.now(timezone.utc), allocation_id=aid)
     with pytest.raises(IDORError):
@@ -1092,8 +1201,9 @@ def test_workspace_destroyed_zero_keeps_unrelated_usage_and_fences_late_reports(
     assert replay['replayed'] and replay['accepted']
     scopes = repo.summary(target)
     for name in ('user_scope','project_scope'):
-        assert scopes[name]['allocated_logical_bytes'] == 1000
-        assert scopes[name]['unallocated_logical_bytes'] == 0
+        assert scopes[name]['allocated_logical_bytes'] == 0
+        assert scopes[name]['unallocated_logical_bytes'] == 25
+        assert scopes[name]['billable_logical_bytes'] == 25
         assert scopes[name]['physical_bytes'] == 40
     usage = data.repository('StorageUsageCurrent').list(DataQuery(filters=(DataFilter('workspace_id','eq',target.workspace_id),), page_size=1)).records[0]
     assert usage.fields['allocation_id'] is None and usage.fields['generation'] == 2
@@ -1104,7 +1214,14 @@ def test_workspace_destroyed_zero_keeps_unrelated_usage_and_fences_late_reports(
     with pytest.raises(Conflict):
         repo.publish(target, UsageMeasurement(generation=3, logical_bytes=50, physical_bytes=80, inodes=5,
             accounting_complete=True, measured_at=datetime.now(timezone.utc), allocation_id=aid), idempotency_key='terminal-late-future')
-    assert repo.summary(target)['user_scope']['unallocated_logical_bytes'] == 0
+    assert repo.summary(target)['user_scope']['unallocated_logical_bytes'] == 25
+    unrelated_after = repo.summary(unrelated)
+    for scope in ('user_scope', 'project_scope'):
+        for field in ('allocated_logical_bytes', 'unallocated_logical_bytes', 'billable_logical_bytes', 'physical_bytes'):
+            assert unrelated_before[scope][field] == unrelated_after[scope][field]
+    other_usage = data.repository('StorageUsageCurrent').list(DataQuery(
+        filters=(DataFilter('workspace_id','eq',unrelated.workspace_id),), page_size=1)).records[0]
+    assert other_usage.fields['logical_bytes'] == 17 and other_usage.fields['physical_bytes'] == 31
 
 
 def test_workspace_destroyed_api_requires_background_caller_and_exact_retained_receipt(monkeypatch):
@@ -1137,6 +1254,10 @@ def test_workspace_destroyed_api_requires_background_caller_and_exact_retained_r
         return InvocationContextManager(create_invocation_context(caller_plugin_id='training-workspace',target_plugin_id='training-core',capability='plugin.api',callable_name='training.storage.publish',actor_user_id=actor))
     with context(7):
         with pytest.raises(IDORError): service.api_storage_publish(payload)
+    with InvocationContextManager(create_invocation_context(caller_plugin_id='training-core',
+            target_plugin_id='training-core', capability='plugin.api', callable_name='training.storage.publish')):
+        with pytest.raises(IDORError):
+            service.api_storage_publish(payload)
     with context():
         with pytest.raises(IDORError): service.api_storage_publish(payload)
         state['approved'] = True
@@ -1153,6 +1274,6 @@ def test_storage_unconfigured_fails_closed_with_stable_safe_code(value):
 
     with pytest.raises(PluginUnavailableError) as captured:
         call_storage_plugin_api("reserve", lambda: _quota_bytes(value))
-    assert captured.value.code == "TRAINING_STORAGE_QUOTA_UNCONFIGURED"
+    assert captured.value.code == "PLUGIN_QUOTA_UNCONFIGURED"
     assert captured.value.retryable is False
     assert captured.value.details == {}

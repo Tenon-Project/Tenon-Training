@@ -45,7 +45,7 @@ describe('数据集配置与切分面板', () => {
     const ctx = await render([])
     expect(ctx.wrapper.find('.configs-panel__header').exists()).toBe(true)
     expect(ctx.wrapper.find('.configs-panel__body').exists()).toBe(true)
-    expect(ctx.wrapper.find('.configs-panel__empty-icon').exists()).toBe(true)
+    expect(ctx.wrapper.get('.configs-panel__empty img').attributes('src')).toMatch(/\/no-data-profile\.svg$/)
     expect(ctx.wrapper.text()).toContain('还没有配置')
     expect(ctx.wrapper.text()).toContain('train / validation / test')
     ctx.wrapper.unmount()

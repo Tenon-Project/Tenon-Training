@@ -1,6 +1,7 @@
 """训练代码仓库、上传包与不可变快照的服务边界。"""
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import re
 import uuid as uuid_mod
 from datetime import datetime, timedelta, timezone as dt_timezone
@@ -326,7 +327,7 @@ def list_repositories(actor: ActorContext, *, project_id: str) -> list[dict[str,
     _require_member(actor, project_id)
     native_access = actor.user_id > 0 and ProjectAccessRepository(_data()).is_member(project_id, user_id=actor.user_id)
     editable = actor.user_id > 0 and ProjectAccessRepository(_data()).can_edit_code(project_id, user_id=actor.user_id)
-    can_add_files = 'plugin.source.add.commit' in getattr(_get_plugin().ctx, 'explicit_permissions', ())
+    can_add_files = 'plugin.source.add.commit' in read_optional_member(_get_plugin().ctx, lambda member: member.explicit_permissions, ())
     return [{**_response_repository(row), 'managed': row.external_id is not None,
              'can_edit': row.status == 'active' and row.external_id is not None and editable,
              'can_add_files': row.status == 'active' and row.external_id is not None and editable and can_add_files,

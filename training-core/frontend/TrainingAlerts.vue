@@ -72,7 +72,7 @@
       </div>
     </section>
 
-    <section class="training-alerts__filters">
+    <section v-if="projectState !== 'empty'" class="training-alerts__filters">
       <div class="training-alerts__filters-content">
         <v-text-field
           v-model="searchDraft"
@@ -170,10 +170,10 @@
 
     <section
       v-else-if="projectState === 'empty'"
-      class="training-alerts__empty-state"
+      class="training-alerts__empty-state sm-panel"
       aria-live="polite"
     >
-      <v-icon icon="mdi-folder-alert-outline" size="44" />
+      <StateIllustration name="no-projects" />
       <h2 class="text-h6">{{ t('training_core.alerts.empty.noProjectsTitle', '暂无可访问训练项目') }}</h2>
       <p class="text-body-2 text-medium-emphasis mb-0">
         {{ t('training_core.alerts.empty.noProjectsDescription', '创建项目或加入项目后，可在这里查看告警。') }}
@@ -211,7 +211,7 @@
           />
 
           <div v-else-if="!loadingAlerts && !items.length" class="training-alerts__empty-list">
-            <v-icon icon="mdi-bell-outline" size="38" />
+            <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-alerts'" :width="136" />
             <p class="text-body-2 text-medium-emphasis mb-0">
               {{ hasActiveFilters
                 ? t('training_core.alerts.empty.filtered', '没有匹配当前筛选条件的告警。')
@@ -404,7 +404,7 @@
           </template>
 
           <div v-else class="training-alerts__detail-placeholder">
-            <v-icon icon="mdi-bell-outline" size="42" />
+            <StateIllustration name="no-alerts" />
             <h2 class="text-subtitle-1">{{ t('training_core.alerts.detail.emptyTitle', '选择一条告警查看详情') }}</h2>
             <p class="text-body-2 text-medium-emphasis mb-0">
               {{ t('training_core.alerts.detail.emptyDescription', '详情会显示该告警的真实状态与时间信息。') }}
@@ -417,6 +417,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
@@ -1280,8 +1281,12 @@ onMounted(async () => {
 
 .training-alerts__empty-state {
   min-height: 320px;
-  border: 1px dashed rgba(var(--v-border-color), 0.24);
-  border-radius: var(--sm-radius, 8px);
+}
+
+@media (min-width: 600px) {
+  .training-alerts__empty-list > .state-illustration {
+    display: none;
+  }
 }
 
 @media (max-width: 1100px) {
@@ -1361,14 +1366,18 @@ onMounted(async () => {
     width: 100%;
   }
 
-  .training-alerts__split {
+  .training-alerts__split:not(:has(.training-alerts__empty-list)) {
     min-height: 0;
     border: 0;
     background: transparent;
     overflow: visible;
   }
 
-  .training-alerts__list-header {
+  .training-alerts__split:has(.training-alerts__empty-list) {
+    min-height: 0;
+  }
+
+  .training-alerts__list-panel:not(:has(.training-alerts__empty-list)) .training-alerts__list-header {
     padding-inline: 0;
     border-bottom: 0;
     background: transparent;

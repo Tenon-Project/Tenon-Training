@@ -29,7 +29,7 @@ def test_admin_lowering_pool_below_committed_is_rejected():
     from backend.services.project import update_project_pool
 
     with pytest.raises(Conflict):
-        update_project_pool(F.actor(200), str(project.id), new_pool_total_gpu_hours=Decimal('59'))
+        update_project_pool(F.actor(200, is_superuser=True), str(project.id), new_pool_total_gpu_hours=Decimal('59'))
 
     project.refresh_from_db()
     assert project.pool_total_gpu_hours == Decimal('100.000000')
@@ -52,7 +52,7 @@ def test_admin_raising_pool_clears_over_committed_when_math_allows():
 
     from backend.services.project import update_project_pool
 
-    dto = update_project_pool(F.actor(201), str(project.id), new_pool_total_gpu_hours=Decimal('100'))
+    dto = update_project_pool(F.actor(201, is_superuser=True), str(project.id), new_pool_total_gpu_hours=Decimal('100'))
 
     assert dto.over_committed is False
 
@@ -71,7 +71,7 @@ def test_admin_raising_pool_still_below_committed_is_rejected():
     from backend.services.project import update_project_pool
 
     with pytest.raises(Conflict):
-        update_project_pool(F.actor(202), str(project.id), new_pool_total_gpu_hours=Decimal('20'))
+        update_project_pool(F.actor(202, is_superuser=True), str(project.id), new_pool_total_gpu_hours=Decimal('20'))
 
     project.refresh_from_db()
     assert project.over_committed is True
@@ -145,10 +145,10 @@ def test_non_admin_cannot_adjust_pool():
     project = F.make_project(owner_user_id=205, pool_total='100')
     F.add_member(project.id, 206, role='developer')
 
-    from backend.exceptions import IDORError
+    from backend.exceptions import Forbidden
     from backend.services.project import update_project_pool
 
-    with pytest.raises(IDORError):
+    with pytest.raises(Forbidden):
         update_project_pool(F.actor(206), str(project.id), new_pool_total_gpu_hours=Decimal('50'))
 
 
@@ -160,7 +160,7 @@ def test_preview_project_pool_update_reports_inflight_budget_impact():
     from backend.services.project import preview_project_pool_update
 
     preview = preview_project_pool_update(
-        F.actor(211),
+        F.actor(211, is_superuser=True),
         str(project.id),
         new_pool_total_gpu_hours=Decimal('20'),
     )
@@ -183,7 +183,7 @@ def test_pool_adjustment_emits_only_over_commit_event_when_flag_changes():
 
     from backend.services.project import update_project_pool
 
-    update_project_pool(F.actor(207), str(project.id), new_pool_total_gpu_hours=Decimal('50'))
+    update_project_pool(F.actor(207, is_superuser=True), str(project.id), new_pool_total_gpu_hours=Decimal('50'))
 
     JobOutboxEvent = F.get_model('JobOutboxEvent')
     over = JobOutboxEvent.objects.filter(event_type='training.project.over_committed', aggregate_id=project.id)
@@ -247,6 +247,36 @@ def test_update_user_pool_stores_resource_limits():
     assert row.memory_gb_limit == Decimal('256.000000')
     assert row.storage_gb_limit == Decimal('2048.000000')
     assert row.runner_kind_limit == 'docker'
+
+    # A separate monthly or concurrency edit must not unset the finite store
+    # allowance. Exercise the real HTTP parser and persisted repository,
+    # not a mocked call or a blanket full-field form payload.
+    import json
+    from types import SimpleNamespace
+    from django.test import RequestFactory
+    from backend.api.pools import update_user_pool as update_user_pool_http
+
+    def post_quota(body):
+        request = RequestFactory().post('/pools/users/216/update', data=json.dumps(body),
+                                        content_type='application/json')
+        # The plugin HTTP dispatcher supplies the decoded JSON as request.data.
+        request.data = json.loads(request.body)
+        request.context = SimpleNamespace(principal=SimpleNamespace(
+            is_anonymous=False, user_id=1, username='admin', is_superuser=True,
+        ))
+        response = update_user_pool_http(request, 216)
+        assert response.status_code == 200, response.content
+        row.refresh_from_db()
+
+    post_quota({'total_gpu_hours_per_month': '250', 'workspace_concurrency_limit': 2})
+    assert row.storage_gb_limit == Decimal('2048.000000')
+    assert row.total_gpu_hours_per_month == Decimal('250.000000')
+    assert row.workspace_concurrency_limit == 2
+    # Explicit clearing remains an explicit administrative action, not an
+    # implicit consequence of editing another resource dimension.
+    post_quota({'storage_gb_limit': None})
+    assert row.storage_gb_limit is None
+    assert row.total_gpu_hours_per_month == Decimal('250.000000')
 
 
 @pytest.mark.django_db(transaction=True)
@@ -340,7 +370,7 @@ def test_pool_adjustment_rejects_negative():
     from backend.services.project import update_project_pool
 
     with pytest.raises(ValidationError):
-        update_project_pool(F.actor(208), str(project.id), new_pool_total_gpu_hours=Decimal('-1'))
+        update_project_pool(F.actor(208, is_superuser=True), str(project.id), new_pool_total_gpu_hours=Decimal('-1'))
 
 
 @pytest.mark.django_db(transaction=True)

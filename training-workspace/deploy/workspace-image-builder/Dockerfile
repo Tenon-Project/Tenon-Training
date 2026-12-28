@@ -25,7 +25,7 @@ RUN for ref in "$DOCKER_CLI_IMAGE" "$CRANE_IMAGE" "$TRIVY_IMAGE" "$PYTHON_IMAGE"
     && install -d -o builder -g builder -m 0700 /var/lib/workspace-builder /var/cache/workspace-builder
 WORKDIR /opt/tenon/workspace-builder
 COPY python/workspace_image_builder python/workspace_image_builder
-COPY deploy/code-server/Dockerfile.environment deploy/code-server/install_environment.py deploy/code-server/entrypoint.sh deploy/code-server/run_startup.py deploy/code-server/
+COPY deploy/code-server/Dockerfile.environment deploy/code-server/install_environment.py deploy/code-server/
 ENV PYTHONPATH=/opt/tenon/workspace-builder/python \
     PYTHONDONTWRITEBYTECODE=1 \
     TRIVY_CACHE_DIR=/var/cache/workspace-builder/trivy \

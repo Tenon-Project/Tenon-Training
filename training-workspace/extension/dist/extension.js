@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.StartupActivityProbe = void 0;
 exports.endWorkspace = endWorkspace;
+exports.scheduleInitialTrainingConsole = scheduleInitialTrainingConsole;
 exports.activate = activate;
 exports.deactivate = deactivate;
 const child_process_1 = require("child_process");
@@ -46,6 +47,7 @@ const stream_1 = require("stream");
 const promises_1 = require("stream/promises");
 const vscode = __importStar(require("vscode"));
 const trainingConsole_1 = require("./trainingConsole");
+const trainingSse_1 = require("./trainingSse");
 const trainingSubmissionAttempt_1 = require("./trainingSubmissionAttempt");
 const ACTIVITY_INTERVAL_MS = 60_000;
 const STOP_NOTICE_MIN_SECONDS = 120;
@@ -85,8 +87,10 @@ const GIT_LOOPBACK_HOST_PATTERN = /^workspace-[0-9a-f]{12}\.localhost$/;
 const DEFAULT_ZH_HANS = {
     'End workspace': '结束工作区',
     'Save and end workspace': '保存并结束工作区',
+    'End workspace (unsaved content may be lost)': '结束工作区（未保存内容可能丢失）',
+    'The system will attempt to save documents. Unsaved or unverified content may be lost.': '系统会尝试保存文档；无法保存或确认的未落盘内容可能丢失。',
     'Unsaved documents: {0}; active terminals: {1}; active tasks: {2}.': '未保存文档：{0}；运行中终端：{1}；运行中任务：{2}。',
-    'Unable to save all documents. Save them in the editor and retry. The workspace is still running.': '仍有文档未保存，请在编辑器中保存后重试。工作区仍在运行。',
+    'Unable to save all documents. Save them in the editor and retry. The workspace is still running.': '无法确认所有文档已保存，工作区仍在运行。',
     'Workspace state changed. Check the current workspace and retry.': '工作区状态已变化，请检查后重试。',
     'Cannot end this workspace right now. The workspace was not confirmed stopped.': '暂时无法结束工作区，尚未确认停止。',
     'Workspace stop requested. Waiting for the result…': '已申请结束工作区，正在等待结果…',
@@ -204,28 +208,25 @@ async function endWorkspace() {
     let accepted = false;
     try {
         const identity = runtimeIdentity();
-        const confirm = localize('Save and end workspace');
-        const selection = await vscode.window.showWarningMessage(localize('End this workspace? Saved files and Git data are kept, but terminals, tasks and debug sessions end.'), { modal: true, detail: localize('Unsaved documents: {0}; active terminals: {1}; active tasks: {2}.', vscode.workspace.textDocuments.filter(document => document.isDirty).length, vscode.window.terminals.length, vscode.tasks.taskExecutions.length) }, confirm);
+        const confirm = localize('End workspace (unsaved content may be lost)');
+        const selection = await vscode.window.showWarningMessage(localize('End this workspace? Saved files and Git data are kept, but terminals, tasks and debug sessions end.'), { modal: true, detail: localize('Unsaved documents: {0}; active terminals: {1}; active tasks: {2}.', vscode.workspace.textDocuments.filter(document => document.isDirty).length, vscode.window.terminals.length, vscode.tasks.taskExecutions.length) + '\n' + localize('The system will attempt to save documents. Unsaved or unverified content may be lost.') }, confirm);
         if (selection !== confirm)
             return false;
         const snapshot = await prepareStopSnapshot(Date.now() + IPC_TIMEOUT_MS, identity, true);
         const dirty = snapshot.dirty;
-        if (!snapshot.saved || dirty.collection_failed || dirty.dirty_documents_truncated || dirty.dirty_documents.length) {
-            await showStopFailure('workspace_stop_save_required');
+        if (!sameRuntimeIdentity(identity)) {
+            await showStopFailure('stop_intent_stale');
             return false;
         }
         const status = activityStatus(dirty);
-        const gitUnknown = status.dirty_state === 'unknown';
-        if (!confirmedSavedDocuments(identity)) {
-            await showStopFailure('workspace_stop_save_required');
-            return false;
-        }
+        // The owner explicitly accepted potential loss. Best-effort save and
+        // telemetry do not fabricate a clean proof; the server still fences the lease.
         await sendIpc('activity', { kind: 'editor', occurred_at: new Date().toISOString(), status });
-        if (!confirmedSavedDocuments(identity)) {
-            await showStopFailure('workspace_stop_save_required');
+        if (!sameRuntimeIdentity(identity)) {
+            await showStopFailure('stop_intent_stale');
             return false;
         }
-        const intent = await sendIpc('action', { name: 'workspace_stop_intent', input: gitUnknown ? { document_proof: stopDocumentProof(identity) } : {} }, 20_000);
+        const intent = await sendIpc('action', { name: 'workspace_stop_intent', input: { allow_unsaved: true } }, 20_000);
         if (!isRecord(intent) || intent.ok !== true || !isRecord(intent.stop_intent) || !isRecord(intent.workspace)) {
             await showStopFailure(isRecord(intent) ? intent.error_code : undefined);
             return false;
@@ -236,14 +237,14 @@ async function endWorkspace() {
             await showStopFailure(undefined);
             return false;
         }
-        if (!confirmedSavedDocuments(identity)) {
-            await showStopFailure('workspace_stop_save_required');
+        if (!sameRuntimeIdentity(identity)) {
+            await showStopFailure('stop_intent_stale');
             return false;
         }
         const operationId = crypto.randomUUID();
         const result = await sendIpc('action', { name: 'workspace_stop_request', input: {
                 expected_version: version, operation_id: operationId, idempotency_key: crypto.randomUUID(), stop_intent: token,
-                ...(gitUnknown ? { document_proof: stopDocumentProof(identity) } : {}),
+                allow_unsaved: true,
             } }, 20_000);
         if (!isRecord(result) || result.ok !== true || result.accepted !== true || result.operation_id !== operationId) {
             await showStopFailure(isRecord(result) ? result.error_code : undefined);
@@ -389,8 +390,9 @@ function sendIpc(type, payload, timeoutMs = IPC_TIMEOUT_MS) {
         socket.once('error', (error) => finish(error));
         socket.once('close', () => finish(new Error('Workspace IPC disconnected')));
         socket.once('connect', () => writeIpcRequest(socket, endpoint, request));
+        socket.setEncoding('utf8');
         socket.on('data', (chunk) => {
-            response += chunk.toString('utf8');
+            response += chunk;
             if (Buffer.byteLength(response, 'utf8') > IPC_MAX_RESPONSE_BYTES) {
                 finish(new Error('Workspace IPC response is too large'));
                 return;
@@ -1311,20 +1313,6 @@ function confirmedSavedDocuments(identity) {
         return false;
     }
 }
-function stopDocumentProof(identity) {
-    if (!confirmedSavedDocuments(identity))
-        throw new Error('Workspace document proof is unavailable');
-    return {
-        version: 1,
-        ...identity,
-        checked_at: new Date().toISOString(),
-        unsaved_file_count: 0,
-        dirty_documents_truncated: false,
-        document_collection_failed: false,
-        save_all_succeeded: true,
-        git_summary_state: 'unknown',
-    };
-}
 async function prepareStopSnapshot(deadline = Date.now() + IPC_TIMEOUT_MS, expectedIdentity, requireSaveAll = false) {
     const fail = (reason) => {
         console.warn(`[Tenon Workspace Control] PREPARE_STOP_BLOCKED:${reason}`);
@@ -1352,7 +1340,7 @@ async function prepareStopSnapshot(deadline = Date.now() + IPC_TIMEOUT_MS, expec
     }
     // A disconnected workbench cannot answer Save All RPC. If this host's
     // authoritative local text documents are already clean, there is nothing
-    // to save. Native user-initiated stop still requires a successful Save All.
+    // to save. Native user-initiated stop still attempts Save All.
     if (requireSaveAll || documents.dirty_documents.length) {
         const save = await beforePrepareStopDeadline(() => vscode.workspace.saveAll(true), deadline);
         if (!save.ok)
@@ -1458,8 +1446,8 @@ async function createDirtySnapshot(dirty, submissionId) {
         input: { upload_id: prepared.uploadId },
     }, 30_000));
 }
-async function readTraining(kind, page = 1, id) {
-    const value = await sendIpc('action', { name: 'training_read', input: { kind, page, ...(id ? { id } : {}) } }, 20000);
+async function readTraining(kind, page = 1, id, afterSeq, offset) {
+    const value = await sendIpc('action', { name: 'training_read', input: { kind, page, ...(id ? { id } : {}), ...(kind === 'log_history' ? { after_seq: afterSeq, offset } : {}) } }, 20000);
     if (!isRecord(value))
         throw new Error('训练服务响应无效');
     return value;
@@ -1620,6 +1608,51 @@ async function notifyDeferredGitLfs() {
         // A local inspection failure should not interrupt the editor startup.
     }
 }
+// A first-use default, not a startup command that steals focus on every reload.
+// The persistent workspaceState is scoped to the same folder; explicit user
+// startup preferences and any restored editor/tab always win.
+function scheduleInitialTrainingConsole(context, show) {
+    let disposed = false;
+    let timer;
+    const marker = 'tenon.trainingConsole.initialized.v1';
+    const hasTabs = () => vscode.window.tabGroups.all.some(group => group.tabs.length > 0);
+    const prefersOtherPage = () => {
+        const settings = vscode.workspace.getConfiguration('workbench').inspect('startupEditor');
+        const explicit = settings?.workspaceFolderValue ?? settings?.workspaceValue ?? settings?.globalValue;
+        return explicit !== undefined && explicit !== 'none';
+    };
+    // No automatic UI in disposable previews, non-project installations, or a
+    // runtime without the actual workspace lease identity.
+    if (process.env.SM_WORKSPACE_ENV_PREVIEW === '1'
+        || !UUID_PATTERN.test(String(process.env.SM_WORKSPACE_PROJECT_ID || '')))
+        return { dispose() { } };
+    try {
+        runtimeIdentity();
+    }
+    catch {
+        return { dispose() { } };
+    }
+    const firstRun = async () => {
+        if (disposed || context.workspaceState.get(marker, false))
+            return;
+        const enabled = vscode.workspace.getConfiguration('tenonWorkspace').get('openTrainingConsoleOnStartup', true);
+        const open = enabled && !prefersOtherPage() && !hasTabs();
+        // Record the decision even if a restored file or an explicit preference
+        // won, so intentionally empty subsequent sessions are not interrupted.
+        await context.workspaceState.update(marker, true);
+        if (open && !disposed && !hasTabs() && !prefersOtherPage()
+            && vscode.workspace.getConfiguration('tenonWorkspace').get('openTrainingConsoleOnStartup', true))
+            show();
+    };
+    // Run after repository/IPC readiness and give the workbench a quiet interval
+    // to restore tabs. The tab check is repeated immediately before showing.
+    timer = setTimeout(() => {
+        timer = undefined;
+        void firstRun().catch(() => { });
+    }, 1000);
+    return { dispose() { disposed = true; if (timer)
+            clearTimeout(timer); } };
+}
 let activeRegisteredIpc;
 function activate(context) {
     lastActivityAt = 0;
@@ -1627,6 +1660,7 @@ function activate(context) {
     console.log('[Tenon Workspace Control] EXTENSION_ACTIVATED');
     let repositoryBootstrapped = false;
     let bridgeRegistered = false;
+    let initialConsoleScheduled = false;
     const startupActivity = new StartupActivityProbe(async (isActive) => {
         if (!isActive() || !registeredIpc.isCurrentRegistration())
             return false;
@@ -1643,8 +1677,13 @@ function activate(context) {
         return true;
     });
     const startReadinessProbe = () => {
-        if (repositoryBootstrapped && bridgeRegistered)
+        if (repositoryBootstrapped && bridgeRegistered) {
             startupActivity.start();
+            if (!initialConsoleScheduled) {
+                initialConsoleScheduled = true;
+                context.subscriptions.push(scheduleInitialTrainingConsole(context, () => trainingConsole.show('jobs')));
+            }
+        }
     };
     void initializeWorkspaceRepository().then(() => {
         repositoryBootstrapped = true;
@@ -1658,6 +1697,10 @@ function activate(context) {
     const submitTraining = (options) => submission.begin(() => prepareTrainingSubmission(options));
     const trainingConsole = new trainingConsole_1.TrainingConsole(context.extensionUri, {
         read: readTraining, submit: submitTraining,
+        stream: (kind, id, signal, emit) => {
+            const local = kind === 'project' ? 'projects/' + String(process.env.SM_WORKSPACE_PROJECT_ID || '') + '/telemetry' : 'jobs/' + id + '/all';
+            return (0, trainingSse_1.subscribeTrainingSse)(panelRootUrl(), local, () => readTraining(kind === 'project' ? 'project_stream' : 'job_log_stream', 1, id), signal, emit);
+        },
         hasPendingSubmission: () => submission.hasPending(),
         acceptedOperation: () => submission.acceptedOperation()?.operation_id,
         resumeSubmission: () => submission.resume(),

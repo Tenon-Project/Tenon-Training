@@ -426,7 +426,7 @@
       @retry="load()"
     />
     <section v-else class="training-envpresets__empty" aria-live="polite">
-      <v-icon icon="mdi-package-variant" size="48" />
+      <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-env-presets'" />
       <h3 class="text-h6 mt-2">{{ emptyTitle }}</h3>
       <p class="text-body-2 text-medium-emphasis">{{ emptyDescription }}</p>
       <div class="d-flex flex-wrap justify-center ga-2 mt-3">
@@ -541,6 +541,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
@@ -1392,7 +1393,7 @@ defineExpose({ refresh: () => load() })
   border-radius: var(--sm-radius, 10px);
   background: rgb(var(--v-theme-surface));
   cursor: pointer;
-  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+  transition: transform 150ms ease;
 }
 
 .training-envpresets__card:hover {
@@ -1634,7 +1635,7 @@ defineExpose({ refresh: () => load() })
   align-items: center;
   gap: 4px;
   padding: 56px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.5);
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.12));
   border-radius: var(--sm-radius, 8px);
   background: rgb(var(--v-theme-surface));
   text-align: center;

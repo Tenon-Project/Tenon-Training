@@ -198,6 +198,8 @@ function onDetailOpen(value: boolean): void { if (!value) closeRun() }
     </header>
 
     <PluginStateView
+      illustration="no-data-imports"
+      :class="{ 'sm-panel': loaded && !loadError && !runs.length }"
       :state="!loaded ? 'loading' : loadError && !runs.length ? 'error' : !runs.length ? 'empty' : 'ready'"
       skeleton-variant="table-rows"
       :skeleton-rows="5"

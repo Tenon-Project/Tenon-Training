@@ -123,6 +123,7 @@ def list_gpu_device_specs(
     actor: ActorContext,
     *,
     project_pool_slug: str = '',
+    project_pool_slugs: tuple[str, ...] | None = None,
 ) -> tuple[GpuDeviceSpecOption, ...]:
     """读取 GPU 设备的去重 (vendor, model) 规格摘要。
 
@@ -140,7 +141,7 @@ def list_gpu_device_specs(
     }
     try:
         from ..scheduler.services.plugin_apis_v3 import api_project_pool_gpu_specs
-        raw = api_project_pool_gpu_specs(payload, pool_slug=project_pool_slug or '')
+        raw = api_project_pool_gpu_specs(payload, pool_slug=project_pool_slug or '', **({'pool_slugs': project_pool_slugs} if project_pool_slugs is not None else {}))
     except (PermissionError, RuntimeError, ValueError) as exc:
         raise UpstreamUnavailable('GPU 设备清单暂不可用') from exc
     options: dict[tuple[str, str], GpuDeviceSpecOption] = {}

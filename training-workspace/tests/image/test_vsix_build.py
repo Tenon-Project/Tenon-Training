@@ -2,6 +2,7 @@ from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
 import hashlib
+import json
 import subprocess
 import sys
 import zipfile
@@ -26,10 +27,20 @@ def test_vsix_builder_is_deterministic_and_contains_only_runtime_files(tmp_path)
             "extension.vsixmanifest",
             "extension/package.json",
             "extension/dist/extension.js", "extension/dist/trainingConsole.js",
-            "extension/dist/trainingSubmissionAttempt.js",
+            "extension/dist/trainingSubmissionAttempt.js", "extension/dist/trainingSse.js",
             "extension/media/training-console.js", "extension/media/training-console.css",
             "extension/media/workspace-control.svg",
+            "extension/media/training-log-terminal.js", "extension/media/training-log-terminal.css",
+            "extension/media/vendor/xterm-5.5.0.js", "extension/media/vendor/xterm-5.5.0.css",
+            "extension/media/vendor/xterm-5.5.0.LICENSE.txt", "extension/media/vendor/xterm-addon-fit-0.10.0.js",
+            "extension/media/vendor/xterm-addon-fit-0.10.0.LICENSE.txt", "extension/media/vendor/manifest.json",
             "extension/package.nls.json", "extension/package.nls.zh-cn.json", "extension/package.nls.zh-hans.json",
             "extension/l10n/bundle.l10n.json", "extension/l10n/bundle.l10n.zh-cn.json", "extension/l10n/bundle.l10n.zh-hans.json",
         }
         assert all("node_modules" not in name and "src/" not in name for name in archive.namelist())
+
+        vendor = json.loads(archive.read("extension/media/vendor/manifest.json"))
+        assert {(p["package"], p["version"]) for p in vendor} == {("@xterm/xterm", "5.5.0"), ("@xterm/addon-fit", "0.10.0")}
+        for package in vendor:
+            for name, digest in package["sha256"].items():
+                assert hashlib.sha256(archive.read("extension/media/vendor/" + name)).hexdigest() == digest

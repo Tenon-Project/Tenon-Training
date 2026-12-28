@@ -1859,7 +1859,7 @@ async function openPreview(p: EnvironmentPreview) {
   try {
     if (popup) {
       popup.opener = null;
-      renderEditorOpeningPage(popup, t("training_workspace.editor.states.loading", "正在检查你的编辑环境…"), t("training_workspace.editor.progress.status", "正在恢复或初始化编辑环境…"), document.documentElement.lang);
+      renderEditorOpeningPage(popup, t("training_workspace.editor.progress.frontendTitle", "正在加载编辑器…"), t("training_workspace.editor.progress.frontendText", "编辑器已就绪，正在连接会话并加载界面资源。"), document.documentElement.lang);
     }
     const ticket = await apiCall<WorkspaceIdeTicket>(
       (client) =>

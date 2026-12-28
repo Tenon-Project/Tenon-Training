@@ -84,18 +84,23 @@ def test_all_locales_declare_the_same_keys() -> None:
 
 
 def test_compact_breakpoint_renders_pagination_controls() -> None:
-    """平板断点用分页切片渲染，必须同时提供翻页入口。"""
+    """Below md, the sliced mobile list has controls; tablet/desktop use one table paginator."""
     source = (FRONTEND_DIR / 'TrainingProjectsList.vue').read_text(encoding='utf-8')
-
-    assert 'v-for="item in pagedProjects"' in source, '紧凑表应使用分页切片'
-    assert 'training-projects__compact-pagination' in source, '缺少平板断点的翻页容器'
-
-    compact_block = source[source.index('training-projects__compact-pagination'):]
-    assert 'd-md-block' in compact_block[:200] and 'd-lg-none' in compact_block[:200], (
-        '翻页容器必须只在 960–1279px 显示，避免与桌面表格分页重复'
-    )
-    assert '@click="mobilePage -= 1"' in compact_block[:1500], '缺少上一页绑定'
-    assert '@click="mobilePage += 1"' in compact_block[:1800], '缺少下一页绑定'
+    template = source.split('</template>', 1)[0] if source.count('</template>') == 1 else source.split('<script', 1)[0]
+    mobile_at = template.index('class="d-md-none training-projects__mobile-list"')
+    mobile = template[mobile_at:]
+    assert 'v-for="item in pagedProjects"' in mobile
+    assert 'v-if="mobilePages > 1" class="training-projects__mobile-pagination"' in mobile
+    assert '@click="mobilePage -= 1"' in mobile
+    assert '@click="mobilePage += 1"' in mobile
+    assert ':disabled="mobilePage <= 1"' in mobile
+    assert ':disabled="mobilePage >= mobilePages"' in mobile
+    table = template[template.index('class="d-none d-md-block training-projects__table-surface"'):mobile_at]
+    assert '<v-data-table' in table
+    assert ':items="filteredProjects"' in table
+    assert ':items-per-page-options="[10, 20, 50]"' in table
+    assert 'training-projects__mobile-pagination' not in table
+    assert 'training-projects__compact-pagination' not in template
 
 
 @pytest.mark.parametrize(

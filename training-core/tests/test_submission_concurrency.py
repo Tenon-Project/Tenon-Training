@@ -6,6 +6,8 @@ from decimal import Decimal
 from threading import Barrier, local
 
 import pytest
+
+pytestmark = pytest.mark.postgresql
 from django.db import close_old_connections, connection, connections
 
 import training_core_test_factories as F

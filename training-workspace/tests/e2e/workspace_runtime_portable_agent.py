@@ -742,8 +742,14 @@ class DiagnosticCommandRunner:
     def __init__(self) -> None:
         self._delegate = SubprocessCommandRunner()
 
-    async def run(self, argv, *, timeout):
-        result = await self._delegate.run(argv, timeout=timeout)
+    async def run(self, argv, *, timeout, input_bytes: bytes | None = None):
+        # Preserve the production command protocol, including bounded stdin
+        # used for renderer listener attestation by the same workspace UID.
+        result = (
+            await self._delegate.run(argv, timeout=timeout)
+            if input_bytes is None else
+            await self._delegate.run(argv, timeout=timeout, input_bytes=input_bytes)
+        )
         if result.returncode != 0:
             print(
                 "portable Docker command failed:\n"
@@ -944,7 +950,9 @@ async def _run() -> None:
 
     agent_main.FindmntIoDeviceResolver = PortableIoDeviceResolver
     agent_main.DockerRuntimePlanCompiler = PortableDockerRuntimePlanCompiler
-    agent_main.AgentRuntimeIpcManager = PortableDockerDesktopIpcManager
+    # The Agent runs inside the Linux Docker VM with a named IPC volume.
+    # Preserve the production Unix socket and kernel peer credentials: a
+    # host-side TCP relay has the Agent UID, not the Workspace process UID.
     agent_main.AgentTunnelEndpoint = PortableAgentTunnelEndpoint
     agent_main.AgentRuntimePolicy = portable_agent_policy
     agent_main.RuntimeLifecycleManager = DiagnosticRuntimeLifecycleManager

@@ -105,6 +105,9 @@ class RuntimeSpec:
             dict(value.plugin_environment),
             network=value.network,
         )
+        if ("SM_WORKSPACE_PUBLIC_WEB_EGRESS" in dict(plugin_environment)
+                and value.network.dns_policy != "allowlist"):
+            raise ContractValidationError("Workspace public web needs allowlist networking")
         if "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(plugin_environment) and (
             value.secret_files or value.network.dns_policy != "deny_all" or value.network.allowed_hosts
             or value.network.allowed_ports or set(dict(plugin_environment)) != {"SM_WORKSPACE_RECOVERY_LIMIT_BYTES"}
@@ -187,6 +190,7 @@ _WORKSPACE_ENVIRONMENT_NAMES = frozenset({
     "SM_WORKSPACE_INFERENCE_MODELS_JSON",
     "SM_WORKSPACE_INFERENCE_EGRESS_HOSTS",
     "SM_WORKSPACE_EXTENSION_MANIFEST_JSON",
+    "SM_WORKSPACE_PUBLIC_WEB_EGRESS",
 })
 _BRANCH_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
 _GIT_AUTHOR_EMAIL = re.compile(
@@ -250,7 +254,7 @@ def _split_environment(
             if raw != "1":
                 raise ContractValidationError("Workspace Git SSH broker flag is invalid")
             continue
-        if name in {"SM_WORKSPACE_ENVIRONMENT_MANAGED", "SM_WORKSPACE_ENV_PREVIEW"}:
+        if name in {"SM_WORKSPACE_ENVIRONMENT_MANAGED", "SM_WORKSPACE_ENV_PREVIEW", "SM_WORKSPACE_PUBLIC_WEB_EGRESS"}:
             if raw != "1":
                 raise ContractValidationError("Workspace Runtime environment mode is invalid")
             continue

@@ -1,6 +1,7 @@
 """TrainingJob HTTP views — submit + cancel + get + list."""
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import re
 
 from ..artifact_delivery import parse_artifact_outputs
@@ -285,25 +286,10 @@ def clone_job(request: HttpRequest, job_id) -> JsonResponse:
 def _detail_allocations(dto, *, data=None) -> dict[str, object]:
     """Project-authorized, job-scoped resource summary; never expose allocation IDs."""
     from src.plugin_sdk.data import DataFilter
-    from ..scheduler.repositories import SchedulerDataRepository
     from ..scheduler.compute_resources import compute_reservations
 
     client = job_query_service._data(data)
-    repository = SchedulerDataRepository(client)
-    assigned = set(dto.assigned_gpu_alloc_ids)
-    gpu_allocations = []
-    if assigned or dto.state in {'allocating', 'dispatching', 'running'}:
-        for allocation in repository.list_job_gpu_allocations(str(dto.id)):
-            if allocation.id not in assigned and allocation.state not in {'active', 'reserved'}:
-                continue
-            device = repository.get_gpu_device(allocation.gpu_device_id)
-            if device is None:
-                continue
-            gpu_allocations.append({
-                'vendor': device.vendor, 'model': device.model,
-                'memory_bytes': device.total_memory_bytes, 'state': allocation.state,
-                'mig_profile': device.mig_profile or '',
-            })
+    gpu_allocations = job_query_service.job_gpu_allocation_summaries(dto, data=client)
     rows = tuple(compute_reservations(client, DataFilter('job_id', 'eq', str(dto.id))))
     # 当前尝试的 active 预留优先；否则仅显示最终已分配节点的释放记录，不能将旧尝试累加。
     assigned_nodes = {str(node) for node in dto.assigned_node_uuids}
@@ -333,7 +319,7 @@ def _secret_environment_names(dto, reference_labels=()) -> list[str]:
         candidate = str(label or reference or '')
         if _ENV_NAME_RE.fullmatch(candidate):
             names.add(candidate)
-    for item in getattr(dto, 'secret_bindings', ()):
+    for item in read_optional_member(dto, lambda member: member.secret_bindings, ()):
         candidate = str(item.get('env_name') or '')
         if _ENV_NAME_RE.fullmatch(candidate):
             names.add(candidate)

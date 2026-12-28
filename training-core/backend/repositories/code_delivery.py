@@ -422,7 +422,11 @@ class CodeDeliveryRepository:
                 synced = _time(branch.fields["synced_at"]) if branch else None
                 if not synced or synced <= latest.updated_at or not branch.fields["head_commit_sha"]:
                     return None
-            snapshot, created = repo.create_git_snapshot(
+            # Recovery already owns the transaction: reuse the project deletion fence
+            # and snapshot creation primitive without opening a nested SDK transaction.
+            from ..services.job_deletion import touch_project_scope
+            touch_project_scope(transaction, project_id=remote.project_id)
+            snapshot, created = repo._create_git_snapshot(
                 remote, ref=remote.default_branch, created_by_id=candidate.created_by_id, deduplicate=True,
             )
             return snapshot if created else None

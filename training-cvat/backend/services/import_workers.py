@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import base64
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -91,7 +92,7 @@ def _status(import_run_id: str) -> dict[str, object]:
 
 
 def _failure_code(exc: Exception, fallback: str) -> str:
-    if getattr(exc, "code", None) == "training.dataset_content_exists" or "源数据暂无变化，未创建新版本" in str(exc):
+    if read_optional_member(exc, lambda member: member.code, None) == "training.dataset_content_exists" or "源数据暂无变化，未创建新版本" in str(exc):
         return "dataset_content_unchanged"
     if not isinstance(exc, TrainingCvatError):
         return fallback

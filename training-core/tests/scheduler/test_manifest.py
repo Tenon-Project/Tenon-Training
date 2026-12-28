@@ -55,7 +55,7 @@ def _permission_names(manifest):
 
 def test_manifest_basic_identity(manifest):
     assert manifest['id'] == PLUGIN_ID
-    assert manifest['version'] == '0.3.0'
+    assert manifest['version'] == '0.3.2'
     assert manifest['api_version'] == 2
     assert manifest['auto_enable'] is False
     assert manifest.get('runtime', {}).get('profile') != 'trusted_builtin'

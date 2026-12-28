@@ -138,6 +138,24 @@ class RuntimeLeaseWatchdog:
         self._leases[workspace] = renewed
         return renewed
 
+    def can_report_stop_refusal(self, binding: WatchedRuntimeLease) -> bool:
+        """A live, authenticated node-local lease may report a save refusal
+        after reconnect, even before its next renewal clears route_revoked.
+
+        This is read-only: it neither restores a route nor extends a lease.
+        Disconnected, expired or fenced runtimes must never report a recoverable
+        refusal. A revoked shared-storage route remains ineligible.
+        """
+        now = self._clock()
+        return (
+            self._connected
+            and self._leases.get(binding.workspace_id) == binding
+            and not binding.runtime_fenced
+            and now < binding.expires_at
+            and (binding.lost_deadline is None or now < binding.lost_deadline)
+            and (not binding.route_revoked or binding.storage_mode == "node_local")
+        )
+
     def unregister(self, *, workspace_id: str, fencing_epoch: int) -> None:
         workspace = str(uuid.UUID(workspace_id))
         current = self._leases.get(workspace)

@@ -2,8 +2,10 @@ import { onMounted, onUnmounted } from 'vue'
 
 export interface WorkspacePollingOptions {
   baseDelayMs?: number
-  maxDelayMs?: number
+  maxDelayMs?: number | (() => number)
   onInactive?: () => void
+  /** Bounded, user-initiated workflows may continue behind their own popup. */
+  runWhenHidden?: boolean
 }
 
 /**
@@ -38,10 +40,13 @@ export function useWorkspacePolling(
     cancel()
   }
 
-  function schedule(active: boolean): void {
+  function schedule(active: boolean, minimumDelayMs = 0): void {
     cancel()
-    if (!active || destroyed || !isVisible()) return
-    const delay = Math.min(baseDelayMs * (2 ** attempt), maxDelayMs)
+    if (!active || destroyed || (!options.runWhenHidden && !isVisible())) return
+    const configuredMax = typeof maxDelayMs === 'function' ? maxDelayMs() : maxDelayMs
+    const cap = Number.isFinite(configuredMax) && configuredMax >= baseDelayMs ? configuredMax : 15_000
+    const minimum = Number.isFinite(minimumDelayMs) && minimumDelayMs > 0 ? minimumDelayMs : 0
+    const delay = Math.max(minimum, Math.min(baseDelayMs * (2 ** attempt), cap))
     attempt = Math.min(attempt + 1, 30)
     timer = setTimeout(() => {
       timer = null
@@ -50,7 +55,7 @@ export function useWorkspacePolling(
   }
 
   async function refreshOnce(): Promise<void> {
-    if (destroyed || !isVisible()) return
+    if (destroyed || (!options.runWhenHidden && !isVisible())) return
     if (inFlight) {
       schedule(true)
       return
@@ -70,6 +75,7 @@ export function useWorkspacePolling(
 
   function onVisibilityChange(): void {
     if (!isVisible()) {
+      if (options.runWhenHidden) return
       cancel()
       options.onInactive?.()
       return

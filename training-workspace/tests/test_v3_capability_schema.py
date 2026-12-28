@@ -147,6 +147,18 @@ def test_capability_durability_fields_build_exact_django_fields():
     ('0040_auto_20261223_092511.py', '0039_auto_20261223_092408', [
         {'operation': 'add_field', 'model': 'Workspace', 'field': 'volume_capacity_bytes'},
     ]),
+    ('0041_auto_20261223_110424.py', '0040_auto_20261223_092511', [
+        {'operation': 'alter_field', 'model': model, 'field': field}
+        for model, fields in (
+            ('Workspace', ('storage_recovery_mode',)),
+            ('WorkspaceImageBinding', ('resolved_arch',)),
+            ('WorkspaceOperation', ('arch', 'resource_snapshot_json')),
+            ('WorkspaceRuntimeTemplateVersion', ('base_image_digest', 'lock_ref', 'origin', 'recipe_hash', 'scan_ref', 'startup_digest')),
+        ) for field in fields
+    ]),
+    ('0042_auto_20261223_122018.py', '0041_auto_20261223_110424', [
+        {'operation': 'add_field', 'model': 'WorkspaceEnvRequest', 'field': 'guard_kind'},
+    ]),
 ])
 def test_code_access_and_recovery_migrations_are_discovered_exact_and_idempotent(tmp_path, filename, dependency, operations):
     """冻结状态、完整依赖与宿主实际文件发现使用同一迁移链。"""
@@ -171,6 +183,18 @@ def test_code_access_and_recovery_migrations_are_discovered_exact_and_idempotent
                 if name in access.get(key, []):
                     access[key].remove(name)
             access.get("filters", {}).pop(name, None)
+    if number < 42:
+        remove_fields("WorkspaceEnvRequest", ("guard_kind",))
+    if number < 41:
+        # 0041 retained the database defaults during a rolling deployment.
+        for model, fields in (
+            ("Workspace", ("storage_recovery_mode",)),
+            ("WorkspaceImageBinding", ("resolved_arch",)),
+            ("WorkspaceOperation", ("arch", "resource_snapshot_json")),
+            ("WorkspaceRuntimeTemplateVersion", ("base_image_digest", "lock_ref", "origin", "recipe_hash", "scan_ref", "startup_digest")),
+        ):
+            for field in fields:
+                assert expected[model]["fields"][field].pop("retain_db_default") is True
     if number < 40:
         remove_fields("Workspace", ("volume_capacity_bytes",))
     if number < 39:

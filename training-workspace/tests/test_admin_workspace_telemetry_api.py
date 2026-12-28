@@ -59,6 +59,15 @@ def test_telemetry_ticket_rejects_unknown_body_fields_and_query_params():
 
 
 def test_telemetry_ticket_enforces_admin_access_and_preserves_real_is_superuser():
+    # A real plugin lifecycle integration test can reload the namespace after
+    # collection. Use the active module generation for all four participants,
+    # including the service imported lazily by the API.
+    _API_WORKSPACES = load_plugin_module("training-workspace", "api/workspaces")
+    _API_HELPERS = _API_WORKSPACES.H
+    _TELEMETRY_STREAM = load_plugin_module("training-workspace", "services/telemetry_stream")
+    _DTOS = load_plugin_module("training-workspace", "dtos")
+    _EXCEPTIONS = load_plugin_module("training-workspace", "exceptions")
+    assert issubclass(_TELEMETRY_STREAM.WorkspaceForbidden, _API_WORKSPACES.TrainingWorkspaceError)
     actor = _DTOS.ActorContext(user_id=19, username="project-admin", is_superuser=False)
     req = _make_request()
 

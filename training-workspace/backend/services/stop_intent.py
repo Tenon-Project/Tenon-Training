@@ -47,8 +47,8 @@ class WorkspaceStopIntentService:
 
     def issue(self, *, workspace_id: str, project_id: str, actor_user_id: int,
               allow_project_admin: bool, expected_version: int, channel: str = "manager",
-              document_proof: Mapping[str, object] | None = None) -> dict[str, object] | None:
-        if channel not in {'manager', 'runtime'}:
+              document_proof: Mapping[str, object] | None = None, allow_unsaved: bool = False) -> dict[str, object] | None:
+        if channel not in {'manager', 'runtime'} or type(allow_unsaved) is not bool or (allow_unsaved and (channel != 'runtime' or document_proof is not None)):
             raise ValueError('invalid stop confirmation channel')
         if document_proof is not None and (channel != 'runtime' or not document_proof_fresh(document_proof, now=self._now())):
             return None
@@ -65,6 +65,8 @@ class WorkspaceStopIntentService:
             record = {**snapshot, 'purpose': _PURPOSE, 'channel': channel, 'workspace_id': workspace_id, 'project_id': project_id,
                       'actor_user_id': actor_user_id, 'authority_hash': authority,
                       'expires_at': int(self._now().timestamp()) + _TTL_SECONDS}
+            if allow_unsaved:
+                record['allow_unsaved'] = True
             if document_proof is not None:
                 if not document_proof_fresh(document_proof, now=self._now()):
                     return None
@@ -78,14 +80,16 @@ class WorkspaceStopIntentService:
 
     def proof(self, *, token: str, workspace_id: str, project_id: str, actor_user_id: int,
               expected_version: int, channel: str = "manager",
-              document_proof: Mapping[str, object] | None = None) -> dict[str, object]:
-        if channel not in {"manager", "runtime"} or type(token) is not str or not _TOKEN.fullmatch(token):
+              document_proof: Mapping[str, object] | None = None, allow_unsaved: bool = False) -> dict[str, object]:
+        if channel not in {"manager", "runtime"} or type(token) is not str or not _TOKEN.fullmatch(token) or type(allow_unsaved) is not bool or (allow_unsaved and document_proof is not None):
             raise WorkspaceStopIntentStale()
         digest = sha256(token.encode()).hexdigest()
-        result = {'token_hash': digest, 'proof': None, 'authority_hash': None, 'channel': channel}
+        result = {'token_hash': digest, 'proof': None, 'authority_hash': None, 'channel': channel,
+                  **({'allow_unsaved': True} if allow_unsaved else {})}
         try:
             record = self._cache.get(key=self._key(digest))
             if (not isinstance(record, dict) or record.get('purpose') != _PURPOSE or record.get('channel', 'manager') != channel
+                    or (channel == 'runtime' and (record.get('allow_unsaved') is True) != allow_unsaved)
                     or record.get('workspace_id') != workspace_id or record.get('project_id') != project_id
                     or record.get('actor_user_id') != actor_user_id or record.get('workspace_version') != expected_version
                     or type(record.get('expires_at')) is not int or record['expires_at'] <= int(self._now().timestamp())

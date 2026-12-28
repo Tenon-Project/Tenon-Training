@@ -16,6 +16,7 @@ from src.plugin_sdk.data import (
 from src.plugin_sdk.errors import PluginConflictError
 
 from ..dtos import ProjectDTO
+from ..resource_pool_bindings import ResourcePoolBinding, stored_pool_bindings
 from .reliable_output_retention import assert_no_reliable_output, purge_guarded_owned_job_objects
 
 
@@ -24,7 +25,7 @@ _PROJECT_FIELDS = (
     "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
     "pool_reserved_gpu_hours", "agent_auto_approve_threshold_gpu_hours", "archived",
     "over_committed", "default_image", "default_resource_pool_slug",
-    "default_resource_pool_name", "created_by_id", "created_at", "updated_at",
+    "default_resource_pool_name", "default_resource_pools_json", "created_by_id", "created_at", "updated_at",
     "version", "idempotency_key",
 )
 _PROJECT_CREATION_INTENT_FIELDS = ('idempotency_key', 'project_id', 'actor_user_id', 'fingerprint')
@@ -200,6 +201,15 @@ class ProjectRecord:
     created_at: datetime | None
     updated_at: datetime | None
     version: int
+    default_resource_pools: tuple[ResourcePoolBinding, ...] = ()
+
+    @property
+    def resource_pool_bindings(self) -> tuple[ResourcePoolBinding, ...]:
+        return self.default_resource_pools or stored_pool_bindings(None, self.default_resource_pool_slug, self.default_resource_pool_name)
+
+    @property
+    def resource_pool_slugs(self) -> tuple[str, ...]:
+        return tuple(pool.slug for pool in self.resource_pool_bindings)
 
     @classmethod
     def from_dto(cls, value):
@@ -221,6 +231,7 @@ class ProjectRecord:
             str(fields["default_resource_pool_name"] or ""),
             int(fields["created_by_id"]),
             _time(fields["created_at"]), _time(fields["updated_at"]), value.version,
+            stored_pool_bindings(fields.get("default_resource_pools_json"), str(fields["default_resource_pool_slug"] or ""), str(fields["default_resource_pool_name"] or "")),
         )
 
     def to_dto(self) -> ProjectDTO:
@@ -238,6 +249,7 @@ class ProjectRecord:
             default_image=self.default_image,
             default_resource_pool_slug=self.default_resource_pool_slug,
             default_resource_pool_name=self.default_resource_pool_name,
+            default_resource_pools=self.resource_pool_bindings,
             created_by_id=self.created_by_id,
             created_at=self.created_at, updated_at=self.updated_at,
         )
@@ -971,19 +983,29 @@ class ProjectManagementRepository:
         self, project: ProjectRecord, changes: dict, *, event_type: str,
         payload: dict, event_generation: object,
     ):
+        return self.update_project_with_events(
+            project, changes, events=((event_type, payload),), event_generation=event_generation,
+        )
+
+    def update_project_with_events(
+        self, project: ProjectRecord, changes: dict, *, events: tuple[tuple[str, dict], ...],
+        event_generation: object,
+    ):
+        """One versioned project update and all corresponding outbox events."""
         with self.__data.transaction() as transaction:
             value = transaction.repository("Project").update(
                 RecordKey(project.id), UpdateRecord(changes), expected_version=project.version,
                 select=_PROJECT_FIELDS,
             )
             updated = ProjectRecord.from_dto(value)
-            transaction.repository("JobOutboxEvent").create(
-                CreateRecord({
-                    "aggregate_id": updated.id, "project_id": updated.id,
-                    "event_type": event_type, "payload_json": payload, "published": False,
-                }), idempotency_key=_key(event_type, updated.id, event_generation),
-                select=("event_type",),
-            )
+            for event_type, payload in events:
+                transaction.repository("JobOutboxEvent").create(
+                    CreateRecord({
+                        "aggregate_id": updated.id, "project_id": updated.id,
+                        "event_type": event_type, "payload_json": payload, "published": False,
+                    }), idempotency_key=_key(event_type, updated.id, event_generation),
+                    select=("event_type",),
+                )
             return updated
 
     def set_member(

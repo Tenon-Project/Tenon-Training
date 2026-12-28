@@ -12,25 +12,35 @@ pytestmark = pytest.mark.unit
 
 def _host() -> FakeHost:
     host = FakeHost(plugin_id="training-core")
-    return host.declare_model(
+    host.declare_model(
         "TrainingJob",
         fields={
             "id": "uuid", "state": "str", "submitted_by_user_id": "int",
-            "assigned_node_uuids_json": "json", "project_id": "uuid", "runner_kind": "str", "runner_exec_handle": "str",
+            "assigned_node_uuids_json": "json", "project_id": "uuid", "runner_kind": "str", "runner_exec_handle": "str", "version": "int",
         },
-        operations=("list",),
+        operations=("get", "list", "update"),
         readable_fields=("id", "state", "submitted_by_user_id", "assigned_node_uuids_json", "project_id", "runner_kind", "runner_exec_handle"),
-        writable_fields=(),
+        writable_fields=("state",),
         filters={"state": ("eq",)},
         ordering=("id",),
     )
+    fields = {"aggregate_id": "str", "project_id": "str", "event_type": "str",
+              "payload_json": "json", "published": "bool", "idempotency_key": "str",
+              "version": "int"}
+    host.declare_model("JobOutboxEvent", fields={"id": "uuid", **fields},
+        operations=("get", "list", "create", "update"),
+        readable_fields=tuple(fields),
+        writable_fields=tuple(k for k in fields if k not in ("version", "idempotency_key")),
+        filters={"aggregate_id": ("eq",), "event_type": ("eq",)},
+        idempotency_field="idempotency_key", ordering=("id",))
+    return host
 
 
 def _job(host, *, state="running", user_id=7, nodes=()):
     row = {
         "id": str(uuid4()), "state": state, "submitted_by_user_id": user_id,
         "assigned_node_uuids_json": list(nodes),
-        "project_id": str(uuid4()), "runner_kind": "venv", "runner_exec_handle": "dispatch-1",
+        "project_id": str(uuid4()), "runner_kind": "venv", "runner_exec_handle": "dispatch-1", "version": 1,
     }
     host.gateway.declared_v3_models["TrainingJob"].rows.append(row)
     return row
@@ -87,6 +97,15 @@ def test_scan_uploads_once_in_job_scope(monkeypatch):
     )
     assert register.call_args.kwargs["object_key"].startswith(f"tb-events/{job['id']}/")
     plugin.host_storage_presigned_put.assert_called_once()
+    from src.plugin_sdk.data import DataQuery
+    from backend.services.job_deletion import EXTERNAL_WRITE_ISSUED
+    claims = host.context().data.repository("JobOutboxEvent").list(DataQuery(page_size=2))
+    assert claims.total == 1
+    claim = claims.records[0].fields
+    assert claim["event_type"] == EXTERNAL_WRITE_ISSUED
+    assert claim["aggregate_id"] == job["id"]
+    assert claim["payload_json"]["object_key"] == register.call_args.kwargs["object_key"]
+    assert claim["payload_json"]["safe_after"]
     plugin.host_execute_command_on_node.assert_not_called()
 
 

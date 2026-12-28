@@ -291,7 +291,7 @@ import { formatSize } from '../composables/useFormatting.ts'
 import DatasetSftpCredentials from './DatasetSftpCredentials.vue'
 import DatasetGitPushCredentials from './DatasetGitPushCredentials.vue'
 import { useTrainingPolling } from '../composables/useTrainingPolling.ts'
-import { groupUploadFiles, runDatasetUploadPipeline } from '../composables/datasetUploadPipeline.ts'
+import { groupUploadFiles, runDatasetUploadPipeline, resolveDirectoryPacks, type DirectoryPack } from '../composables/datasetUploadPipeline.ts'
 import { DatasetHashWorkerPool } from '../composables/datasetHashWorkerPool.ts'
 import { proxyPresignedTarget, signedHeaderNames, sanitizePresignedHeaders } from '../composables/s3PresignedProxy.ts'
 
@@ -384,7 +384,10 @@ interface DirectoryFilePrepareResponse {
 }
 
 interface UploadTicket {
+  transport?: string
+  packs?: DirectoryPack[]
   chunk_size_bytes?: number
+  prepare_files_limit?: number
   _dataset_id?: string
   upload_type?: UploadType
   upload_mode?: string
@@ -1145,6 +1148,7 @@ async function uploadDirectory(datasetId: string): Promise<void> {
       version: form.value.version.trim(),
       session_id: activeTicket.session_id,
       files: fileSpecs,
+      ...(activeTicket.transport === 'packed-v1' ? { transport: 'packed-v1' } : {}),
     },
   ), { silent: true })
   const completed = await awaitUploadOperation(completion, datasetId)
@@ -1224,7 +1228,40 @@ async function uploadDirectoryChunks(datasetId: string, fileSpecs: DirectoryFile
   uploadProgress.value = Math.min(99, Math.round((uploadedBytes / totalBytes) * 100))
   interface Transfer { entry: UploadEntry; chunk: DirectoryChunk; blob: Blob }
   try {
-    const groups = groupUploadFiles(entries.filter(entry => !entry.skipUpload), Number(ticket.value?.chunk_size_bytes || 8 * 1024 * 1024))
+    const { groups: packs, packedPaths } = resolveDirectoryPacks(ticket.value?.transport === 'packed-v1' ? ticket.value.packs || [] : [], entries)
+    if (ticket.value?.transport === 'packed-v1') {
+      await runDatasetUploadPipeline(packs.filter(({ pack }) => pack.upload_required), {
+        prepareConcurrency: PREPARE_CONCURRENCY,
+        uploadConcurrency: UPLOAD_CONCURRENCY,
+        signal: controller.signal,
+        prepare: async ({ pack, parts }, signal) => {
+          const sign = async () => {
+            const target = await apiCall<unknown>(client => client.post(
+              trainingEndpoints.datasets.prepareDirectoryFiles(projectId, datasetId),
+              { version: form.value.version.trim(), session_id: sessionId, pack_id: pack.id }, { signal },
+            ), { silent: true })
+            const response = asRecord(target)
+            if (response.id !== pack.id || Number(response.size_bytes) !== pack.size_bytes) throw new Error('上传文件包响应不匹配')
+            return response.skip_upload === true ? null : resolvePresignedUploadTarget(target)
+          }
+          return [{ pack, parts, blob: new Blob(parts.map(entry => entry.file), { type: 'application/octet-stream' }), target: await sign(), sign }]
+        },
+        upload: async (task, signal) => {
+          const needed = task.parts.filter(entry => !entry.skipUpload).reduce((sum, entry) => sum + entry.file.size, 0)
+          const onProgress = (loaded: number) => {
+            const credited = task.blob.size ? Math.min(needed, loaded * needed / task.blob.size) : 0
+            const previous = uploadedByTask.get(task.pack.id) || 0
+            uploadedBytes = Math.max(0, uploadedBytes + credited - previous)
+            uploadedByTask.set(task.pack.id, credited)
+            uploadProgress.value = Math.min(99, Math.round((uploadedBytes / totalBytes) * 100))
+          }
+          if (task.target === null) { onProgress(task.blob.size); return }
+          await uploadBlobWithRetry(task.target, task.blob, UPLOAD_RETRY_ATTEMPTS, onProgress, task.sign, signal)
+        },
+        completed: ({ parts }) => { completedFiles += parts.filter(entry => !entry.skipUpload).length; updateStatus() },
+      })
+    }
+    const groups = groupUploadFiles(entries.filter(entry => !entry.skipUpload && !packedPaths.has(entry.path)), Number(ticket.value?.chunk_size_bytes || 8 * 1024 * 1024), ticket.value?.prepare_files_limit)
     await runDatasetUploadPipeline<UploadEntry[], Transfer>(groups, {
       prepareConcurrency: PREPARE_CONCURRENCY,
       uploadConcurrency: UPLOAD_CONCURRENCY,
@@ -1486,7 +1523,7 @@ function createHashWorkerUrl(): string {
           hasher.update(new Uint8Array(buffer));
           offset = end;
           self.postMessage({ type: 'progress', loadedBytes: offset });
-          await yieldToWorker();
+          if (offset < file.size) await yieldToWorker();
         }
         if (file.size === 0) self.postMessage({ type: 'progress', loadedBytes: 0 });
         self.postMessage({ type: 'done', hash: hasher.digestHex() });

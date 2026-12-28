@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
+import pytest
+
 
 PLUGIN_ROOT = plugin_paths_for(__file__).root
 
@@ -33,6 +35,16 @@ def test_canary_ids_are_canonical_and_deterministic():
     assert str(UUID(ids.volume_id)) == ids.volume_id
     assert len({ids.maintenance_id, ids.workspace_id, ids.volume_id}) == 3
 
+
+
+def test_canary_import_does_not_require_docker_but_runtime_fails_closed(tmp_path, monkeypatch):
+    # Pure contract checks must be importable on a Panel/test runner without
+    # Docker; actually running the canary still requires the real executable.
+    monkeypatch.setattr(CANARY.shutil, "which", lambda _: None)
+    module = _load_canary_module()
+    assert module.CanaryIds.create().workspace_id
+    with pytest.raises(module.ManagedVolumeCanaryError, match="Docker executable is unavailable"):
+        module.run_canary(tmp_path, "sha256:" + "b" * 64)
 
 def test_canary_accepts_only_immutable_agent_images():
     assert CANARY._IMAGE.fullmatch("registry.example.com/runtime@sha256:" + "a" * 64)

@@ -10,6 +10,7 @@ import os
 import sys
 import types
 from pathlib import Path
+from src.tests.plugin_modules import REPOSITORY_ROOT, plugin_paths
 from types import SimpleNamespace
 
 import pytest
@@ -27,7 +28,7 @@ pytestmark=pytest.mark.django_db(transaction=True)
 
 
 def _runner_module():
-    root=Path(__file__).resolve().parents[2]/"training-runner-venv"/"backend"
+    root=plugin_paths("training-runner-venv").backend
     name="isolated_venv_backend"
     if name not in sys.modules:
         mod=types.ModuleType(name)
@@ -52,7 +53,7 @@ def test_actual_multichunk_delivery(monkeypatch, guarded, tmp_path, drop_third):
     from src.apps.plugin.permissions import get_manifest_approval_ids
     import yaml
 
-    node_root=Path(__file__).resolve().parents[5]/"node"
+    node_root=REPOSITORY_ROOT / "node"
     assert node_root.is_dir(), node_root
     sys.path.insert(0,str(node_root))
     try:

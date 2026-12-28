@@ -1,5 +1,20 @@
 {
   "training_core": {
+    "personalQuota": {
+      "title": "個人クォータ",
+      "period": "今月の GPU 時間使用量",
+      "refresh": "更新",
+      "loading": "個人クォータを読み込んでいます…",
+      "loadFailed": "個人クォータを読み込めませんでした。更新して再試行してください。",
+      "total": "月間クォータ",
+      "used": "使用済み",
+      "reserved": "予約済み",
+      "remaining": "残りクォータ",
+      "unlimited": "無制限",
+      "unit": "GPU 時間",
+      "unconfigured": "個人クォータが未設定のため、利用可能なクォータは 0 です。",
+      "overQuota": "使用済みと予約済みの合計が月間クォータを超えています。"
+    },
     "jobDelete": {
       "action": "タスクを完全に削除",
       "title": "このタスクを完全に削除しますか？",
@@ -51,7 +66,9 @@
     "artifactDelivery": {
       "discardUnpublished": "未公開の成果物を破棄",
       "discardConfirm": "セキュリティ承認後、未公開の成果物を放棄し、ノード上の元ファイルを削除します。",
-      "publicationPaused": "成果物のアップロードを一時停止しました。自動ファイル削除は停止されています。",
+      "publicationPaused": "成果物のアップロードが未完了のため、自動回収を停止しました。",
+      "recheckPublication": "再確認",
+      "pauseReasons": {"source_missing": "ノードに元の成果物が見つかりません。ファイルを復元して再確認してください。", "runtime_metadata_missing": "ノードの実行記録が見つからず、成果物を確認できません。", "output_not_verified": "必須成果物が未検証です。出力を確認してください。"},
       "requiredFailed": "必須アーティファクトの収集に失敗しました。出力ディレクトリを確認してください。",
       "outputs": "出力アーティファクト",
       "inputs": "入力アーティファクト",
@@ -301,6 +318,7 @@
       "dispatching": "ディスパッチ中",
       "running": "実行中",
       "finalizing": "終了処理中",
+      "artifactCollectionPaused": "成果物収集を一時停止",
       "completed": "完了",
       "failed": "失敗",
       "cancelled": "キャンセル済み",
@@ -512,7 +530,7 @@
         "description": "説明",
         "owner": "所有者",
         "defaultImage": "デフォルト環境",
-        "defaultPool": "デフォルトリソースプール",
+        "defaultPool": "リソースプール",
         "status": "ステータス",
         "updatedAt": "更新日時",
         "memberCount": "メンバー",
@@ -580,10 +598,11 @@
         "nextPage": "次へ",
         "pageInfo": "{page} / {total}"
       },
-      "noDefaultPool": "既定のリソースプール未設定",
+      "noDefaultPool": "リソースプール未設定",
       "noDescription": "プロジェクトの説明がありません"
     },
     "projectForm": {
+      "quotaAdminOnly": "初期割当量は0です。訓練ジョブの送信前にシステム管理者が割当量を設定する必要があります。",
       "title": "新規トレーニングプロジェクト",
       "subtitle": "プロジェクトの基本情報、リソースクォータ、デフォルト実行設定を構成します。",
       "sections": {
@@ -824,19 +843,20 @@
         "delete": "削除"
       },
       "resourcePool": {
-        "title": "デフォルトリソースプール",
-        "subtitle": "トレーニングジョブでデフォルト使用するリソースプールを選択します。",
-        "field": "リソースプール",
-        "unset": "リソースプール未割り当て",
+        "title": "プロジェクトリソースプール",
+        "subtitle": "プロジェクトの訓練ジョブで使用できるリソースプールを複数選択します。",
+        "field": "リソースプール（複数選択）",
+        "unset": "リソースプール未設定",
         "save": "リソースプールを保存",
         "empty": "割り当て可能なリソースプールがありません。先にトレーニングスケジューラでリソースプールを設定してください。",
         "messages": {
-          "saved": "デフォルトリソースプールを保存しました"
+          "saved": "リソースプールを保存しました"
         },
         "errors": {
           "loadFailed": "リソースプール一覧を読み込めませんでした。しばらくしてから再試行してください。",
-          "saveFailed": "デフォルトリソースプールを保存できませんでした。再試行してください。"
+          "saveFailed": "リソースプールを保存できませんでした。再試行してください。"
         },
+        "selectionInvalid": "リソースプールの選択が無効か、上限を超えています。",
         "currentBinding": "現在の割り当て"
       },
       "experiments": {
@@ -991,8 +1011,8 @@
         "ariaLabel": "プロジェクト概要",
         "cardsAria": "最新プロジェクト情報",
         "resourcePoolWarning": {
-          "title": "デフォルトリソースプールが未設定です",
-          "description": "このプロジェクトにはデフォルトリソースプールが設定されていません。トレーニングジョブの送信時に手動でリソースを選択する必要があります。",
+          "title": "プロジェクトリソースプール未設定",
+          "description": "プロジェクトにプールが設定されていないため、ジョブ送信時に権限に応じてリソースを選択できます。",
           "configure": "リソースプールを設定"
         },
         "identity": {
@@ -1109,7 +1129,11 @@
         "notifications": "通知設定",
         "integrations": "連携と認証情報",
         "unsavedTitle": "未保存の変更を破棄しますか？",
-        "unsavedDescription": "現在の設定を離れると、未保存の通知設定の変更が失われます。"
+        "unsavedDescription": "現在の設定を離れると、未保存の変更が失われます。",
+        "confirmResources": "リソースとスケジューリング設定の保存確認",
+        "invalidResources": "設定のエラーを確認してから保存してください。",
+        "resourcesSaved": "リソースとスケジューリング設定を保存しました",
+        "resourcesSaveFailed": "保存に失敗しました。編集内容は保持されています。確認して再試行してください。"
       },
       "secrets": {
         "title": "プロジェクトシークレット",
@@ -2092,7 +2116,16 @@
       "budget": {
         "estimated": "推定消費量",
         "projectRemaining": "プロジェクト残高",
-        "userRemaining": "個人残高"
+        "userRemaining": "個人残高",
+        "title": "クォータ確認",
+        "checking": "プロジェクトのクォータを確認中…",
+        "checkFailed": "プロジェクトのクォータを確認できません。再試行してください。",
+        "projectInsufficient": "プロジェクトのクォータ不足：必要 {estimated} GPU·h、残り {remaining} GPU·h。",
+        "projectOverCommitted": "プロジェクトのクォータを超過しています。先にクォータを調整してください。",
+        "sourceMissing": "予算元ユーザーのリソースプールが未設定です。管理者に連絡してください。",
+        "userInsufficient": "予算元ユーザーの GPU 時間が不足しています。管理者に連絡してください。",
+        "editProject": "プロジェクトのクォータを調整",
+        "sourceRemaining": "予算元の残り"
       },
       "retry": {
         "infrastructure": "インフラ障害時に自動リトライ",
@@ -3323,6 +3356,12 @@
       }
     },
     "projectPool": {
+      "projectQuotaTitle": "プロジェクト割当量（GPU・時間）",
+      "budgetSourceRemaining": "割当元ユーザーの今周期残量（GPU・時間）",
+      "personalRemaining": "個人の今周期残量（GPU・時間）",
+      "quotaUnlimited": "無制限",
+      "quotaUnconfigured": "未設定",
+      "adminOnly": "プロジェクト割当量はシステム管理者のみ変更できます。",
       "transfer": {
         "title": "クォータ所有権を移譲",
         "member": "新しいクォータ所有者",
@@ -3342,6 +3381,8 @@
         "cleared": "新しいクォータが使用済み + 予約済みを満たすため、超過状態が解除されます。"
       },
       "metrics": {
+        "total": "合計割当量",
+        "remainingExplicit": "残り割当量",
         "ariaLabel": "リソースプール使用量",
         "used": "使用済み",
         "reserved": "予約済み",
@@ -3413,6 +3454,7 @@
         "cpuModelLimit": "CPU モデル",
         "memoryGbLimit": "メモリ上限 (GB)",
         "storageGbLimit": "ストレージ上限 (GB)",
+        "storageGbLimitUnconfigured": "未設定（ワークスペース作成不可）",
         "runnerKindLimit": "Runner 種別制限",
         "runnerAny": "制限なし",
         "runnerDocker": "Docker",
@@ -3439,6 +3481,7 @@
       "empty": "スケジュールキューに項目がありません",
       "emptyFiltered": "現在のフィルター条件に一致するキュー項目がありません",
       "jobFallback": "無題のトレーニングジョブ",
+      "restrictedJob": "学習ジョブ",
       "filters": {
         "label": "キューフィルター",
         "search": "ジョブのエントリーポイントまたはプロジェクトを検索",
@@ -3515,6 +3558,11 @@
         "nodeCount": "{count} ノード",
         "visibleCapacity": "可視 GPU 容量",
         "capacityLegend": "空き / 合計",
+        "gpuMemoryPerCard": "{memory} GB/台",
+        "capacityUnspecifiedModel": "{vendor}（型番不明）",
+        "finalizingReleased": "学習プロセス終了、計算リソース解放済み、成果物の転送と精算待ち",
+        "finalizingWaiting": "学習プロセス終了、成果物の転送と精算待ち",
+        "artifactPaused": "成果物の収集を一時停止中、再開待ち",
         "noPools": "表示可能なリソースプールがありません",
         "events": "イベント履歴",
         "event": "キューイベント",
@@ -5583,6 +5631,7 @@
         "copyFailed": "コピーできませんでした。エディターの下書きを選択してコピーしてください。"
       },
       "actions": {
+        "inferenceSource": "AI モデルのソース",
         "edit": "オンライン編集",
         "refresh": "更新",
         "retry": "再試行",
@@ -5640,7 +5689,7 @@
       },
       "empty": {
         "autoProvisionTitle": "コードリポジトリを準備中",
-        "autoProvisionDescription": "コードリポジトリはプロジェクトとともに自動作成されます。しばらくしてから更新するとブランチ、コミット、ファイルを閲覧できます。準備が完了しない場合は「作成履歴」で理由を確認してください。"
+        "autoProvisionDescription": "リポジトリの準備ができるとコードが自動的に表示されます。"
       },
       "hints": {
         "provisioningDescription": "リポジトリを作成中です。完了後にブランチとコミットを閲覧できるようになります。"

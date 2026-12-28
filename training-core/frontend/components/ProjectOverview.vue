@@ -37,6 +37,16 @@
       </div>
     </section>
 
+    <section v-if="props.projectQuota" class="project-overview__quota" :aria-label="t('training_core.projectPool.metrics.ariaLabel', '资源池用量')">
+      <header><h2>{{ t('training_core.projectPool.projectQuotaTitle', '项目额度（GPU·小时）') }}</h2></header>
+      <dl>
+        <div class="project-overview__quota-remaining"><dt>{{ t('training_core.projectPool.metrics.remainingExplicit', '剩余额度') }}</dt><dd>{{ quotaText(props.projectQuota.remaining) }}</dd></div>
+        <div><dt>{{ t('training_core.projectPool.metrics.total', '总额度') }}</dt><dd>{{ quotaText(props.projectQuota.total) }}</dd></div>
+        <div><dt>{{ t('training_core.projectPool.metrics.used', '已使用') }}</dt><dd>{{ quotaText(props.projectQuota.used) }}</dd></div>
+        <div><dt>{{ t('training_core.projectPool.metrics.reserved', '预留中') }}</dt><dd>{{ quotaText(props.projectQuota.reserved) }}</dd></div>
+      </dl>
+    </section>
+
     <v-alert
       v-if="!props.defaultResourcePool"
       class="project-overview__resource-warning"
@@ -90,7 +100,7 @@
           <v-skeleton-loader type="list-item-three-line" />
         </v-card-text>
         <v-card-text v-else-if="!latestExperimentRow" class="project-overview__design-card-empty">
-          <v-icon icon="mdi-flask-outline" size="28" aria-hidden="true" />
+          <StateIllustration :name="props.experimentReadState === 'forbidden' ? 'no-permission' : props.experimentReadState === 'error' ? 'error' : 'no-experiments'" :width="100" />
           <span>{{ experimentEmptyMessage }}</span>
           <v-btn v-if="props.experimentReadState === 'available' && props.canCreateExperiment" variant="tonal" color="primary" size="small" rounded="lg" prepend-icon="mdi-plus" class="mt-1" @click="!props.loading && emit('createExperiment')">
             {{ t('training_core.projectDetail.experiments.actions.create', '新建实验') }}
@@ -166,7 +176,7 @@
           <v-skeleton-loader type="list-item-three-line" />
         </v-card-text>
         <v-card-text v-else-if="!latestJob" class="project-overview__design-card-empty">
-          <v-icon icon="mdi-play-circle-outline" size="28" aria-hidden="true" />
+          <StateIllustration :name="props.jobReadState === 'forbidden' ? 'no-permission' : props.jobReadState === 'error' ? 'error' : 'no-training-jobs'" :width="100" />
           <span>{{ jobEmptyMessage }}</span>
         </v-card-text>
         <v-card-text v-else class="project-overview__design-card-body">
@@ -239,7 +249,7 @@
           />
         </v-card-text>
         <v-card-text v-else-if="!repositoryLabel" class="project-overview__design-card-empty project-overview__design-card-empty--code">
-          <v-icon icon="mdi-source-repository" size="28" aria-hidden="true" />
+          <StateIllustration name="no-repository" :width="100" />
           <span class="project-overview__design-card-empty-title">{{ t('training_core.projectDetail.overview.code.empty', '尚未创建代码仓库') }}</span>
           <p class="project-overview__design-code-hint">
             {{ t('training_core.projectDetail.overview.code.hint', '代码仓库随项目自动开通。') }}
@@ -294,6 +304,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import type { JobDatasetVersionReference } from '../types/experimentDetail.ts'
@@ -386,6 +397,7 @@ const props = withDefaults(defineProps<{
   codeLoading?: boolean
   memberReadState?: OverviewReadState
   memberLoading?: boolean
+  projectQuota?: { total: string; used: string | null; reserved: string | null; remaining: string } | null
   defaultResourcePool: { slug: string; name: string } | null
   canOpenCode: boolean
   canManageProject: boolean
@@ -419,6 +431,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useTrainingI18n()
+function quotaText(value: string | null) { if (value === null || value === '') return '—'; return /^-?\d+\.\d+$/.test(value) ? value.replace(/0+$/, '').replace(/\.$/, '') : value }
 
 function openLatestExperiment(): void {
   if (!props.loading && props.experimentReadState === 'available' && latestExperimentRow.value) emit('openExperiment', latestExperimentRow.value.experiment.id)
@@ -746,6 +759,15 @@ function relativeTime(value: string | null | undefined): string {
 </script>
 
 <style scoped>
+.project-overview__quota { border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, .14)); border-radius: 12px; padding: 16px; }
+.project-overview__quota h2 { font-size: 15px; font-weight: 650; margin: 0 0 12px; }
+.project-overview__quota dl { margin: 0; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
+.project-overview__quota dl > div { min-width: 0; padding: 8px 12px; border-radius: 8px; background: rgba(var(--v-theme-on-surface), .035); }
+.project-overview__quota dt { font-size: 12px; color: rgba(var(--v-theme-on-surface), .68); }
+.project-overview__quota dd { margin: 4px 0 0; font-size: 20px; font-weight: 650; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.project-overview__quota .project-overview__quota-remaining { background: rgba(var(--v-theme-primary), .09); }
+.project-overview__quota-remaining dd { color: rgb(var(--v-theme-primary)); }
+@media (max-width: 640px) { .project-overview__quota dl { grid-template-columns: repeat(2,minmax(0,1fr)); } }
 .project-overview {
   container: project-overview / inline-size;
   display: grid;

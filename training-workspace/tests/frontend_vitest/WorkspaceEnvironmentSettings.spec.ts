@@ -709,3 +709,16 @@ describe("WorkspaceEnvironmentSettings", () => {
     expect(validateEnvironmentRecipe(cfg)).toBe("packagesDuplicate");
   });
 });
+
+
+it("accepts Ubuntu epoch pins only for system packages", () => {
+  const cfg = config();
+  cfg.packages = [{ kind: "system", name: "libstdc++6", version: "1:2.43.0-1ubuntu7.3+build~noble" }];
+  expect(validateEnvironmentRecipe(cfg)).toBeNull();
+  for (const pin of ["1:-unsafe", "1:2:3", "1:2/../foo", "1:2=3", "1:2 ", "1:" + "2".repeat(127)]) {
+    cfg.packages[0].version = pin;
+    expect(validateEnvironmentRecipe(cfg)).toBe("packagesInvalid");
+  }
+  cfg.packages = [{ kind: "pip", name: "numpy", version: "1:2.0" }];
+  expect(validateEnvironmentRecipe(cfg)).toBe("packagesInvalid");
+});

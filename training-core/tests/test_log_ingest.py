@@ -33,12 +33,13 @@ class _StoragePlugin:
     def host_storage_delete(self, key):
         self.objects.pop(str(key), None)
 
-    def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None):
+    def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None, *, coalesce_key=None):
         record = {
             'queue': str(queue),
             'task_type': str(task_type),
             'payload': dict(payload or {}),
             'idempotency_key': str(idempotency_key or ''),
+            'coalesce_key': str(coalesce_key or ''),
         }
         self.enqueued_tasks.append(record)
         return {'task_id': f'task-{len(self.enqueued_tasks)}'}
@@ -165,6 +166,7 @@ def test_runner_log_chunk_event_persists_log_metadata_idempotently(monkeypatch):
     assert len(plugin.enqueued_tasks) == 1
     assert plugin.enqueued_tasks[0]['task_type'] == 'training_core.materialize_job_observability'
     assert plugin.enqueued_tasks[0]['payload']['job_id'] == str(job.id)
+    assert plugin.enqueued_tasks[0]['coalesce_key'] == f'job-observability:{job.id}:log-chunk'
 
 
 @pytest.mark.django_db(transaction=True)
@@ -283,7 +285,7 @@ def test_runner_log_store_api_owns_object_and_metadata(monkeypatch):
         'shared': True,
         'metadata': {'job_id': str(job.id), 'stream': destination},
     } for destination in ('stdout', 'all')]
-    assert plugin.pushed_events == [{
+    assert [event for event in plugin.pushed_events if event['event_type'] == 'training.log.chunk'] == [{
         'stream_id': f'jobs/{job.id}/{destination}',
         'event_type': 'training.log.chunk',
         'data': {
@@ -298,6 +300,12 @@ def test_runner_log_store_api_owns_object_and_metadata(monkeypatch):
         'seq': 0,
         'ts_ms': None,
     } for destination in ('stdout', 'all')]
+    telemetry = [event for event in plugin.pushed_events if event['event_type'] == 'training.telemetry.updated']
+    assert len(telemetry) == 1
+    assert telemetry[0]['stream_id'] == f'jobs/{job.id}/telemetry'
+    assert telemetry[0]['data']['job_id'] == str(job.id)
+    assert telemetry[0]['data']['kind'] == 'job_metric'
+    assert len(plugin.pushed_events) == 3
 
 
 @pytest.mark.django_db(transaction=True)

@@ -649,8 +649,8 @@ async def test_portable_ipc_bridge_requires_its_token_and_relays_a_bound_request
     monkeypatch.delenv("WORKSPACE_RUNTIME_DATA_ROOT", raising=False)
     spec = runtime_spec_payload()
     volume = dict(spec["volume"])
-    volume["uid"] = os.getuid()
-    volume["gid"] = os.getgid()
+    volume["uid"] = os.getuid() or 1000
+    volume["gid"] = os.getgid() or 1000
     spec["volume"] = volume
     command = parse_runtime_start_command(start_payload(spec=spec))
     events = []
@@ -664,7 +664,7 @@ async def test_portable_ipc_bridge_requires_its_token_and_relays_a_bound_request
         root=ipc_root,
         event_handler=handle_event,
         clock_milliseconds=lambda: 1_752_355_200_000,
-        peer_uid_resolver=lambda _writer: os.getuid(),
+        peer_uid_resolver=lambda _writer: volume["uid"],
         apply_owner=lambda _path, _uid, _gid: None,
     )
     try:
@@ -1061,3 +1061,45 @@ def test_preview_follows_gateway_canonical_base_path_redirect():
     for target in ("https://other.invalid/path", "../outside", "/"):
         with pytest.raises(AssertionError):
             _redirect(origin, current, target, prefix)
+
+
+@pytest.mark.asyncio
+async def test_portable_agent_preserves_production_ipc_peer_identity(monkeypatch):
+    from workspace_runtime_agent import main as agent_main
+    from . import workspace_runtime_portable_agent as portable
+
+    monkeypatch.setenv("WORKSPACE_RUNTIME_PORTABLE_E2E", "1")
+    manager = agent_main.AgentRuntimeIpcManager
+    # _run substitutes other deliberately portable adapters. Restore all of
+    # them at teardown without replacing IPC or mocking kernel credentials.
+    for name in (
+        "FindmntIoDeviceResolver", "DockerRuntimePlanCompiler",
+        "AgentRuntimeIpcManager", "AgentTunnelEndpoint", "AgentRuntimePolicy",
+        "RuntimeLifecycleManager", "DockerRuntimeAdapter",
+        "DockerManagedVolumeHelper", "probe_system",
+    ):
+        monkeypatch.setattr(agent_main, name, getattr(agent_main, name, None), raising=False)
+    config = object()
+    monkeypatch.setattr(agent_main, "load_config", lambda: config)
+    async def run(received, *, ipc_root):
+        assert received is config
+        assert ipc_root == Path("/run/workspace-runtime-agent/ipc")
+        assert agent_main.AgentRuntimeIpcManager is manager
+    monkeypatch.setattr(agent_main, "run", run)
+    await portable._run()
+
+
+@pytest.mark.asyncio
+async def test_portable_diagnostic_runner_forwards_renderer_attestation_stdin():
+    import sys
+    from .workspace_runtime_portable_agent import DiagnosticCommandRunner
+
+    # Real production delegate, no shell and no privileged process.
+    source = b"print('renderer-listener-proof')\n"
+    result = await DiagnosticCommandRunner().run(
+        (sys.executable, "-I", "-S", "-"),
+        timeout=5,
+        input_bytes=source,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == "renderer-listener-proof"

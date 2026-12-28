@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 
@@ -40,3 +41,31 @@ class BrowserHandoff:
 
     def close(self) -> None:
         return
+
+
+_NGINX_GET = re.compile(r'^\S+ - \S+ \[[^\]]+\] "GET ([^ ]+) HTTP/\d(?:\.\d+)?" (\d{3}) ')
+
+
+def stopped_browser_requests_observed(
+    before: str, current: str, *, terminal: str, panel: str, asset: str, listing: str
+) -> bool:
+    """Require fresh, exact HTTP request proof, including validated SFC cache.
+
+    A 304 on the component confirms the browser conditionally requested the
+    identical cached response. It is permitted only for that static component;
+    the real ended page, panel navigation, and scoped data request still need
+    successful 200 responses after the handoff.
+    """
+    if not current.startswith(before):
+        return False
+    status_by_path: dict[str, set[int]] = {}
+    for line in current[len(before):].splitlines():
+        match = _NGINX_GET.match(line)
+        if not match:
+            continue
+        path, status = match.groups()
+        status_by_path.setdefault(path.partition("?")[0], set()).add(int(status))
+    return (
+        all(200 in status_by_path.get(path, set()) for path in (terminal, panel, listing))
+        and bool(status_by_path.get(asset, set()).intersection({200, 304}))
+    )

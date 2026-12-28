@@ -18,7 +18,7 @@ import stat
 import struct
 import subprocess
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -28,6 +28,9 @@ from .managed_volume_backend import (
     ManagedVolumeAttachment, ManagedVolumeBackendError, ManagedVolumeUsage,
     PortableManagedVolumeBackend, _atomic_json, _fsync_directory, _measure_live_loop_tree,
     _remove_owned_mount_directory, _secure_directory,
+)
+from .restricted_tmp_mount import (
+    MountEntry, RestrictedWorkspaceTmp, TmpMountUnsupported,
 )
 
 _ROOT = "org.tenon:workspace-root"
@@ -47,6 +50,8 @@ _FIXED = {
 _DATASET = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.:-]*)+\Z")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 _RPC_MAX = 64 * 1024
+_MAX_PINNED_MOUNT_SCOPES = 128
+_logger = logging.getLogger(__name__)
 
 
 def _uuid(value: object) -> str:
@@ -69,10 +74,66 @@ def _run(executable: str, args: tuple[str, ...]):
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _MountScope:
+    # Mount namespaces alone are insufficient: mountinfo is relative to the
+    # task's root. Bind-mounted aliases can have the same inode but different
+    # mount IDs. Keep both handles pinned throughout this single scan so Linux
+    # cannot reuse their identities after task exit.
+    key: tuple[int, int, int, int, int]
+    namespace_fd: int
+    root_fd: int
+
+    def close(self) -> None:
+        os.close(self.root_fd)
+        os.close(self.namespace_fd)
+
+
+def _open_mount_scope(process: Path) -> _MountScope | None:
+    """Return a stable namespace/root key, or use the original per-PID path.
+
+    Linux O_PATH is necessary to inspect a root without opening or traversing
+    user files. The scope may disappear or be unobservable (e.g. a kernel
+    thread or zombie); none of those failures authorize skipping mountinfo.
+    """
+    if not hasattr(os, "O_PATH"):
+        return None
+    ns_fd = root_fd = None
+    try:
+        ns_fd = os.open(process / "ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
+        root_fd = os.open(process / "root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        namespace, root = os.fstat(ns_fd), os.fstat(root_fd)
+        fdinfo = Path(f"/proc/self/fdinfo/{root_fd}").read_text(encoding="utf-8")
+        mounts = re.findall(r"^mnt_id:\s*([0-9]+)\s*$", fdinfo, re.MULTILINE)
+        if len(mounts) != 1 or int(mounts[0]) < 1:
+            return None
+        result = _MountScope((namespace.st_dev, namespace.st_ino, root.st_dev,
+                              root.st_ino, int(mounts[0])), ns_fd, root_fd)
+        ns_fd = root_fd = None  # result owns the pinned descriptors
+        return result
+    except (OSError, ValueError, UnicodeError):
+        return None
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+        if ns_fd is not None:
+            os.close(ns_fd)
+
+
+def _scope_matches(process: Path, expected: tuple[int, int, int, int, int]) -> bool:
+    scope = _open_mount_scope(process)
+    if scope is None:
+        return False
+    try:
+        return scope.key == expected
+    finally:
+        scope.close()
+
+
 class ZfsDatasetManager:
     """Fixed child names and locally set ownership properties under a dedicated parent."""
 
-    def __init__(self, parent: str, data_root: Path, runner=None):
+    def __init__(self, parent: str, data_root: Path, runner=None, *, runtime_tmp=None):
         if not isinstance(parent, str) or not _DATASET.fullmatch(parent) or len(parent) > 180:
             raise ManagedVolumeBackendError("dedicated ZFS dataset parent is invalid")
         self.parent = parent
@@ -80,6 +141,7 @@ class ZfsDatasetManager:
         if any(ch.isspace() or ch in ",@" for ch in str(data_root)):
             raise ManagedVolumeBackendError("ZFS data root is invalid")
         self.runner = runner or _run
+        self.runtime_tmp = runtime_tmp or RestrictedWorkspaceTmp(self.layout)
 
     def _zfs(self, *args: str, allow_error: bool = False):
         result = self.runner("/usr/sbin/zfs", tuple(args))
@@ -167,10 +229,14 @@ class ZfsDatasetManager:
             raise ManagedVolumeBackendError("ZFS initialization identity differs")
         if p["type"][0] != "filesystem" or p["mounted"][0] not in {"yes", "no"}:
             raise ManagedVolumeBackendError("ZFS dataset type differs")
-        quota, reserve = _number(p["refquota"][0]), _number(p["refreservation"][0])
-        if p["refquota"][1] != "local" or p["refreservation"][1] != "local":
+        quota = _number(p["refquota"][0])
+        raw_reserve, source = p["refreservation"]
+        reserve = 0 if raw_reserve == "none" else _number(raw_reserve)
+        if p["refquota"][1] != "local" or not (
+            source == "local" or (not reserve and source == "default")
+        ):
             raise ManagedVolumeBackendError("ZFS quotas are not local")
-        if geometry and (quota != record.bytes_logical_limit or reserve != record.bytes_logical_limit):
+        if geometry and (quota != record.bytes_logical_limit or reserve not in {0, quota}):
             raise ManagedVolumeBackendError("ZFS dataset quota differs")
         return dataset, path, {
             "mounted": p["mounted"][0] == "yes", "initialized": p[_INITIALIZED][0] == "1", "refquota": quota, "refreservation": reserve,
@@ -214,19 +280,25 @@ class ZfsDatasetManager:
         except (OSError, ValueError, IndexError):
             return False
 
-    def _no_foreign_mounts(self, dataset: str, path: Path, *, allow_expected: bool, proc_root: Path = Path("/proc")):
-        # The host helper sees all PID mount namespaces. An IDE bind mount at
-        # /workspace may outlive the original mount; never detach/destroy it.
-        for process in proc_root.iterdir():
-            if not process.name.isdecimal():
-                continue
+    def _no_foreign_mounts(self, dataset: str, path: Path, *, allow_expected: bool,
+                           proc_root: Path = Path("/proc"), expected_tmp: MountEntry | None = None):
+        if expected_tmp is not None and (
+            not allow_expected
+            or path != self.layout.mount_path(_uuid(path.name))
+            or expected_tmp.target != str(self.layout.control_root / "runtime-tmp" / path.name)
+        ):
+            raise ManagedVolumeBackendError("workspace tmp alias requires the exact mounted dataset")
+        # The helper sees all host PID mount namespaces. Mountinfo repeats the
+        # same kernel table for every task sharing a mount namespace and root;
+        # avoid reading it hundreds of times without weakening foreign checks.
+        def scan(process: Path) -> bool:
             try:
                 lines = (process / "mountinfo").read_text(encoding="utf-8").splitlines()
             except (FileNotFoundError, ProcessLookupError):
-                continue
+                return False
             except OSError as error:
                 if error.errno == errno.EINVAL and self._dead_mount_namespace(process):
-                    continue
+                    return False
                 raise ManagedVolumeBackendError("ZFS mount namespaces cannot be verified") from error
             for line in lines:
                 fields = line.split()
@@ -236,8 +308,53 @@ class ZfsDatasetManager:
                     raise ManagedVolumeBackendError("ZFS mount namespace information differs")
                 if len(fields) <= separator + 2 or fields[separator+1:separator+3] != ["zfs", dataset]:
                     continue
-                if not allow_expected or fields[3] != "/" or fields[4] != str(path):
-                    raise ManagedVolumeBackendError("ZFS dataset has a foreign or active bind mount")
+                if allow_expected and fields[3] == "/" and fields[4] == str(path):
+                    continue
+                # Only an already verified host control alias is allowed during
+                # detachment. Container /tmp (or any other alias) still blocks.
+                if expected_tmp is not None and self.runtime_tmp.matches(
+                    MountEntry.parse(line), dataset, Path(expected_tmp.target), root=expected_tmp.root
+                ):
+                    continue
+                raise ManagedVolumeBackendError("ZFS dataset has a foreign or active bind mount")
+            return True
+
+        groups: dict[tuple[int, int, int, int, int], tuple[_MountScope, list[Path]]] = {}
+        try:
+            for process in proc_root.iterdir():
+                if not process.name.isdecimal():
+                    continue
+                scope = _open_mount_scope(process)
+                if scope is None:
+                    scan(process)  # fail closed exactly as before for an unverified task
+                    continue
+                group = groups.get(scope.key)
+                if group is not None:
+                    group[1].append(process)
+                    scope.close()
+                elif len(groups) < _MAX_PINNED_MOUNT_SCOPES:
+                    groups[scope.key] = (scope, [process])
+                else:
+                    scope.close()
+                    scan(process)  # bounded descriptors even on large hosts
+
+            for key, (_, members) in groups.items():
+                # Read the latest representative after enumeration so the
+                # accepted table is not stale from the start of a long scan.
+                representative = members[-1]
+                if (not _scope_matches(representative, key) or not scan(representative)
+                        or not _scope_matches(representative, key)):
+                    # PID reuse, setns, chroot, namespace exit or unavailable
+                    # identity: individually read every member, never skip.
+                    for process in members:
+                        scan(process)
+                    continue
+                for process in members[:-1]:
+                    if not _scope_matches(process, key):
+                        scan(process)
+        finally:
+            for scope, _ in groups.values():
+                scope.close()
 
     def _mount(self, dataset: str, path: Path, *, expected: bool, read_only: bool | None = None):
         result = self.runner("/usr/bin/findmnt", ("-rn", "-o", "SOURCE,TARGET,FSTYPE,OPTIONS", "--mountpoint", str(path)))
@@ -270,7 +387,7 @@ class ZfsDatasetManager:
             raise ManagedVolumeBackendError("ZFS mountpoint is not empty")
         properties = {**_FIXED, _OWNER: record.workspace_id, _VOLUME: record.volume_id, _INITIALIZED: "0",
                       "mountpoint": self._mountpoint_property(path), "refquota": str(record.bytes_logical_limit),
-                      "refreservation": str(record.bytes_logical_limit)}
+                      "refreservation": "none"}
         args = tuple(item for key, val in properties.items() for item in ("-o", f"{key}={val}"))
         self._zfs("create", "-u", *args, dataset)
         self._properties(record)
@@ -292,6 +409,10 @@ class ZfsDatasetManager:
         _secure_directory(path)
         if any(path.iterdir()):
             raise ManagedVolumeBackendError("ZFS mountpoint is not empty")
+        if not read_only and values["refreservation"]:
+            self._zfs("set", "refreservation=none", dataset)
+            if self._properties(record)[2]["refreservation"]:
+                raise ManagedVolumeBackendError("ZFS dataset reservation was not released")
         self._zfs("mount", *(("-o", "ro") if read_only else ()), dataset)
         try:
             self._mount(dataset, path, expected=True, read_only=read_only)
@@ -315,11 +436,30 @@ class ZfsDatasetManager:
         self._mount(dataset, path, expected=True, read_only=read_only)
         return values
 
+    def prepare_runtime_tmp(self, record: ManagedVolumeRecord) -> Path | None:
+        dataset, path, values = self._properties(record)
+        if not values["mounted"] or record.state != "ready" or record.writer_epoch < 1:
+            raise ManagedVolumeBackendError("workspace tmp requires the active fenced ZFS writer")
+        self._mount(dataset, path, expected=True, read_only=False)
+        # No user container should be alive yet. A retry can retain only an
+        # exact previously verified alias, never foreign or container mounts.
+        existing = self.runtime_tmp.existing(record, dataset, path)
+        self._no_foreign_mounts(dataset, path, allow_expected=True, expected_tmp=existing)
+        try:
+            return self.runtime_tmp.prepare(record, dataset, path)
+        except TmpMountUnsupported:
+            _logger.warning("ZFS workspace uses secure tmpfs fallback: restricted tmp mount unavailable")
+            return None
+
     def detach(self, record: ManagedVolumeRecord) -> None:
         dataset, path, values = self._properties(record)
         if values["mounted"]:
             self._mount(dataset, path, expected=True)
-            self._no_foreign_mounts(dataset, path, allow_expected=True)
+            existing = self.runtime_tmp.existing(record, dataset, path)
+            self._no_foreign_mounts(dataset, path, allow_expected=True, expected_tmp=existing)
+            if existing is not None:
+                self.runtime_tmp.detach(record, dataset, path)
+                self._no_foreign_mounts(dataset, path, allow_expected=True)
             self._zfs("unmount", dataset)  # never force an active or foreign mount
         self._mount(dataset, path, expected=False)
         self._no_foreign_mounts(dataset, path, allow_expected=False)
@@ -337,18 +477,18 @@ class ZfsDatasetManager:
         self._no_dependents(dataset)
         self._no_foreign_mounts(dataset, path, allow_expected=False)
         old = record.bytes_logical_limit
-        if values["refquota"] not in {old, new_bytes} or values["refreservation"] not in {old, new_bytes}:
+        if values["refquota"] not in {old, new_bytes} or values["refreservation"] not in {0, old, new_bytes}:
             raise ManagedVolumeBackendError("ZFS quota transition differs")
         target = old if restore else new_bytes
         if values["referenced"] >= target and values["refquota"] != target:
             raise ManagedVolumeBackendError("ZFS referenced usage equals or exceeds target quota")
-        # Lower reserve before lowering quota; enlarge quota before reserve.
-        order = ("refreservation", "refquota") if target < values["refquota"] or target < values["refreservation"] else ("refquota", "refreservation")
-        for key in order:
-            if values[key] != target:
-                self._zfs("set", f"{key}={target}", dataset)
+        if values["refreservation"]:
+            self._zfs("set", "refreservation=none", dataset)
+        if values["refquota"] != target:
+            self._zfs("set", f"refquota={target}", dataset)
         updated = replace(record, bytes_logical_limit=target)
-        self._properties(updated)
+        if self._properties(updated)[2]["refreservation"]:
+            raise ManagedVolumeBackendError("ZFS dataset reservation was not released")
 
     def verify_empty_quarantine(self, record: ManagedVolumeRecord) -> None:
         """Prove a never-initialized quarantined dataset is vacant and detached.
@@ -425,6 +565,10 @@ class ZfsDatasetClient:
     def inspect(self, record, *, geometry=True): return self._call("inspect", record, geometry=geometry)
     def attach(self, record, *, read_only=False): return Path(self._call("attach", record, read_only=read_only))
     def verify(self, record, *, read_only=False): return self._call("verify", record, read_only=read_only)
+    def prepare_runtime_tmp(self, record):
+        value = self._call("prepare_runtime_tmp", record)
+        return None if value is None else Path(value)
+
     def detach(self, record): self._call("detach", record)
     def delete(self, record): self._call("delete", record)
     def verify_empty_quarantine(self, record): self._call("verify_empty_quarantine", record)
@@ -439,7 +583,7 @@ def _dispatch(manager: ZfsDatasetManager, value: object):
         manager._parent()
         return {"parent": manager.parent, "data_root": str(manager.layout.data_root)}
     extras = {"attach": {"read_only"}, "verify": {"read_only"}, "inspect": {"geometry"}, "resize": {"new_bytes", "restore"}}
-    if action not in {"exists", "create", "attach", "verify", "inspect", "resize", "detach", "delete", "verify_empty_quarantine"} or set(value) != {"action", "record"} | extras.get(action, set()):
+    if action not in {"exists", "create", "attach", "verify", "inspect", "resize", "detach", "delete", "verify_empty_quarantine", "prepare_runtime_tmp"} or set(value) != {"action", "record"} | extras.get(action, set()):
         raise ManagedVolumeBackendError("invalid ZFS helper operation")
     record = ManagedVolumeRecord.from_json(value["record"])
     kwargs = {key: value[key] for key in extras.get(action, set())}
@@ -539,6 +683,20 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
         else:
             raise ManagedVolumeBackendError("unsupported ZFS helper action")
         return SimpleNamespace(state=state, loop_device="")
+
+    def prepare_runtime_tmp(self, workspace_id: str, *, writer_epoch: int) -> Path | None:
+        with self._lock(workspace_id, create=False):
+            record = self._read_record_unlocked(workspace_id)
+            if (
+                record is None or record.state != "ready" or record.read_only
+                or record.writer_epoch != writer_epoch
+            ):
+                raise ManagedVolumeBackendError("workspace tmp writer differs")
+            target = self.manager.prepare_runtime_tmp(record)
+            expected = self._layout.control_root / "runtime-tmp" / workspace_id
+            if target is not None and target != expected:
+                raise ManagedVolumeBackendError("workspace tmp alias path differs")
+            return target
 
     def _resize_journal(self, wid): return self._layout.state_path(wid) / "zfs-resize.json"
 

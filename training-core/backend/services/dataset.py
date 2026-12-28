@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
+
 import hashlib
 import io
 import json
@@ -38,6 +40,7 @@ _CAS_PREFIX = 'cas'                          # CAS 对象 key 前缀（在 plugi
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024           # 1 MiB 流式下载块
 _DATASET_MANIFEST_FORMAT = 'tenon.training.dataset.v1'
 _DIRECTORY_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
+_DIRECTORY_PREPARE_MAX_FILES = 64
 # 文件数与分块数都不设业务上限：散图数据集动辄数万个小文件，任何按文件数
 # 封顶的阈值都会把正常业务挡在门外。容量由项目/用户的存储配额（字节）约束。
 _DIRECTORY_UPLOAD_MAX_PATH_LENGTH = 500
@@ -780,7 +783,7 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
                 int(latest.total_size_bytes)
                 if latest is not None and latest_file_count > 0 else 0
             ),
-            latest_source_uri=str(getattr(latest, 'source_uri', '') or '') if latest is not None else '',
+            latest_source_uri=str(read_optional_member(latest, lambda member: member.source_uri, '') or '') if latest is not None else '',
             referenced_job_count=len(job_ids_by_dataset.get(dataset_id, set())),
             schema_status='available' if latest_id in schema_versions else 'unavailable',
             profile_status=_summary_status(
@@ -1401,7 +1404,7 @@ def _read_quota_scopes(project_id: str, user_id: int) -> list[tuple[str, dict]]:
             continue
         if not rows:
             continue
-        fields = getattr(rows[0], 'fields', {}) or {}
+        fields = read_optional_member(rows[0], lambda member: member.fields, {}) or {}
         used = (
             int(fields.get('allocated_logical_bytes') or 0)
             + int(fields.get('unallocated_logical_bytes') or 0)
@@ -1589,6 +1592,7 @@ def prepare_directory_upload(
         'upload_mode': 'directory',
         'session_id': session_id,
         'chunk_size_bytes': _DIRECTORY_UPLOAD_CHUNK_SIZE,
+        'prepare_files_limit': _DIRECTORY_PREPARE_MAX_FILES,
         'expires_at': expires_at,
         'total_size_bytes': total_size,
         'upload_required_bytes': upload_required_bytes,
@@ -1598,11 +1602,89 @@ def prepare_directory_upload(
     }
 
 
+# Raw, bounded concatenation; the canonical manifest supplies all offsets and hashes.
+_PACK_TRANSPORT = 'packed-v1'
+_PACK_MAX_FILES = 512
+_PACK_MAX_BYTES = 4 * 1024 * 1024
+_PACK_FILE_MAX_BYTES = 64 * 1024
+
+
+def _directory_pack_plan(files):
+    """Stable groups independent of CAS hits and client submission order."""
+    groups = []
+    group, size = [], 0
+    def flush():
+        nonlocal group, size
+        if group:
+            identity = hashlib.sha256(json.dumps([(item.path, item.size_bytes, item.sha256)
+                for item in group], ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+            groups.append((identity, tuple(group)))
+            group, size = [], 0
+    for item in sorted(files, key=lambda item: item.path):
+        if not item.sha256 or item.size_bytes > _PACK_FILE_MAX_BYTES:
+            flush()
+            continue
+        if len(group) >= _PACK_MAX_FILES or size + item.size_bytes > _PACK_MAX_BYTES:
+            flush()
+        group.append(item)
+        size += item.size_bytes
+    flush()
+    return groups
+
+
+def _directory_pack_key(prefix, pack_id):
+    return f'{prefix}/packs/{pack_id}.bin'
+
+
+def _directory_pack_ticket(files, entries):
+    hints = {entry['path']: entry for entry in entries}
+    return [{'id': identity, 'paths': [item.path for item in group],
+        'size_bytes': sum(item.size_bytes for item in group),
+        'upload_required': any(not hints[item.path]['skip_upload'] for item in group)}
+        for identity, group in _directory_pack_plan(files)]
+
+
+def _read_directory_pack(plugin, *, prefix, identity, group):
+    size = sum(item.size_bytes for item in group)
+    storage = _sdk_storage(plugin)
+    data = storage.read(_directory_pack_key(prefix, identity), max_bytes=max(1, size))
+    if len(data) != size:
+        raise ValidationError('上传文件包大小不匹配，请重新上传')
+    offset, entries = 0, {}
+    for item in group:
+        payload = data[offset:offset + item.size_bytes]
+        if hashlib.sha256(payload).hexdigest() != item.sha256:
+            raise ValidationError(f'文件 sha256 校验失败: {item.path}，请重新上传')
+        entries[item.path] = payload
+        offset += item.size_bytes
+    return entries
+
+
+def _materialize_packed_file(plugin, item, *, project_id, data=None, cached=False):
+    key = _cas_object_key(item.sha256)
+    if not cached:
+        if data is None or len(data) != item.size_bytes or hashlib.sha256(data).hexdigest() != item.sha256:
+            raise ValidationError('上传文件包内容校验失败')
+        storage = _sdk_storage(plugin)
+        # The untrusted staging object is never copied directly: these are the bytes
+        # already validated in memory. Existing CAS content remains immutable by convention.
+        existing = storage.head(key)
+        if existing is None:
+            storage.write(key, data, content_type='application/octet-stream')
+        elif (_metadata_size_value(existing) != item.size_bytes
+                or storage.sha256(key) != item.sha256):
+            raise ValidationError('已有文件对象内容不匹配')
+        _record_verified_blob(project_id, item.sha256, item.size_bytes)
+    return {'path': item.path, 'size_bytes': item.size_bytes,
+        'mime_type': mimetypes.guess_type(item.path)[0] or item.content_type or '',
+        'content_type': item.content_type, 'blob_hash': item.sha256, 'object_key': key}
+
+
 def prepare_directory_files_upload(actor: ActorContext, *, project_id: str, dataset_id: str,
     version: str, session_id: str, files: Iterable[DatasetUploadFileSpec]) -> dict:
     items = list(files)
-    if not 1 <= len(items) <= 16:
-        raise ValidationError('每批文件数必须在 1 到 16 之间')
+    if not 1 <= len(items) <= _DIRECTORY_PREPARE_MAX_FILES:
+        raise ValidationError(f'每批文件数必须在 1 到 {_DIRECTORY_PREPARE_MAX_FILES} 之间')
     normalized = _validate_directory_upload_files(items)
     chunk_count = sum(max(1, (item.size_bytes + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE) for item in normalized)
     if chunk_count > 128:

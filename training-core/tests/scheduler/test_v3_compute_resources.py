@@ -62,6 +62,7 @@ def test_compute_reservation_rolls_back_when_full_and_releases_on_completion():
     assert repository.reserved_compute_nodes(waiting.job_id) == (node,)
 
 
+@pytest.mark.postgresql
 def test_concurrent_compute_claims_do_not_oversubscribe_a_postgres_node():
     from backend.scheduler.compute_resources import ComputeCapacityUnavailable, ComputePlacement, ComputeResources
 

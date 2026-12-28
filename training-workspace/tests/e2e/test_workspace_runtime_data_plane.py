@@ -294,11 +294,26 @@ print(json.dumps({{
     "usage": {{"total": page.total, "generations": [row.fields["generation"] for row in page.records]}},
     "operation": None if operation is None else {{"id": str(operation.key.id), **{{key: operation.fields[key] for key in (
         "workspace_id", "kind", "state", "expected_workspace_version", "result_json", "error_code")}}}},
+    "stop_fence_claimed": isinstance(operation.fields.get("request_json"), dict) and "stop_fence" in operation.fields["request_json"] if operation else False,
     "reservation_states": [row.fields["state"] for row in reservations.records],
     "reservation_count": reservations.total,
     "binding_states": [{{key: row.fields[key] for key in ("runtime_state", "lease_id", "runtime_operation_id")}} for row in bindings.records],
     "binding_count": bindings.total,
 }}, default=str))
+""".strip()
+
+
+def _workspace_deletion_probe_command(*, workspace_id: str, operation_id: str) -> str:
+    """Read the actual isolated SQLite terminal receipt without mutating state."""
+    return f"""
+import os,sqlite3,json
+c=sqlite3.connect('file:'+os.environ['SM_E2E_SQLITE_PATH']+'?mode=ro',uri=True)
+w={workspace_id!r}.replace('-',''); o={operation_id!r}.replace('-','')
+workspace=c.execute("SELECT state FROM plugin_training_workspace_workspace WHERE replace(id,'-','')=?",(w,)).fetchone()
+operation=c.execute("SELECT state,error_code FROM plugin_training_workspace_workspace_operation WHERE replace(id,'-','')=?",(o,)).fetchone()
+alloc=c.execute("SELECT count(*) FROM plugin_training_core_storage_allocation WHERE replace(workspace_id,'-','')=? AND state='active'",(w,)).fetchone()[0]
+usage=c.execute("SELECT logical_bytes,physical_bytes,charged_logical_bytes,allocation_id FROM plugin_training_core_storage_usage_current WHERE replace(workspace_id,'-','')=?",(w,)).fetchone()
+print(json.dumps(dict(workspace=workspace, operation=operation, active_allocations=alloc, usage=usage)))
 """.strip()
 
 
@@ -1106,8 +1121,7 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
     )
     from src.apps.core.runtime_control.gateway_client import GatewayManagementClient
     from src.apps.core.runtime_control.gateway_tickets import GatewayTicketIssuer
-    from bootstrap_secrets import bootstrap
-    from .browser_handoff import BrowserHandoff
+    from .browser_handoff import BrowserHandoff, stopped_browser_requests_observed
 
     docker_executable = shutil.which("docker")
     try:
@@ -1344,7 +1358,8 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
     s3_root_user = f"smroot{suffix}"
     s3_root_password = secrets.token_urlsafe(32)
     s3_runtime_access_key = f"smrt{suffix}"
-    s3_runtime_secret_key = secrets.token_urlsafe(32)
+    # Exercise a valid secret beginning with a dash so CLI arguments cannot be misparsed.
+    s3_runtime_secret_key = "-" + secrets.token_urlsafe(32)
     s3_inventory_access_key = f"sminv{suffix}"
     s3_inventory_secret_key = secrets.token_urlsafe(32)
 
@@ -1353,16 +1368,23 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
             _build_panel_browser_static(panel_browser_static)
         nginx_access_log.write_text("", encoding="utf-8")
         _docker("tag", CODE_SERVER_IMAGE, image_alias)
-        trust = bootstrap(
-            output_dir=secret_dir,
-            host_id=host_id,
-            host_instance_id=host_instance_id,
-            gateway_server_name=gateway_name,
-            agent_digest=agent_digest,
-            image_digest=image_digest,
-            image_reference=image_reference,
-            ticket_key_id="runtime-e2e-key",
-        )
+        # Provision trust with the actual Gateway TLS implementation.
+        secret_dir.mkdir(mode=0o700)
+        bootstrap_file = RUNTIME_PYTHON_ROOT.parent / "bootstrap_secrets.py"
+        trust = json.loads(_docker(
+            "run", "--rm", "--network", "none", "--read-only",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--user", "0:0", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=1m",
+            "--mount",
+            f"type=bind,src={bootstrap_file},dst=/opt/workspace-runtime/plugins/training/training-workspace/bootstrap_secrets.py,readonly",
+            "--mount", f"type=bind,src={secret_dir},dst=/trust",
+            "--entrypoint", "python3", GATEWAY_IMAGE,
+            "/opt/workspace-runtime/plugins/training/training-workspace/bootstrap_secrets.py",
+            "--output-dir", "/trust", "--host-id", host_id,
+            "--host-instance-id", host_instance_id, "--gateway-server-name", gateway_name,
+            "--agent-digest", agent_digest, "--image-digest", image_digest,
+            "--image-reference", image_reference, "--ticket-key-id", "runtime-e2e-key",
+        ))
         trusted_hosts = json.loads(
             (secret_dir / "trusted-hosts.json").read_text(encoding="utf-8")
         )
@@ -2221,7 +2243,7 @@ stream {
                     "training-core E2E venv cache is incompatible with the Panel image; "
                     "creating a fresh container venv"
                 )
-        if use_preview and cached_venv_ready:
+        if cached_venv_ready:
             # The isolated Panel's built-in auth adapter also has an installed
             # dependency cache when supplied by the local fixture preparation.
             auth_cache = training_core_venv_cache.parent / "2fa-totp"
@@ -2359,18 +2381,15 @@ stream {
                 if agent_execution_mode == "portable"
                 else ("python", "-m", "workspace_runtime_agent.main")
             )
-            if agent_execution_mode == "production" or use_preview:
-                # Current startup gates require the production Compose
-                # Agent's cgroup/PID visibility even in portable preview mode.
-                # This is scoped to the disposable E2E Agent only; it is needed
-                # for the real memory.high controller to resolve child Runtime
-                # cgroups on Docker Desktop's Linux VM.
-                agent_runtime_mounts.extend((
-                    "--pid=host",
-                    "--cgroupns=host",
-                    "--mount",
-                    "type=bind,src=/sys/fs/cgroup,dst=/sys/fs/cgroup",
-                ))
+            # All real Agent modes execute the same fail-closed namespace
+            # startup gate. These existing control-plane privileges are for
+            # the disposable Agent only, never for a workspace container.
+            agent_runtime_mounts.extend((
+                "--pid=host",
+                "--cgroupns=host",
+                "--mount",
+                "type=bind,src=/sys/fs/cgroup,dst=/sys/fs/cgroup",
+            ))
             _docker(
                 "run",
                 "-d",
@@ -2666,6 +2685,40 @@ stream {
             "--mount",
             (f"type=bind,src={panel_ca_path},dst=/run/e2e/panel-ca.pem,readonly"),
         )
+        # This test must now rehearse the same explicit host grant cutover as
+        # the coordinated release. The operator-supplied file is for this
+        # disposable database only; neither fixture nor plugin invents grants.
+        policy_path = Path(os.environ["TENON_E2E_HOST_POLICY_FILE"]).resolve(strict=True)
+        policy_sha = os.environ["TENON_E2E_HOST_POLICY_SHA256"]
+        release_sha = os.environ["TENON_E2E_HOST_POLICY_RELEASE_SHA256"]
+        installation_id = os.environ["TENON_E2E_HOST_POLICY_INSTALLATION_ID"]
+        policy_raw = policy_path.read_bytes()
+        assert hashlib.sha256(policy_raw).hexdigest() == policy_sha
+        policy_doc = json.loads(policy_raw)
+        assert policy_doc["release_sha256"] == release_sha
+        assert policy_doc["installation_id"] == installation_id
+        assert policy_path.stat().st_mode & 0o022 == 0
+        panel_mounts += (
+            "--mount", f"type=bind,src={policy_path},dst=/run/e2e/host-policy.json,readonly",
+        )
+        _docker(
+            "run", "--rm", "--network", network, *panel_mounts, *panel_environment,
+            "--entrypoint", "python", PANEL_IMAGE, "manage.py", "migrate", "--noinput",
+            timeout=600,
+        )
+        _docker(
+            "run", "--rm", "--network", network, *panel_mounts, *panel_environment,
+            "--entrypoint", "python", PANEL_IMAGE, "manage.py", "install_host_grant_policy",
+            "--apply", "--policy-file", "/run/e2e/host-policy.json",
+            "--expected-policy-sha256", policy_sha, "--expected-release-sha256", release_sha,
+            timeout=120,
+        )
+        panel_environment += (
+            "-e", "TENON_HOST_GRANT_POLICY_REQUIRED=1",
+            "-e", f"TENON_HOST_GRANT_POLICY_INSTALLATION_ID={installation_id}",
+            "-e", f"TENON_HOST_GRANT_POLICY_SHA256={policy_sha}",
+            "-e", f"TENON_HOST_GRANT_POLICY_RELEASE_SHA256={release_sha}",
+        )
         _docker(
             "run",
             "--rm",
@@ -2816,7 +2869,7 @@ stream {
                 "manage.py",
                 "run_worker",
                 "--queue",
-                "default,plugin-scheduler",
+                "default,plugin-scheduler,workspace-renewals,workspace-previews",
                 "--poll-timeout",
                 "1",
             )
@@ -2834,7 +2887,8 @@ stream {
 
             def worker_is_ready() -> bool:
                 """等待当前Worker进程实际开始消费。"""
-                return _container_boot_is_ready(worker, "Worker started on queue: default")
+                return all(_container_boot_is_ready(worker, f"Worker started on queue: {queue}")
+                           for queue in ("default", "plugin-scheduler", "workspace-renewals", "workspace-previews"))
 
             _wait_until(
                 worker_is_running,
@@ -3020,30 +3074,30 @@ stream {
                     f"Runtime Pool catalog differs: {pools_status} {pools_payload}"
                 )
 
+            # The per-project template route was retired when environment policy
+            # became global. Verify the exact trusted legacy image through the
+            # supported administrator environment API instead.
             templates_status, templates_payload, _template_headers = _public_json(
                 public_port,
-                f"{api_prefix}/runtime-templates",
+                "/api/plugins/training-workspace/admin/environment/draft",
                 host=public_netloc,
                 scheme=public_scheme,
                 headers=authorization,
             )
             templates_data = templates_payload.get("data")
-            templates = (
-                templates_data.get("items")
-                if isinstance(templates_data, dict)
-                else None
-            )
+            migration = templates_data.get("legacy_migration") if isinstance(templates_data, dict) else None
+            candidates = migration.get("candidates") if isinstance(migration, dict) else None
             if (
                 templates_status != 200
-                or not isinstance(templates, list)
+                or not isinstance(candidates, list)
                 or not any(
-                    str(item.get("id")) == template_id
-                    for item in templates
-                    if isinstance(item, dict)
+                    item.get("artifact_id") == template_id and item.get("image_digest") == image_digest
+                    for choice in candidates if isinstance(choice, dict)
+                    for item in choice.get("artifacts", []) if isinstance(item, dict)
                 )
             ):
                 raise RuntimeError(
-                    "Runtime template catalog differs: "
+                    "Runtime environment catalog differs: "
                     f"{templates_status} {templates_payload}"
                 )
 
@@ -3057,13 +3111,8 @@ stream {
                 body={
                     "name": "redis-outage-create",
                     "runtime_pool_id": pool_id,
-                    "runtime_template_version_id": template_id,
-                    "resource_class": "standard-2c4g",
                     "repository_name": f"redis-outage-{suffix}",
                     "idempotency_key": f"redis-outage-create-{suffix}",
-                    "cpu_millicores": 2000,
-                    "memory_bytes": 2 * 1024**3,
-                    "disk_bytes": 4 * 1024**3,
                 },
                 headers=authorization,
             )
@@ -3097,6 +3146,14 @@ stream {
 
             _wait_until(scheduler_is_ready, timeout=180, label="standalone Workspace scheduler readiness")
 
+            # The fixture seeds the project directly, so it does not emit the
+            # normal project-created outbox event. Queue the actual production
+            # backfill worker once rather than waiting its five-minute interval.
+            _docker("exec", panel, "python", "-c", (
+                "import django; django.setup(); "
+                "from src.apps.workers.task_queue import TaskQueue; "
+                "TaskQueue.enqueue('plugin-scheduler', 'training_core.managed_repository_backfill', {})"
+            ))
             selected_repository_id = ""
 
             def project_repository_is_ready() -> bool:
@@ -3141,8 +3198,17 @@ stream {
                 raise RuntimeError(
                     f"Workspace create failed: {create_status} {create_payload}"
                 )
-            if created_workspace.get("name") != "private-editor-501":
-                raise RuntimeError("Private editor identity differs from the current user")
+            # Fresh private-editor creation binds the full immutable repository
+            # and lineage generation, not the legacy owner-only name.
+            repository_component = base64.urlsafe_b64encode(uuid.UUID(selected_repository_id).bytes).decode("ascii").rstrip("=")
+            first_generation = uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"training-workspace/private-editor/v2/{project_id}/501/{selected_repository_id}/initial",
+            )
+            generation_component = base64.urlsafe_b64encode(first_generation.bytes).decode("ascii").rstrip("=")
+            expected_workspace_name = f"private-editor-501-v2-{repository_component}-{generation_component}"
+            if created_workspace.get("name") != expected_workspace_name:
+                raise RuntimeError("Private editor identity differs from the current user, repository or lineage")
             workspace_id = str(created_workspace.get("id") or "")
             if str(uuid.UUID(workspace_id)) != workspace_id:
                 raise RuntimeError("Workspace create returned a non-canonical id")
@@ -3341,17 +3407,12 @@ stream {
                             body={
                                 "name": f"stopped-inventory-{index:02d}",
                                 "runtime_pool_id": pool_id,
-                                "runtime_template_version_id": template_id,
-                                "resource_class": "standard-2c4g",
                                 "repository_name": (
                                     f"workspace-inventory-{suffix}-{index:02d}"
                                 ),
                                 "idempotency_key": (
                                     f"workspace-inventory-create-{suffix}-{index:02d}"
                                 ),
-                                "cpu_millicores": 2000,
-                                "memory_bytes": 2 * 1024**3,
-                                "disk_bytes": 4 * 1024**3,
                             },
                             headers=authorization,
                         )
@@ -3409,13 +3470,8 @@ stream {
                     body={
                         "name": "stopped-inventory-overflow",
                         "runtime_pool_id": pool_id,
-                        "runtime_template_version_id": template_id,
-                        "resource_class": "standard-2c4g",
                         "repository_name": f"workspace-inventory-{suffix}-overflow",
                         "idempotency_key": f"workspace-inventory-overflow-{suffix}",
-                        "cpu_millicores": 2000,
-                        "memory_bytes": 2 * 1024**3,
-                        "disk_bytes": 4 * 1024**3,
                     },
                     headers=authorization,
                 )
@@ -4022,7 +4078,9 @@ stream {
             raise RuntimeError("Workspace id is unavailable before browser launch")
         if use_codex_browser:
             repository_owner = f"sm-p-{project_id.replace('-', '')}"
-            repository_name = f"workspace-e2e-{suffix}"
+            # The managed repository is derived from the seeded project slug,
+            # not the Docker stack's unrelated random suffix.
+            repository_name = f"workspace-e2e-{project_id[:8]}"
             browser_commit_message = f"browser-e2e-{suffix}"
             refresh_public_panel_ingress(
                 label="Panel HTTP through refreshed Nginx before browser handoff",
@@ -4123,9 +4181,9 @@ stream {
                     "panel_username": panel_username,
                     "panel_password": panel_password,
                     "panel_ui_url": f"{public_origin}/plugins/training-core/projects/{project_id}?tab=code",
-                    "workspace_name": "private-editor-501",
+                    "workspace_name": expected_workspace_name,
                     "repository_url": (
-                        f"{public_origin}/{repository_owner}/{repository_name}"
+                        f"{public_origin}{_GITEA_PUBLIC_BASE_PATH}/{repository_owner}/{repository_name}"
                     ),
                     "managed_model_name": "gpt-4.1-mini",
                     "git_commit_message": browser_commit_message,
@@ -4199,6 +4257,35 @@ stream {
                     f"browser Git push did not reach Gitea: "
                     f"{commit_status} {commits_payload} local={local_commit}"
                 )
+        if use_failure_recovery:
+            # Exercise the actual editor runtime's scoped SSH credential after
+            # the runtime restart; never use the host administrator to push.
+            ids = _docker("ps", "-q", "--filter", f"label=sm.workspace.id={workspace_id}",
+                          "--filter", "label=sm.workspace.managed=true").splitlines()
+            assert len(ids) == 1
+            _docker("exec", ids[0], "sh", "-ec", (
+                # docker exec does not inherit entrypoint's computed shell env.
+                # Reuse the exact generated NSS/config files and stock Git SSH
+                # wrapper used by the integrated terminal; no keys are read.
+                "export HOME=${SM_WORKSPACE_HOME:-/workspace/home}; "
+                "export NSS_WRAPPER_PASSWD=$HOME/.nss/passwd NSS_WRAPPER_GROUP=$HOME/.nss/group; "
+                "export GIT_CONFIG_GLOBAL=${SM_CODE_SERVER_CONFIG_DIR:-/workspace/code-server/config}/gitconfig; "
+                "export GIT_SSH=/opt/tenon/bin/workspace-git-ssh GIT_SSH_VARIANT=ssh GIT_TERMINAL_PROMPT=0; "
+                "test -r $NSS_WRAPPER_PASSWD; test -r $NSS_WRAPPER_GROUP; "
+                "cd /workspace/project; printf 'workspace lifecycle E2E\\n' > HANDOFF_E2E.md; "
+                "git add HANDOFF_E2E.md; "
+                "git -c user.name=WorkspaceE2E -c user.email=workspace-e2e@example.test commit -m workspace-lifecycle-e2e; "
+                "git push origin HEAD:refs/heads/main; "
+                "test \"$(git rev-parse HEAD)\" = \"$(git ls-remote origin refs/heads/main | cut -f1)\""
+            ), timeout=90)
+            pushed_sha = _docker("exec", ids[0], "git", "-C", "/workspace/project", "rev-parse", "HEAD")
+            remote_url = _docker("exec", ids[0], "git", "-C", "/workspace/project", "remote", "get-url", "origin")
+            remote_path = urlsplit(remote_url).path if "://" in remote_url else remote_url.split(":", 1)[-1]
+            repo_parts = remote_path.strip("/").removesuffix(".git").split("/")
+            if len(repo_parts) != 2 or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", x) for x in repo_parts):
+                raise RuntimeError("isolated repository remote path differs")
+            pushed_repository = "/".join(repo_parts)
+            print("REAL_WORKSPACE_GIT_PUSH_VERIFIED", flush=True)
         if use_panel_create_start:
             # The browser IDE flow can issue a scoped credential grant after the
             # first running-state observation.  That is a legitimate Workspace
@@ -4248,6 +4335,43 @@ stream {
                 read_running_workspace,
                 submit_stop,
             )
+            if use_failure_recovery and not use_codex_browser:
+                # HTTP-only recovery did not execute a renderer. An ordinary
+                # stop must fail closed with the precise save-blocked receipt,
+                # not close the authenticated tunnel or fail the workspace.
+                def saved_refusal() -> bool:
+                    status, payload, _ = _public_json(
+                        public_port, f"{workspace_path}/operations?limit=100", host=public_netloc,
+                        scheme=public_scheme, headers=authorization)
+                    rows = payload.get("data", {}).get("items", [])
+                    row = next((r for r in rows if r.get("id") == accepted_stop_id), None)
+                    if status != 200 or row is None:
+                        return False
+                    if row.get("state") == "failed":
+                        if row.get("error_code") != "runtime_stop_save_blocked":
+                            raise RuntimeError(f"unexpected save refusal: {row.get('error_code')}")
+                        return workspace_reaches("running")
+                    if row.get("state") == "succeeded":
+                        raise RuntimeError("HTTP-only stop bypassed renderer save proof")
+                    return False
+                _wait_until(saved_refusal, timeout=90, label="live lease safe save refusal after reconnect")
+                print("REAL_RECONNECT_SAVE_REFUSAL_VERIFIED", flush=True)
+                # Dispose of this deliberately synthetic single workspace only.
+                # Use audited host stop, never a raw container kill or fake proof.
+                force_probe = f"""
+import django, uuid, json
+django.setup()
+from src.apps.core.runtime_control.admin_views import _gateway_client
+from src.apps.core.runtime_control.control_plane import RuntimeControlService
+from src.apps.core.runtime_control.models import RuntimeLease
+lease = RuntimeLease.objects.select_related('placement').get(resource_id={workspace_id!r}, state='active')
+assert str(lease.host_id)=={host_id!r} and lease.placement.owner_plugin_id=='training-workspace'
+result=RuntimeControlService(gateway_client=_gateway_client()).stop(owner_plugin_id='training-workspace',request_id=str(uuid.uuid4()),idempotency_key='e2e-dispose:'+{workspace_id!r},resource_id={workspace_id!r},lease_id=str(lease.id),fencing_epoch=lease.fencing_epoch,placement_version=lease.placement_version,grace_seconds=30,reason='admin_forced')
+assert result.state=='stopped' and result.forced_with_unsaved_risk
+print('DISPOSABLE_TEST_STOP_CONFIRMED')
+""".strip()
+                assert "DISPOSABLE_TEST_STOP_CONFIRMED" in _docker("exec", panel, "python", "-c", force_probe)
+                running_workspace, stop_attempt = _submit_workspace_stop_with_single_cas_retry(read_running_workspace, submit_stop)
             running_version = int(running_workspace.get("version") or 0)
             running_storage_generation = running_workspace.get(
                 "storage_usage_generation"
@@ -4296,13 +4420,45 @@ stream {
                 operation_id=accepted_stop_id, expected_version=running_version)
             measurement_version_delta = _count_workspace_usage_records(
                 stopped_facts['usage'], first=running_storage_generation + 1, last=stopped_storage_generation)
+            # A fenced stop claims the Workspace CAS again when the worker
+            # begins, in addition to admission and terminal completion.
+            fence_claimed = stopped_facts.get("stop_fence_claimed")
+            if type(fence_claimed) is not bool:
+                raise RuntimeError("Workspace stop fence claim is unavailable")
             if int(latest_workspace.get("version") or 0) != (
-                running_version + 2 + measurement_version_delta
+                running_version + 2 + int(fence_claimed) + measurement_version_delta
             ):
                 raise RuntimeError(
                     f"stopped Workspace version differs: submitted={running_version}, "
                     f"accepted_measurements={measurement_version_delta}, stopped={latest_workspace.get('version')}"
                 )
+            if use_failure_recovery:
+                # Delete only the disposable workspace, using the real user API.
+                # Remote Git content must outlive deletion of private workspace storage.
+                delete_id = str(uuid.uuid4())
+                delete_status, delete_payload, _ = _public_json(
+                    public_port, f"{workspace_path}/delete", host=public_netloc, scheme=public_scheme,
+                    method="POST", body={"expected_version": int(latest_workspace["version"]),
+                    "operation_id": delete_id, "idempotency_key": f"workspace-e2e-delete-{suffix}"},
+                    headers=authorization)
+                if delete_status != 202 or delete_payload.get("status") != 1:
+                    raise RuntimeError(f"disposable workspace delete was rejected: HTTP {delete_status}")
+                deletion_probe = _workspace_deletion_probe_command(workspace_id=workspace_id, operation_id=delete_id)
+                def deletion_complete():
+                    facts = json.loads(_docker("exec", panel, "python", "-c", deletion_probe).splitlines()[-1])
+                    if facts["operation"] and facts["operation"][0] == "failed":
+                        raise RuntimeError(f"workspace deletion failed: {facts['operation'][1]}")
+                    return (facts["workspace"] == ["deleted"] and facts["operation"] == ["succeeded", ""]
+                            and facts["active_allocations"] == 0 and facts["usage"] == [0, 0, 0, None])
+                _wait_until(deletion_complete, timeout=120, label="Workspace physical delete and storage accounting release")
+                # Gitea's list-commits route is used by the existing browser
+                # acceptance too. Read the exact remote main tip independently
+                # of the deleted runtime; no fallback to the local repository.
+                git_status, git_commits = _http_json_value(gitea_port, f"/api/v1/repos/{pushed_repository}/commits?limit=1&sha=main",
+                    headers={"Authorization": f"token {gitea_service_token}"})
+                assert (git_status == 200 and isinstance(git_commits, list)
+                        and len(git_commits) == 1 and git_commits[0].get("sha") == pushed_sha)
+                print("REAL_WORKSPACE_DELETE_QUOTA_RETURN_REMOTE_PRESERVED", flush=True)
             if use_codex_browser:
                 panel_ui_path = (
                     "/plugins/training-workspace/projects/"
@@ -4311,10 +4467,10 @@ stream {
                 workspace_page_asset_path = (
                     "/api/plugins/training-workspace/static/WorkspaceManager.vue"
                 )
-                workspace_list_api_path = (
-                    "/api/plugins/training-workspace/projects/"
-                    f"{project_id}/workspaces"
-                )
+                # The surviving Gateway URL resolves to the permission-gated
+                # sessions manager for this disposable administrator. Its current
+                # list API is the scoped admin catalog, not the retired page API.
+                workspace_list_api_path = "/api/plugins/training-workspace/admin/workspaces"
                 terminal_page_path = (
                     "/panel/plugins/training/"
                     f"{project_id}/workspaces/{workspace_id}/code-server/"
@@ -4332,43 +4488,14 @@ stream {
                 )
 
                 def browser_returned_to_workspace_panel() -> bool:
-                    # The browser visited this page earlier in the lifecycle.
-                    # Accept only a navigation emitted after the stopped handoff
-                    # is published, otherwise a stale Nginx log line could make
-                    # this browser acceptance phase pass without a real click.
-                    #
-                    # Navigation alone is insufficient: the SPA shell can emit
-                    # its route request before the dynamic WorkspaceManager SFC
-                    # finishes loading.  Requiring the actual 200 response for
-                    # that SFC and the Workspace list request keeps the runtime
-                    # alive until the returned page has loaded its real
-                    # component and its card data, instead of being torn down
-                    # while the browser still shows a loading/error shell.
                     current_logs = nginx_access_log.read_text(encoding="utf-8")
-                    if not current_logs.startswith(panel_logs_before_browser_handoff):
-                        # Rotation or truncation would invalidate the byte cursor;
-                        # do not accept stale requests in that case.
-                        return False
-                    logs_since_handoff = current_logs[
-                        len(panel_logs_before_browser_handoff) :
-                    ]
-                    log_lines = logs_since_handoff.splitlines()
-
-                    def saw_successful_request(path: str) -> bool:
-                        return any(
-                            path in line and " 200 " in line for line in log_lines
-                        )
-
-                    return (
-                        # The browser must have left the VS Code workbench for
-                        # the Gateway's static terminal document.  This is a
-                        # server-observed consequence of the real UI action,
-                        # not a handoff-file assertion; it proves the native
-                        # reconnect engine is no longer the final page.
-                        saw_successful_request(terminal_page_path)
-                        and panel_ui_path in logs_since_handoff
-                        and saw_successful_request(workspace_page_asset_path)
-                        and saw_successful_request(workspace_list_api_path)
+                    return stopped_browser_requests_observed(
+                        panel_logs_before_browser_handoff,
+                        current_logs,
+                        terminal=terminal_page_path,
+                        panel=panel_ui_path,
+                        asset=workspace_page_asset_path,
+                        listing=workspace_list_api_path,
                     )
 
                 wait_for_codex_browser(
@@ -4380,7 +4507,7 @@ stream {
                         "panel_ui_url": f"{public_origin}{panel_ui_path}",
                         "browser_task": (
                             "保持已打开的 code-server 标签页。工作区停止后，确认页面显示"
-                            "“工作区连接已关闭”及“返回面板”，而不是 VS Code 的重连模态；"
+                            "“工作区已关闭”及“返回面板”，而不是 VS Code 的重连模态；"
                             "点击“返回面板”并确认回到工作区列表。"
                         ),
                     },

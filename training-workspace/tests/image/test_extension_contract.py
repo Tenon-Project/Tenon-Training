@@ -141,7 +141,9 @@ def test_extension_registers_persistent_channel_for_agent_initiated_stop():
     assert "stopNotice.enabled" in source
     assert "sendIpc('prepare_stop_result'" not in source
     assert "new RegisteredIpcConnection(() =>" in source
-    assert "if (repositoryBootstrapped && bridgeRegistered) startupActivity.start()" in source
+    assert "if (repositoryBootstrapped && bridgeRegistered) {" in source
+    assert "startupActivity.start();" in source
+    assert "scheduleInitialTrainingConsole(context" in source
     assert "sample.value.dirty_state === 'unknown'" in source
     assert "registeredIpc.isCurrentRegistration()" in source
     assert "startupActivity," in source
@@ -292,7 +294,11 @@ def test_training_job_navigation_and_snapshot_status_are_current():
     assert "'project_jobs'" in host and "job_detail" in host
     assert "connect-src 'none'" in host and "enableCommandUris:false" in host
     assert "innerHTML" not in web and "textContent" in web
-    assert "document.hidden" in web and "clearTimeout(logTimer)" in web
+    assert "document.hidden" in web and "stopStream(kind)" in web
+    assert "logTimer" not in web and "poll(false)" not in web
+    assert "watchStream('logs',job.id" in web and "TenonTrainingLogTerminal.create" in web
+    assert "controller.abort()" in host and "this.host.stream(" in host
+    assert (EXTENSION / "dist/trainingSse.js").is_file()
 
 
 def test_runtime_javascript_is_present_without_node_modules():

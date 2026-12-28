@@ -91,6 +91,23 @@ def test_native_stop_real_event_authority_saved_ack_and_failed_status(workspace_
     assert check and all(item==(pid,7) for item in check)
 
 
+def test_native_confirmed_stop_allows_unsaved_with_explicit_intent_and_no_cross_mode_replay(workspace_database,monkeypatch):
+    data,dispatch,intents,wid,pid,lease,lifecycle,ingress,event,activity,check=_setup(workspace_database,monkeypatch)
+    activity(1)
+    assert ingress.handle(event('workspace_stop_intent',{}))=={'ok':False,'error_code':'workspace_stop_save_required'}
+    confirmed=ingress.handle(event('workspace_stop_intent',{'allow_unsaved':True}))
+    assert confirmed['ok'] and confirmed['workspace']['unsaved_file_count']==1
+    body={'expected_version':confirmed['stop_intent']['workspace_version'],'operation_id':str(uuid4()),
+          'idempotency_key':'confirmed-native-stop-'+uuid4().hex,'stop_intent':confirmed['stop_intent']['token'],'allow_unsaved':True}
+    assert ingress.handle(event('workspace_stop_request',{k:v for k,v in body.items() if k!='allow_unsaved'}))['ok'] is False
+    result=ingress.handle(event('workspace_stop_request',body))
+    assert result['ok'] and result['accepted']
+    operation=data.repository('WorkspaceOperation').get(key=RecordKey(body['operation_id']))
+    assert operation.fields['request_json']['stop_allow_unsaved'] is True
+    assert ingress.handle(event('workspace_stop_request',body))==result
+    assert ingress.handle(event('workspace_stop_request',{k:v for k,v in body.items() if k!='allow_unsaved'}))['ok'] is False
+
+
 def test_native_stop_refuses_non_private_or_changed_owner_context(workspace_database,monkeypatch):
     data,dispatch,intents,wid,pid,lease,lifecycle,ingress,event,activity,check=_setup(workspace_database,monkeypatch)
     activity(0)

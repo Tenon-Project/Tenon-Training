@@ -86,7 +86,7 @@
         </div>
 
         <div v-else class="pipeline-editor-canvas__empty">
-          <v-icon icon="mdi-graph-outline" size="42" />
+          <StateIllustration name="no-pipelines" :width="128" />
           <strong>{{ t('training_core.pipelines.editor.emptyCanvasTitle') }}</strong>
           <span>{{ t('training_core.pipelines.editor.emptyCanvasHint') }}</span>
         </div>
@@ -137,6 +137,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, ref, watch } from 'vue'
 import type { PipelineConditional, PipelineEdge, PipelineStep } from '../types/pipeline.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'

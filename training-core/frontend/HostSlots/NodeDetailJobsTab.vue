@@ -11,7 +11,7 @@
 
       <div v-if="loading" class="text-center py-6 text-body-2 text-medium-emphasis">{{ t('training_core.nodeDetailJobs.loading', '加载中...') }}</div>
       <div v-else-if="jobs.length === 0" class="node-detail-jobs__empty">
-        <v-icon icon="mdi-rocket-outline" size="32" />
+        <StateIllustration name="no-training-jobs" :width="126" />
         <p class="text-body-2 text-medium-emphasis mt-1 mb-0">{{ t('training_core.nodeDetailJobs.empty', '该节点上没有运行中的训练任务') }}</p>
       </div>
       <v-data-table
@@ -33,6 +33,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { ref, watch } from 'vue'
 import JobStateBadge from '../components/JobStateBadge.vue'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'

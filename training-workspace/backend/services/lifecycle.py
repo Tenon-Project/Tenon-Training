@@ -9,7 +9,7 @@ from src.plugin_sdk.errors import PluginError, PluginUnavailableError, PluginCon
 
 from ..repositories import WorkspaceLifecycleRepository
 from .storage_accounting import WorkspaceStorageAccountingService
-from ..exceptions import WorkspaceStorageQuotaExceeded, WorkspaceStopIntentStale, RUNTIME_START_FAILURE_CODES, runtime_start_failure
+from ..exceptions import WorkspaceStorageQuotaExceeded, WorkspaceStorageQuotaUnconfigured, WorkspaceStopIntentStale, RUNTIME_START_FAILURE_CODES, runtime_start_failure
 
 
 class WorkspaceConflict(ValueError):
@@ -128,6 +128,10 @@ class WorkspaceLifecycleService:
             )
         self._storage_accounting = storage_accounting
 
+    @property
+    def running_workspace_limit(self) -> int:
+        return self._max_running_workspaces_per_user
+
     def _now(self) -> datetime:
         value = self._clock()
         if not isinstance(value, datetime):
@@ -227,6 +231,8 @@ class WorkspaceLifecycleService:
         if type(workspace) is not dict or type(operation) is not dict:
             raise WorkspaceConflict("lifecycle result is invalid")
         if operation.get("state") == "failed":
+            if operation.get("error_code") == "storage_quota_unconfigured":
+                raise WorkspaceStorageQuotaUnconfigured(requested_bytes=int(payload["disk_bytes"]))
             if operation.get("error_code") == "storage_quota_exceeded":
                 raise WorkspaceStorageQuotaExceeded(requested_bytes=int(payload["disk_bytes"]))
             raise WorkspaceConflict("workspace storage accounting previously failed")
@@ -289,12 +295,14 @@ class WorkspaceLifecycleService:
                 )
         except Exception as error:
             quota_exceeded = isinstance(error, WorkspaceStorageQuotaExceeded)
+            error_code = ("storage_quota_unconfigured" if isinstance(error, WorkspaceStorageQuotaUnconfigured)
+                          else "storage_quota_exceeded" if quota_exceeded else "storage_accounting_failed")
             message = error.message if quota_exceeded else "workspace storage accounting failed"
             try:
                 self.fail_operation(
                     operation_id=str(operation["id"]),
                     workspace_id=workspace_id,
-                    error_code="storage_quota_exceeded" if quota_exceeded else "storage_accounting_failed",
+                    error_code=error_code,
                     error_message=message[:500],
                     storage_reservation_id=(
                         reservation.reservation_id
@@ -343,12 +351,11 @@ class WorkspaceLifecycleService:
                 or (storage_quota_metric == "logical_bytes" and storage_backend_verified_at is not None)):
             raise WorkspaceConflict("workspace environment start request invalid")
         if system_reason:
-            if (
-                actor_user_id != 0
-                or kind != "stop"
-                or system_reason
-                not in {"idle_timeout", "max_runtime", "storage_over_limit", "membership_changed", "storage_recovery_ready"}
-            ):
+            allowed_stop = kind == "stop" and system_reason in {
+                "idle_timeout", "max_runtime", "storage_over_limit", "membership_changed", "storage_recovery_ready"
+            }
+            allowed_expiry = kind == "delete" and system_reason == "workspace_expired"
+            if actor_user_id != 0 or not (allowed_stop or allowed_expiry):
                 raise WorkspaceConflict("system operation is invalid")
             validation_actor = 1
         else:

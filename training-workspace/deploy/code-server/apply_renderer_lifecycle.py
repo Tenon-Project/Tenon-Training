@@ -15,11 +15,13 @@ browser = root / 'lib/vscode/out/vs/code/browser/workbench/workbench.js'
 server = root / 'lib/vscode/out/server-main.js'
 routes = root / 'out/node/routes/vscode.js'
 html = root / 'lib/vscode/out/vs/code/browser/workbench/workbench.html'
+agent_host = root / 'lib/vscode/out/vs/platform/agentHost/node/agentHostMain.js'
 expected = {
     browser: '8d582d428043a96f797208c388c7235e211fb2feb7ef4e63988b319fef4dd66c',
     server: '1f038d17706fd4bb9aaf2ea50838c28807a97e4a39c119c7563e767e1ee57724',
     routes: 'a21a5d3f0b577ef08e658bf0a9efdcb7334fd5be3099be777d3d1292975b6d24',
     html: '191898ebfeb090d51e2870a9348558594e4b70fec9e3f59cd4a57b5ef621d006',
+    agent_host: '9b17c30a339606d5a7cf58561cfc8308d29f99e710cf6c9d8a958a4517ff02d0',
 }
 transformed = {}
 for path, digest in expected.items():
@@ -87,6 +89,72 @@ replace(server,
 replace(routes,
     'exports.router.all(/.*/, http_1.ensureAuthenticated, exports.ensureVSCodeLoaded,',
     'exports.router.post("/tenon-renderer-terminal", http_1.ensureOrigin, http_1.ensureAuthenticated, exports.ensureVSCodeLoaded, (req, res) => {\n    if (!req.headers.origin || !req.is("application/json")) return res.sendStatus(403);\n    vscodeServer.handleRequest(req, res);\n});\nexports.router.all(/.*/, http_1.ensureAuthenticated, exports.ensureVSCodeLoaded,')
+# The remote extension registers configurationDefaults after first draw;
+# change the built-in configuration default itself so a fresh browser
+# immediately resolves Dark Modern. Persisted user/profile/workspace
+# configuration and explicitly enabled color-scheme detection still win.
+replace(browser,
+    'default:Wt?pu.COLOR_THEME_LIGHT:pu.COLOR_THEME_DARK,tags:[Dqe]',
+    'default:"Dark Modern",tags:[Dqe]')
+# Keep the native remote Process Explorer but open its real editor in the
+# authenticated primary workbench rather than an auxiliary browser window.
+# Embedded browser popup handling cannot carry an independent IDE lease.
+replace(browser,
+    'async run(o){let e=o.get(be),t=o.get(qt),i=o.get(yU),n=o.get(Se),r=await e.openEditor({resource:M8.RESOURCE,options:{pinned:!0,revealIfOpened:!0,auxiliary:{...this.loadState(n),compact:!0,alwaysOnTop:!0}}},NI);if(r){let a=r.input?.onWillDispose(()=>{a?.dispose(),this.saveState(r.group.id,n,t,i)})}}',
+    'async run(o){let e=o.get(be);await e.openEditor({resource:M8.RESOURCE,options:{pinned:!0,revealIfOpened:!0}})}')
+
+# code-server already registers the native languagePacks RPC channel. In
+# the browser it only uses that channel to enumerate locales; extension-host
+# l10n otherwise queries the external gallery once per built-in extension
+# with a hardcoded 1 s deadline. Our zh-cn pack is reconciled on the server
+# before code-server listens. Read the installed registry using the existing
+# authenticated remote file provider, and retain upstream for other locales.
+# Missing bundled translations follow native VS Code's absent-bundle fallback.
+replace(browser,
+    'this.languagePackService=fze.toService(e.getConnection().getChannel("languagePacks"))}async getBuiltInExtensionTranslationsUri(e,t){let i=new Ae;',
+    'this.languagePackService=fze.toService(e.getConnection().getChannel("languagePacks"));this.__tenonLanguagePackAuthority=e.getConnection().remoteAuthority}async getBuiltInExtensionTranslationsUri(e,t){if(t==="zh-cn"&&this.__tenonLanguagePackAuthority){let __tenonLocal=L.revive(await this.languagePackService.getBuiltInExtensionTranslationsUri(e,t));if(!__tenonLocal)return;if(__tenonLocal.scheme!=="file"||__tenonLocal.authority||!__tenonLocal.path.startsWith("/"))throw new Error("Invalid installed language pack URI");return __tenonLocal.with({scheme:re.vscodeRemote,authority:this.__tenonLanguagePackAuthority})}let i=new Ae;')
+
+# The Copilot SDK inventory requires a verified github.com policy session.
+# A pristine code-server may have no GitHub account. Avoid asking the
+# protected backend for receipts until the authentication provider has a
+# real session. This is only an availability check, not admission:
+# signed-in requests still run the unchanged backend policy checks.
+# Linked external hosts retain their own authentication, and the existing
+# catalogue sign-in recovery action stays available.
+replace(browser,
+    'KPe=class extends T{constructor(e,t,i,n,r,a,c,l,u,p,h,g,f){super();this.providerId=e;',
+    'KPe=class extends T{constructor(e,t,i,n,r,a,c,l,u,p,h,g,f,__tenonAuth){super();this.__tenonAuthenticationService=__tenonAuth;this.providerId=e;')
+replace(browser,
+    'this.catalogAuthenticationRequired=new Set;this.registryNames=new Map;',
+    'this.catalogAuthenticationRequired=new Set;this.registryNames=new Map;this.__tenonAuthGeneration=0;const __tenonAuthChanged=()=>{if(this.target)return;this.__tenonAuthGeneration++;this.receiptInstallations.clear();this.catalogAuthenticationRequired.delete("__tenon-sdk-receipts");this._onDidChange.fire()};this._register(__tenonAuth.onDidChangeSessions(x=>{if(x.providerId==="github")__tenonAuthChanged()}));this._register(__tenonAuth.onDidRegisterAuthenticationProvider(x=>{if(x.id==="github")__tenonAuthChanged()}));this._register(__tenonAuth.onDidUnregisterAuthenticationProvider(x=>{if(x.id==="github")__tenonAuthChanged()}));')
+replace(browser,
+    'if(i?.receipts===!1||!this.agentHostService.listCustomizationInstallations)return n;let r;',
+    'if(i?.receipts===!1||!this.agentHostService.listCustomizationInstallations)return n;let __tenonAuthGeneration=this.__tenonAuthGeneration;if(!this.target){let __tenonGithub=this.__tenonAuthenticationService.isAuthenticationProviderRegistered("github")&&await this.__tenonAuthenticationService.getSessions("github",void 0,{silent:!0}).then(x=>x.length>0);this.throwIfCancelled(t);if(__tenonAuthGeneration!==this.__tenonAuthGeneration)return n;if(!__tenonGithub){this.receiptInstallations.clear();this.catalogAuthenticationRequired.add("__tenon-sdk-receipts");return n}this.catalogAuthenticationRequired.delete("__tenon-sdk-receipts")}let r;')
+# Fence in-flight inventory results across sign-out/account changes. Never
+# restore a cached receipt after the local authentication generation changed.
+replace(browser,
+    'catch(l){return this.throwIfCancelled(t),this.logService.error("[AgentHostCustomizationMarketplace] Unable to load session-bound SDK installation receipts",l),[...this.receiptInstallations.get(r)??[],...n]}this.throwIfCancelled(t),this.resolveRegistryNames(a);',
+    'catch(l){this.throwIfCancelled(t);if(!this.target&&__tenonAuthGeneration!==this.__tenonAuthGeneration)return n;return this.logService.error("[AgentHostCustomizationMarketplace] Unable to load session-bound SDK installation receipts",l),[...this.receiptInstallations.get(r)??[],...n]}this.throwIfCancelled(t);if(!this.target&&__tenonAuthGeneration!==this.__tenonAuthGeneration)return n;this.resolveRegistryNames(a);')
+replace(browser,
+    'KPe=C([m(3,ns),m(4,vr),m(5,rd),m(6,Lt),m(7,me),m(8,Eai),m(9,Rr),m(10,rp),m(11,Pz),m(12,fT)],KPe);',
+    'KPe=C([m(3,ns),m(4,vr),m(5,rd),m(6,Lt),m(7,me),m(8,Eai),m(9,Rr),m(10,rp),m(11,Pz),m(12,fT),m(13,hs)],KPe);')
+
+# Agent-host-backed sessions have their own registered provider and
+# server-managed queue. Opening one must not eagerly activate the unrelated
+# location-wide Copilot Chat extension. Keep actual local Chat activation
+# and policy checks unchanged.
+replace(browser,
+    '(!d5(e.sessionResource,e.initialLocation)||!this.managedPolicy.get())&&await this.activateDefaultAgent(e.initialLocation)}async activateDefaultAgent(e)',
+    '(!d5(e.sessionResource,e.initialLocation)||!this.managedPolicy.get())&&!this._hasAgentHostContribution(e.sessionResource)&&await this.activateDefaultAgent(e.initialLocation)}async activateDefaultAgent(e)')
+
+# The upstream Agent Host Throttler can start a new active promise between
+# resolving the former promise and draining its queued task. Clear the old
+# queue slot BEFORE re-entering queue(): otherwise that re-entry stores the
+# next task and the old callback clears it, causing TypeError/null factory.
+replace(agent_host,
+    'let t=this.queue(this.queuedPromiseFactory);return this.queuedPromiseFactory=null,t',
+    'let t=this.queuedPromiseFactory;return this.queuedPromiseFactory=null,this.queue(t)')
+
 # Prevent the same upstream VS Code commit's immutable browser asset cache
 # from loading an old workbench that cannot negotiate this protocol.
 browser_digest = sha256(transformed[browser].encode('utf8')).hexdigest()

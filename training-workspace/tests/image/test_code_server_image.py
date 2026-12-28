@@ -34,12 +34,20 @@ def test_startup_script_receives_build_cache_without_inheriting_secret_env(tmp_p
 
     startup = runpy.run_path(str(ENTRYPOINT.with_name("run_startup.py")))
     monkeypatch.setattr(startup["os"], "geteuid", lambda: 1000)
-    monkeypatch.setenv("PIP_CACHE_DIR", "/var/cache/tenon-build/pip")
+    monkeypatch.setenv("TMPDIR", "/workspace/home/.tenon-tools/tmp")
+    monkeypatch.setenv("TMP", "/workspace/home/.tenon-tools/tmp")
+    monkeypatch.setenv("TEMP", "/workspace/home/.tenon-tools/tmp")
+    monkeypatch.setenv("PIP_CACHE_DIR", "/workspace/home/.tenon-tools/pip")
+    monkeypatch.setenv("UV_CACHE_DIR", "/workspace/home/.tenon-tools/uv")
     monkeypatch.setenv("NPM_CONFIG_CACHE", "/var/cache/tenon-build/npm")
     monkeypatch.setenv("TEST_PRIVATE_TOKEN", "private")
     script = tmp_path / "startup.sh"
     script.write_text(
-        'test "$PIP_CACHE_DIR" = /var/cache/tenon-build/pip && '
+        'test "$TMPDIR" = /workspace/home/.tenon-tools/tmp && '
+        'test "$TMP" = /workspace/home/.tenon-tools/tmp && '
+        'test "$TEMP" = /workspace/home/.tenon-tools/tmp && '
+        'test "$PIP_CACHE_DIR" = /workspace/home/.tenon-tools/pip && '
+        'test "$UV_CACHE_DIR" = /workspace/home/.tenon-tools/uv && '
         'test "$NPM_CONFIG_CACHE" = /var/cache/tenon-build/npm && '
         'test -z "$TEST_PRIVATE_TOKEN"\n'
     )
@@ -94,6 +102,13 @@ def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     assert "install -m 0444 /opt/tenon/extension/dist/trainingSubmissionAttempt.js" in text and path in text
     assert "--check /opt/tenon/extension/dist/trainingSubmissionAttempt.js" in text
     assert f"cmp /opt/tenon/extension/dist/trainingSubmissionAttempt.js {path}" in text
+    assert "sha256sum -c /opt/tenon/extensions/tenon-workspace-control.builtin.sha256" in text
+    for asset in ("dist/trainingSse.js", "media/training-log-terminal.js", "media/training-log-terminal.css",
+                  "media/vendor/xterm-5.5.0.js", "media/vendor/xterm-5.5.0.css",
+                  "media/vendor/xterm-5.5.0.LICENSE.txt", "media/vendor/xterm-addon-fit-0.10.0.js",
+                  "media/vendor/xterm-addon-fit-0.10.0.LICENSE.txt", "media/vendor/manifest.json"):
+        assert "/opt/tenon/extension/" + asset in text
+
     assert "HEALTHCHECK" in text
     assert "http://127.0.0.1:8080/healthz" in text
     assert "src/plugins/training/training-workspace/python/workspace_runtime_agent/egress_proxy.py" in text
@@ -245,7 +260,7 @@ def test_workspace_disconnect_overlay_replaces_code_server_reconnect_modal_with_
 
     assert "monaco-dialog-modal-block" in text
     assert "Reconnect Now" not in text
-    assert "工作区连接已关闭" in text
+    assert "工作区已关闭" in text
     assert "返回面板" in text
     assert "panel_url" in text
     assert "window.location.assign(panelUrl)" in text
@@ -645,6 +660,33 @@ def _load_git_bootstrap_module():
     return module
 
 
+def test_git_remote_retry_recovers_timed_out_child_without_extending_budget(tmp_path, monkeypatch):
+    bootstrap = _load_git_bootstrap_module()
+    config = bootstrap.GitBootstrapConfig(tmp_path, "remote", "main")
+    now = [0.0]
+    seen = []
+    monkeypatch.setattr(bootstrap.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(bootstrap.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    def run(config, *args, check, timeout_seconds):
+        seen.append(timeout_seconds)
+        if len(seen) == 1:
+            now[0] += timeout_seconds
+            raise bootstrap.GitBootstrapTimeout("timed out")
+        return subprocess.CompletedProcess(args, 0, stdout="ready", stderr="")
+    monkeypatch.setattr(bootstrap, "_run", run)
+    assert bootstrap._retry(config, ("ls-remote", "origin"), "deadline").stdout == "ready"
+    assert seen == [20, 20] and now[0] == 22
+    seen.clear(); now[0] = 0
+    monkeypatch.setattr(bootstrap, "_TIMEOUT_SECONDS", 21.0)
+    def always_timeout(config, *args, check, timeout_seconds):
+        seen.append(timeout_seconds); now[0] += timeout_seconds
+        raise bootstrap.GitBootstrapTimeout("timed out")
+    monkeypatch.setattr(bootstrap, "_run", always_timeout)
+    with pytest.raises(bootstrap.GitBootstrapError, match="deadline"):
+        bootstrap._retry(config, ("fetch", "origin"), "deadline")
+    assert seen == [20] and now[0] == 21
+
+
 def test_git_bootstrap_checks_out_existing_remote_branch_before_ide_start(tmp_path):
     bootstrap = _load_git_bootstrap_module()
     remote = tmp_path / "remote.git"
@@ -705,6 +747,98 @@ def test_bound_origin_restores_push_without_losing_local_changes(tmp_path):
     assert git("status", "--porcelain") == status
     git("push")
     assert git("ls-remote", "origin", "refs/heads/main").split()[0] == git("rev-parse", "HEAD")
+
+
+def test_git_resume_fetch_only_updates_bound_tracking_ref_and_preserves_all_user_work(tmp_path):
+    bootstrap = _load_git_bootstrap_module()
+    remote, seed, local = (tmp_path / item for item in ("remote.git", "seed", "local"))
+
+    def git(root, *args, check=True):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], check=check, capture_output=True, text=True,
+        )
+
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True)
+    git(seed, "config", "user.name", "Test")
+    git(seed, "config", "user.email", "test@example.test")
+    (seed / "README.md").write_text("initial\n")
+    git(seed, "add", "README.md")
+    git(seed, "commit", "-m", "initial")
+    git(seed, "remote", "add", "origin", str(remote))
+    git(seed, "push", "-u", "origin", "main")
+    local.mkdir()
+    config = bootstrap.GitBootstrapConfig(local, str(remote), "main")
+    bootstrap.bootstrap(config)
+    original = git(local, "rev-parse", "HEAD").stdout.strip()
+    (seed / "remote.txt").write_text("different client's committed work\n")
+    git(seed, "add", "remote.txt")
+    git(seed, "commit", "-m", "external commit")
+    git(seed, "push")
+    newest = git(seed, "rev-parse", "HEAD").stdout.strip()
+
+    # A competing editor changed files and has durable unpushed work.
+    git(local, "config", "user.name", "Test")
+    git(local, "config", "user.email", "test@example.test")
+    (local / "local.txt").write_text("unpushed commit\n")
+    git(local, "add", "local.txt")
+    git(local, "commit", "-m", "local commit")
+    (local / "README.md").write_text("staged change\n")
+    git(local, "add", "README.md")
+    (local / "README.md").write_text("unstaged change\n")
+    (local / "draft.txt").write_text("untracked work\n")
+    # A user-configured additional fetch refspec must not update another branch.
+    git(local, "branch", "untouched", original)
+    git(local, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/untouched")
+    protected_paths = ["README.md", "draft.txt", "local.txt", ".git/index", ".git/FETCH_HEAD"]
+    before = {rel: (local / rel).read_bytes() for rel in protected_paths}
+    local_head = git(local, "rev-parse", "HEAD").stdout.strip()
+
+    # Non-fast-forward protection is Git's normal behavior.
+    push = git(local, "push", check=False)
+    assert push.returncode != 0
+    assert git(local, "rev-parse", "origin/main").stdout.strip() == original
+    bootstrap.bootstrap(config)
+    assert git(local, "rev-parse", "origin/main").stdout.strip() == newest
+    assert git(local, "rev-parse", "HEAD").stdout.strip() == local_head
+    assert git(local, "rev-parse", "untouched").stdout.strip() == original
+    assert {rel: (local / rel).read_bytes() for rel in protected_paths} == before
+    assert not (local / "remote.txt").exists()
+    assert git(local, "rev-list", "--left-right", "--count", "HEAD...origin/main").stdout.split() == ["1", "1"]
+    assert git(local, "merge", "--ff-only", "origin/main", check=False).returncode != 0
+
+    # Test-only alternate remote history: a force-rewritten upstream is reflected
+    # in the tracking ref only, not in any local branch or worktree/index file.
+    git(seed, "checkout", "--detach", original)
+    git(seed, "commit", "--allow-empty", "-m", "alternate remote history")
+    rewritten = git(seed, "rev-parse", "HEAD").stdout.strip()
+    git(seed, "push", "--force", "origin", "HEAD:main")
+    before = {rel: (local / rel).read_bytes() for rel in protected_paths}
+    bootstrap.bootstrap(config)
+    assert git(local, "rev-parse", "origin/main").stdout.strip() == rewritten
+    assert git(local, "rev-parse", "HEAD").stdout.strip() == local_head
+    assert git(local, "rev-parse", "untouched").stdout.strip() == original
+    assert {rel: (local / rel).read_bytes() for rel in protected_paths} == before
+
+
+def test_git_resume_fetch_has_short_budget_and_redacted_best_effort_failure(tmp_path, monkeypatch, capsys):
+    bootstrap = _load_git_bootstrap_module()
+    config = bootstrap.GitBootstrapConfig(tmp_path, "ssh://git@fixture.invalid/repo/test.git", "main")
+    calls = []
+    def failure(config, *args, check, timeout_seconds):
+        calls.append((args, check, timeout_seconds))
+        raise bootstrap.GitBootstrapTimeout("private transport diagnostics")
+    monkeypatch.setattr(bootstrap, "_run", failure)
+    bootstrap._refresh_tracking_ref(config)
+    assert len(calls) == 1
+    args, check, timeout = calls[0]
+    assert check is False and timeout <= 3
+    assert "--no-write-fetch-head" in args and "--refmap=" in args
+    assert args[-2:] == ("origin", "+refs/heads/main:refs/remotes/origin/main")
+    captured = capsys.readouterr()
+    assert "continuing with local work" in captured.err
+    assert "private transport diagnostics" not in captured.err
+    assert "fixture.invalid" not in captured.err
 
 
 def test_git_bootstrap_uses_verified_mirror_and_fixed_commit_before_ide_start(tmp_path):
@@ -768,3 +902,14 @@ def test_git_bootstrap_refuses_to_overwrite_non_git_workspace_content(tmp_path):
                 branch="main",
             )
         )
+
+
+def test_native_process_explorer_and_default_dark_theme_are_pinned():
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    assert "procps=4.0.8-r0" in text and "libproc-2-0=4.0.8-r0" in text
+    assert "/usr/bin/ps -ax -o pid=,ppid=,pcpu=,pmem=,command=" in text
+    patch = DOCKERFILE.parent / "apply_renderer_lifecycle.py"
+    source = patch.read_text(encoding="utf-8")
+    assert 'default:"Dark Modern",tags:[Dqe]' in source
+    assert 'e.openEditor({resource:M8.RESOURCE,options:{pinned:!0,revealIfOpened:!0}})' in source
+    assert "browser_digest = sha256(transformed[browser]" in source

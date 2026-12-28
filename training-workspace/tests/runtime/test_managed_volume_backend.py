@@ -608,6 +608,8 @@ def test_pending_usage_is_empty_after_owned_volume_state_is_deleted(tmp_path):
 
 
 def test_docker_named_volume_backend_preserves_storage_until_explicit_delete(tmp_path):
+    from workspace_runtime_agent.managed_volume_backend import ManagedVolumeBackendError
+
     manager = FakeNamedVolumeManager()
     backend = _backend(tmp_path, docker_volume_manager=manager)
 
@@ -632,7 +634,17 @@ def test_docker_named_volume_backend_preserves_storage_until_explicit_delete(tmp
     )
     assert resumed.docker_volume_name == attachment.docker_volume_name
 
+    with pytest.raises(ManagedVolumeBackendError, match="not disposable"):
+        backend.delete_volume(WORKSPACE_ID, expected_volume_id=VOLUME_ID)
+    assert manager.volumes == {attachment.docker_volume_name}
     backend.detach(WORKSPACE_ID, writer_epoch=8)
+    unexpected = _layout(tmp_path).state_path(WORKSPACE_ID) / "unexpected"
+    unexpected.touch()
+    with pytest.raises(ManagedVolumeBackendError, match="unknown entry"):
+        backend.delete_volume(WORKSPACE_ID, expected_volume_id=VOLUME_ID)
+    assert manager.volumes == {attachment.docker_volume_name}
+    assert backend.read_record(WORKSPACE_ID).volume_id == VOLUME_ID
+    unexpected.unlink()
     backend.delete_volume(WORKSPACE_ID, expected_volume_id=VOLUME_ID)
 
     assert manager.volumes == set()

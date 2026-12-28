@@ -25,6 +25,8 @@ export interface TrainingRealtimeStreamOptions<TKind extends string> {
   kinds: readonly TKind[]
   onUpdate: (kind: TKind) => void
   onCatchup?: () => void
+  /** 首次连接也核对当前状态，避免读取后、订阅前错过事件。 */
+  onInitialOpen?: () => void
   minRefreshIntervalMs?: number
 }
 
@@ -174,6 +176,7 @@ export function useTrainingRealtimeStream<TKind extends string>(
     if (!isCurrent() || !resolvedFullStreamId) return
 
     let consumedInitial = false
+    let opened = false
     const stream = new PluginStreamClient(pluginId, resolvedFullStreamId, {
       transport: 'sse',
       fetchTicket: async () => {
@@ -194,9 +197,15 @@ export function useTrainingRealtimeStream<TKind extends string>(
           } else {
             needsCatchupOnOpen = true
           }
-        } else if (nextStatus === 'open' && needsCatchupOnOpen) {
-          needsCatchupOnOpen = false
-          flushCatchup()
+        } else if (nextStatus === 'open') {
+          const initial = !opened
+          opened = true
+          if (needsCatchupOnOpen) {
+            needsCatchupOnOpen = false
+            flushCatchup()
+          } else if (initial) {
+            options.onInitialOpen?.()
+          }
         }
         status.value = nextStatus
       },

@@ -10,6 +10,7 @@ def run(script: Path, seconds: int) -> int:
         return 126
     allowed = (
         "HOME", "LANG", "PATH", "USER", "TZ",
+        "TMPDIR", "TMP", "TEMP",
         "PIP_CACHE_DIR", "UV_CACHE_DIR",
         "NPM_CONFIG_CACHE", "YARN_CACHE_FOLDER", "GOCACHE", "CCACHE_DIR",
     )

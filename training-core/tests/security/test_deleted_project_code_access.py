@@ -5,13 +5,14 @@ import pytest
 
 from src.plugin_sdk.data import CreateRecord, DataQuery
 from src.plugin_sdk.testing import FakeHost
+from training_core_manifest_utils import declare_fake_guard
 
 
 @pytest.fixture
 def source(monkeypatch):
     from backend.services import _auth, scm_membership
 
-    host = FakeHost(plugin_id='training-core')
+    host = declare_fake_guard(FakeHost(plugin_id='training-core'), "ProjectDeletionIntent")
     host.declare_model('Project', fields={'id': 'uuid', 'owner_user_id': 'int', 'membership_version': 'bigint'},
         operations=('get', 'create'), readable_fields=('id', 'owner_user_id', 'membership_version'),
         writable_fields=('owner_user_id', 'membership_version'), filters={}, ordering=('id',))

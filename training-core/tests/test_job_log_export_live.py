@@ -299,6 +299,15 @@ def test_guarded_chunks_export_actual_sdk_parallel_order_and_deadline(monkeypatc
     _objects, expected = _seed_guarded_batch_rows(job, project, port, count=frame_count)
     F.bind_declared_worker_plugin(monkeypatch)
     _admin, token = bootstrap_super_admin("export-batch-admin")
+    # Prove the real loader retained the reviewed dedicated allocation,
+    # rather than passing short exports on the ordinary 30-second lane.
+    from src.apps.plugin.core.manager import plugin_manager
+    from src.apps.plugin.core.route_execution_policy import require_current_route_execution_grant
+    export_route = next(r for r in plugin_manager.registry.get_all_api_routes()["training-core"]
+                        if r["path"] == "jobs/<uuid:job_id>/logs/export")
+    grant = export_route.get("_execution_grant")
+    assert grant is not None
+    require_current_route_execution_grant("training-core", grant)
     original_read = GuardedObjectStorage._read_state
     original_audit = DurableGuardedAdmission.observed
     original_batch = GuardedObjectStorage.read_immutable_many
@@ -341,11 +350,13 @@ def test_guarded_chunks_export_actual_sdk_parallel_order_and_deadline(monkeypatc
         caller_threads.add(threading.get_ident())
         calls.append((len(specifications), timeout_seconds, self.owner))
         return original_batch(self, specifications, timeout_seconds=timeout_seconds)
-    def gateway(self, permission, method, *args, **kwargs):
-        if method == "read_immutable_many":
-            assert permission == "plugin.storage.guarded.read"
-            counts["gateway"] += 1
-        return original_gateway(self, permission, method, *args, **kwargs)
+    def gateway(self, permission, operation):
+        # The SDK gateway now receives the exact guarded permission and a
+        # callable, not a method-name string. Count actual guarded read calls.
+        assert permission == "plugin.storage.guarded.read"
+        assert callable(operation)
+        counts["gateway"] += 1
+        return original_gateway(self, permission, operation)
     monkeypatch.setattr(GuardedObjectStorage, "_verify_bucket", bucket)
     monkeypatch.setattr(GuardedObjectStorage, "_verify_versions", versions)
     monkeypatch.setattr(GuardedObjectStorage, "_read_state", delayed)

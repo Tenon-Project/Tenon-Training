@@ -16,6 +16,7 @@ from src.plugin_sdk.data import (
     UpdateRecord,
 )
 from src.plugin_sdk.time import parse_datetime_value
+from src.plugin_sdk.errors import PluginConflictError
 
 
 def _version(value: RecordDTO, field: str) -> int:
@@ -164,6 +165,13 @@ class WorkspaceStorageAccountingRepository:
         )
 
     def claim(self, *, now: datetime) -> WorkspaceStorageOutboxClaim | None:
+        try:
+            return self._claim_next(now=now)
+        except PluginConflictError:
+            # An exact recovery consumer may concurrently claim the same ready row.
+            return None
+
+    def _claim_next(self, *, now: datetime) -> WorkspaceStorageOutboxClaim | None:
         with self.__data.transaction() as transaction:
             repository = transaction.repository("WorkspaceStorageAccountingOutbox")
             page = repository.list(DataQuery(
@@ -197,61 +205,99 @@ class WorkspaceStorageAccountingRepository:
                             repository.update(record.key, UpdateRecord({"available_at": now + timedelta(seconds=3)}),
                                               expected_version=_version(record, "storage outbox"))
                             return None
-            attempts = record.fields.get("attempts")
-            payload = record.fields.get("payload_json")
-            event_kind = record.fields.get("event_kind")
-            if (
-                type(attempts) is not int
-                or attempts < 0
-                or not isinstance(payload, Mapping)
-                or event_kind not in {"usage_publish", "reservation_release"}
-            ):
-                raise ValueError("workspace storage outbox record is invalid")
-            lease_expires_at = now + timedelta(seconds=60)
-            claimed = repository.update(
-                record.key,
-                UpdateRecord({
-                    "state": "processing",
-                    "attempts": attempts + 1,
-                    "available_at": lease_expires_at,
-                    "lease_expires_at": lease_expires_at,
-                    "last_error": "",
-                }),
-                expected_version=_version(record, "storage outbox"),
-            )
-            return WorkspaceStorageOutboxClaim(
-                id=str(claimed.key.id),
-                version=_version(claimed, "storage outbox"),
-                event_kind=str(event_kind),
-                payload=dict(payload),
-            )
+            return self._claim_record(repository, record, now=now)
+
+    def claim_generation(self, *, workspace_id: str, generation: int, outbox_id: str,
+                         expected_version: int, workspace_version: int, now: datetime) -> WorkspaceStorageOutboxClaim | None:
+        """Claim a single, previously verified current recovery usage receipt, never release/deletion work."""
+        try:
+            with self.__data.transaction() as transaction:
+                workspace = transaction.repository("Workspace").get(key=RecordKey(workspace_id))
+                if (workspace is None or workspace.version != workspace_version or workspace.fields.get("deleted_at") is not None
+                        or workspace.fields.get("state") != "stopped"
+                        or workspace.fields.get("desired_state") != "stopped"
+                        or workspace.fields.get("storage_usage_generation") != generation):
+                    return None
+                repository = transaction.repository("WorkspaceStorageAccountingOutbox")
+                record = repository.get(key=RecordKey(outbox_id))
+                if record is None or record.version != expected_version:
+                    return None
+                fields = record.fields
+                available = parse_datetime_value(fields.get("available_at"))
+                payload = fields.get("payload_json")
+                lease_expiry = parse_datetime_value(fields.get("lease_expires_at"))
+                if (fields.get("workspace_id") != workspace_id or fields.get("generation") != generation
+                        or fields.get("event_kind") != "usage_publish"
+                        or fields.get("state") not in {"pending", "failed", "processing"}
+                        or available is None or available > now
+                        or (fields.get("state") == "processing" and (lease_expiry is None or lease_expiry > now))
+                        or not isinstance(payload, Mapping) or "deletion_receipt" in payload):
+                    return None
+                return self._claim_record(repository, record, now=now)
+        except PluginConflictError:
+            # The periodic consumer or a newer claimant already won the CAS.
+            return None
+
+    @staticmethod
+    def _claim_record(repository, record, *, now: datetime) -> WorkspaceStorageOutboxClaim:
+        attempts = record.fields.get("attempts")
+        payload = record.fields.get("payload_json")
+        event_kind = record.fields.get("event_kind")
+        if (
+            type(attempts) is not int
+            or attempts < 0
+            or not isinstance(payload, Mapping)
+            or event_kind not in {"usage_publish", "reservation_release"}
+        ):
+            raise ValueError("workspace storage outbox record is invalid")
+        lease_expires_at = now + timedelta(seconds=60)
+        claimed = repository.update(
+            record.key,
+            UpdateRecord({
+                "state": "processing",
+                "attempts": attempts + 1,
+                "available_at": lease_expires_at,
+                "lease_expires_at": lease_expires_at,
+                "last_error": "",
+            }),
+            expected_version=_version(record, "storage outbox"),
+        )
+        return WorkspaceStorageOutboxClaim(
+            id=str(claimed.key.id),
+            version=_version(claimed, "storage outbox"),
+            event_kind=str(event_kind),
+            payload=dict(payload),
+        )
 
     def complete(
         self,
         claim: WorkspaceStorageOutboxClaim,
         *,
         now: datetime,
-    ) -> None:
+    ) -> bool:
         if type(claim) is not WorkspaceStorageOutboxClaim:
             raise TypeError("claim must be WorkspaceStorageOutboxClaim")
-        with self.__data.transaction() as transaction:
-            repository = transaction.repository("WorkspaceStorageAccountingOutbox")
-            record = repository.get(key=RecordKey(claim.id))
-            if record is None or record.fields.get("state") == "delivered":
-                return
-            if record.fields.get("state") != "processing":
-                raise ValueError("workspace storage outbox claim state differs")
-            repository.update(
-                record.key,
-                UpdateRecord({
-                    "state": "delivered",
-                    "delivered_at": now,
-                    "lease_expires_at": None,
-                    "available_at": now,
-                    "last_error": "",
-                }),
-                expected_version=_version(record, "storage outbox"),
-            )
+        try:
+            with self.__data.transaction() as transaction:
+                repository = transaction.repository("WorkspaceStorageAccountingOutbox")
+                record = repository.get(key=RecordKey(claim.id))
+                if (record is None or record.version != claim.version
+                        or record.fields.get("state") != "processing"):
+                    return False
+                repository.update(
+                    record.key,
+                    UpdateRecord({
+                        "state": "delivered",
+                        "delivered_at": now,
+                        "lease_expires_at": None,
+                        "available_at": now,
+                        "last_error": "",
+                    }),
+                    expected_version=claim.version,
+                )
+                return True
+        except PluginConflictError:
+            return False
 
     def fail(
         self,
@@ -259,29 +305,35 @@ class WorkspaceStorageAccountingRepository:
         *,
         now: datetime,
         error_message: str,
-    ) -> None:
+    ) -> bool:
         if type(claim) is not WorkspaceStorageOutboxClaim:
             raise TypeError("claim must be WorkspaceStorageOutboxClaim")
         message = str(error_message or "storage accounting delivery failed")[:500]
-        with self.__data.transaction() as transaction:
-            repository = transaction.repository("WorkspaceStorageAccountingOutbox")
-            record = repository.get(key=RecordKey(claim.id))
-            if record is None or record.fields.get("state") == "delivered":
-                return
-            attempts = record.fields.get("attempts")
-            if type(attempts) is not int or attempts < 1:
-                raise ValueError("workspace storage outbox attempts are invalid")
-            retry_seconds = min(300, 2 ** min(attempts, 8))
-            repository.update(
-                record.key,
-                UpdateRecord({
-                    "state": "failed",
-                    "available_at": now + timedelta(seconds=retry_seconds),
-                    "lease_expires_at": None,
-                    "last_error": message,
-                }),
-                expected_version=_version(record, "storage outbox"),
-            )
+        try:
+            with self.__data.transaction() as transaction:
+                repository = transaction.repository("WorkspaceStorageAccountingOutbox")
+                record = repository.get(key=RecordKey(claim.id))
+                if (record is None or record.version != claim.version
+                        or record.fields.get("state") != "processing"):
+                    return False
+                attempts = record.fields.get("attempts")
+                if type(attempts) is not int or attempts < 1:
+                    raise ValueError("workspace storage outbox attempts are invalid")
+                retry_seconds = min(300, 2 ** min(attempts, 8))
+                repository.update(
+                    record.key,
+                    UpdateRecord({
+                        "state": "failed",
+                        "available_at": now + timedelta(seconds=retry_seconds),
+                        "lease_expires_at": None,
+                        "last_error": message,
+                    }),
+                    expected_version=claim.version,
+                )
+                return True
+        except PluginConflictError:
+            return False
+
 
 
 __all__ = [

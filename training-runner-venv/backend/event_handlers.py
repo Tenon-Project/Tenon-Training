@@ -1,6 +1,7 @@
 """event_handlers — scheduler event subscribers for the venv runner."""
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import base64
 import hashlib
 import json
@@ -32,7 +33,7 @@ def _default_build_lifecycle_deps(plugin, actor_context: dict):
             _store_preparation_log(plugin, job_id, handle_id, stream, offset, text),
         check_cancellation=lambda job_id, handle_id, generation, node_uuid:
             _check_dispatch_cancellation(plugin, job_id, handle_id, generation, node_uuid),
-        publish_cancellation_receipt=getattr(plugin, "publish_event_strict", None),
+        publish_cancellation_receipt=read_optional_member(plugin, lambda member: member.publish_event_strict, None),
         reliable_output_enabled=lambda job,handle,node: _reliable_output_enabled(plugin,job,handle,node),
         open_reliable_output=lambda job,handle,node: _open_reliable_output(plugin,job,handle,node),
         seal_cleanup_output=lambda job,handle,node,proof: _seal_cleanup_output(plugin,job,handle,node,proof),

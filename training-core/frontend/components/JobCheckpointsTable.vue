@@ -21,7 +21,7 @@
         <details v-if="checkpointPath(item.artifact)" class="checkpoint-path">
           <summary :title="checkpointPath(item.artifact)">{{ checkpointObjectHash(item.artifact) || t('training_core.jobDetail.checkpoints.fileDetails', '路径详情') }}</summary>
           <div class="checkpoint-path__detail">{{ checkpointPath(item.artifact) }}</div>
-          <v-btn v-if="clipboardAvailable" :icon="copiedId === item.id ? 'mdi-check' : 'mdi-content-copy'" size="x-small" variant="text" :title="t('training_core.jobDetail.checkpoints.copyPath', '复制路径')" :aria-label="t('training_core.jobDetail.checkpoints.copyPath', '复制路径')" @click="copyPath(item)" />
+          <v-btn v-if="clipboardAvailable" :icon="copiedId === item.id ? 'mdi-check' : 'mdi-content-copy'" size="x-small" variant="text" :disabled="busy" :title="t('training_core.jobDetail.checkpoints.copyPath', '复制路径')" :aria-label="t('training_core.jobDetail.checkpoints.copyPath', '复制路径')" @click="copyPath(item)" />
         </details>
       </td>
       <td :data-label="t('training_core.jobDetail.checkpoints.headers.mark')">

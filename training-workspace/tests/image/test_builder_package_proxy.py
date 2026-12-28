@@ -45,3 +45,21 @@ def test_scanner_proxy_is_separate_from_package_allowlist():
     with pytest.raises(ValueError):
         package_policy(frozenset({"pypi.org"}), "scanner")
     assert package_policy(frozenset({"ghcr.io"}), "scanner").allowed_hosts == frozenset({"ghcr.io"})
+
+
+@pytest.mark.parametrize("host", ["archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com"])
+def test_ubuntu_only_exact_opt_in_https_package_origins(host):
+    restricted = package_policy(frozenset({"pypi.org"}))
+    allowed = package_policy(frozenset({host}))
+    request = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode()
+    with pytest.raises(EgressRejected):
+        parse_package_connect(request, restricted)
+    assert parse_package_connect(request, allowed).host == host
+    for target in (f"{host}:80", f"{host}.attacker.example:443", "mirror.ubuntu.com:443"):
+        with pytest.raises(EgressRejected):
+            parse_package_connect(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode(), allowed)
+    assert asyncio.run(resolve_public(host, 443, _dns("91.189.91.82"))) == ((socket.AF_INET, "91.189.91.82"),)
+    with pytest.raises(EgressRejected):
+        asyncio.run(resolve_public(host, 443, _dns("91.189.91.82", "192.168.1.112")))
+    with pytest.raises(ValueError):
+        package_policy(frozenset({host}), "scanner")

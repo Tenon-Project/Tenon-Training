@@ -217,7 +217,7 @@ async function executeBatchOperation(kind: WorkspaceOperationKind, targets: Sess
           targetWorkspace = { ...workspace, version: current.version }
         }
         await apiCall<OperationResult>(
-          client => client.post(endpoint, operationPayload(targetWorkspace, kind, stopIntent)),
+          client => client.post(endpoint, operationPayload(targetWorkspace, kind, stopIntent, kind === 'stop' && Boolean(stopIntent))),
           true,
         )
         succeeded += 1
@@ -355,13 +355,13 @@ watch([() => navigation.state.workspace, () => navigation.state.panel, initialLo
   void details.open(panel, workspace)
 }, { flush: 'post' })
 
-function operationPayload(workspace: Workspace, kind: string, stopIntent?: string) {
+function operationPayload(workspace: Workspace, kind: string, stopIntent?: string, allowUnsaved = false) {
   const operationId = crypto.randomUUID()
   return {
     expected_version: workspace.version,
     operation_id: operationId,
     idempotency_key: `workspace-${kind}:${workspace.id}:${workspace.version}:${operationId}`,
-    ...(kind === 'stop' && stopIntent ? { stop_intent: stopIntent } : {}),
+    ...(kind === 'stop' && stopIntent ? { stop_intent: stopIntent, ...(allowUnsaved ? { allow_unsaved: true } : {}) } : {}),
   }
 }
 
@@ -415,7 +415,7 @@ function scheduleRefresh() {
   lifecyclePolling.schedule(!destroyed && transitional)
 }
 
-async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind, stopIntent?: string) {
+async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind, stopIntent?: string, allowUnsaved = false) {
   if (destroyed || !canWrite.value || operatingIds.value.has(workspace.id)) return
   operationFailure.value = null
   operatingIds.value = new Set([...operatingIds.value, workspace.id])
@@ -425,7 +425,7 @@ async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind,
       ? workspaceEndpoints.stop(workspace.project_id, workspace.id)
       : workspaceEndpoints.deleteWorkspace(workspace.project_id, workspace.id)
   try {
-    await apiCall<OperationResult>(client => client.post(endpoint, operationPayload(workspace, kind, stopIntent)))
+    await apiCall<OperationResult>(client => client.post(endpoint, operationPayload(workspace, kind, stopIntent, allowUnsaved)))
     const notificationKey = kind === 'start' ? 'startSubmitted' : kind === 'stop' ? 'stopSubmitted' : 'reclaimSubmitted'
     const notificationFallback = kind === 'start' ? '启动请求已提交' : kind === 'stop' ? '停止请求已提交' : '回收请求已提交'
     notify(t(`training_workspace.manager.notifications.${notificationKey}`, notificationFallback), 'success')
@@ -543,7 +543,7 @@ async function confirmStopWorkspace() {
   stopConfirmDialog.value = false
   stopConfirmWorkspace.value = null
   stopConfirmIntent.value = null
-  await runOperation(workspace, 'stop', intent)
+  await runOperation(workspace, 'stop', intent, Boolean(intent))
 }
 
 function deleteWorkspace(workspace: SessionRow) {
@@ -935,6 +935,8 @@ onUnmounted(() => {
     </v-card>
 
     <PluginStateView
+      illustration="no-workspaces"
+      :class="{ 'sm-panel': initialLoaded && !loadError && !rows.length && !busy }"
       :state="!initialLoaded && busy ? 'loading' : loadError ? 'error' : !rows.length && !busy ? 'empty' : 'ready'"
       skeleton-variant="table-rows"
       :skeleton-rows="5"
@@ -1009,7 +1011,7 @@ onUnmounted(() => {
         <ul class="text-body-2 text-medium-emphasis">
           <li>{{ t('training_workspace.manager.help.diagnostics', '查看诊断：查看会话的资源使用、日志与当前运行详情。') }}</li>
           <li>{{ t('training_workspace.manager.help.stop', '终止会话：立即停止会话运行，用户数据与配置会保留。') }}</li>
-          <li>{{ t('training_workspace.manager.help.reclaim', '回收会话：清理已停止会话的资源与临时数据，不能撤销。') }}</li>
+          <li>{{ t('training_workspace.manager.help.reclaim', '工作区连续停止 30 天后到期，系统将自动删除私有文件。请在停止前推送代码。') }}</li>
         </ul>
       </div>
     </v-card>
@@ -1048,7 +1050,7 @@ onUnmounted(() => {
             </div>
           </div>
           <v-alert type="warning" variant="tonal" density="compact">
-            {{ t('training_workspace.manager.reclaim.warning', '停止运行时并按策略异步清理持久卷，此操作不可撤销。') }}
+            {{ t('training_workspace.manager.reclaim.warning', '请先将修改推送到仓库。回收会永久删除工作区私有文件，删除成功后归还空间。已推送的代码和已提交的训练快照会保留。') }}
           </v-alert>
         </v-card-text>
         <v-card-actions class="px-4 pb-4">
@@ -1082,7 +1084,7 @@ onUnmounted(() => {
           <p class="mb-3">
             {{ batchConfirmKind === 'stop'
               ? t('training_workspace.manager.batch.stopConfirmText', '确定停止所选的 {count} 个运行中工作区吗？未保存内容与终端进程将被终止且无法恢复。', { count: batchStopTargets.length })
-              : t('training_workspace.manager.batch.reclaimConfirmText', '确定回收所选的 {count} 个工作区吗？持久卷将按策略异步清理，此操作不可撤销。', { count: batchDeleteTargets.length }) }}
+              : t('training_workspace.manager.batch.reclaimConfirmText', '确定回收所选的 {count} 个工作区吗？私有文件和未推送的修改将永久删除，已推送的代码和已提交的训练快照会保留。', { count: batchDeleteTargets.length }) }}
           </p>
           <div class="workspace-manager__batch-list">
             <div
@@ -1189,7 +1191,7 @@ onUnmounted(() => {
   font-size: .8rem;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: none;
 }
 .workspace-manager__view-btn:hover {
   color: rgb(var(--v-theme-on-surface));
@@ -1256,7 +1258,7 @@ onUnmounted(() => {
   color: rgb(var(--v-theme-on-surface));
   font-size: .85rem;
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  transition: none;
 }
 .workspace-manager__stat-pill:hover {
   border-color: rgba(var(--v-theme-primary), .45);

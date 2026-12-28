@@ -49,9 +49,7 @@
         <span>{{ t('training_core.datasetGovernance.quality.loading', '正在加载质量规则...') }}</span>
       </div>
       <div v-else-if="rules.length === 0" class="gov-empty">
-        <span class="gov-empty__icon" aria-hidden="true">
-          <v-icon icon="mdi-shield-check-outline" size="20" color="primary" />
-        </span>
+        <StateIllustration name="no-data-profile" :width="130" />
         <strong class="gov-empty__title">{{ t('training_core.datasetGovernance.quality.empty.title', '无质量规则') }}</strong>
         <p class="gov-empty__desc">{{ t('training_core.datasetGovernance.quality.empty.text', '创建规则以自动化数据质量检查') }}</p>
       </div>
@@ -127,9 +125,7 @@
         <span>{{ t('training_core.datasetGovernance.quality.loadingResults', '正在加载检查结果...') }}</span>
       </div>
       <div v-else-if="results.length === 0" class="gov-empty">
-        <span class="gov-empty__icon" aria-hidden="true">
-          <v-icon icon="mdi-clipboard-check-outline" size="20" color="secondary" />
-        </span>
+        <StateIllustration v-if="rules.length" name="no-data-profile" :width="130" />
         <strong class="gov-empty__title">{{ t('training_core.datasetGovernance.quality.empty.resultsTitle', '暂无检查结果') }}</strong>
         <p class="gov-empty__desc">{{ t('training_core.datasetGovernance.quality.empty.resultsText', '运行检查后，结果会显示在这里。') }}</p>
       </div>
@@ -208,6 +204,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
@@ -611,17 +608,6 @@ onMounted(() => {
   gap: 8px;
   padding: 36px 20px;
   text-align: center;
-}
-
-.gov-empty__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 42px;
-  height: 42px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-on-surface), 0.06);
-  margin-bottom: 2px;
 }
 
 .gov-empty__title {

@@ -12,13 +12,13 @@ const download = { artifact, download_url: 'https://objects.example.test/checkpo
 
 function setup() {
   const jobId = ref('job-1'), projectId = ref('project-1')
-  const canRead = ref(true), canWrite = ref(true), canDelete = ref(true)
+  const canRead = ref(true), canWrite = ref(true)
   const post = vi.fn(), confirm = vi.fn(), notify = vi.fn(), reload = vi.fn(async () => undefined)
   let actions!: ReturnType<typeof useJobArtifactActions>
   const wrapper = mount(defineComponent({
     setup() {
       actions = useJobArtifactActions({
-        jobId, projectId, canRead, canWrite, canDelete, reload,
+        jobId, projectId, canRead, canWrite, reload,
         artifacts: ref([{ id: 'artifact-1', name: 'Checkpoint.pt' }]),
         checkpoints: ref([{ id: 'checkpoint-1', artifact: { id: 'artifact-1' } }]),
       })
@@ -32,7 +32,7 @@ function setup() {
       return typeof value === 'string' ? value.replace(/\{(\w+)\}/g, (match, name: string) => String(params?.[name] ?? match)) : key
     } },
   } } })
-  return { actions, wrapper, post, confirm, notify, reload, jobId, projectId, canRead, canWrite, canDelete }
+  return { actions, wrapper, post, confirm, notify, reload, jobId, projectId, canRead, canWrite }
 }
 
 afterEach(() => vi.restoreAllMocks())
@@ -60,65 +60,53 @@ describe('job artifact download contract', () => {
 })
 
 describe('job artifact operations', () => {
-  it('requires delete confirmation, prevents duplicate prompts and rechecks permission after confirmation', async () => {
+  it('does not expose standalone artifact deletion for task-owned output', () => {
     const s = setup()
-    let finish: (confirmed: boolean) => void = () => undefined
-    s.confirm.mockImplementation(() => new Promise(resolve => { finish = resolve }))
-    const first = s.actions.onDeleteArtifact('artifact-1')
-    await s.actions.onDeleteArtifact('artifact-1')
-    expect(s.confirm).toHaveBeenCalledTimes(1)
-    expect(s.confirm.mock.calls[0]?.[1]).toContain('Checkpoint.pt')
-    s.canDelete.value = false
-    s.canDelete.value = true
-    finish(true)
-    await first
+    expect('onDeleteArtifact' in s.actions).toBe(false)
     expect(s.post).not.toHaveBeenCalled()
-    s.confirm.mockResolvedValue(false)
-    await s.actions.onDeleteArtifact('artifact-1')
-    expect(s.post).not.toHaveBeenCalled()
-    expect(s.actions.busy.value).toBe(false)
+    expect(s.confirm).not.toHaveBeenCalled()
     s.wrapper.unmount()
   })
 
-  it('does not execute confirmation from an earlier visit to the same resource', async () => {
+  it('does not apply an old checkpoint response after revisiting the resource', async () => {
     const s = setup()
-    let finish: (confirmed: boolean) => void = () => undefined
-    s.confirm.mockImplementation(() => new Promise(resolve => { finish = resolve }))
-    const pending = s.actions.onDeleteArtifact('artifact-1')
+    let finish: (response: unknown) => void = () => undefined
+    s.post.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const pending = s.actions.onMarkCheckpoint('checkpoint-1', 'best')
+    await s.actions.onMarkCheckpoint('checkpoint-1', 'best')
+    expect(s.post).toHaveBeenCalledTimes(1)
     s.jobId.value = 'job-2'
     s.jobId.value = 'job-1'
-    finish(true)
+    finish({ id: 'checkpoint-1', job_id: 'job-1', project_id: 'project-1', is_best: true })
     await pending
-    expect(s.post).not.toHaveBeenCalled()
+    expect(s.reload).not.toHaveBeenCalled()
+    expect(s.notify).not.toHaveBeenCalled()
     expect(s.actions.busy.value).toBe(false)
     s.wrapper.unmount()
   })
 
-  it('only reports deletion after a matching deleted response and reloads the current results', async () => {
+  it('only reports checkpoint marking after an exact successful response', async () => {
     const s = setup()
-    s.confirm.mockResolvedValue(true)
-    s.post.mockResolvedValue({ ...artifact, deleted: true })
-    await s.actions.onDeleteArtifact('artifact-1')
-    expect(s.post.mock.calls[0]?.[0]).toBe(trainingEndpoints.artifacts.delete('artifact-1'))
-    expect(s.notify).toHaveBeenCalledWith('已删除产出物', 'success')
+    const checkpoint = { id: 'checkpoint-1', job_id: 'job-1', project_id: 'project-1', is_best: true }
+    s.post.mockResolvedValue(checkpoint)
+    await s.actions.onMarkCheckpoint('checkpoint-1', 'best')
+    expect(s.post.mock.calls[0]?.[0]).toBe(trainingEndpoints.checkpoints.mark('checkpoint-1', 'best'))
     expect(s.reload).toHaveBeenCalledTimes(1)
-    s.post.mockResolvedValue({ ...artifact, deleted: false })
-    await s.actions.onDeleteArtifact('artifact-1')
-    expect(s.notify).toHaveBeenLastCalledWith('删除产出物失败，请重试', 'error')
+    s.post.mockResolvedValue({ ...checkpoint, is_best: false })
+    await s.actions.onMarkCheckpoint('checkpoint-1', 'best')
+    expect(s.notify).toHaveBeenLastCalledWith('Checkpoint 标记失败，请重试', 'error')
     expect(s.reload).toHaveBeenCalledTimes(1)
     s.wrapper.unmount()
   })
 
   it('checks read and write permissions and refuses IDs absent from the current results', async () => {
     const s = setup()
-    s.canRead.value = false; s.canWrite.value = false; s.canDelete.value = false
+    s.canRead.value = false; s.canWrite.value = false
     await s.actions.onDownloadArtifact('artifact-1')
     await s.actions.onMarkCheckpoint('checkpoint-1', 'best')
-    await s.actions.onDeleteArtifact('artifact-1')
-    s.canRead.value = true; s.canWrite.value = true; s.canDelete.value = true
+    s.canRead.value = true; s.canWrite.value = true
     await s.actions.onDownloadArtifact('foreign')
     await s.actions.onMarkCheckpoint('foreign', 'latest')
-    await s.actions.onDeleteArtifact('foreign')
     expect(s.post).not.toHaveBeenCalled()
     expect(s.confirm).not.toHaveBeenCalled()
     s.wrapper.unmount()

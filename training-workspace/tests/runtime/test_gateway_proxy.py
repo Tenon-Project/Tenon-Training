@@ -713,7 +713,9 @@ async def test_lifecycle_terminal_page_is_session_bound_static_document(tmp_path
     assert ended.headers["Cache-Control"] == "no-store, private"
     assert ended.headers["Vary"] == "Cookie"
     assert "default-src 'none'" in ended.headers["Content-Security-Policy"]
-    assert "工作区连接已关闭" in document
+    assert "工作区已关闭" in document
+    assert "请返回面板查看状态" not in document
+    assert "持久化配置已保留" not in document
     assert "terminal-page--light" in document
     assert f"/projects/{PROJECT_ID}/workspaces" in document
 

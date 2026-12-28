@@ -37,3 +37,20 @@ mappings:
       - plugins/training-runner-venv/backend/services/venv_spec.py:VenvRunSpec
     attack_types: [forbidden, privilege_escalation]
     matrix_refs: [training_runner_venv.node_launch_isolation]
+
+
+  - test_id: plugins.training-runner-venv.tests.test_guarded_input_sender
+    surfaces: [plugin, worker, runtime]
+    entrypoints: [plugins/training-runner-venv/backend/services/guarded_input_sender.py]
+    attack_types: [authorization, validation, replay, integrity]
+    matrix_refs: [training_runner_venv.guarded_input_delivery]
+  - test_id: apps.plugin.tests.test_guarded_input_delivery.test_host_guarded_input_encrypts_before_dispatch_and_rejects_wrong_scope
+    surfaces: [plugin, runtime, network, secret]
+    entrypoints: [apps/plugin/core/guarded_artifact_input_delivery.py, apps/plugin/core/guarded_artifact_input_envelope.py]
+    attack_types: [authorization, idor, replay, integrity, information_disclosure]
+    matrix_refs: [training_runner_venv.guarded_input_delivery]
+  - test_id: node.tests.unit.test_guarded_artifact_input
+    surfaces: [node, runtime, file, secret]
+    entrypoints: [node/node_agent/plugins/guarded_artifact_input.py, node/node_agent/plugins/guarded_artifact_input_envelope.py]
+    attack_types: [authorization, idor, validation, replay, integrity, information_disclosure, recovery]
+    matrix_refs: [training_runner_venv.guarded_input_delivery]

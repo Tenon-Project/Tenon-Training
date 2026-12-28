@@ -62,7 +62,7 @@ def _bounded_list(repository, *, filters=(), ordering=(DataSort("id"),), limit: 
         page = repository.list(DataQuery(
             filters=tuple(filters), ordering=tuple(ordering), page=page_number, page_size=page_size,
         ))
-        if type(page) is not PageDTO or page.total > 1000:
+        if type(page) is not PageDTO or len(page.records) > page_size:
             raise ValueError("workspace maintenance 查询超出上限")
         rows.extend(page.records)
         if len(rows) >= min(page.total, limit):
@@ -470,6 +470,11 @@ class WorkspaceMaintenanceRepository:
         valid = (
             kind == "create" and state == "provisioning" and desired == "stopped" and version == initial
         ) or (
+            kind == "delete" and state == "deleting" and desired == "deleted"
+            and version == initial and operation.fields.get("actor_user_id") == 0
+            and isinstance(operation.fields.get("request_json"), Mapping)
+            and operation.fields["request_json"].get("reason") == "workspace_expired"
+        ) or (
             kind == "start" and desired == "running" and (
                 (state == "queued" and version == initial)
                 or (state == "starting" and version == initial + 1)
@@ -489,7 +494,7 @@ class WorkspaceMaintenanceRepository:
         candidates = _bounded_list(
             self.__data.repository("WorkspaceOperation"),
             filters=(
-                DataFilter("kind", "in", ("create", "start", "stop")),
+                DataFilter("kind", "in", ("create", "start", "stop", "delete")),
                 DataFilter("state", "in", ("pending", "running")),
                 DataFilter("attempts", "lt", 120),
                 DataFilter("updated_at", "lte", now - timedelta(seconds=30)),
@@ -742,6 +747,20 @@ class WorkspaceMaintenanceRepository:
                 continue
             changed += 1
         return changed
+
+    def expired_candidates(self, *, now: datetime, cutoff: datetime, limit: int):
+        rows = _bounded_list(
+            self.__data.repository("Workspace"),
+            filters=(
+                DataFilter("state", "eq", "expired"),
+                DataFilter("desired_state", "eq", "stopped"),
+                DataFilter("deleted_at", "is_null", True),
+                DataFilter("stopped_at", "lte", cutoff),
+                DataFilter("expires_at", "lte", now),
+            ),
+            limit=limit,
+        )
+        return tuple(_record(row) for row in rows)
 
     def mark_state(
         self, *, current: str, target: str, timestamp_field: str, now: datetime, cutoff: datetime, limit: int

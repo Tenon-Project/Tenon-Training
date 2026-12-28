@@ -28,6 +28,13 @@
   "main": "./dist/extension.js",
   "l10n": "./l10n",
   "contributes": {
+    "configurationDefaults": {
+      "workbench.startupEditor": "none",
+      "workbench.colorTheme": "Dark Modern",
+      "window.autoDetectColorScheme": false,
+      "git.terminalGitEditor": true,
+      "git.autofetch": true
+    },
     "configuration": {
       "title": "%configuration.title%",
       "properties": {
@@ -35,6 +42,11 @@
           "type": "object",
           "default": {},
           "description": "%config.trainingDefaults.description%"
+        },
+        "tenonWorkspace.openTrainingConsoleOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.openTrainingConsoleOnStartup.description%"
         },
         "tenonWorkspace.stopNotice.enabled": {
           "type": "boolean",

@@ -18,6 +18,7 @@ from backend.model_definitions import DATABASE_MODELS_BY_NAME
 
 OWNER_ID = 7
 _MODELS = (
+    'ProjectDeletionIntent',
     'Project', 'ProjectMember', 'ManagedCodeRepositoryOperation', 'CodeRepository', 'JobOutboxEvent',
 )
 

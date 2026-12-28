@@ -6,7 +6,8 @@
 """
 from __future__ import annotations
 
-from .pool_scope import pool_scope
+from .pool_scope import pool_scope, project_pool_scope
+from ...resource_pool_bindings import scoped_pool_slugs
 
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
@@ -90,6 +91,39 @@ def _deny_visible_jobs(
     _job_ids: tuple[str, ...],
 ) -> tuple[str, ...]:
     return ()
+
+
+# Public execution phases are evidence from Core; these are not queue protocol states.
+_QUEUE_USER_PHASES = frozenset({
+    "queued", "scheduling", "initializing", "running", "finalizing",
+    "artifact_collection_paused", "completed", "failed", "cancelled", "preempted",
+})
+
+
+def redact_queue_observer_item(item: Mapping[str, object]) -> dict[str, object]:
+    """Allowlist the minimum scheduler-read summary, with no user-entered names,
+    commands, project/experiment identifiers, job configs or raw failure messages.
+    """
+    fields = ("entry_id", "job_id", "priority", "state", "attempts", "submitted_at_ts",
+              "queue_position", "wait_seconds", "estimated_wait_seconds", "execution_phase", "compute_released")
+    result = {key: item[key] for key in fields if key in item}
+    result["can_open_job_detail"] = False
+    request = item.get("gpu_request")
+    if isinstance(request, Mapping):
+        # Resource request summary is necessary to understand the scheduler, not training configuration.
+        result["gpu_request"] = {key: request[key] for key in ("kind", "count", "vendor", "model")
+                                 if key in request and type(request[key]) in {str, int}}
+    reasons = {
+        "queued": "排队等待资源", "scheduling": "正在分配计算资源",
+        "initializing": "正在初始化运行环境", "running": "训练进程已启动",
+        "finalizing": "训练进程已退出，正在收尾", "artifact_collection_paused": "产物收集暂停",
+        "completed": "训练任务已完成", "failed": "训练任务已失败",
+        "cancelled": "训练任务已取消", "preempted": "训练任务已被抢占",
+    }
+    result["unscheduled_reason"] = reasons.get(item.get("execution_phase"), "等待调度")
+    if item.get("execution_phase") == "finalizing" and item.get("compute_released") is True:
+        result["unscheduled_reason"] = "训练进程已退出，计算资源已释放，正在收尾"
+    return result
 
 
 def _unscheduled_reason(entry: QueueEntryRecord) -> str:
@@ -494,31 +528,46 @@ class SchedulerPluginApiV3:
             if not isinstance(raw_job, Mapping):
                 continue
             item: dict[str, object] = {}
+            # Only the current actor's successful Core read for this exact job
+            # can confirm the resource ACL; scheduler.read alone is insufficient
+            # to open the independently protected training job detail route.
+            can_read_job = actor_context.get("is_superuser") is True or (
+                "plugin.training-core.job.read" in actor_context.get("permissions", ())
+            )
+            if can_read_job and type(raw_job.get("id")) is str:
+                try:
+                    if uuid.UUID(raw_job["id"]) == uuid.UUID(job_id):
+                        item["can_open_job_detail"] = True
+                except ValueError:
+                    pass
             phase = raw_job.get("execution_phase")
-            if type(phase) is str and phase in {"queued", "scheduling", "initializing", "running", "completed", "failed", "cancelled", "preempted"}:
+            if type(phase) is str and phase in _QUEUE_USER_PHASES:
                 item["execution_phase"] = phase
-            job_name = raw_job.get("name")
-            if type(job_name) is str and job_name.strip():
-                item["job_name"] = job_name.strip()
-            entrypoint = raw_job.get("entrypoint")
-            if type(entrypoint) is str and entrypoint.strip():
-                item["entrypoint"] = entrypoint.strip()
-            project_id = raw_job.get("project_id")
-            if type(project_id) is str and project_id:
-                item["project_id"] = project_id
-                project_name = raw_job.get("project_name")
-                if type(project_name) is str and project_name.strip():
-                    item["project_name"] = project_name.strip()
-            experiment_id = raw_job.get("experiment_id")
-            if type(experiment_id) is str and experiment_id:
-                item["experiment_id"] = experiment_id
-                experiment_name = raw_job.get("experiment_name")
-                if type(experiment_name) is str and experiment_name.strip():
-                    item["experiment_name"] = experiment_name.strip()
+                if phase in {"finalizing", "artifact_collection_paused"} and type(raw_job.get("compute_released")) is bool:
+                    item["compute_released"] = raw_job["compute_released"]
+            if item.get("can_open_job_detail") is True:
+                job_name = raw_job.get("name")
+                if type(job_name) is str and job_name.strip():
+                    item["job_name"] = job_name.strip()
+                entrypoint = raw_job.get("entrypoint")
+                if type(entrypoint) is str and entrypoint.strip():
+                    item["entrypoint"] = entrypoint.strip()
+                project_id = raw_job.get("project_id")
+                if type(project_id) is str and project_id:
+                    item["project_id"] = project_id
+                    project_name = raw_job.get("project_name")
+                    if type(project_name) is str and project_name.strip():
+                        item["project_name"] = project_name.strip()
+                experiment_id = raw_job.get("experiment_id")
+                if type(experiment_id) is str and experiment_id:
+                    item["experiment_id"] = experiment_id
+                    experiment_name = raw_job.get("experiment_name")
+                    if type(experiment_name) is str and experiment_name.strip():
+                        item["experiment_name"] = experiment_name.strip()
             gpu_request = raw_job.get("gpu_request_json", raw_job.get("gpu_request"))
             if isinstance(gpu_request, Mapping):
                 # 仅返回调度选择器已声明的 GPU 约束，不把 env、Secret 或内部参数带入队列读模型。
-                allowed_gpu_fields = ("kind", "count", "vendor", "architecture", "memory_gb", "min_memory_gb")
+                allowed_gpu_fields = ("kind", "count", "vendor", "model", "architecture", "memory_gb", "min_memory_gb")
                 item["gpu_request"] = {
                     field: gpu_request[field]
                     for field in allowed_gpu_fields
@@ -537,11 +586,17 @@ class SchedulerPluginApiV3:
         if execution is not None:
             if execution.actor_user_id != user_id:
                 raise PluginPermissionError("审批执行用户不匹配")
-            return self._repository.execute_guard_queue_action(
+            result = self._repository.execute_guard_queue_action(
                 job_id=job_id, action=action, execution=execution, apply=apply,
             )
-        result = apply(None)
-        self._write_audit(user_id, action, "TrainingScheduler", _audit_content(result))
+        else:
+            result = apply(None)
+            self._write_audit(user_id, action, "TrainingScheduler", _audit_content(result))
+        try:
+            from ...services.queue_realtime_stream import publish_queue_job_updates
+            publish_queue_job_updates((job_id,))
+        except Exception:
+            pass
         return result
 
     def adjust_queue_priority(
@@ -885,6 +940,7 @@ class SchedulerPluginApiV3:
         actor_context: Mapping[str, Any] | None,
         *,
         project_pool_slug: str | None = None,
+        project_pool_slugs: tuple[str, ...] | list[str] | None = None,
         project_scoped: bool = False,
     ) -> ClusterCapacityDTO:
         """返回保留 capacity-read 权限边界的集群容量。"""
@@ -893,8 +949,8 @@ class SchedulerPluginApiV3:
         # 空串表示项目未配置默认资源池，此时必须回落到全局容量：按空 slug
         # 过滤会把所有节点都排除，表单会显示「可用 GPU 0/0 / 可用 CPU 节点 0」，
         # 普通用户因此无法提交任何任务。
-        if project_pool_slug or project_scoped:
-            return self._project_capacity(project_pool_slug or "")
+        if project_pool_slugs is not None or project_pool_slug or project_scoped:
+            return self._project_capacity(project_pool_slug or "", project_pool_slugs)
         snapshot = self._repository.cluster_capacity_snapshot()
         node_names = {}
         visible_keys: set[str] | None = None
@@ -949,14 +1005,14 @@ class SchedulerPluginApiV3:
             return 0
         return max(0, int(self._count_nodes(node_ids)))
 
-    def _project_capacity(self, pool_slug: str) -> ClusterCapacityDTO:
+    def _project_capacity(self, pool_slug: str, pool_slugs=None) -> ClusterCapacityDTO:
         allowed = None
-        if pool_slug:
-            pool = self._repository.get_resource_pool_by_slug(pool_slug)
-            if pool is None or not pool.enabled:
-                return ClusterCapacityDTO({}, {}, ())
-            scope = pool_scope(self._repository, pool.id)
+        slugs = scoped_pool_slugs(pool_slugs, pool_slug)
+        scope = project_pool_scope(self._repository, slugs)
+        if scope is not None:
             allowed = scope.nodes
+            if not allowed:
+                return ClusterCapacityDTO({}, {}, ())
             snapshot = self._repository.cluster_capacity_snapshot(allows=scope.allows)
         else:
             snapshot = self._repository.cluster_capacity_snapshot()
@@ -1009,6 +1065,7 @@ class SchedulerPluginApiV3:
         actor_context: Mapping[str, Any] | None,
         *,
         pool_slug: str = "",
+        pool_slugs: tuple[str, ...] | list[str] | None = None,
     ) -> tuple[GpuDeviceSpecDTO, ...]:
         """按服务身份读取项目作用域 GPU 设备规格摘要。
 
@@ -1020,13 +1077,9 @@ class SchedulerPluginApiV3:
         去重摘要，不暴露节点、设备 UUID 或容量明细。
         """
         _capacity_actor(actor_context)
-        scope = None
-        slug = str(pool_slug or "").strip()
-        if slug:
-            pool = self._repository.get_resource_pool_by_slug(slug)
-            if pool is None or not pool.enabled:
-                return ()
-            scope = pool_scope(self._repository, pool.id)
+        scope = project_pool_scope(self._repository, scoped_pool_slugs(pool_slugs, pool_slug))
+        if scope is not None and not scope.nodes:
+            return ()
         specs: dict[tuple[str, str], GpuDeviceSpecDTO] = {}
         for device in self._repository.list_online_gpu_devices():
             if scope is not None and not scope.allows(device.node_uuid, device.accelerator_id):
@@ -1756,17 +1809,33 @@ class SchedulerPluginApiV3:
         # Preserve queue protocol state for permissions, requeue, ACK and counts.
         # A dispatched queue entry alone is never evidence the training process ran.
         phase = (job_metadata or {}).get("execution_phase")
-        if type(phase) is not str or phase not in {"queued", "scheduling", "initializing", "running", "completed", "failed", "cancelled", "preempted"}:
+        if type(phase) is not str or phase not in _QUEUE_USER_PHASES:
             phase = {"waiting": "queued", "allocating": "scheduling", "ready": "initializing", "dispatched": "initializing"}.get(entry.state, "queued")
         if entry.state == "waiting" and phase in {"scheduling", "initializing", "running"}:
             phase = "queued"
         detail["execution_phase"] = phase
+        detail["can_open_job_detail"] = (job_metadata or {}).get("can_open_job_detail") is True
         if phase == "initializing":
             detail["unscheduled_reason"] = "资源已分配，正在初始化运行环境"
         elif phase == "running":
             detail["unscheduled_reason"] = "训练进程已启动"
         elif phase == "scheduling":
             detail["unscheduled_reason"] = "正在分配计算资源"
+        elif phase in {"finalizing", "artifact_collection_paused"}:
+            released = (job_metadata or {}).get("compute_released")
+            if type(released) is bool:
+                detail["compute_released"] = released
+            if phase == "artifact_collection_paused":
+                detail["unscheduled_reason"] = "产物收集暂停，等待恢复"
+            elif released is True:
+                detail["unscheduled_reason"] = "训练进程已退出，计算资源已释放，正在完成产物交付与结算"
+            else:
+                detail["unscheduled_reason"] = "训练进程已退出，正在完成产物交付与结算"
+        elif phase in {"completed", "failed", "cancelled", "preempted"}:
+            detail["unscheduled_reason"] = {
+                "completed": "训练任务已完成", "failed": "训练任务已失败",
+                "cancelled": "训练任务已取消", "preempted": "训练任务已被抢占",
+            }[phase]
         if job_metadata is not None:
             job_name = job_metadata.get("job_name")
             if type(job_name) is str and job_name:
@@ -1781,7 +1850,7 @@ class SchedulerPluginApiV3:
             gpu_request = job_metadata.get("gpu_request")
             if isinstance(gpu_request, Mapping):
                 detail["gpu_request"] = dict(gpu_request)
-        return detail
+        return detail if detail["can_open_job_detail"] else redact_queue_observer_item(detail)
 
 
 _live_call_training_core = None
@@ -1990,17 +2059,18 @@ def api_alloc_list(actor_context=None, *, node_uuid=None, limit=200, offset=0):
     )
 
 
-def api_cluster_capacity(actor_context=None, *, project_pool_slug=None, project_scoped=False):
+def api_cluster_capacity(actor_context=None, *, project_pool_slug=None, project_pool_slugs=None, project_scoped=False):
     return _live_service().cluster_capacity(
         actor_context,
         project_pool_slug=project_pool_slug,
+        **({"project_pool_slugs": project_pool_slugs} if project_pool_slugs is not None else {}),
         project_scoped=project_scoped,
     )
 
 
-def api_project_pool_gpu_specs(actor_context: Mapping[str, object] | None = None, *, pool_slug: str = ""):
+def api_project_pool_gpu_specs(actor_context: Mapping[str, object] | None = None, *, pool_slug: str = "", pool_slugs=None):
     """按服务身份读取项目作用域 GPU 设备规格摘要（HPO 模板补全数据源）。"""
-    return _live_service().project_pool_gpu_specs(actor_context, pool_slug=pool_slug)
+    return _live_service().project_pool_gpu_specs(actor_context, pool_slug=pool_slug, **({"pool_slugs": pool_slugs} if pool_slugs is not None else {}))
 
 
 def api_gpu_inventory(actor_context: Mapping[str, object] | None = None) -> GpuInventoryDTO:

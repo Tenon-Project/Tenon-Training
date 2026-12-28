@@ -477,13 +477,13 @@
     />
 
     <div v-else-if="hasActiveFilter" class="training-datasets__empty mt-4">
-      <v-icon icon="mdi-magnify-close" size="48" color="medium-emphasis" />
+      <StateIllustration name="no-search-results" />
       <h3 class="text-h6 mt-2">{{ t('training_core.datasetList.empty.noMatchTitle', '未找到匹配的数据集') }}</h3>
       <p class="text-body-2 text-medium-emphasis">{{ t('training_core.datasetList.empty.noMatchText', '尝试更换关键词重新搜索') }}</p>
     </div>
 
     <div v-else-if="!loadError && !hasActiveImports" class="training-datasets__empty mt-4">
-      <v-icon icon="mdi-database-outline" size="48" color="medium-emphasis" />
+      <StateIllustration name="no-datasets" />
       <h3 class="text-h6 mt-2">{{ t('training_core.datasetList.empty.noDataTitle', '还没有数据集') }}</h3>
       <p class="text-body-2 text-medium-emphasis">{{ t('training_core.datasetList.empty.noDataText', '数据集承载训练所需的数据，可以通过 SFTP / Git / Web 上传') }}</p>
       <v-btn v-if="canWrite" color="primary" prepend-icon="mdi-plus" class="mt-3" @click="openCreate()">{{ t('training_core.datasetList.actions.create', '新建数据集') }}</v-btn>
@@ -522,6 +522,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { readComponentMeta, type DatasetImportCardItem, type DatasetImportEditSeed, type PluginComponentLoaderHost } from './utils/importComponents.ts'
 import { inject, shallowRef, type Component, ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -1611,7 +1612,7 @@ defineExpose({ refresh: () => load() })
   gap: 8px;
   min-height: 260px;
   padding: 44px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.4);
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.12));
   border-radius: var(--sm-radius, 8px);
   text-align: center;
   background-color: rgb(var(--v-theme-surface));

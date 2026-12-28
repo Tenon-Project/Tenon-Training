@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from django.db import connection
 from django.utils import timezone
-from test_guarded_owned_purge_db import _facts,_client,_store
+from test_guarded_owned_purge_db import _facts,_client,_store,Conflict as StoreConflict,IDORError as StoreIDORError
 from test_reliable_logs import Ports
 import training_core_test_factories as F
 from backend.repositories import dispatch_ledger as ledger
@@ -23,7 +23,7 @@ from src.plugin_sdk.workload import JobSpecForRunner
 from src.plugin_sdk.runner_dispatch import RunnerDispatchUncertainError
 from src.plugin_sdk.errors import PluginConflictError
 
-pytestmark=pytest.mark.django_db(transaction=True)
+pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.postgresql]
 
 
 def _prepare(kind='docker',gpu=False,*,node='node-1'):
@@ -166,18 +166,28 @@ def test_real_pg_issued_cancel_release_guards(kind):
 def test_real_pg_existing_cursor_scope_readonly_actor_project_and_no_create():
     data,repo,job,batch,build,core=_prepare()
     def runner(_a,_b,_c,p):
-        from backend.exceptions import Conflict,IDORError
         handle='dispatch-'+p['dispatch_id'];scope=ReliableOutputScope(str(job.id),handle,'node-1','docker');store=_store(job,Ports())
-        with pytest.raises(Conflict):store.existing_open_scope(scope,actor_user_id=7,project_id=str(job.project_id),project_ids=(str(job.project_id),))
+        with pytest.raises(StoreConflict):store.existing_open_scope(scope,actor_user_id=7,project_id=str(job.project_id),project_ids=(str(job.project_id),))
         assert not F.get_model('TrainingReliableOutputCursor').objects.filter(job_id=job.id).exists()
         receipt=_runner(job,'docker',p);job.refresh_from_db();before=job.version
         assert store.existing_open_scope(scope,actor_user_id=7,project_id=str(job.project_id),project_ids=(str(job.project_id),))['exists']
-        with pytest.raises(IDORError):store.existing_open_scope(scope,actor_user_id=8,project_id=str(job.project_id),project_ids=(str(job.project_id),))
-        with pytest.raises(IDORError):store.existing_open_scope(scope,actor_user_id=7,project_id="wrong-project",project_ids=())
+        with pytest.raises(StoreIDORError):store.existing_open_scope(scope,actor_user_id=8,project_id=str(job.project_id),project_ids=(str(job.project_id),))
+        with pytest.raises(StoreIDORError):store.existing_open_scope(scope,actor_user_id=7,project_id="wrong-project",project_ids=())
         assert store.existing_open_scope(scope,actor_user_id=7,project_id=str(job.project_id),project_ids=())["exists"]
         job.refresh_from_db();assert job.version==before
         return receipt
-    result=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=core,deliver_runner=runner,durable_dispatch=True)
+    unexpected = []
+    def tracked_runner(*args):
+        try:
+            return runner(*args)
+        except Exception as exc:
+            unexpected.append(exc)
+            raise
+    result=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=core,deliver_runner=tracked_runner,durable_dispatch=True)
+    # Delivery intentionally turns unexpected remote failures into uncertainty.
+    # In this integration test, surface the original unexpected exception.
+    if unexpected:
+        raise unexpected[0]
     assert result.counts.acknowledged==1
 
 

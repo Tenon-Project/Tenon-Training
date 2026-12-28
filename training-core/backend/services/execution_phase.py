@@ -1,6 +1,7 @@
 """Read-only public execution phase: separate scheduler protocol state from user-visible progress."""
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 from datetime import datetime, timezone
 
 from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
@@ -22,14 +23,14 @@ def _as_datetime(value):
 
 def confirmed_run_start(job, data=None):
     """Use current attempt evidence; legacy terminal fallback timestamps are not proof."""
-    state = str(getattr(job, 'state', '') or '')
-    started = _as_datetime(getattr(job, 'started_at', None))
-    finished = _as_datetime(getattr(job, 'finished_at', None))
+    state = str(read_optional_member(job, lambda member: member.state, '') or '')
+    started = _as_datetime(read_optional_member(job, lambda member: member.started_at, None))
+    finished = _as_datetime(read_optional_member(job, lambda member: member.finished_at, None))
     if state == 'running':
         return started
     if state not in TERMINAL:
         return None
-    handle = str(getattr(job, 'runner_exec_handle', '') or '')
+    handle = str(read_optional_member(job, lambda member: member.runner_exec_handle, '') or '')
     if handle and data is not None:
         try:
             page = data.repository('TrainingJobAttempt').list(DataQuery(
@@ -55,20 +56,20 @@ def confirmed_run_start(job, data=None):
     # An old failed dispatch synthesized start == finish; that is not running.
     if state == 'completed':
         return started if started and (finished is None or started < finished) else None
-    if handle and getattr(job, 'exit_code', None) is not None and started and finished and started < finished:
+    if handle and read_optional_member(job, lambda member: member.exit_code, None) is not None and started and finished and started < finished:
         return started
     return None
 
 
 def _has_live_allocation(job, repository):
-    request = getattr(job, 'gpu_request_json', {}) or {}
-    handle = bool(getattr(job, 'runner_exec_handle', None))
-    bound_nodes = tuple(getattr(job, 'assigned_node_uuids', ()) or ())
+    request = read_optional_member(job, lambda member: member.gpu_request_json, {}) or {}
+    handle = bool(read_optional_member(job, lambda member: member.runner_exec_handle, None))
+    bound_nodes = tuple(read_optional_member(job, lambda member: member.assigned_node_uuids, ()) or ())
     if request.get('kind') == 'cpu' or request.get('vendor') == 'cpu':
         # CPU-only tasks with no explicit compute quota still have a confirmed
         # node selection once the Core ensure transaction binds the handle.
         return bool((handle and bound_nodes) or repository.reserved_compute_nodes(str(job.id)))
-    ids = set(getattr(job, 'assigned_gpu_alloc_ids', ()) or ())
+    ids = set(read_optional_member(job, lambda member: member.assigned_gpu_alloc_ids, ()) or ())
     for allocation in repository.list_job_gpu_allocations(str(job.id)):
         if str(allocation.job_id) != str(job.id) or allocation.state not in {'reserved', 'active'}:
             continue
@@ -90,9 +91,9 @@ def execution_phase_projection(job, *, data=None, lookup=True):
             stage = 'completed'
         elif actual_start is not None:
             stage = 'running'
-        elif (getattr(job, 'runner_exec_handle', None) and getattr(job, 'assigned_node_uuids', ())) or getattr(job, 'failure_type', '') == 'dispatch_retry_exhausted':
+        elif (read_optional_member(job, lambda member: member.runner_exec_handle, None) and read_optional_member(job, lambda member: member.assigned_node_uuids, ())) or read_optional_member(job, lambda member: member.failure_type, '') == 'dispatch_retry_exhausted':
             stage = 'initializing'
-        elif getattr(job, 'failure_type', '') == 'dispatch_prepare_failed':
+        elif read_optional_member(job, lambda member: member.failure_type, '') == 'dispatch_prepare_failed':
             stage = 'scheduling'
         else:
             stage = 'queued'
@@ -131,7 +132,7 @@ def execution_phase_projection(job, *, data=None, lookup=True):
                 # A read failure never promotes scheduling to running or reveals
                 # another task's allocations. Committed dispatch is handled above.
                 pass
-        elif state == 'allocating' and getattr(job, 'runner_exec_handle', None) and getattr(job, 'assigned_node_uuids', ()):
+        elif state == 'allocating' and read_optional_member(job, lambda member: member.runner_exec_handle, None) and read_optional_member(job, lambda member: member.assigned_node_uuids, ()):
             # Cheap list-only projection: Core bound assignment already proved.
             phase = 'initializing'
     stage = phase if phase in {'queued', 'scheduling', 'initializing', 'running'} else 'queued'

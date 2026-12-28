@@ -49,6 +49,8 @@ class WorkerHandlerRegistrationTests(TestCase):
     # 这些常量定义在 services 子模块中，静态扫描时直接映射
     _TRAINING_CORE_CONSTANTS: dict[str, str] = {
         "ARCHIVE_TASK_TYPE": "training_core.archive_job",
+        "CANCEL_SCAN_TASK": "training_core.scan_pending_cancellations",
+        "CANCEL_RETRY_TASK": "training_core.retry_pending_cancellation",
         "ARTIFACT_CLEANUP_TASK_TYPE": "training_core.cleanup_artifacts",
         "CODE_UPLOAD_CLEANUP_TASK_TYPE": "training_core.cleanup_code_uploads",
         "CODE_SNAPSHOT_RECOVERY_TASK_TYPE": "training_core.recover_code_snapshots",

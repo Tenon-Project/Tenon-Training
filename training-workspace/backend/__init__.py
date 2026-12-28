@@ -662,6 +662,7 @@ def runtime_event_handler(payload):
         git_ssh_action=lambda event, context, value: runtime_git_ssh_action(plugin_service, event, context, value),
         storage_accounting=_storage_accounting_service(plugin_service),
         native_stop_action=native_stop_action,
+        dispatch_recovery_measurement=lambda event, result: _dispatch_recovery_measurement(plugin_service, event, result),
     ).handle(payload)
 
 
@@ -720,10 +721,7 @@ def traffic_usage_worker_handler(payload):
     return result
 
 
-def storage_governance_worker_handler(payload):
-    if not isinstance(payload, dict) or payload:
-        raise ValueError("storage governance payload must be an empty object")
-    plugin_service = get_plugin("training-workspace")
+def _storage_governance_service(plugin_service):
     from .repositories import (
         WorkspaceLifecycleRepository,
         WorkspaceStorageGovernanceRepository,
@@ -745,7 +743,104 @@ def storage_governance_worker_handler(payload):
             "TrainingWorkspace",
             content,
         ),
-    ).run()
+    )
+
+
+
+def storage_governance_worker_handler(payload):
+    if not isinstance(payload, dict) or payload:
+        raise ValueError("storage governance payload must be an empty object")
+    return _storage_governance_service(get_plugin("training-workspace")).run()
+
+
+def _enqueue_recovery_probe(plugin_service, workspace_id, *, event=None, operation_id=None):
+    from .repositories import WorkspaceStorageGovernanceRepository
+    probe = WorkspaceStorageGovernanceRepository(plugin_service.ctx.data).recovery_probe_identity(workspace_id=workspace_id)
+    if probe is None:
+        return
+    if event is not None and (any(probe[key] != event[key] for key in ("workspace_id", "lease_id", "placement_version"))
+            or probe["generation"] != event["payload"]["generation"]):
+        return
+    if operation_id is not None and probe["start_operation_id"] != operation_id:
+        return
+    key = f"ws-recovery:{workspace_id}:{probe['lease_id']}:{probe['generation']}"
+    plugin_service.host_enqueue_task("default", "training_workspace.storage_recovery_probe", probe,
+                                     idempotency_key=key, coalesce_key=key)
+
+
+def _current_recovery_usage(plugin_service, workspace_id):
+    from src.plugin_sdk.data import RecordKey
+    from .repositories import WorkspaceAccessRepository
+    data = plugin_service.ctx.data
+    row = data.repository("Workspace").get(key=RecordKey(workspace_id))
+    if row is None or row.fields.get("state") != "stopped":
+        return None
+    facts = WorkspaceAccessRepository(data).current_recovery_restart_usage(workspace_id=workspace_id,
+        project_id=row.fields["project_id"], owner_user_id=row.fields["owner_user_id"], expected_version=row.version)
+    if facts is None or facts["delivered"]:
+        return None
+    identity = {key: facts[key] for key in ("workspace_id", "stop_operation_id", "placement_version", "generation", "outbox_id")}
+    return identity, facts["outbox_version"], row.version
+
+
+def _enqueue_recovery_usage(plugin_service, workspace_id, *, stop_id=None, event=None):
+    current = _current_recovery_usage(plugin_service, workspace_id)
+    if current is None:
+        return
+    identity, _, _ = current
+    if stop_id is not None and identity["stop_operation_id"] != stop_id:
+        return
+    if event is not None:
+        from src.plugin_sdk.data import RecordKey
+        from .repositories.lifecycle import _stop_hash
+        if (event["placement_version"] != identity["placement_version"]
+                or event["payload"]["generation"] != identity["generation"]):
+            return
+        stop = plugin_service.ctx.data.repository("WorkspaceOperation").get(key=RecordKey(identity["stop_operation_id"]))
+        fence = (stop.fields.get("request_json") or {}).get("stop_fence") if stop is not None else None
+        if not isinstance(fence, Mapping) or fence.get("lease") != _stop_hash([event["lease_id"], event["placement_version"]]):
+            return
+    key = f"ws-usage:{workspace_id}:{identity['stop_operation_id']}:{identity['generation']}"
+    plugin_service.host_enqueue_task("default", "training_workspace.storage_recovery_usage", identity,
+                                     idempotency_key=key, coalesce_key=key)
+
+
+def _dispatch_recovery_measurement(plugin_service, event, result):
+    if result.get("recovery_probe"):
+        _enqueue_recovery_probe(plugin_service, event["workspace_id"], event=event)
+    elif result.get("recovery_tail"):
+        _enqueue_recovery_usage(plugin_service, event["workspace_id"], event=event)
+
+
+def _validate_recovery_task(payload, *, uuid_fields, integer_fields):
+    if not isinstance(payload, dict) or set(payload) != {*uuid_fields, *integer_fields}:
+        raise ValueError("storage recovery task fields are invalid")
+    if (any(type(payload[k]) is not str or str(uuid.UUID(payload[k])) != payload[k] for k in uuid_fields)
+            or any(type(payload[k]) is not int or not 0 < payload[k] < 2**63 for k in integer_fields)):
+        raise ValueError("storage recovery task identity is invalid")
+
+
+def storage_recovery_probe_worker_handler(payload):
+    _validate_recovery_task(payload, uuid_fields=("workspace_id", "lease_id", "start_operation_id"),
+                            integer_fields=("placement_version", "generation"))
+    plugin_service = get_plugin("training-workspace")
+    return _storage_governance_service(plugin_service).run_recovery_probe(probe=payload,
+        resolve_runtime_lease=workspace_runtime_host(plugin_service).resolve_runtime_lease)
+
+
+def storage_recovery_usage_worker_handler(payload):
+    _validate_recovery_task(payload, uuid_fields=("workspace_id", "stop_operation_id", "outbox_id"),
+                            integer_fields=("placement_version", "generation"))
+    plugin_service = get_plugin("training-workspace")
+    current = _current_recovery_usage(plugin_service, payload["workspace_id"])
+    if current is None or current[0] != payload:
+        return {"delivered": 0, "failed": 0}
+    from .repositories import WorkspaceStorageAccountingRepository
+    from .services.storage_accounting import WorkspaceStorageAccountingOutboxService
+    return WorkspaceStorageAccountingOutboxService(WorkspaceStorageAccountingRepository(plugin_service.ctx.data),
+        _storage_accounting_service(plugin_service)).run_usage(workspace_id=payload["workspace_id"],
+            generation=payload["generation"], outbox_id=payload["outbox_id"], expected_version=current[1],
+            workspace_version=current[2])
 
 
 def _storage_accounting_service(plugin_service):
@@ -902,6 +997,7 @@ def operation_worker_handler(payload, *, deploy_key_migration=False):
     kind = payload.get("kind")
     if kind in {"start", "stop", "delete"}:
         from .services.provisioning_key_material import delete_workspace_git_secret
+        from .services.project_delete import reclaim_private_recovery_points
         from .services.code_access import require_code_access
         from .repositories.code_access import WorkspaceCodeAccessRepository
         from .api._helpers import capability_service
@@ -940,6 +1036,9 @@ def operation_worker_handler(payload, *, deploy_key_migration=False):
             stop_runtime=runtime_host.stop_runtime,
             cancel_runtime_start=runtime_host.cancel_runtime_start,
             delete_volume=runtime_host.delete_volume,
+            reclaim_private_points=lambda workspace: reclaim_private_recovery_points(
+                workspace, data=data, delete_recovery=runtime_host.delete_recovery_point,
+            ),
                 revoke_deploy_key=lambda value: plugin_service.host_call_scm_provider(
                     "credential.deploy_key.revoke",
                     value,
@@ -965,6 +1064,17 @@ def operation_worker_handler(payload, *, deploy_key_migration=False):
                 if callable(head_reader) else None
             ),
         ).process(payload)
+        # Completion already committed: fast-path dispatch must not turn a successful operation into a failure.
+        try:
+            workspace, operation = result.get("workspace"), result.get("operation")
+            if isinstance(workspace, dict) and isinstance(operation, dict) and operation.get("state") == "succeeded":
+                if kind == "start" and workspace.get("storage_recovery_mode") is True:
+                    _enqueue_recovery_probe(plugin_service, workspace["id"], operation_id=operation["id"])
+                elif kind == "stop" and (operation.get("request_json") or {}).get("reason") == "storage_recovery_ready":
+                    _enqueue_recovery_usage(plugin_service, workspace["id"], stop_id=operation["id"])
+        except Exception:
+            # Periodic 60s governance and 15s accounting still reconcile durable state.
+            Log.warning("[training-workspace] targeted storage recovery dispatch deferred to periodic worker")
         if kind == "stop":
             _audit_forced_stop_risk(plugin_service, result)
             _restart_storage_recovery(plugin_service, result)
@@ -1074,7 +1184,8 @@ def _restart_storage_recovery(plugin_service, result) -> None:
     try:
         service.request_start(ActorContext(user_id=user_id, username=f"user-{user_id}", is_superuser=False),
             project_id=project_id, workspace_id=workspace_id, expected_version=int(workspace["version"]),
-            operation_id=restart_id, idempotency_key=f"storage-recovery-restart:{operation['id']}")
+            operation_id=restart_id, idempotency_key=f"storage-recovery-restart:{operation['id']}",
+            require_recovery_restart=True)
     except TrainingWorkspaceError:
         # 例如旧主机不具备硬配额、成员已撤权或管理员已改变版本；保留停止会话和数据，
         # 下次由用户正常入口重试，不能使已完成的停止操作回滚或重复删除。
@@ -1328,6 +1439,14 @@ class TrainingWorkspace(PluginService):
         self.host_register_worker_handler(
             "training_workspace.storage_accounting",
             storage_accounting_worker_handler,
+        )
+        self.host_register_worker_handler(
+            "training_workspace.storage_recovery_probe",
+            storage_recovery_probe_worker_handler,
+        )
+        self.host_register_worker_handler(
+            "training_workspace.storage_recovery_usage",
+            storage_recovery_usage_worker_handler,
         )
         self.host_register_worker_handler(
             "training_workspace.extension.reconcile",

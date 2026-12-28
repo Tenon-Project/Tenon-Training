@@ -1,7 +1,6 @@
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
-import errno
 import json
 import os
 from pathlib import Path
@@ -126,7 +125,7 @@ def _create_image(tmp_path: Path, commands: FakeCommands | None = None):
     return result, allocator
 
 
-def test_create_fully_allocates_formats_without_discard_and_verifies_identity(tmp_path):
+def test_create_formats_and_verifies_identity(tmp_path):
     from workspace_runtime_agent.volume_helper import execute_helper
 
     commands = FakeCommands()
@@ -229,7 +228,7 @@ def test_attach_returns_verified_loop_binding(tmp_path):
         "-t",
         "ext4",
         "-o",
-        "nosuid,nodev",
+        "nosuid,nodev,discard",
         "/dev/loop7",
         request.mount_path,
     )
@@ -303,26 +302,38 @@ def test_inspect_discovers_exact_mount_or_proves_detached(
     assert result.loop_device == expected_loop
 
 
-def test_physical_allocator_falls_back_to_bounded_sequential_writes(tmp_path):
-    from workspace_runtime_agent.volume_helper import PhysicalImageAllocator
+def test_large_ext4_inode_geometry_rounds_down_without_exceeding_limit(tmp_path):
+    from dataclasses import replace
+    from workspace_runtime_agent.volume_helper import _format_inode_count
 
-    calls: list[tuple[int, int, int]] = []
+    request = replace(_request(tmp_path, "create"), bytes_logical_limit=20 << 30,
+                      inodes_logical_limit=500000)
+    assert _format_inode_count(request) == 499200
 
-    def unsupported(descriptor: int, offset: int, size: int) -> None:
-        calls.append((descriptor, offset, size))
-        raise OSError(errno.EOPNOTSUPP, "unsupported")
 
-    allocator = PhysicalImageAllocator(
-        fallocate=unsupported,
-        random_bytes=lambda size: b"R" * size,
-        block_size=1024**2,
+def test_sparse_image_consumes_only_written_blocks(tmp_path):
+    from workspace_runtime_agent.volume_helper import (
+        SparseImageAllocator, ManagedVolumeHelperError, _require_image,
     )
-    image = tmp_path / "volume.img"
-    allocator.allocate(image, 16 * 1024**2)
 
-    assert calls and calls[0][1:] == (0, 16 * 1024**2)
-    assert image.stat().st_size == 16 * 1024**2
-    assert image.stat().st_blocks * 512 >= image.stat().st_size
+    allocator = SparseImageAllocator()
+    image = tmp_path / "volume.img"
+    size = 20 * 1024**3
+    allocator.allocate(image, size)
+    assert image.stat().st_size == size
+    assert image.stat().st_blocks * 512 < 1024**2
+    with image.open("r+b") as output:
+        output.seek(size - 4096)
+        output.write(b"x" * 4096)
+        output.flush()
+        os.fsync(output.fileno())
+    assert 4096 <= image.stat().st_blocks * 512 < 1024**2
+    _require_image(image, size)
+    with pytest.raises(ManagedVolumeHelperError):
+        _require_image(image, size + 1)
+    with pytest.raises(ManagedVolumeHelperError):
+        allocator.allocate(image, size)
+    assert image.stat().st_size == size
 
 
 def test_loop_device_nodes_follow_the_kernel_advertised_loop_indexes(tmp_path):

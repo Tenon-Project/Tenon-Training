@@ -1,9 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
+import { createRouter, createMemoryHistory, type Router } from 'vue-router'
 import TrainingQueueView from '@plugin/TrainingQueueView.vue'
 
 const stubs = {
+  QueueJobLiveDetails: true,
   VAlert: { template: '<aside v-bind="$attrs"><slot /><slot name="append" /></aside>' },
   VBtn: {
     inheritAttrs: false,
@@ -30,7 +32,8 @@ const stubs = {
 function queueRow() {
   return {
     entry_id: 'entry-internal-id',
-    job_id: 'job-internal-id',
+    job_id: '77777777-7777-4777-8777-777777777777',
+    can_open_job_detail: true,
     entrypoint: 'train.py',
     state: 'waiting',
     queue_position: 2,
@@ -49,17 +52,18 @@ async function openFirstEntryDetail(wrapper: VueWrapper) {
   await flushPromises()
 }
 
-function mountQueue(get: ReturnType<typeof vi.fn>, permissions?: string[]) {
+function mountQueue(get: ReturnType<typeof vi.fn>, permissions?: string[], router?: Router) {
   const hasPermission = permissions
     ? vi.fn((code: string) => permissions.includes(code))
     : vi.fn(() => true)
   return mount(TrainingQueueView, {
     global: {
+      plugins: router ? [router] : [],
       provide: {
         httpClient: { get, post: vi.fn() },
         pluginFrontendHost: { hasPermission, notify: vi.fn() },
       },
-      stubs,
+      stubs: router ? stubs : { ...stubs, RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' } },
     },
   })
 }
@@ -78,7 +82,7 @@ describe('TrainingQueueView', () => {
     expect(card.text()).toContain('train.py')
     expect(card.text()).toContain('等待')
     expect(card.text()).toContain('1 分 15 秒')
-    expect(card.text()).not.toContain('job-internal-id')
+    expect(card.text()).not.toContain('77777777-7777-4777-8777-777777777777')
     expect(card.text()).not.toContain('entry-internal-id')
   })
 
@@ -141,11 +145,85 @@ describe('TrainingQueueView', () => {
     const wrapper = mountQueue(get, [
       'plugin.training-core.training.scheduler.read',
       'plugin.training-core.training.scheduler.capacity.read',
+      'plugin.training-core.job.read',
     ])
     await flushPromises()
     await openFirstEntryDetail(wrapper)
 
     const urls = get.mock.calls.map((call) => String(call[0]))
     expect(urls.some((url) => url.includes('cluster-capacity'))).toBe(true)
+  })
+})
+
+describe('queue exact GPU & reliable-exit display', () => {
+  it('uses shared model fields for list and detail without showing zero GB/card', async () => {
+    const requested = {kind:'gpu',count:1,vendor:'NVIDIA',model:'Tesla P4',min_memory_gb:0}
+    const get = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('cluster-capacity')) return Promise.resolve({status:1,data:{total_gpus_by_vendor:{NVIDIA:1},free_gpus_by_vendor:{NVIDIA:0},by_node:[{devices:[{vendor:'NVIDIA',model:'Tesla P4',busy:true}]}]}})
+      if (url.includes('/timeline')) return Promise.resolve({status:1,data:{timeline:[]}})
+      if (url.includes('/jobs/')) return Promise.resolve({status:1,data:{id:'77777777-7777-4777-8777-777777777777',gpu_request:requested}})
+      return Promise.resolve({status:1,data:{list:[{...queueRow(),gpu_request:requested}]}})
+    })
+    const wrapper=mountQueue(get)
+    await flushPromises()
+    expect(wrapper.find('.training-queue-view__mobile-card').text()).toContain('1 × Tesla P4')
+    expect(wrapper.text()).not.toContain('0 GB')
+    await openFirstEntryDetail(wrapper)
+    expect(wrapper.text()).toContain('1 × Tesla P4')
+    expect(wrapper.text()).not.toContain('1 × NVIDIA')
+    wrapper.unmount()
+  })
+  it('counts exited/released training as finalizing and only the next task as initializing', async () => {
+    const items=[{...queueRow(),job_name:'CIFAR 4',state:'dispatched',execution_phase:'finalizing',compute_released:true,unscheduled_reason:'资源已分配，正在初始化运行环境'},
+      {...queueRow(),job_id:'banking',entry_id:'banking-entry',job_name:'BANKING77',state:'allocating',execution_phase:'initializing'}]
+    const wrapper=mountQueue(vi.fn().mockResolvedValue({status:1,data:{list:items}}))
+    await flushPromises()
+    expect(wrapper.get('.training-queue-view__metric--finalizing strong').text()).toBe('1')
+    expect(wrapper.get('.training-queue-view__metric--preparing strong').text()).toBe('1')
+    expect(wrapper.get('.training-queue-view__metric--running strong').text()).toBe('0')
+    const first=wrapper.findAll('.training-queue-view__mobile-card')[0]
+    expect(first.text()).toContain('收尾中')
+    expect(first.text()).toContain('计算资源已释放')
+    expect(first.text()).not.toContain('初始化运行环境')
+    wrapper.unmount()
+  })
+})
+
+describe('permission-gated queue job links', () => {
+  const jobId = '22572299-67e1-4e78-81ed-b06300025137'
+  const jobReadPermission = 'plugin.training-core.job.read'
+  it('opens the actual job detail route using the clickable authorized task name, not the queue drawer', async () => {
+    const router = createRouter({history:createMemoryHistory(),routes:[{path:'/',component:{template:'<div />'}},{path:'/plugins/training-core/jobs/:jobId',component:{template:'<div />'}}]})
+    await router.push('/')
+    const row={...queueRow(),job_id:jobId,can_open_job_detail:true,job_name:'授权训练任务'}
+    const get=vi.fn().mockResolvedValue({status:1,data:{list:[row]}})
+    const wrapper=mountQueue(get,[jobReadPermission],router)
+    await flushPromises()
+    const link=wrapper.get('.training-queue-view__mobile-card a')
+    expect(link.attributes('href')).toBe(`/plugins/training-core/jobs/${jobId}`)
+    expect(link.text()).toBe('授权训练任务')
+    await link.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe(`/plugins/training-core/jobs/${jobId}`)
+    expect(wrapper.find('.training-queue-view__mobile-inline-detail').exists()).toBe(false)
+    expect(get).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+  it.each([
+    [false,[jobReadPermission],jobId], [undefined,[jobReadPermission],jobId],
+    [true,['plugin.training-core.training.scheduler.read'],jobId], ['true',[jobReadPermission],jobId],
+    [true,[jobReadPermission],'../../settings'],
+  ])('denies missing/false/malformed capability, no permission, or invalid route ID and still permits snapshot drawer', async (capability, permissions, id) => {
+    const row={...queueRow(),job_id:id,can_open_job_detail:capability,job_name:'普通任务名'}
+    const get=vi.fn().mockResolvedValue({status:1,data:{list:[row]}})
+    const wrapper=mountQueue(get,permissions as string[])
+    await flushPromises()
+    expect(wrapper.find('.training-queue-view__mobile-card a').exists()).toBe(false)
+    expect(wrapper.find('.training-queue-view__mobile-card').text()).not.toContain('普通任务名')
+    expect(wrapper.find('.training-queue-view__mobile-card').text()).toContain('训练任务')
+    await openFirstEntryDetail(wrapper)
+    expect(get.mock.calls.some(call=>String(call[0]).includes('/jobs/'))).toBe(false)
+    expect(wrapper.find('.training-queue-view__mobile-inline-detail').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

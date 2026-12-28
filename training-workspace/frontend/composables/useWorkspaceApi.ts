@@ -46,6 +46,11 @@ export function workspaceErrorMessage(error: unknown, fallback = ''): string {
   return fallback
 }
 
+export function workspaceErrorCode(error: unknown): string | null {
+  if (!isRecord(error) || !isRecord(error.response) || !isRecord(error.response.data)) return null
+  return typeof error.response.data.code === 'string' ? error.response.data.code : null
+}
+
 export function workspaceErrorStatus(error: unknown): number | null {
   if (!isRecord(error) || !isRecord(error.response)) return null
   const rawStatus = error.response.status

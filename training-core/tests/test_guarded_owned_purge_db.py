@@ -50,11 +50,11 @@ def _store(job,ports):
     data=_client(); return ReliableLogStore(data,LogIngestRepository(data),ports.deps())
 
 
-def _facts(state='running'):
-    project=F.make_project(owner_user_id=7); exp=F.make_experiment(project_id=project.id)
+def _facts(state='running', *, owner_user_id=7):
+    project=F.make_project(owner_user_id=owner_user_id); exp=F.make_experiment(project_id=project.id)
     env=F.make_env_preset_version(project_id=project.id)
     job=F.get_model('TrainingJob').objects.create(id=uuid4(),project_id=project.id,experiment_id=exp.id,
-        submitted_by_user_id=7,state=state,runner_kind='venv',runner_exec_handle='execution-1',
+        submitted_by_user_id=owner_user_id,state=state,runner_kind='venv',runner_exec_handle='execution-1',
         assigned_node_uuids_json=['node-1'],env_preset_version_id=env.id,gpu_request_json={'count':0,'kind':'cpu'},
         estimated_gpu_hours=Decimal(0),reserved_gpu_hours=Decimal(0),actual_gpu_hours=Decimal(0),
         max_runtime_seconds=3600,entrypoint='train.py',idempotency_key=f'job-{uuid4()}')
@@ -172,6 +172,7 @@ def test_old_job_delete_and_guarded_no_capture_open_are_scoped():
     _delete('project',project,exp);assert _cursor_count(job)==0 and not ports.writes
 
 
+@pytest.mark.postgresql
 def test_postgres_delayed_duplicate_external_writer_cannot_resurrect_after_purge(monkeypatch):
     if connection.vendor!='postgresql':pytest.skip('PostgreSQL real race required')
     project,exp,job=_facts();ports=Ports();store=_store(job,ports);store.open(_scope(job))
@@ -239,6 +240,7 @@ def test_late_sealed_old_attempt_history_has_no_current_metric_or_live_push():
     assert not ports.objects and owned<=set(ports.tombstones)
 
 
+@pytest.mark.postgresql
 def test_postgres_delayed_guarded_archive_writer_cannot_resurrect_after_owned_delete(monkeypatch):
     if connection.vendor!='postgresql':pytest.skip('PostgreSQL real race required')
     project,exp,job=_facts();ports=Ports();store=_store(job,ports);store.open(_scope(job))
@@ -337,6 +339,7 @@ def test_prep_failed_platform_only_logs_and_collection_failure_are_guarded_purge
 
 
 @pytest.mark.parametrize('source',['prep','collection'])
+@pytest.mark.postgresql
 def test_postgres_pending_platform_writer_cannot_resurrect_after_delete(source,monkeypatch):
     from backend.services.guarded_platform_logs import Conflict
     if connection.vendor!='postgresql':pytest.skip('PostgreSQL real race required')
@@ -474,6 +477,41 @@ def test_project_deletion_retires_only_own_dataset_file_references():
     assert type(other_version).objects.filter(pk=other_version.pk).exists()
 
 
+def test_project_asset_cleanup_failure_rolls_back_all_prior_deletes(monkeypatch):
+    from backend.services import dataset as dataset_service
+
+    project, exp, job = _facts("completed")
+    version = F.make_dataset_version(project_id=project.id)
+    blob = "d" * 64
+    ref = F.get_model("DatasetBlobReference").objects.create(
+        blob_hash=blob, size_bytes=16, ref_count=1)
+    file = F.get_model("DatasetFile").objects.create(
+        id=uuid4(), version_id=version.id, path="image.png", blob_hash=blob, size_bytes=16)
+    before_version = project.version
+    Outbox = F.get_model("JobOutboxEvent")
+    before_events = set(Outbox.objects.filter(project_id=project.id).values_list("id", flat=True))
+    original = dataset_service._release_external_blob_references
+    called = []
+
+    def fail_after_real_release(repository, batch):
+        original(repository, batch)
+        called.append(tuple(batch))
+        assert not _job_exists(job)
+        assert not type(file).objects.filter(pk=file.pk).exists()
+        raise RuntimeError("injected late associated cleanup failure")
+
+    monkeypatch.setattr(dataset_service, "_release_external_blob_references", fail_after_real_release)
+    with pytest.raises(RuntimeError, match="injected late associated cleanup failure"):
+        _delete("project", project, exp)
+    assert called == [(str(version.id),)]
+    for row in (project, exp, job, version, file):
+        assert type(row).objects.filter(pk=row.pk).exists()
+    project.refresh_from_db()
+    ref.refresh_from_db()
+    assert project.version == before_version and ref.ref_count == 1
+    assert set(Outbox.objects.filter(project_id=project.id).values_list("id", flat=True)) == before_events
+
+
 def _create_independent_under_scope_lock(project,exp,*,lock_event=None,release=None):
     from backend.services.job_deletion import touch_project_scope
     from src.plugin_sdk.data import CreateRecord
@@ -497,6 +535,7 @@ def _background(name,call,failures):
 
 
 @pytest.mark.parametrize('kind',['project','experiment'])
+@pytest.mark.postgresql
 def test_postgres_independent_writer_wins_parent_lock_and_parent_delete_fails(monkeypatch,kind):
     if connection.vendor!='postgresql':pytest.skip('PostgreSQL actual row lock required')
     from backend.services import job_deletion
@@ -517,6 +556,7 @@ def test_postgres_independent_writer_wins_parent_lock_and_parent_delete_fails(mo
 
 
 @pytest.mark.parametrize('kind',['project','experiment'])
+@pytest.mark.postgresql
 def test_postgres_parent_delete_wins_before_new_independent_scope_writer(monkeypatch,kind):
     from backend.services.job_deletion import Conflict
     if connection.vendor!='postgresql':pytest.skip('PostgreSQL actual row lock required')
@@ -560,14 +600,35 @@ def test_actual_reference_writer_fences_parent_delete(kind,writer):
         ExperimentReportRepository(data).create(ExperimentReportDraft(p,'report',{'markdown':'actual report'},7,experiment_id=e),idempotency_key=key)
     else:
         from backend.repositories.tensorboard_ingest import TensorBoardIngestRepository
-        TensorBoardIngestRepository(data).register({'job_id':j,'project_id':p,'run_id':None,'attempt_id':None,'node_uuid':'node-1','rank':0,
-            'object_key':'tb/owned/events','size_bytes':10,'sha256':'','first_wall_time':None,'last_wall_time':None,'last_step':0,'parser_cursor':0,
-            'status':'pending','error':'','metrics_ingested':0,'hparams_ingested':0,'profiler_ingested':0,'uploaded_at':timezone.now(),'parsed_at':None},idempotency_key=key)
+        tensorboard_values={'job_id':j,'project_id':p,'run_id':None,'attempt_id':None,'node_uuid':'node-1','rank':0,
+            'object_key':f'tb-events/{j}/events.out.tfevents.owned','size_bytes':10,'sha256':'','first_wall_time':None,'last_wall_time':None,'last_step':0,'parser_cursor':0,
+            'status':'pending','error':'','metrics_ingested':0,'hparams_ingested':0,'profiler_ingested':0,'uploaded_at':timezone.now(),'parsed_at':None}
+        TensorBoardIngestRepository(data).register(tensorboard_values,idempotency_key=key)
+        foreign_project,_,foreign_job=_facts('completed')
+        foreign_values={**tensorboard_values,'project_id':str(foreign_project.id),'job_id':str(foreign_job.id),
+                        'object_key':f'tb-events/{foreign_job.id}/events.out.tfevents.foreign'}
+        TensorBoardIngestRepository(data).register(foreign_values,idempotency_key=f'foreign-{uuid4()}')
     project.refresh_from_db(); assert project.version==old+1
     if kind == 'project':
+        if writer == 'tensorboard':
+            sessions=F.get_model('TensorBoardSession')
+            session=sessions.objects.create(id=uuid4(),project_id=project.id,job_id=job.id,
+                owner_user_id=7,status='active',expires_at=timezone.now()+timedelta(hours=1))
+            foreign_session=sessions.objects.create(id=uuid4(),project_id=foreign_project.id,job_id=foreign_job.id,
+                owner_user_id=7,status='active',expires_at=timezone.now()+timedelta(hours=1))
+            with pytest.raises(Conflict,match='TensorBoard'):
+                _delete(kind,project,exp)
+            assert _job_exists(job) and sessions.objects.filter(pk=session.id).exists()
+            sessions.objects.filter(pk=session.id).update(status='stopped')
         _delete(kind,project,exp)
         assert not _job_exists(job)
         assert not F.get_model('RunComparisonSet' if writer == 'comparison' else 'TensorBoardEventFile').objects.filter(project_id=project.id).exists()
+        if writer == 'tensorboard':
+            assert F.get_model('TensorBoardEventFile').objects.filter(
+                project_id=foreign_project.id,job_id=foreign_job.id).count()==1
+            assert not sessions.objects.filter(pk=session.id).exists()
+            assert sessions.objects.filter(pk=foreign_session.id,status='active').exists()
+            assert _job_exists(foreign_job)
         return
     with pytest.raises(Conflict,match='独立'):_delete(kind,project,exp)
     assert _job_exists(job)

@@ -1390,13 +1390,20 @@ async def test_lease_lost_watchdog_fences_shared_immediately_and_node_local_afte
         expires_at=1180,
     )
 
+    assert watchdog.can_report_stop_refusal(local)
     await watchdog.control_disconnected()
+    assert not watchdog.can_report_stop_refusal(watchdog.get(local_workspace))
     assert ("route.revoke", shared.workspace_id, 7) in events
     assert ("runtime.fence", shared.workspace_id, 7) in events
     assert not any(item[0] == "runtime.fence" and item[1] == local.workspace_id for item in events)
 
     now[0] = 1100
     await watchdog.control_restored()
+    before_renew = watchdog.get(local_workspace)
+    assert before_renew.route_revoked
+    assert watchdog.can_report_stop_refusal(before_renew)
+    assert watchdog.get(local_workspace) == before_renew
+    assert not watchdog.can_report_stop_refusal(watchdog.get(shared.workspace_id))
     watchdog.renew(
         workspace_id=local.workspace_id,
         lease_id=local.lease_id,
@@ -1413,6 +1420,7 @@ async def test_lease_lost_watchdog_fences_shared_immediately_and_node_local_afte
     now[0] = 1300
     await watchdog.tick()
     assert ("runtime.fence", local.workspace_id, 8) in events
+    assert not watchdog.can_report_stop_refusal(watchdog.get(local_workspace))
     replacement = dict(
         workspace_id=local.workspace_id,
         lease_id="123e4567-e89b-12d3-a456-426614174012",

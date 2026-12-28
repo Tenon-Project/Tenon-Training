@@ -257,3 +257,4 @@ def test_recovery_restart_uses_owner_and_same_idempotency_key(monkeypatch) -> No
     assert actor.user_id == 7 and not actor.is_superuser
     assert request["workspace_id"] == wid and request["project_id"] == project_id
     assert request["expected_version"] == 8 and request["idempotency_key"] == f"storage-recovery-restart:{operation_id}"
+    assert request["require_recovery_restart"] is True

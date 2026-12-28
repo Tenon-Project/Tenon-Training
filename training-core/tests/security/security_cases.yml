@@ -1153,3 +1153,150 @@ mappings:
       - plugins/training-core/backend/__init__.py
     attack_types: [isolation, resource_exhaustion, supply_chain, validation]
     matrix_refs: [plugin.packages_wheelhouse]
+
+
+  - test_id: plugins.training-core.tests.security.test_job_metrics_acl_http.test_job_metrics_real_http_requires_both_permissions_membership_and_bounded_fields
+    surfaces: [plugin, api, database, authorization]
+    entrypoints: [plugins/training-core/backend/api/jobs.py, plugins/training-core/backend/services/job_query.py]
+    attack_types: [authorization, idor, validation, resource_exhaustion]
+    matrix_refs: [training_job.metrics_read]
+  - test_id: plugins.training-core.tests.test_reliable_framework_metrics_db.test_actual_framework_frames_are_atomic_replay_safe_and_keep_legacy_preview
+    surfaces: [plugin, database, worker]
+    entrypoints: [plugins/training-core/backend/services/job_query.py, plugins/training-core/backend/services/framework_log_metrics.py, plugins/training-core/backend/services/log_ingest_v3.py]
+    attack_types: [integrity, replay, validation]
+    matrix_refs: [training_job.metrics_read]
+
+
+  - test_id: plugins.training-core.tests.test_guarded_artifact_read_db
+    surfaces: [plugin, api, storage, database, authorization]
+    entrypoints: [plugins/training-core/backend/services/guarded_artifact_read.py, plugins/training-core/backend/services/artifacts.py, plugins/training-core/backend/services/model_registry.py, plugins/training-core/backend/services/artifact_delivery.py]
+    attack_types: [authorization, idor, validation, integrity, replay]
+    matrix_refs: [training_core.guarded_artifact_download]
+  - test_id: apps.plugin.tests.test_guarded_input_delivery
+    surfaces: [plugin, api, file, authorization]
+    entrypoints: [apps/plugin/core/declared_download_stream.py, util/ticketUtils.py]
+    attack_types: [authorization, replay, validation, resource_exhaustion, privilege_escalation]
+    matrix_refs: [training_core.guarded_artifact_download]
+
+
+  - test_id: plugins.training-core.tests.test_project_delete_preview.test_approved_preview_runs_pure_assets_in_background
+    surfaces: [plugin, api, database, worker, approval]
+    entrypoints: [plugins/training-core/backend/services/project_deletion_saga.py, plugins/training-core/backend/services/project_delete_preview.py]
+    attack_types: [authorization, replay, idor]
+    matrix_refs: [plugin_approval.project_asset_deletion]
+  - test_id: plugins.training-core.tests.test_guarded_owned_purge_db
+    surfaces: [plugin, database, storage, approval]
+    entrypoints: [plugins/training-core/backend/repositories/project_management.py, plugins/training-core/backend/services/job_deletion.py, plugins/training-core/backend/services/dataset.py]
+    attack_types: [authorization, idor, rollback, integrity]
+    matrix_refs: [plugin_approval.project_asset_deletion]
+  - test_id: plugins.training-core.tests.test_code_file_edit
+    surfaces: [plugin, api, authorization, secret]
+    entrypoints: [plugins/training-core/backend/services/code_file_edit.py]
+    attack_types: [authorization, idor, integrity, replay, information_disclosure]
+    matrix_refs: [plugin_source_edit.atomic_ref_update]
+  - test_id: tests.security.test_code_editor_git_protocol.test_real_ssh_git_file_cas_and_permissions
+    surfaces: [plugin, network, file, authorization]
+    entrypoints: [apps/plugin/core/source_edit_adapter.py]
+    attack_types: [authorization, validation, integrity, replay, information_disclosure]
+    matrix_refs: [plugin_source_edit.atomic_ref_update]
+
+
+  - test_id: plugins.training-core.tests.test_v3_storage_accounting.test_workspace_destroyed_zero_keeps_unrelated_usage_and_fences_late_reports
+    surfaces: [plugin, database, storage]
+    entrypoints: [plugins/training-core/backend/repositories/storage_accounting.py]
+    attack_types: [idor, replay, integrity]
+    matrix_refs: [training_core.workspace_terminal_storage]
+  - test_id: plugins.training-core.tests.test_v3_storage_accounting.test_workspace_destroyed_api_requires_background_caller_and_exact_retained_receipt
+    surfaces: [plugin, api, authorization, storage]
+    entrypoints: [plugins/training-core/backend/services/storage_accounting.py]
+    attack_types: [authorization, idor, replay, validation]
+    matrix_refs: [training_core.workspace_terminal_storage]
+
+
+  - test_id: plugins.training-core.tests.scheduler.test_v3_resource_pool_exclusive_postgres.test_real_relation_batch_grouping_and_bounded_capacity_fallback
+    surfaces: [plugin, database, api]
+    entrypoints: [apps/plugin/core/data_repository.py, plugins/training-core/backend/scheduler/repositories.py]
+    attack_types: [authorization, idor, validation, resource_exhaustion]
+    matrix_refs: [plugin_runtime.batch_reads]
+  - test_id: plugins.training-core.tests.scheduler.test_v3_management_repository
+    surfaces: [plugin, database, authorization]
+    entrypoints: [plugins/training-core/backend/scheduler/repositories.py]
+    attack_types: [authorization, idor, integrity, validation]
+    matrix_refs: [plugin_runtime.batch_reads]
+  - test_id: plugins.training-core.tests.test_guarded_artifact_db
+    surfaces: [plugin, database, storage, worker]
+    entrypoints: [plugins/training-core/backend/services/artifact_delivery.py, plugins/training-core/backend/artifact_expansion.py]
+    attack_types: [authorization, validation, replay, integrity, resource_exhaustion]
+    matrix_refs: [training.artifact_expansion]
+  - test_id: node.tests.unit.test_guarded_artifact_collect
+    surfaces: [node, file, runtime, storage]
+    entrypoints: [node/node_agent/plugins/guarded_artifact_collect.py, node/node_agent/plugins/guarded_artifact_archive.py, node/node_agent/plugins/artifact_filter.py]
+    attack_types: [authorization, validation, path_traversal, race, integrity, resource_exhaustion]
+    matrix_refs: [training.artifact_expansion]
+  - test_id: plugins.training-runner-docker.tests.test_guarded_artifact_expansion
+    surfaces: [plugin, runtime, worker]
+    entrypoints: [plugins/training-runner-docker/backend/services/guarded_artifact_delivery.py]
+    attack_types: [validation, replay, integrity]
+    matrix_refs: [training.artifact_expansion]
+  - test_id: plugins.training-runner-venv.tests.test_guarded_artifact_collection
+    surfaces: [plugin, runtime, worker]
+    entrypoints: [plugins/training-runner-venv/backend/services/guarded_artifact_collection.py]
+    attack_types: [validation, replay, integrity, information_disclosure]
+    matrix_refs: [training.artifact_expansion]
+  - test_id: plugins.training-core.tests.test_business_approval_bridge
+    surfaces: [plugin, api, database, authorization, worker]
+    entrypoints: [plugins/training-core/backend/services/project_deletion_saga.py, plugins/training-core/backend/repositories/project_management.py]
+    attack_types: [authorization, idor, race, replay, rollback, integrity]
+    matrix_refs: [training_core.project_delete_saga]
+  - test_id: plugins.training-core.tests.test_project_delete_preview
+    surfaces: [plugin, api, database, authorization]
+    entrypoints: [plugins/training-core/backend/services/project_delete_preview.py, plugins/training-core/backend/services/project_deletion_saga.py]
+    attack_types: [authorization, idor, validation, replay]
+    matrix_refs: [training_core.project_delete_saga]
+  - test_id: plugins.training-core.tests.test_guarded_owned_purge_db
+    surfaces: [plugin, database, storage]
+    entrypoints: [plugins/training-core/backend/repositories/project_management.py, plugins/training-core/backend/services/job_deletion.py]
+    attack_types: [idor, race, replay, rollback, integrity]
+    matrix_refs: [training_core.project_delete_saga]
+  - test_id: plugins.scm-gitea.tests.test_project_repository_retirement
+    surfaces: [plugin, api, database, authentication, worker]
+    entrypoints: [plugins/scm-gitea/backend/services/project_delete.py]
+    attack_types: [authorization, idor, race, replay, integrity]
+    matrix_refs: [training_core.project_delete_saga]
+  - test_id: plugins.training-workspace.tests.test_project_delete_reclaim
+    surfaces: [plugin, api, database, storage, worker]
+    entrypoints: [plugins/training-workspace/backend/services/project_delete.py, plugins/training-workspace/backend/services/terminal_storage.py]
+    attack_types: [authorization, idor, race, replay, integrity]
+    matrix_refs: [training_core.project_delete_saga]
+
+
+  - test_id: plugins.training-core.tests.test_managed_repository_execution
+    surfaces: [plugin, api, worker, database]
+    entrypoints: [plugins/training-core/backend/services/managed_repositories.py, plugins/training-core/backend/services/managed_native_repository.py]
+    attack_types: [authorization, idor, integrity, replay, recovery]
+    matrix_refs: [training_core.native_scm_lifecycle]
+  - test_id: plugins.training-core.tests.test_managed_snapshot_sources
+    surfaces: [plugin, api, storage, secret, worker]
+    entrypoints: [plugins/training-core/backend/services/managed_snapshot_sources.py]
+    attack_types: [authorization, idor, replay, integrity, information_disclosure]
+    matrix_refs: [training_core.native_scm_lifecycle]
+  - test_id: plugins.training-core.tests.test_code_file_edit
+    surfaces: [plugin, api, authorization, secret]
+    entrypoints: [plugins/training-core/backend/services/code_file_edit.py]
+    attack_types: [authorization, idor, race, replay, information_disclosure]
+    matrix_refs: [training_core.native_scm_lifecycle]
+  - test_id: plugins.training-core.tests.test_code_commits
+    surfaces: [plugin, api, database]
+    entrypoints: [plugins/training-core/backend/services/code_commits.py]
+    attack_types: [authorization, idor, integrity, replay]
+    matrix_refs: [training_core.native_scm_lifecycle]
+  - test_id: plugins.scm-gitea.tests.test_project_repository_retirement.test_real_native_training_repo_membership_snapshot_without_workspace
+    surfaces: [plugin, api, database, worker, secret, network]
+    entrypoints: [plugins/scm-gitea/backend/services/repository_control_plane.py, plugins/scm-gitea/backend/services/membership_outbox.py, plugins/scm-gitea/backend/services/deploy_key_control_plane.py]
+    attack_types: [authorization, idor, integrity, replay, information_disclosure]
+    matrix_refs: [training_core.native_scm_lifecycle]
+  - test_id: tests.security.test_code_editor_git_protocol.test_real_ssh_git_file_cas_and_permissions
+    surfaces: [plugin, file, network, authorization]
+    entrypoints: [apps/plugin/core/source_edit_adapter.py]
+    attack_types: [authorization, idor, integrity, replay]
+    matrix_refs: [training_core.native_scm_lifecycle]

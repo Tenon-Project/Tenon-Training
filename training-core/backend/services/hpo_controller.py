@@ -335,8 +335,8 @@ def _complete_trial_gpu_request(gpu: dict[str, object], study: HpoStudyRecord) -
     project = ProjectManagementRepository(_get_plugin().ctx.data).project(study.project_id)
     if project is None:
         raise TrialPreparationError("project_missing", "所属项目不存在")
-    pool_slug = str(project.default_resource_pool_slug or '').strip()
-    options = list_gpu_device_specs(actor, project_pool_slug=pool_slug)
+    slugs = project.resource_pool_slugs
+    options = list_gpu_device_specs(actor, project_pool_slugs=slugs) if len(slugs) > 1 else list_gpu_device_specs(actor, project_pool_slug=slugs[0] if slugs else '')
     model = str(gpu.get("model") or "").strip().casefold()
     minimum_gb = gpu.get("min_memory_gb")
     candidates = [

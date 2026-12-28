@@ -7,6 +7,8 @@ from typing import Mapping, Optional, Tuple
 from pathlib import PurePosixPath
 import re
 
+from .resource_pool_bindings import ResourcePoolBinding, stored_pool_bindings
+
 
 @dataclass(frozen=True)
 class ActorContext:
@@ -59,6 +61,15 @@ class ProjectDTO:
     # snapshot needed by project views; it never imports scheduler models.
     default_resource_pool_slug: str = ''
     default_resource_pool_name: str = ''
+    default_resource_pools: tuple[ResourcePoolBinding, ...] = ()
+
+    @property
+    def resource_pool_bindings(self) -> tuple[ResourcePoolBinding, ...]:
+        return self.default_resource_pools or stored_pool_bindings(None, self.default_resource_pool_slug, self.default_resource_pool_name)
+
+    @property
+    def resource_pool_slugs(self) -> tuple[str, ...]:
+        return tuple(pool.slug for pool in self.resource_pool_bindings)
 
     @property
     def pool_remaining_gpu_hours(self) -> Decimal:

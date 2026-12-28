@@ -120,6 +120,15 @@ def test_ide_training_reads_bind_owner_project_and_current_lease():
     with pytest.raises(WorkspaceValidationError):
         service.handle(dict(event, payload={"name": "training_read", "input": dict(query, project_id=str(uuid4()))}))
     assert len(calls) == 1
+    stream_query = {"kind": "project_stream", "page": 1}
+    stream_event = _event(workspace_id, lease_id, now, event_type="action",
+                          payload={"name": "training_read", "input": stream_query})
+    assert service.handle(stream_event) == {"items": [], "more": False}
+    assert calls[-1][1]["runtime_binding"] == {
+        key: stream_event[key] for key in ("workspace_id", "lease_id", "fencing_epoch", "placement_version")
+    }
+    with pytest.raises(WorkspaceValidationError):
+        service.handle(dict(stream_event, payload={"name": "training_read", "input": dict(stream_query, runtime_binding={})}))
 
 
 def test_v3_runtime_activity_and_volume_usage_are_lease_bound_cas_updates() -> None:

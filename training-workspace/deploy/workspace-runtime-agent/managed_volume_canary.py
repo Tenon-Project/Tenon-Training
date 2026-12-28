@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
@@ -48,6 +49,7 @@ class ManagedVolumeCanaryError(RuntimeError):
     pass
 
 
+@lru_cache(maxsize=1)
 def _docker_executable() -> str:
     candidate = shutil.which("docker")
     if candidate is None:
@@ -56,9 +58,6 @@ def _docker_executable() -> str:
     if not path.is_absolute() or path.name != "docker":
         raise ManagedVolumeCanaryError("Docker executable is invalid")
     return str(path)
-
-
-_DOCKER = _docker_executable()
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +91,7 @@ class CanaryIds:
 def _docker(argv: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
     if (
         not argv
-        or argv[0] != _DOCKER
+        or argv[0] != _docker_executable()
         or not 0 < timeout <= 120
         or not all(
             isinstance(item, str)
@@ -133,7 +132,7 @@ def _run_volume(
         mount += ",readonly"
     result = _docker(
         (
-            _DOCKER,
+            _docker_executable(),
             "run",
             "--rm",
             "--network=none",
@@ -168,7 +167,7 @@ def run_canary(
     backend = PortableManagedVolumeBackend(
         layout=layout,
         docker_volume_manager=DockerNamedVolumeManager(
-            docker_executable=_DOCKER,
+            docker_executable=_docker_executable(),
             scanner_image=image_reference,
         ),
         uuid_factory=owner_ids.uuid_factory(),

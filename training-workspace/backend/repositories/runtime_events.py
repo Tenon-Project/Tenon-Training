@@ -333,6 +333,13 @@ class WorkspaceRuntimeEventRepository:
                 "generation": generation,
                 "replayed": False,
                 "governance_created": governance_created,
+                # Internal and post-commit only; never part of the Agent ACK.
+                "recovery_probe": (workspace.fields.get("storage_recovery_mode") is True
+                    and workspace.fields.get("state") in {"running", "idle"}
+                    and workspace.fields.get("desired_state") == "running"
+                    and runtime.fields.get("runtime_state") == "active"),
+                "recovery_tail": (workspace.fields.get("state") == "stopped"
+                    and runtime.fields.get("runtime_state") == "released"),
             }
 
     def runtime_context(self, *, event: Mapping[str, object]) -> dict[str, object]:

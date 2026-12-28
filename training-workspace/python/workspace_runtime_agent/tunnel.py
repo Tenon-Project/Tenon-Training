@@ -764,8 +764,7 @@ class AgentControlMessageRouter:
                     or watched.lease_id != stop.lease_id
                     or watched.fencing_epoch != stop.fencing_epoch
                     or watched.placement_version != stop.placement_version
-                    or watched.route_revoked
-                    or watched.runtime_fenced
+                    or not self._watchdog.can_report_stop_refusal(watched)
                     or stop.reason not in {"user_requested", "idle_timeout"}
                 ):
                     raise AgentControlMessageError("runtime stop refusal binding differs")

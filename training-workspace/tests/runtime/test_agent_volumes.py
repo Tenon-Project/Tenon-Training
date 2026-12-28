@@ -63,6 +63,9 @@ class FakeManagedVolumeBackend:
         self.detach_calls.append((workspace_id, writer_epoch))
         self.attachments.pop(workspace_id)
 
+    def prepare_runtime_tmp(self, workspace_id, *, writer_epoch):
+        return None
+
     def current_writer(self, workspace_id):
         return self.attachments.get(workspace_id)
 

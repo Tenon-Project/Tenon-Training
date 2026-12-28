@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed } from 'vue'
 import type { SessionRow } from '../types/workspaceSession.ts'
 import type { useWorkspaceSessionPresentation } from '../composables/useWorkspaceSessionPresentation.ts'
@@ -99,7 +100,7 @@ function hasWriteMenuItems(item: SessionRow): boolean {
       >
         <template #no-data>
           <div class="workspace-manager__no-data">
-            <v-icon icon="mdi-filter-off-outline" size="32" class="text-medium-emphasis mb-2" />
+            <StateIllustration name="no-search-results" :width="128" class="mb-2" />
             <div class="text-body-2 text-medium-emphasis">
               {{ t('training_workspace.manager.table.noResults', '没有匹配的编辑会话。') }}
             </div>
@@ -331,7 +332,7 @@ function hasWriteMenuItems(item: SessionRow): boolean {
 .workspace-manager__table :deep(.v-table__wrapper) { overflow-x: auto; }
 .workspace-manager__table :deep(table) { width: 100%; min-width: 1240px; table-layout: fixed; }
 .workspace-manager__table :deep(th) { white-space: nowrap; font-weight: 600; color: rgba(var(--v-theme-on-surface), .74); }
-.workspace-manager__table :deep(tbody tr) { transition: background-color 140ms ease; }
+.workspace-manager__table :deep(tbody tr) { transition: none; }
 .workspace-manager__table :deep(tbody tr:hover) { background: rgba(var(--v-theme-primary), .04); }
 
 /* 未启用勾选列（只读管理员）的 8 列比例 */

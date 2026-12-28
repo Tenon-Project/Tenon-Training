@@ -143,65 +143,70 @@
     </v-alert>
     <v-alert v-if="copyState === 'failed'" type="warning" variant="tonal" density="compact" class="ma-2">{{ t('training_core.log.errors.copyFailed') }}</v-alert>
     <v-alert v-if="exportWarning" type="warning" variant="tonal" density="compact" class="ma-2">{{ exportWarning }}</v-alert>
-    <div v-if="visibleLines.length" class="training-log-tail__viewport">
-      <div v-if="hasOlder && !compact" class="training-log-tail__older-bar">
+    <div v-if="!compact || visibleLines.length || showEmpty" class="training-log-tail__viewport">
+      <template v-if="visibleLines.length">
+        <div v-if="hasOlder && !compact" class="training-log-tail__older-bar">
+          <v-btn
+            variant="text"
+            size="x-small"
+            prepend-icon="mdi-chevron-up"
+            class="training-log-tail__older-btn"
+            :loading="olderLoading"
+            :disabled="olderLoading || paused"
+            @click="requestOlder"
+          >
+            {{ t('training_core.log.loadOlder', '加载更早日志') }}
+          </v-btn>
+        </div>
+        <div v-if="displayedRecords.length === 0" class="training-log-tail__filter-empty" data-test="log-filter-empty">
+          <StateIllustration v-if="!compact" name="no-search-results" :width="116" />
+          <span>{{ t('training_core.log.noMatch', '没有匹配当前筛选条件的日志') }}</span>
+          <v-btn variant="text" size="small" color="primary" @click="resetFilters">
+            {{ t('training_core.log.resetFilter', '重置筛选') }}
+          </v-btn>
+        </div>
+        <pre
+          v-else
+          ref="logBox"
+          class="training-log-tail__content"
+          :class="{
+            'training-log-tail__content--paused': paused,
+            'training-log-tail__content--nowrap': !wrapLines && !compact,
+          }"
+          tabindex="0"
+          @scroll.passive="onLogScroll"
+          @wheel.passive="onLogWheel"
+          @touchstart.passive="onLogTouchStart"
+          @touchmove.passive="onLogTouchMove"
+          @keydown="onLogKeydown"
+        ><template v-for="(record, index) in displayedRecords" :key="record.key ?? index"><template v-if="index > 0">{{ '\n' }}</template><span class="training-log-tail__line" :class="{ 'training-log-tail__line--stderr': record.stream === 'stderr', 'training-log-tail__line--prep': record.preparation }" :data-log-line-key="record.key"><template v-if="record.spans"><template v-for="(span, spanIndex) in record.spans" :key="spanIndex"><span v-if="span.style" :style="span.style">{{ span.text }}</span><template v-else>{{ span.text }}</template></template></template><template v-else>{{ record.text }}</template></span></template></pre>
         <v-btn
-          variant="text"
-          size="x-small"
-          prepend-icon="mdi-chevron-up"
-          class="training-log-tail__older-btn"
-          :loading="olderLoading"
-          :disabled="olderLoading || paused"
-          @click="requestOlder"
+          v-if="!compact && !following && !paused && scrollable && displayedRecords.length > 0"
+          class="training-log-tail__jump-bottom"
+          size="small"
+          variant="elevated"
+          color="primary"
+          rounded="pill"
+          prepend-icon="mdi-arrow-down"
+          data-test="log-jump-bottom"
+          @click="jumpToLatest"
         >
-          {{ t('training_core.log.loadOlder', '加载更早日志') }}
+          {{ t('training_core.log.jumpBottom', '回到底部') }}
         </v-btn>
+      </template>
+      <div v-else-if="showEmpty" class="training-log-tail__empty" role="status">
+        <StateIllustration v-if="!compact" name="no-logs" :width="116" />
+        <v-icon v-else icon="mdi-console-line" size="28" />
+        <span>
+          {{ cleared ? t('training_core.log.clearedWindow') : finished ? t('training_core.log.emptyFinished') : t('training_core.log.waiting') }}
+        </span>
       </div>
-      <div v-if="displayedRecords.length === 0" class="training-log-tail__filter-empty" data-test="log-filter-empty">
-        <span>{{ t('training_core.log.noMatch', '没有匹配当前筛选条件的日志') }}</span>
-        <v-btn variant="text" size="small" color="primary" @click="resetFilters">
-          {{ t('training_core.log.resetFilter', '重置筛选') }}
-        </v-btn>
-      </div>
-      <pre
-        v-else
-        ref="logBox"
-        class="training-log-tail__content"
-        :class="{
-          'training-log-tail__content--paused': paused,
-          'training-log-tail__content--nowrap': !wrapLines && !compact,
-        }"
-        tabindex="0"
-        @scroll.passive="onLogScroll"
-        @wheel.passive="onLogWheel"
-        @touchstart.passive="onLogTouchStart"
-        @touchmove.passive="onLogTouchMove"
-        @keydown="onLogKeydown"
-      ><template v-for="(record, index) in displayedRecords" :key="record.key ?? index"><template v-if="index > 0">{{ '\n' }}</template><span class="training-log-tail__line" :class="{ 'training-log-tail__line--stderr': record.stream === 'stderr', 'training-log-tail__line--prep': record.preparation }" :data-log-line-key="record.key"><template v-if="record.spans"><template v-for="(span, spanIndex) in record.spans" :key="spanIndex"><span v-if="span.style" :style="span.style">{{ span.text }}</span><template v-else>{{ span.text }}</template></template></template><template v-else>{{ record.text }}</template></span></template></pre>
-      <v-btn
-        v-if="!compact && !following && !paused && scrollable && displayedRecords.length > 0"
-        class="training-log-tail__jump-bottom"
-        size="small"
-        variant="elevated"
-        color="primary"
-        rounded="pill"
-        prepend-icon="mdi-arrow-down"
-        data-test="log-jump-bottom"
-        @click="jumpToLatest"
-      >
-        {{ t('training_core.log.jumpBottom', '回到底部') }}
-      </v-btn>
-    </div>
-    <div v-if="visibleLines.length === 0 && !accessError && !historyFailed && !streamFailed && (cleared || (!loading && status !== 'connecting')) && (!finished || currentRecords.length === 0)" class="training-log-tail__empty" role="status">
-      <v-icon icon="mdi-console-line" size="28" />
-      <span>
-        {{ cleared ? t('training_core.log.clearedWindow') : finished ? t('training_core.log.emptyFinished') : t('training_core.log.waiting') }}
-      </span>
     </div>
   </section>
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { ref, computed, watch, toRef, nextTick, onBeforeUnmount, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
@@ -269,6 +274,11 @@ const visibleLines = computed(() => visibleRecords.value.map(record => record.te
 const displayedLines = computed(() => displayedRecords.value.map(record => record.text))
 const retrying = computed(() => loading.value || status.value === 'connecting')
 const streamFailed = computed(() => status.value === 'failed' || status.value === 'reconnecting')
+const showEmpty = computed(() => (
+  visibleLines.value.length === 0 && !accessError.value && !historyFailed.value && !streamFailed.value
+  && (cleared.value || (!loading.value && status.value !== 'connecting'))
+  && (!props.finished || currentRecords.value.length === 0)
+))
 const errorText = computed(() => accessError.value
   ? t(accessError.value === 'denied' ? 'training_core.jobDetail.accessDenied' : 'training_core.jobDetail.notFound')
   : historyFailed.value ? t('training_core.log.errors.historyFailed') : t('training_core.log.errors.ticketFailed'))
@@ -612,7 +622,15 @@ async function exportLogs(): Promise<void> {
   background: var(--training-log-background);
 }
 
+/* Reserve the reading area before the first log arrives. The full log pane
+   scrolls internally and does not expand with the number of lines. */
+.training-log-tail:not(.training-log-tail--compact) .training-log-tail__viewport {
+  block-size: clamp(18rem, 65vh, 46rem);
+  block-size: clamp(18rem, 65dvh, 46rem);
+}
+
 .training-log-tail__older-bar {
+  flex: 0 0 auto;
   display: flex;
   justify-content: center;
   padding: 5px 12px;
@@ -636,8 +654,7 @@ async function exportLogs(): Promise<void> {
   line-height: 1.6;
   padding: 10px 0;
   margin: 0;
-  min-height: 360px;
-  max-height: min(68dvh, 46rem);
+  min-block-size: 0;
   overflow: auto;
   overflow-anchor: none;
   scroll-padding-top: 12px;
@@ -662,6 +679,8 @@ async function exportLogs(): Promise<void> {
 }
 
 .training-log-tail:not(.training-log-tail--compact) .training-log-tail__content {
+  flex: 1 1 0;
+  scrollbar-gutter: stable;
   padding: 10px 14px 10px 5.4em;
 }
 
@@ -715,6 +734,12 @@ async function exportLogs(): Promise<void> {
   background: var(--training-log-background);
   color: rgba(231, 237, 245, 0.72);
   font-size: 13px;
+}
+
+.training-log-tail:not(.training-log-tail--compact) .training-log-tail__filter-empty,
+.training-log-tail:not(.training-log-tail--compact) .training-log-tail__empty {
+  flex: 1 1 0;
+  min-block-size: 0;
 }
 
 .training-log-tail--compact .training-log-tail__toolbar {

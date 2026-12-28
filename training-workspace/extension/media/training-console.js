@@ -6,7 +6,7 @@
   const zh=document.documentElement.lang.startsWith('zh');
   const t=(cn,en)=>zh?cn:en;
   const app=document.querySelector('#app'), mode=document.body.dataset.mode;
-  const pending=new Map();let serial=0,life=0, logTimer=0, statusTimer=0;
+  const pending=new Map(),streams=new Map(),cleanups=[];let serial=0,life=0,statusTimer=0;
   const stored=vscode.getState()||{};
   const state={view:stored.view||document.body.dataset.view||'jobs',job:stored.job||null, operation:stored.operation||null};
   if(document.body.dataset.job) state.job={id:document.body.dataset.job,label:'',state:''};
@@ -16,6 +16,7 @@
   window.addEventListener('message',({data})=>{
     if(!data||typeof data!=='object')return;
     if(data.type==='response'&&pending.has(data.id)){const p=pending.get(data.id);pending.delete(data.id);clearTimeout(p.timeout);data.ok?p.resolve(data.result):p.reject(new Error(data.error));}
+    if(data.type==='trainingStream'){const sub=streams.get(data.kind);if(sub&&sub.id===data.jobId)sub.consume(data.message);}
     if(data.type==='navigate'&&mode==='console'){if(data.jobId)openDetail({id:data.jobId,label:'',state:''});else navigate(data.view==='submit'?'submit':'jobs');}
   });
   const button=(label,fn,cls='',attrs={})=>{const b=el('button',cls,label);b.type='button';for(const [k,v] of Object.entries(attrs))b.setAttribute(k,String(v));b.addEventListener('click',fn);return b;};
@@ -35,12 +36,32 @@
   };
   function notice(n,txt,retry,error=false){const box=el('div','notice'+(error?' error':''));box.setAttribute('role',error?'alert':'status');box.append(el('div','',txt));if(retry)box.append(button(t('重试','Retry'),retry,'secondary'));n.replaceChildren(box);}
   const reads=new Map();
-  function read(kind,page=1,id){
-    const key=JSON.stringify([kind,page,id||null]);
-    if(!reads.has(key))reads.set(key,rpc('read',{kind,page,...(id?{id}:{})}).finally(()=>reads.delete(key)));
+  function read(kind,page=1,id,after_seq,offset){
+    const key=JSON.stringify([kind,page,id||null,after_seq,offset]);
+    if(!reads.has(key))reads.set(key,rpc('read',{kind,page,...(id?{id}:{}),...(kind==='log_history'?{after_seq,offset}:{})}).finally(()=>reads.delete(key)));
     return reads.get(key);
   }
-  function cleanup(){life++;clearTimeout(logTimer);clearTimeout(statusTimer);logTimer=statusTimer=0;}
+  function watchStream(kind,id,consume){
+    const payload={kind,...(id?{id}:{})};
+    const sub={id,consume,payload};streams.set(kind,sub);
+    if(!document.hidden)rpc('subscribe',payload).catch(()=>{if(streams.get(kind)===sub)consume({status:'denied'});});
+  }
+  function stopStream(kind){const sub=streams.get(kind);if(sub){streams.delete(kind);rpc('unsubscribe',sub.payload).catch(()=>{});}}
+  function cleanup(){life++;clearTimeout(statusTimer);statusTimer=0;for(const kind of [...streams.keys()])stopStream(kind);while(cleanups.length)cleanups.pop()();}
+  document.addEventListener('visibilitychange',()=>{
+    for(const sub of streams.values())rpc(document.hidden?'unsubscribe':'subscribe',sub.payload).catch(()=>{});
+  });
+  window.addEventListener('pagehide',cleanup);
+  function watchProject(update,onDenied){
+    let timer=0;const epoch=life;
+    cleanups.push(()=>clearTimeout(timer));
+    watchStream('project',undefined,m=>{
+      if(epoch!==life||!m)return;
+      if(m.status==='denied'){clearTimeout(timer);timer=0;onDenied?.();return;}
+      if(!(m.status==='connected'||m.event==='changed'))return;
+      if(!timer)timer=setTimeout(()=>{timer=0;if(epoch===life)update();},500);
+    });
+  }
   function navigate(view){cleanup();state.view=view;state.job=null;persist();view==='submit'?formPage():jobsPage();}
   function header(view){const wrap=el('div','wrap'), mast=el('header','mast'), left=el('div');
     left.append(el('h1','',t('训练控制台','Training console')));
@@ -48,21 +69,26 @@
     const tabs=el('nav','tabs');tabs.setAttribute('aria-label',t('训练视图','Training views'));
     for(const [key,name] of [['jobs',t('训练任务','Training jobs')],['submit',t('新建训练','New training')]])tabs.append(button(name,()=>navigate(key),'',{'aria-current':view===key?'true':'false'}));wrap.append(tabs);app.replaceChildren(wrap);return wrap;
   }
-  function sidebar(){const n=el('div','sidebar');n.append(el('div','brand','TENON'),el('h1','',t('训练工作区','Training workspace')),el('p','muted',t('在编辑器内提交、查看和跟踪训练任务。','Submit and monitor training without leaving the editor.')),
+  function showProjectContext(node,project){
+    node.textContent=t('当前项目','Current project')+(project&&project.name?'：'+project.name:'');
+    if(project&&project.id)node.title=project.id;else node.removeAttribute('title');
+  }
+  function sidebar(){const n=el('div','sidebar');n.append(el('h1','',t('训练控制台','Training console')),
     button(t('+ 新建训练','+ New training'),()=>rpc('openConsole',{view:'submit'}).catch(()=>{}),'sidebar-main'),
     button(t('训练任务与日志','Jobs & live logs'),()=>rpc('openConsole',{view:'jobs'}).catch(()=>{}),'secondary'),el('hr'));
-    const head=el('div','recent-head'), list=el('div');head.append(el('h3','',t('最近项目任务','Recent project jobs')),button('↻',load,'link',{'aria-label':t('刷新','Refresh')}));n.append(head,list);
+    const head=el('div','recent-head'), list=el('div'),projectContext=el('p','muted scope-context');showProjectContext(projectContext);head.append(el('h3','',t('当前项目最近任务','Recent jobs in this project')),button('↻',load,'link',{'aria-label':t('刷新','Refresh')}));n.append(head,projectContext,list);
     app.replaceChildren(n);
-    async function load(){notice(list,t('正在加载任务…','Loading jobs…'));try{const data=await read('project_jobs');list.replaceChildren();
+    let generation=0;
+    async function load(){const gen=++generation;if(!list.childNodes.length)notice(list,t('正在加载任务…','Loading jobs…'));try{const data=await read('project_jobs');if(gen!==generation)return;showProjectContext(projectContext,data.project);list.replaceChildren();
       for(const item of data.items.slice(0,5)){const row=el('div','job-small');row.append(button(item.label,()=>rpc('openConsole',{view:'jobs',jobId:item.id}).catch(()=>{}),'job-name'),badge(item.state));list.append(row);}
       if(!data.items.length)list.append(placeholder(t('暂无训练','No jobs'),t('提交第一个训练任务，即可在这里查看。','Submit your first training job to see it here.')));
       if(data.items.length)list.append(button(t('查看全部 →','View all →'),()=>rpc('openConsole',{view:'jobs'}).catch(()=>{}),'link'));
-    }catch(e){notice(list,errText(e),load,true);}}
-    void load();
+    }catch(e){if(gen===generation)notice(list,errText(e),load,true);}}
+    void load();watchProject(()=>void load(),()=>{generation++;notice(list,t('任务连接已关闭或无权访问。','Job connection closed or access denied.'),load,true);});
   }
-  function jobsPage(){const epoch=life, wrap=header('jobs');const cards=el('div','cards');wrap.append(cards);
+  function jobsPage(){const epoch=life, wrap=header('jobs');const projectContext=el('p','muted scope-context');showProjectContext(projectContext);wrap.querySelector('.mast > div').append(projectContext);const cards=el('div','cards');wrap.append(cards);
     const controls=el('div','filters'),search=el('input');search.type='search';search.placeholder=t('搜索任务名称或编号…','Search by name or job ID…');search.setAttribute('aria-label',search.placeholder);
-    const scope=el('select');scope.setAttribute('aria-label',t('任务范围','Job scope'));for(const [v,n] of [['project_jobs',t('整个项目','Entire project')],['jobs',t('当前工作区','This workspace')]]){const o=el('option','',n);o.value=v;scope.append(o);}
+    const scope=el('select');scope.setAttribute('aria-label',t('任务范围','Job scope'));for(const [v,n] of [['project_jobs',t('当前项目全部训练','All jobs in this project')],['jobs',t('仅当前工作区提交','Submitted from this workspace')]]){const o=el('option','',n);o.value=v;scope.append(o);}
     const filter=el('select');filter.setAttribute('aria-label',t('状态筛选','Filter status'));for(const [v,n] of [['all',t('全部状态','All states')],['active',t('进行中','Active')],['completed',t('已完成','Completed')],['failed',t('失败','Failed')],['cancelled',t('已取消','Cancelled')],['pending_approval',t('等待审批','Approval needed')],['blocked_no_runner',t('无可用执行节点','No available runner')],['preempted',t('已抢占','Preempted')]]){const o=el('option','',n);o.value=v;filter.append(o);}
     const refresh=button(t('刷新','Refresh'),()=>load(true),'secondary');controls.append(search,scope,filter,refresh);wrap.append(controls);
     const list=el('div','list'), summary=el('div','pagination'), error=el('div');wrap.append(error,list,summary);let items=[],page=0,more=false,busy=false,request=0,loadError=false;
@@ -73,45 +99,136 @@
       summary.replaceChildren();summary.hidden=!more;
       if(more){const b=button(t('加载更多','Load more'),()=>load(false),'secondary');b.disabled=busy;summary.append(b);}refresh.disabled=busy;
     };
-    async function load(reset){if(busy&&!reset)return;const gen=++request;busy=true;loadError=false;error.replaceChildren();if(reset){items=[];page=0;more=false;}render();try{const data=await read(scope.value,page+1);if(epoch!==life||gen!==request)return;const seen=new Set(items.map(i=>i.id));items.push(...data.items.filter(i=>!seen.has(i.id)));page++;more=data.more;}catch(e){if(epoch!==life||gen!==request)return;loadError=true;notice(error,errText(e),()=>load(reset),true);}finally{if(epoch===life&&gen===request){busy=false;render();}}}
-    search.addEventListener('input',render);filter.addEventListener('change',render);scope.addEventListener('change',()=>load(true));void load(true);
+    async function load(reset){if(busy&&!reset)return;const gen=++request;busy=true;loadError=false;error.replaceChildren();if(reset){items=[];page=0;more=false;}render();try{const data=await read(scope.value,page+1);if(epoch!==life||gen!==request)return;showProjectContext(projectContext,data.project);const seen=new Set(items.map(i=>i.id));items.push(...data.items.filter(i=>!seen.has(i.id)));page++;more=data.more;}catch(e){if(epoch!==life||gen!==request)return;loadError=true;notice(error,errText(e),()=>load(reset),true);}finally{if(epoch===life&&gen===request){busy=false;render();if(queuedRefresh){queuedRefresh=false;void refreshLoaded();}}}}
+    let queuedRefresh=false, refreshing=false;
+    async function refreshLoaded(){
+      if(epoch!==life)return;
+      if(busy||refreshing){queuedRefresh=true;return;}
+      refreshing=true;const gen=request,scopeValue=scope.value;
+      try{
+        const refreshed=[],count=Math.max(page,1);let remaining=false;
+        for(let i=1;i<=count;i++){
+          const data=await read(scopeValue,i);if(epoch!==life||gen!==request||scopeValue!==scope.value)return;
+          showProjectContext(projectContext,data.project);refreshed.push(...data.items);remaining=data.more;if(!remaining)break;
+        }
+        items=[...new Map(refreshed.map(j=>[j.id,j])).values()];more=remaining;page=Math.max(1,Math.ceil(items.length/25));render();
+      }catch(e){if(epoch===life&&gen===request)notice(error,errText(e),()=>load(true),true);}
+      finally{refreshing=false;if(queuedRefresh&&epoch===life&&!busy){queuedRefresh=false;void refreshLoaded();}}
+    }
+    search.addEventListener('input',render);filter.addEventListener('change',render);scope.addEventListener('change',()=>load(true));void load(true);watchProject(()=>void refreshLoaded(),()=>{request++;items=[];page=0;more=false;busy=false;loadError=true;render();notice(error,t('任务连接已关闭或无权访问。','Job connection closed or access denied.'),()=>load(true),true);});
   }
   function openDetail(job){cleanup();state.job=job;state.view='jobs';persist();const epoch=life,wrap=header('jobs');wrap.append(button(t('← 返回任务列表','← Back to jobs'),()=>navigate('jobs'),'link back'));
     const detail=el('div','detail'), heading=el('div','detail-head'), title=el('div'),name=el('h2','',job.label||t('训练任务','Training job')),status=badge(job.state);
-    title.append(name,el('p','muted',job.id));heading.append(title,status);detail.append(heading);const facts=el('div','facts');detail.append(facts);wrap.append(detail);
+    const titleRow=el('div','detail-title-row');titleRow.append(name,status);title.append(titleRow,el('p','muted',job.id));heading.append(title);detail.append(heading);const facts=el('div','facts');detail.append(facts);wrap.append(detail);
     const refreshDetail=button(t('在面板查看完整详情 ↗','Open full details in Panel ↗'),()=>rpc('openJob',{id:job.id}).catch(e=>notice(info,errText(e),null,true)),'secondary');heading.append(refreshDetail);
     const info=el('div');wrap.append(info);
     function fact(k,v){const f=el('div','fact');f.append(el('span','',k),el('strong','',v===null||v===undefined||v===''?'—':v));return f;}
+    let commandExpanded=false;
+    function commandFact(command){
+      const box=el('div','fact command-fact');box.append(el('span','',t('入口命令','Entrypoint')));
+      if(!command){box.append(el('strong','','—'));return box;}
+      const code=el('code','command-text',command),actions=el('div','command-actions');
+      code.id='training-entry-command';
+      const expand=button(commandExpanded?t('收起','Collapse'):t('展开','Expand'),()=>{
+        commandExpanded=!commandExpanded;code.classList.toggle('expanded',commandExpanded);
+        expand.textContent=commandExpanded?t('收起','Collapse'):t('展开','Expand');
+        expand.setAttribute('aria-expanded',String(commandExpanded));
+      },'link',{'aria-expanded':String(commandExpanded),'aria-controls':code.id});
+      code.classList.toggle('expanded',commandExpanded);
+      const copy=button(t('复制','Copy'),async()=>{try{
+        await rpc('copyCommand',{id:job.id}); if(epoch===life)notice(info,t('已复制入口命令。','Entrypoint copied.'));
+      }catch(e){if(epoch===life)notice(info,errText(e),null,true);}},'link');
+      actions.append(expand,copy);box.append(code,actions);return box;
+    }
+    function computeLabel(d){
+      if(Array.isArray(d.gpu_models)&&d.gpu_models.length)return d.gpu_models.map(g=>(g.model||t('型号未知','Unknown model'))+' × '+g.count).join(' · ');
+      if(d.compute==='cpu')return t('仅使用 CPU（单节点）','CPU only (single node)');
+      if(d.compute==='gpu')return (d.gpu_request_model?t('申请型号：','Requested: ')+d.gpu_request_model:t('自动选择（未指定型号）','Auto-select (model unspecified)'))+(d.gpu_count?' × '+d.gpu_count:'');
+      return null;
+    }
+    function priorityLabel(d){
+      return ({normal:t('普通','Normal'),high:t('高','High'),urgent:t('紧急','Urgent')})[d.priority_key]??d.priority;
+    }
     const date=v=>v?new Date(v).toLocaleString():null;
-    async function loadDetail(){try{const d=await read('job_detail',1,job.id);if(epoch!==life)return;name.textContent=d.name;status.className='badge '+classify(d.state);status.textContent=labelState(d.state);
-      facts.replaceChildren(fact(t('入口命令','Entrypoint'),d.entrypoint),fact(t('算力资源','Compute'),d.compute?d.compute+(d.gpu_count?' × '+d.gpu_count:''):null),fact(t('优先级','Priority'),d.priority),fact(t('提交时间','Submitted'),date(d.submitted_at)),fact(t('开始时间','Started'),date(d.started_at)),fact(t('完成时间','Finished'),date(d.finished_at)),fact(t('退出码','Exit code'),d.exit_code));
-    }catch{if(epoch===life)facts.replaceChildren(fact(t('任务编号','Job ID'),job.id),fact(t('当前状态','Status'),labelState(job.state)));}}
-    const logHead=el('div','log-head'),left=el('div','row'),right=el('div','log-controls');left.append(el('h2','',t('实时日志','Live logs')));
-    let follow=true,paused=false,delay=3000,previous='',inflight=false;
-
-    const checkbox=el('input');checkbox.type='checkbox';checkbox.checked=true;const lab=el('label','check');lab.append(checkbox,el('span','',t('跟随末尾','Follow tail')));checkbox.addEventListener('change',()=>{follow=checkbox.checked;if(follow)log.scrollTop=log.scrollHeight;});
-
+    let detailDenied=false;
+    async function loadDetail(){try{const d=await read('job_detail',1,job.id);if(epoch!==life||detailDenied)return;name.textContent=d.name;status.className='badge '+classify(d.state);status.textContent=labelState(d.state);
+      facts.replaceChildren(commandFact(d.entrypoint),fact(t('算力资源','Compute'),computeLabel(d)),fact(t('优先级','Priority'),priorityLabel(d)),fact(t('提交时间','Submitted'),date(d.submitted_at)),fact(t('开始时间','Started'),date(d.started_at)),fact(t('完成时间','Finished'),date(d.finished_at)),fact(t('退出码','Exit code'),d.exit_code));
+    }catch{if(epoch===life&&!detailDenied)facts.replaceChildren(fact(t('任务编号','Job ID'),job.id),fact(t('当前状态','Status'),labelState(job.state)));}}
+    const logHead=el('div','log-head'),left=el('div','row'),right=el('div','log-controls');left.append(el('h2','',t('日志','Logs')));
+    const checkbox=el('input');checkbox.type='checkbox';checkbox.checked=true;
+    const lab=el('label','check');lab.append(checkbox,el('span','',t('自动滚动','Auto-scroll')));
     right.append(lab);logHead.append(left,right);wrap.append(logHead);
-    const log=el('pre','log-box',t('正在加载日志…','Loading logs…'));log.tabIndex=0;log.setAttribute('aria-label',t('实时训练日志','Live training log'));const stat=el('p','log-status');stat.setAttribute('role','status');wrap.append(log,stat);
-    const schedule=(ms)=>{clearTimeout(logTimer);if(!paused&&epoch===life)logTimer=setTimeout(()=>{void poll(false);},ms);};
-
-    log.addEventListener('scroll',()=>{if(log.scrollTop+log.clientHeight<log.scrollHeight-28){follow=false;checkbox.checked=false;}});
-    async function poll(force){if(epoch!==life||inflight||paused)return;
-      if(!force&&document.hidden){schedule(10000);return;}
-      inflight=true;
+    const log=el('div','log-box');log.setAttribute('aria-label',t('训练日志','Training log'));
+    const stat=el('p','log-status');stat.setAttribute('role','status');wrap.append(log,stat);
+    const terminal=window.TenonTrainingLogTerminal.create(log,{autoScroll:true});
+    checkbox.addEventListener('change',()=>terminal.setAutoScroll(checkbox.checked));
+    cleanups.push(()=>terminal.dispose());
+    let confirmed=-2,offset=0,reading=false,ready=false,requested=true,retryTimer=0,denied=false,bufferSize=0;
+    const buffered=new Map();
+    cleanups.push(()=>{clearTimeout(retryTimer);buffered.clear();});
+    function stateFromHistory(state){status.className='badge '+classify(state);status.textContent=labelState(state);}
+    function flush(requestGap=true){
+      if(!ready||reading||denied)return;
+      for(const [seq,text] of buffered)if(seq<=confirmed){buffered.delete(seq);bufferSize-=text.length;}
+      if(offset)return;
+      while(buffered.has(confirmed+1)){
+        const seq=confirmed+1,text=buffered.get(seq);buffered.delete(seq);bufferSize-=text.length;
+        terminal.write(text);confirmed=seq;
+      }
+      if(requestGap&&buffered.size&&!retryTimer)void catchup();
+    }
+    function scheduleRetry(){
+      if(epoch!==life||denied||retryTimer)return;
+      retryTimer=setTimeout(()=>{retryTimer=0;void catchup();},5000);
+    }
+    async function catchup(){
+      if(epoch!==life||denied||document.hidden)return;
+      if(reading){requested=true;return;}
+      reading=true;requested=false;let more=false,failed=false;
       try{
-        const [d,errors]=await Promise.all([read('stdout',1,job.id),read('stderr',1,job.id)]);
-        if(epoch!==life)return;
-        const output=[d.text,errors.text].filter(Boolean).join('\n');
-        const changed=output!==previous;previous=output;
-        const priorScroll=log.scrollTop;
-        log.textContent=output||t('暂无日志。','No logs yet.');
-        log.scrollTop=follow?log.scrollHeight:priorScroll;
-      status.className='badge '+classify(d.state);status.textContent=labelState(d.state);stat.textContent=t('最近更新：','Updated: ')+new Date().toLocaleTimeString()+t(' · 每路最多显示最近 16,000 个字符',' · Showing the latest 16,000 characters per stream');
-      if(d.terminal&&errors.terminal){paused=true;stat.textContent+=' · '+t('任务已结束','Job finished');void loadDetail();return;}delay=changed?3000:Math.min(30000,delay*2);
-    }catch(e){if(epoch===life){stat.textContent=errText(e)+t(' 自动重试中。',' Retrying automatically.');delay=e?.message==='rate_limited'?60000:Math.min(30000,delay*2);if(e?.message==='session_stale'){paused=true;stat.textContent=errText(e);}}}
-    finally{inflight=false;if(epoch===life&&!paused)schedule(delay);}}
-    document.addEventListener('visibilitychange',()=>{if(epoch===life&&!document.hidden&&!paused)schedule(0);},{once:true});void loadDetail();void poll(true);
+        // A finite history batch only runs after stream connect, a gap, or an actual event.
+        for(let i=0;i<12;i++){
+          const result=await read('log_history',1,job.id,confirmed,offset);if(epoch!==life||denied)return;
+          stateFromHistory(result.state);
+          const c=result.chunk;
+          if(c){
+            if(confirmed===-2){confirmed=c.seq-1;offset=0;}
+            if(c.seq<=confirmed||c.offset!==offset)throw new Error('invalid_request');
+            terminal.write(c.text);
+            if(c.done){confirmed=c.seq;offset=0;}else offset=c.next_offset;
+          }else if(confirmed===-2)confirmed=-1;
+          more=result.more;
+          if(!more)break;
+        }
+        ready=true;stat.textContent='';
+        if(more) {requested=true;scheduleRetry();}
+      }catch(e){
+        if(epoch!==life||denied)return;
+        failed=true;stat.textContent=errText(e);
+        if(e?.message==='session_stale'){denied=true;terminal.reset();stopStream('logs');}
+        // A failed history read never fabricates a gap. Resume on explicit connection/event.
+      }finally{
+        reading=false;
+        if(epoch===life&&!denied){
+          if(!more&&!failed)flush(false);
+          if(requested&&!retryTimer&&ready&&!failed){requested=false;void catchup();}
+        }
+      }
+    }
+    watchStream('logs',job.id,m=>{
+      if(epoch!==life||denied||!m)return;
+      if(m.status==='denied'){denied=true;buffered.clear();terminal.reset();stat.textContent=t('日志连接已断开或无权访问。','Log connection closed or access denied.');return;}
+      if(m.status==='connected'){requested=true;void catchup();return;}
+      if(m.status==='reconnecting'){stat.textContent=t('正在重新连接日志…','Reconnecting logs…');return;}
+      if(m.event!=='log'||m.seq<=confirmed||buffered.has(m.seq))return;
+      if(buffered.size>=128||bufferSize+m.text.length>4194304){buffered.clear();bufferSize=0;requested=true;void catchup();return;}
+      buffered.set(m.seq,m.text);bufferSize+=m.text.length;
+      if(!ready||offset){requested=true;void catchup();}else flush();
+    });
+    void loadDetail();
+    watchProject(()=>{void loadDetail();},()=>{detailDenied=true;facts.replaceChildren();name.textContent=t('训练任务','Training job');status.textContent=t('连接已关闭','Connection closed');});
+    // History is useful even when the SSE endpoint is temporarily unavailable.
+    void catchup();
   }
   function formPage(){const epoch=life,wrap=header('submit'), feedback=el('div');wrap.append(feedback);
     const form=el('form');form.noValidate=false;wrap.append(form);

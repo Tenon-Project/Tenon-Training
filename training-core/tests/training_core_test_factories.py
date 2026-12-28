@@ -744,6 +744,20 @@ def make_job_spec(
     )
 
 
+def make_completed_cache_source(project):
+    """Persist a real completed source task for pipeline cache ownership tests."""
+    owner = int(project.owner_user_id)
+    experiment = make_experiment(project_id=project.id, created_by_id=owner)
+    env = make_env_preset_version(project_id=project.id, created_by_id=owner)
+    return get_model('TrainingJob').objects.create(
+        id=uuid.uuid4(), project_id=project.id, experiment_id=experiment.id,
+        submitted_by_user_id=owner, state='completed', runner_kind='venv',
+        env_preset_version_id=env.id, gpu_request_json={'count': 0, 'kind': 'cpu'},
+        estimated_gpu_hours=Decimal(0), reserved_gpu_hours=Decimal(0), actual_gpu_hours=Decimal(0),
+        max_runtime_seconds=3600, entrypoint='train.py', idempotency_key=f'cache-source-{uuid.uuid4()}',
+    )
+
+
 def make_artifact(*, job, artifact_type='checkpoint', object_key=None, created_by_user_id=1, metadata=None):
     TrainingArtifact = get_model('TrainingArtifact')
     key = object_key or f'checkpoints/{job.id}/step-1.pt'

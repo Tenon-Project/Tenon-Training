@@ -93,7 +93,9 @@ class EnvironmentRecipe:
                 "tenon.tenon-workspace-control", "ms-ceintl.vscode-language-pack-zh-hans",
             ):
                 raise WorkspaceValidationError("平台管理的扩展不可替换")
-            if pin is not None and (type(pin) is not str or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_.+~-]{0,127}", pin)):
+            pin_pattern = (r"(?:[0-9]+:[0-9][0-9A-Za-z_.+~-]*|[0-9A-Za-z][0-9A-Za-z_.+~-]*)"
+                           if kind == "system" else r"[0-9A-Za-z][0-9A-Za-z_.+~-]*")
+            if pin is not None and (type(pin) is not str or len(pin) > 128 or not re.fullmatch(pin_pattern, pin)):
                 raise WorkspaceValidationError("软件版本无效")
             key = (kind, re.sub(r"[-_.]+", "-", name.lower()) if kind == "pip" else name.lower())
             if key in seen:

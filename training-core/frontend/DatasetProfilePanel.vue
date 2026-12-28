@@ -40,9 +40,7 @@
       <v-progress-circular indeterminate size="22" width="2" color="primary" />
     </div>
     <div v-else-if="!profile && !loadError" class="dataset-profile-panel__empty">
-      <span class="dataset-profile-panel__empty-icon" aria-hidden="true">
-        <v-icon icon="mdi-chart-box-outline" size="22" color="primary" />
-      </span>
+      <StateIllustration name="no-data-profile" :width="130" />
       <strong class="dataset-profile-panel__empty-title">{{ t('training_core.datasetGovernance.profile.empty.title', '无画像') }}</strong>
       <p class="dataset-profile-panel__empty-desc">{{ canWrite
         ? t('training_core.datasetGovernance.profile.empty.text', '点击「构建画像」开始分析数据集版本')
@@ -105,6 +103,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
@@ -345,21 +344,7 @@ onBeforeUnmount(() => stopBuildPoll())
   justify-content: center;
   gap: 8px;
   padding: 40px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.22);
-  border-radius: 8px;
-  background: rgba(var(--v-theme-surface-variant), 0.1);
   text-align: center;
-}
-
-.dataset-profile-panel__empty-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-primary), 0.1);
-  margin-bottom: 2px;
 }
 
 .dataset-profile-panel__empty-title {

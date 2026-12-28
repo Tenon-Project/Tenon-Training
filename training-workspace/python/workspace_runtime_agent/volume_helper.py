@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import ctypes
-import errno
 import json
 import os
 import re
-import secrets
 import stat
 import subprocess
 import sys
@@ -125,88 +123,31 @@ class SubprocessHelperCommandRunner:
         )
 
 
-def _unsupported_fallocate(descriptor: int, offset: int, size: int) -> None:
-    del descriptor, offset, size
-    raise OSError(errno.EOPNOTSUPP, "posix_fallocate is unavailable")
-
-
-class PhysicalImageAllocator:
-    def __init__(
-        self,
-        *,
-        fallocate: Callable[[int, int, int], None] | None = None,
-        random_bytes: Callable[[int], bytes] = secrets.token_bytes,
-        block_size: int = 8 * 1024**2,
-    ) -> None:
-        if (
-            isinstance(block_size, bool)
-            or not isinstance(block_size, int)
-            or not 4096 <= block_size <= 64 * 1024**2
-        ):
-            raise ValueError("managed volume allocation block size is invalid")
-        if fallocate is not None:
-            self._fallocate = fallocate
-        elif sys.platform == "linux":
-            self._fallocate = os.posix_fallocate
-        else:
-            self._fallocate = _unsupported_fallocate
-        if not callable(self._fallocate) or not callable(random_bytes):
-            raise TypeError("managed volume allocator dependency is invalid")
-        self._random_bytes = random_bytes
-        self._block_size = block_size
-
+class SparseImageAllocator:
     def allocate(self, path: Path, size: int) -> None:
         if (
             not path.is_absolute()
             or path.exists()
             or path.is_symlink()
-            or isinstance(size, bool)
+            or type(size) is not int
             or not 16 * 1024**2 <= size <= 10 * 1024**4
         ):
             raise ManagedVolumeHelperError("managed volume image allocation is invalid")
         if not path.parent.is_dir() or path.parent.is_symlink():
             raise ManagedVolumeHelperError("managed volume image root is invalid")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        flags |= _OPEN_NOFOLLOW
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _OPEN_NOFOLLOW
         descriptor = os.open(path, flags, 0o600)
         try:
-            try:
-                self._fallocate(descriptor, 0, size)
-            except OSError as error:
-                if error.errno not in {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP}:
-                    raise
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                remaining = size
-                while remaining:
-                    length = min(self._block_size, remaining)
-                    block = self._random_bytes(length)
-                    if not isinstance(block, bytes) or len(block) != length:
-                        raise ManagedVolumeHelperError(
-                            "managed volume allocation source is invalid"
-                        )
-                    view = memoryview(block)
-                    while view:
-                        written = os.write(descriptor, view)
-                        if written <= 0:
-                            raise ManagedVolumeHelperError(
-                                "managed volume allocation made no progress"
-                            )
-                        view = view[written:]
-                    remaining -= length
+            os.ftruncate(descriptor, size)
             os.fsync(descriptor)
             metadata = os.fstat(descriptor)
-            if metadata.st_size != size or metadata.st_blocks * 512 < size:
-                raise ManagedVolumeHelperError(
-                    "managed volume image is not physically allocated"
-                )
+            if metadata.st_size != size or metadata.st_blocks * 512 >= size:
+                raise ManagedVolumeHelperError("managed volume sparse allocation failed")
         except BaseException:
-            os.close(descriptor)
-            descriptor = -1
             _remove_owned_regular_file(path)
             raise
         finally:
-            if descriptor >= 0:
-                os.close(descriptor)
+            os.close(descriptor)
         _fsync_directory(path.parent)
 
 
@@ -294,7 +235,7 @@ def _require_image(path: Path, expected_size: int) -> None:
     if path.is_symlink() or not path.is_file():
         raise ManagedVolumeHelperError("managed volume image is unavailable")
     metadata = path.stat()
-    if metadata.st_size != expected_size or metadata.st_blocks * 512 < expected_size:
+    if metadata.st_size != expected_size or metadata.st_nlink != 1:
         raise ManagedVolumeHelperError("managed volume image allocation is invalid")
 
 
@@ -315,6 +256,18 @@ class _FilesystemMetadata:
     filesystem_uuid: str
     inode_count: int
     byte_count: int
+
+
+def _format_inode_count(request: ManagedVolumeHelperRequest) -> int:
+    group_bytes = 4096 * 32768
+    if request.bytes_logical_limit < 1024**3:
+        return request.inodes_logical_limit
+    groups = (request.bytes_logical_limit + group_bytes - 1) // group_bytes
+    alignment = groups * (4096 // 256)
+    count = request.inodes_logical_limit // alignment * alignment
+    if count == 0:
+        raise ManagedVolumeHelperError("inode limit is too small for the volume geometry")
+    return count
 
 
 def _filesystem_metadata(
@@ -348,7 +301,7 @@ def _filesystem_metadata(
         ) from error
     if (
         filesystem_uuid != request.volume_id
-        or inode_count != request.inodes_logical_limit
+        or (inode_count != request.inodes_logical_limit and inode_count != _format_inode_count(request))
         or block_count <= 0
         or block_size <= 0
         or block_count * block_size != request.bytes_logical_limit
@@ -513,8 +466,9 @@ def execute_helper(
                     "-q",
                     "-m",
                     "0",
+                    *(("-b", "4096", "-I", "256", "-g", "32768") if request.bytes_logical_limit >= 1024**3 else ()),
                     "-N",
-                    str(request.inodes_logical_limit),
+                    str(_format_inode_count(request)),
                     "-U",
                     request.volume_id,
                     "-E",
@@ -599,7 +553,7 @@ def execute_helper(
         loop_device = _validate_loop_device(loop_result.stdout.strip())
         mounted = False
         try:
-            options = "nosuid,nodev,ro" if request.read_only else "nosuid,nodev"
+            options = "nosuid,nodev,ro" if request.read_only else "nosuid,nodev,discard"
             _command(
                 commands,
                 (
@@ -732,7 +686,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = execute_helper(
             request,
             commands=SubprocessHelperCommandRunner(),
-            allocator=PhysicalImageAllocator(),
+            allocator=SparseImageAllocator(),
             syncfs=_default_syncfs,
         )
     except ManagedVolumeHelperError as error:
@@ -763,7 +717,7 @@ __all__ = [
     "HelperCommandResult",
     "ManagedVolumeHelperError",
     "ManagedVolumeImageAllocationError",
-    "PhysicalImageAllocator",
+    "SparseImageAllocator",
     "SubprocessHelperCommandRunner",
     "execute_helper",
     "load_helper_request",

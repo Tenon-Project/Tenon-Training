@@ -48,9 +48,12 @@ def test_tensorboard_ingest_v3_runs_through_real_host_repository(monkeypatch) ->
     )
     from test_v3_tensorboard_ingest import _parsed
 
-    project_id = uuid4()
-    job_id = uuid4()
-    experiment_id = uuid4()
+    from test_guarded_owned_purge_db import _facts
+
+    project, experiment, job = _facts("running", owner_user_id=1)
+    project_id = project.id
+    job_id = job.id
+    experiment_id = experiment.id
     run_id = uuid4()
     F.get_model("TrackingRun").objects.create(
         id=run_id,
@@ -62,7 +65,8 @@ def test_tensorboard_ingest_v3_runs_through_real_host_repository(monkeypatch) ->
         source="tensorboard",
         started_at=datetime.now(timezone.utc),
     )
-    objects = {"tb-events/real-host/events": b"event-bytes"}
+    object_key = f"tb-events/{job_id}/events.out.tfevents.real-host"
+    objects = {object_key: b"event-bytes"}
     service = TensorBoardIngestV3Service(
         DataClient(_Gateway()),
         TensorBoardIngestDependencies(
@@ -74,17 +78,17 @@ def test_tensorboard_ingest_v3_runs_through_real_host_repository(monkeypatch) ->
         job_id=str(job_id),
         project_id=str(project_id),
         run_id=str(run_id),
-        object_key="tb-events/real-host/events",
+        object_key=object_key,
         now=now,
-        size_bytes=len(objects["tb-events/real-host/events"]),
+        size_bytes=len(objects[object_key]),
     )
     replayed = service.register(
         job_id=str(job_id),
         project_id=str(project_id),
         run_id=str(run_id),
-        object_key="tb-events/real-host/events",
+        object_key=object_key,
         now=now,
-        size_bytes=len(objects["tb-events/real-host/events"]),
+        size_bytes=len(objects[object_key]),
     )
     monkeypatch.setattr(
         tensorboard_ingest_v3.parser,
@@ -101,7 +105,7 @@ def test_tensorboard_ingest_v3_runs_through_real_host_repository(monkeypatch) ->
     assert parsed_replay["replayed"] is True
     assert F.get_model("TensorBoardEventFile").objects.filter(
         job_id=job_id,
-        object_key="tb-events/real-host/events",
+        object_key=object_key,
     ).count() == 1
     metrics = F.get_model("TrackingMetricSample").objects.filter(run_id=run_id)
     assert metrics.count() == 1

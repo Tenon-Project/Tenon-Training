@@ -7,6 +7,7 @@ SSH 公钥。明文令牌只在创建响应里返回一次，库里只保存哈�
 
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import has_optional_member, read_optional_member
 import base64
 import binascii
 import hashlib
@@ -93,7 +94,7 @@ def _record_fields(row) -> dict[str, object]:
     Returns:
         字段字典。
     """
-    return getattr(row, 'fields', {}) or {}
+    return read_optional_member(row, lambda member: member.fields, {}) or {}
 
 
 def _record_id(row) -> str:
@@ -105,8 +106,8 @@ def _record_id(row) -> str:
     Returns:
         主键字符串。
     """
-    key = getattr(row, 'key', None)
-    return str(getattr(key, 'id', '') or '')
+    key = read_optional_member(row, lambda member: member.key, None)
+    return str(read_optional_member(key, lambda member: member.id, '') or '')
 
 
 def _require_actor(actor: ActorContext) -> int:
@@ -152,7 +153,7 @@ def _iso(value: object) -> str | None:
     """
     if value in (None, ''):
         return None
-    if hasattr(value, 'isoformat'):
+    if has_optional_member(value, lambda member: member.isoformat):
         return value.isoformat()
     text = str(value).strip()
     return text or None
@@ -234,7 +235,7 @@ def probe_repository_access(actor: ActorContext, *, project_id: str, repository_
     repository = delivery._repository().repository(repository_id)
     if repository is None or str(repository.project_id) != str(project_id):
         raise NotFound('代码仓库不存在')
-    external_id = str(getattr(repository, 'external_id', '') or '')
+    external_id = str(read_optional_member(repository, lambda member: member.external_id, '') or '')
     if not external_id:
         return {'ok': False, 'detail': '该仓库不是平台托管仓库，无法探测'}
     try:
@@ -391,7 +392,7 @@ def revoke_token(actor: ActorContext, *, token_id: str) -> dict[str, object]:
         updated = _token_store().update(
             RecordKey(str(token_id)),
             UpdateRecord({'revoked_at': _now()}),
-            expected_version=getattr(row, 'version', None),
+            expected_version=read_optional_member(row, lambda member: member.version, None),
             select=_TOKEN_FIELDS,
         )
         fields = _record_fields(updated)

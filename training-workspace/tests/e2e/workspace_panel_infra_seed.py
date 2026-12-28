@@ -428,6 +428,9 @@ def main() -> None:
                 "created_by_id": user_id,
             },
         )
+        # This is a direct ORM fixture, not the public create-project API.
+        # Simulate a project old enough for actual missed-event backfill.
+        Project.objects.filter(pk=project_id).update(created_at=now - timedelta(minutes=6))
         ProjectMember.objects.update_or_create(
             project_id=project_id,
             user_id=user_id,
@@ -588,6 +591,12 @@ def main() -> None:
         }),
         idempotency_key=f"workspace-e2e-provider-{project_id}",
     )
+
+    # This disposable fixture completed migrations, explicit host grants,
+    # administrator, provider and project initialization. Register the same
+    # installation state as the existing independent browser seed.
+    from src.apps.install.api.install_state import mark_system_installed
+    mark_system_installed()
 
     print(
         {

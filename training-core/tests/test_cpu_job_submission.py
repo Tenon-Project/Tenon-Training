@@ -188,7 +188,7 @@ def test_dispatch_binding_still_rejects_duplicate_allocations() -> None:
 def test_submission_uow_accepts_zero_estimated_cpu_submission() -> None:
     """CPU 任务 estimated=0 可入库且不产生任何 GPU·h 预留更新。"""
     from backend.repositories.submission import SubmissionUnitOfWork, SubmissionWrite
-    from test_v3_submission_uow import _facts, _host
+    from test_v3_submission_uow import _facts, _host, _experiment_id
 
     host = _host()
     # 测试桩默认未声明 gpu_request_json；真实 manifest 里该列存在（见
@@ -216,6 +216,7 @@ def test_submission_uow_accepts_zero_estimated_cpu_submission() -> None:
         node_constraint={'cpu_model': 'x86'},
         job_values={
             'project_id': project_id,
+            'experiment_id': _experiment_id(project_id),
             'submitted_by_user_id': 7,
             'state': 'queued',
             'estimated_gpu_hours': Decimal('0'),
@@ -241,7 +242,7 @@ def test_submission_uow_accepts_zero_estimated_cpu_submission() -> None:
 def test_submission_uow_still_rejects_zero_estimated_gpu_submission() -> None:
     """GPU 任务 estimated=0 仍然拒绝（回归保护）。"""
     from backend.repositories.submission import SubmissionUnitOfWork, SubmissionWrite
-    from test_v3_submission_uow import _facts, _host
+    from test_v3_submission_uow import _facts, _host, _experiment_id
 
     host = _host()
     # 测试桩默认未声明 gpu_request_json；真实 manifest 里该列存在（见
@@ -269,6 +270,7 @@ def test_submission_uow_still_rejects_zero_estimated_gpu_submission() -> None:
         node_constraint={'cpu_model': 'x86'},
         job_values={
             'project_id': project_id,
+            'experiment_id': _experiment_id(project_id),
             'submitted_by_user_id': 7,
             'state': 'queued',
             'estimated_gpu_hours': Decimal('0'),

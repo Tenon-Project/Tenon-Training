@@ -4,6 +4,7 @@ No raw job specs, URLs, environment values, credentials or delegated tokens are
 persisted. The original dispatch hash binds the immutable projected envelope.
 """
 from __future__ import annotations
+from src.plugin_sdk.optional_member import read_optional_member
 from collections.abc import Mapping
 from datetime import timedelta
 import re
@@ -62,8 +63,8 @@ def active(data,handle):
 
 def assigned_cpu_capacity(data, job) -> int | None:
     """Return the immutable CPU reservation for the current singleton dispatch only."""
-    handle = getattr(job, 'runner_exec_handle', None)
-    nodes = tuple(getattr(job, 'assigned_node_uuids', ()) or ())
+    handle = read_optional_member(job, lambda member: member.runner_exec_handle, None)
+    nodes = tuple(read_optional_member(job, lambda member: member.assigned_node_uuids, ()) or ())
     if not handle or len(nodes) != 1:
         return None
     row = _lookup(data, handle)

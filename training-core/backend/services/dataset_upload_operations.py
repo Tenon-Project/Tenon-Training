@@ -49,7 +49,11 @@ RECOVERY_TASK_TYPE = 'training_core.dataset_upload_recovery'
 _PROCESS_API = 'training.dataset.upload.process'
 _FIELDS = ('id', 'project_id', 'dataset_id', 'actor_user_id', 'actor_was_superuser', 'phase', 'state',
     'request_json', 'result_json', 'processed_files', 'claim_until', 'attempts', 'error_message', 'row_version')
+# CAS 授权查询仍按 64 个一组；一次领取可推进多组，减少完整清单反复反序列化、
+# session 校验、数据库 CAS 更新及任务重新入队。领取租约为 120 秒，保留充分余量。
 _BATCH_SIZE = 64
+_MAX_GROUPS_PER_CLAIM = 8
+_BATCH_TIME_BUDGET_SECONDS = 20
 _BATCH_BYTES = 8 * 1024 * 1024
 #: SFTP 提交批次的文件数与哈希/复制字节预算。单文件最大 1 GiB，至少处理一个文件。
 _SFTP_BATCH_FILES = 32
@@ -181,7 +185,7 @@ def request_sftp_commit(
 
 
 def request(actor: ActorContext, *, phase: str, project_id: str, dataset_id: str, version: str,
-    files: list[DatasetUploadFileSpec], session_id: str = '', branch_id: str | None = None) -> dict:
+    files: list[DatasetUploadFileSpec], session_id: str = '', branch_id: str | None = None, transport: str = '') -> dict:
     if phase not in {'prepare', 'complete'}:
         raise ValidationError('上传操作类型无效')
     ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
@@ -189,10 +193,22 @@ def request(actor: ActorContext, *, phase: str, project_id: str, dataset_id: str
     expected = ds._directory_session_id(project_id=project_id, dataset_id=dataset_id, version=version, files=normalized)
     if phase == 'complete' and expected != session_id:
         raise ValidationError('session_id 与文件清单不匹配')
+    if transport not in ('', ds._PACK_TRANSPORT) or (transport and phase != 'complete'):
+        raise ValidationError('上传传输协议无效')
+    if transport:
+        prepared = _prepared_pack_session(actor, project_id, dataset_id, version, expected)
+        # Verify this is an actual completed prepare using the same canonical manifest.
+        if prepared.fields['result_json'].get('transport') != ds._PACK_TRANSPORT:
+            raise ValidationError('上传会话无效')
+        normalized.sort(key=lambda item: item.path)
     key = stable_key('dataset-upload', actor.user_id, project_id, dataset_id, version, expected, phase)
+    if transport:
+        key = stable_key('dataset-upload-packed', actor.user_id, project_id, dataset_id, version, expected, phase, transport)
     operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
     payload = {'version': version, 'session_id': expected, 'branch_id': branch_id,
         'files': [asdict(item) for item in normalized]}
+    if transport:
+        payload['transport'] = transport
     try:
         with ds._data().transaction() as transaction:
             repository = _repo(transaction)
@@ -210,6 +226,65 @@ def request(actor: ActorContext, *, phase: str, project_id: str, dataset_id: str
     if row.fields['state'] in {'queued', 'running'}:
         _enqueue(ds._storage_plugin(), row)
     return _public(row)
+
+
+def _prepared_pack_session(actor, project_id, dataset_id, version, session_id):
+    ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    if not re.fullmatch(r'[a-f0-9]{32}', session_id or ''):
+        raise ValidationError('上传会话无效')
+    key = stable_key('dataset-upload', actor.user_id, project_id, dataset_id, version, session_id, 'prepare')
+    row = _get(str(uuid.uuid5(uuid.NAMESPACE_URL, key)))
+    fields = row.fields
+    if (fields['state'] != 'completed' or fields['phase'] != 'prepare'
+        or fields['actor_user_id'] != actor.user_id or str(fields['project_id']) != project_id
+        or str(fields['dataset_id']) != dataset_id or fields['request_json']['version'] != version
+        or fields['request_json']['session_id'] != session_id):
+        raise ValidationError('上传会话无效')
+    return row
+
+
+def prepare_pack(actor, *, project_id, dataset_id, version, session_id, pack_id):
+    row = _prepared_pack_session(actor, project_id, dataset_id, version, session_id)
+    packs = row.fields['result_json'].get('packs', [])
+    pack = next((item for item in packs if item['id'] == pack_id), None)
+    if pack is None or not pack['upload_required']:
+        raise ValidationError('上传文件包无效')
+    complete_key = stable_key('dataset-upload-packed', actor.user_id, project_id, dataset_id,
+        version, session_id, 'complete', ds._PACK_TRANSPORT)
+    completed = _repo().get(key=RecordKey(str(uuid.uuid5(uuid.NAMESPACE_URL, complete_key))), select=_FIELDS)
+    if completed is not None and completed.fields['state'] == 'completed':
+        # A replay after a durable manifest completion needs neither staging data nor a new PUT.
+        return {'id': pack_id, 'size_bytes': pack['size_bytes'], 'skip_upload': True}
+    prefix = ds._directory_upload_prefix(project_id, dataset_id, version, session_id)
+    plugin = ds._storage_plugin()
+    storage = ds._sdk_storage(plugin)
+    key = ds._directory_pack_key(prefix, pack_id)
+    try:
+        existing = storage.head(key)
+        if existing is not None and ds._metadata_size_value(existing) == pack['size_bytes']:
+            files = _files(row.fields['request_json']['files'])
+            members = next((group for identity, group in ds._directory_pack_plan(files) if identity == pack_id), None)
+            if members is None:
+                raise ValidationError('上传文件包清单不匹配')
+            try:
+                ds._read_directory_pack(plugin, prefix=prefix, identity=pack_id, group=members)
+            except ValidationError:
+                # The previous transfer was incomplete/corrupt; issue a new scoped PUT.
+                pass
+            else:
+                return {'id': pack_id, 'size_bytes': pack['size_bytes'], 'skip_upload': True}
+        signed = storage.presigned_put_many([{'key': key,
+            'content_type': 'application/octet-stream', 'max_size_bytes': max(1, pack['size_bytes'])}], expires_seconds=3600)
+    except ds.PluginQuotaError:
+        raise Conflict('存储空间不足，请清理数据后重试') from None
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 文件包上传地址签发失败: {type(exc).__name__}')
+        raise ds.UpstreamUnavailable('对象存储暂不可用，请稍后重试') from None
+    if len(signed) != 1:
+        raise ValidationError('上传地址缺失')
+    return {'id': pack_id, 'size_bytes': pack['size_bytes'],
+        'presigned_put_url': ds._presigned_put_url_value(signed[0]),
+        'headers': {'Content-Type': 'application/octet-stream'}}
 
 
 def read(actor: ActorContext, *, project_id: str, dataset_id: str, operation_id: str) -> dict:
@@ -484,6 +559,59 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
     }
 
 
+def _process_web_batch(plugin, actor: ActorContext, *, project_id: str, dataset_id: str,
+                       phase: str, request_data: dict, files: list[DatasetUploadFileSpec],
+                       cursor: int, result: list) -> int:
+    """一次领取推进多个有界小组，仍按原授权组校验及原新增字节上限提交。"""
+    started = time.monotonic()
+    processed = 0
+    batch_bytes = 0
+    prefix = ds._directory_upload_prefix(project_id, dataset_id, request_data['version'], request_data['session_id'])
+    packed = phase == 'complete' and request_data.get('transport') == ds._PACK_TRANSPORT
+    packs = {item.path: (identity, group) for identity, group in ds._directory_pack_plan(files) for item in group} if packed else {}
+    active_pack = None
+    pack_data = {}
+    for _ in range(_MAX_GROUPS_PER_CLAIM):
+        group = files[cursor + processed:cursor + processed + _BATCH_SIZE]
+        if not group or (processed and time.monotonic() - started >= _BATCH_TIME_BUDGET_SECONDS):
+            break
+        if phase == 'prepare':
+            prepared = ds.prepare_directory_upload(actor, project_id=project_id, dataset_id=dataset_id,
+                version=request_data['version'], files=group, branch_id=request_data['branch_id'])
+            entries = prepared['files']
+            if len(entries) != len(group):
+                raise ValidationError('上传清单准备结果不完整')
+            result.extend(entries)
+            processed += len(group)
+            continue
+
+        authorized_hashes = ds._authorized_cas_hashes(project_id, group)
+        completed = 0
+        for item in group:
+            if processed and time.monotonic() - started >= _BATCH_TIME_BUDGET_SECONDS:
+                break
+            cached = ds._cas_hit_for_file(plugin, item, authorized_hashes=authorized_hashes)
+            if not cached and processed and batch_bytes + item.size_bytes > _BATCH_BYTES:
+                break
+            if item.path in packs:
+                identity, pack_group = packs[item.path]
+                if not cached and active_pack != identity:
+                    pack_data = ds._read_directory_pack(plugin, prefix=prefix, identity=identity, group=pack_group)
+                    active_pack = identity
+                result.append(ds._materialize_packed_file(plugin, item, project_id=project_id,
+                    data=pack_data.get(item.path) if not cached else None, cached=cached))
+            else:
+                result.append(ds._materialize_directory_file(plugin, item, project_id=project_id,
+                    dataset_id=dataset_id, version=request_data['version'], prefix=prefix, cas_verified=cached))
+            processed += 1
+            completed += 1
+            if not cached:
+                batch_bytes += item.size_bytes
+        if completed < len(group):
+            break
+    return processed
+
+
 def process(payload: object) -> dict:
     operation_id = _operation_id(payload)
     current = _get(operation_id)
@@ -522,34 +650,20 @@ def process(payload: object) -> dict:
                 raise ValidationError('上传会话无效')
             cursor = fields['processed_files']
             result = list(fields['result_json'])
-            batch = files[cursor:cursor + _BATCH_SIZE]
-            if fields['phase'] == 'prepare':
-                prepared = ds.prepare_directory_upload(actor, project_id=project_id, dataset_id=dataset_id,
-                    version=request_data['version'], files=batch, branch_id=request_data['branch_id'])
-                result.extend(prepared['files'])
-            else:
-                prefix = ds._directory_upload_prefix(project_id, dataset_id, request_data['version'], session_id)
-                processed = 0
-                batch_bytes = 0
-                authorized_hashes = ds._authorized_cas_hashes(project_id, batch)
-                for item in batch:
-                    cached = ds._cas_hit_for_file(plugin, item, authorized_hashes=authorized_hashes)
-                    if not cached and processed and batch_bytes + item.size_bytes > _BATCH_BYTES:
-                        break
-                    result.append(ds._materialize_directory_file(plugin, item, project_id=project_id,
-                        dataset_id=dataset_id, version=request_data['version'], prefix=prefix, cas_verified=cached))
-                    processed += 1
-                    if not cached:
-                        batch_bytes += item.size_bytes
-                batch = batch[:processed]
-            cursor += len(batch)
+            cursor += _process_web_batch(plugin, actor, project_id=project_id, dataset_id=dataset_id,
+                phase=fields['phase'], request_data=request_data, files=files, cursor=cursor, result=result)
             finished = cursor == len(files)
             if finished and fields['phase'] == 'prepare':
+                required = [item for item in result if not item['skip_upload']]
+                # 单个分组未超额不代表累计未超额，签发会话前重新检查完整新增量。
+                ds._assert_storage_quota(actor, project_id=project_id,
+                    incoming_bytes=sum(item['size_bytes'] for item in required), incoming_inodes=len(required))
                 result = {'upload_type': 'web', 'upload_mode': 'directory', 'session_id': session_id,
-                    'chunk_size_bytes': ds._DIRECTORY_UPLOAD_CHUNK_SIZE, 'expires_at': int(time.time()) + 3600,
+                    'chunk_size_bytes': ds._DIRECTORY_UPLOAD_CHUNK_SIZE, 'prepare_files_limit': ds._DIRECTORY_PREPARE_MAX_FILES,
+                    'expires_at': int(time.time()) + 3600,
                     'total_size_bytes': sum(item.size_bytes for item in files),
                     'upload_required_bytes': sum(item['size_bytes'] for item in result if not item['skip_upload']),
-                    'files': result, 'upload_prefix': ds._directory_upload_prefix(project_id, dataset_id, request_data['version'], session_id),
+                    'files': result, 'transport': ds._PACK_TRANSPORT, 'packs': ds._directory_pack_ticket(files, result), 'upload_prefix': ds._directory_upload_prefix(project_id, dataset_id, request_data['version'], session_id),
                     'manifest_object_key': ds._directory_manifest_key(project_id, dataset_id, request_data['version'])}
             elif finished:
                 result = ds._write_directory_manifest(plugin, project_id=project_id, dataset_id=dataset_id,
@@ -577,6 +691,15 @@ def process(payload: object) -> dict:
             changed = _repo(transaction).update(row.key, UpdateRecord(updates), expected_version=row.version)
     except PluginConflictError:
         return {'state': 'superseded'}
+    if (changed.fields['state'] == 'completed' and fields['phase'] == 'complete'
+            and fields['request_json'].get('transport') == ds._PACK_TRANSPORT):
+        prefix = ds._directory_upload_prefix(project_id, dataset_id, request_data['version'], session_id)
+        storage = ds._sdk_storage(plugin)
+        for identity, _ in ds._directory_pack_plan(files):
+            try:
+                storage.delete(ds._directory_pack_key(prefix, identity))
+            except Exception as exc:
+                Log.warning(f'[training-core/dataset] 上传文件包清理失败: {type(exc).__name__}')
     if changed.fields['state'] == 'queued':
         _enqueue(plugin, changed)
     return _public(changed)

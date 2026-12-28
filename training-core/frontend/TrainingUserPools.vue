@@ -214,7 +214,7 @@
       </div>
 
       <section v-else-if="!userItems.length" class="training-user-quota__empty" role="status">
-        <v-icon icon="mdi-account-search-outline" size="40" aria-hidden="true" />
+        <StateIllustration name="no-users" :width="148" />
         <strong>{{ t('training_core.userQuota.empty.title') }}</strong>
         <span>{{ t('training_core.userQuota.empty.hint') }}</span>
       </section>
@@ -764,6 +764,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { trainingApiErrorMessage, useTrainingApi } from './composables/useTrainingApi.ts'
@@ -1942,7 +1943,7 @@ onMounted(() => {
   color: rgb(var(--v-theme-on-surface-variant));
   text-align: center;
   background: rgb(var(--v-theme-surface));
-  border: 1px dashed rgba(var(--v-border-color), 0.25);
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.12));
   border-radius: var(--sm-radius, 8px);
 }
 

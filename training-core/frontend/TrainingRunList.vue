@@ -88,7 +88,7 @@
       <span class="text-body-2 text-medium-emphasis">{{ t('training_core.common.loading', '加载中...') }}</span>
     </div>
     <div v-else-if="!serverTotal" class="training-run-list__empty sm-list-table--page">
-      <v-icon icon="mdi-chart-timeline-variant-shimmer" size="48" color="primary" />
+      <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-experiments'" />
       <h2 class="text-subtitle-1 mt-3 mb-1">{{ hasActiveFilters ? t('training_core.runList.emptyFiltered', '没有符合当前筛选条件的记录') : t('training_core.runList.empty', '暂无实验记录') }}</h2>
       <p class="text-body-2 text-medium-emphasis mb-0">
         {{ hasActiveFilters ? t('training_core.runList.emptyFilteredHint', '可以清除筛选后重新查看本实验的运行记录。') : t('training_core.runList.emptyHint', '运行记录会在 SDK 或 Runner 写入后显示在这里。') }}
@@ -274,6 +274,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import RunComparisonPanel from './components/RunComparisonPanel.vue'

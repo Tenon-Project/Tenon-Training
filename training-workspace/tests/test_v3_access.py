@@ -716,7 +716,7 @@ def test_v3_access_runtime_pool_policy_filters_targets_and_defaults_members() ->
     assert set(private_view) == {
         "id", "name", "state", "version", "last_activity_at",
     }
-    assert private_view["name"] == "private-editor-7"
+    assert private_view["name"].startswith("private-editor-7-v2-")
     private_git = next(row for row in host.gateway.declared_v3_models['WorkspaceGitBinding'].rows if row['workspace_id'] == private_view['id'])
     assert private_git['code_repository_id'] == selected_repository.repository_id
     assert service.get_private_editor(_actor(7), project_id=project_id) == {
@@ -903,8 +903,8 @@ def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: b
         response = ensure_private_editor(_request("POST", user_id=7), project_id)
         assert response.status_code == 409
         assert json.loads(response.content) == {"status": 0, "code": "training_workspace.storage_quota_exceeded",
-            "message": "Workspace storage quota is insufficient", "details": {"requested_bytes": 20 << 30,
-            "remaining_bytes": 10724108856, "scope": "user"}, "retryable": False}
+            "message": "Workspace storage quota is insufficient", "details": {"requested_bytes": 20 << 30},
+            "retryable": False}
     else:
         with pytest.raises(PluginUnavailableError, match="用户存储额度未配置"):
             service.open_private_editor(_actor(7), project_id=project_id)
@@ -949,30 +949,29 @@ def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: b
     assert models["Workspace"].rows[0]["state"] == "deleted"
     assert models["Workspace"].rows[0]["deleted_at"] is not None
 
-    # 删除完成（墓碑）后：同一确定性幂等键丢弃残留并重建
+    # 完成删除后，以新的 lineage 创建并保留失败 create、墓碑及审计记录。
     accounting_state["reserve_fails"] = False
     reopened = service.open_private_editor(_actor(7), project_id=project_id)
     assert reopened["created"] is True
     new_view = reopened["workspace"]
     assert new_view["id"] != failed_workspace_id
     assert new_view["state"] == "provisioning"
-    assert new_view["name"] == "private-editor-7"
-    assert len(models["Workspace"].rows) == 1
-    # 失败 create 的 5 行残留全部丢弃；成功删除操作行保留为审计痕迹
-    assert {row["state"] for row in models["WorkspaceOperation"].rows} == {"succeeded", "pending"}
-    assert len(models["WorkspaceImageBinding"].rows) == 1
-    assert len(models["WorkspaceGitBinding"].rows) == 1
-    assert len(models["WorkspaceReservation"].rows) == 1
-    rebuilt_git = next(
-        row for row in models["WorkspaceGitBinding"].rows
-        if row["workspace_id"] == new_view["id"]
-    )
+    assert new_view["name"].startswith("private-editor-7-v2-")
+    models = host.gateway.declared_v3_models
+    assert len(models["Workspace"].rows) == 2
+    assert {row["state"] for row in models["WorkspaceOperation"].rows} == {"failed", "succeeded", "pending"}
+    assert len(models["WorkspaceImageBinding"].rows) == 2
+    assert len(models["WorkspaceGitBinding"].rows) == 2
+    assert len(models["WorkspaceReservation"].rows) == 2
+    rebuilt_git = next(row for row in models["WorkspaceGitBinding"].rows if row["workspace_id"] == new_view["id"])
     assert rebuilt_git["code_repository_id"] == selected_repository.repository_id
+    keys = [row["idempotency_key"] for row in models["WorkspaceOperation"].rows if row["kind"] == "create"]
+    assert len(set(keys)) == len(keys) == 2
 
     again = service.open_private_editor(_actor(7), project_id=project_id)
     assert again["created"] is False
     assert again["workspace"]["id"] == new_view["id"]
-    assert len(models["Workspace"].rows) == 1
+    assert len(host.gateway.declared_v3_models["Workspace"].rows) == 2
 
 
 def test_v3_access_open_private_editor_recreates_after_successful_delete() -> None:
@@ -1093,165 +1092,95 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
     )
     models = host.gateway.declared_v3_models
 
-    # 1. 首次打开：创建成功（provisioning，create 操作 pending）
+    # Real production failure: two retained deleted legacy create keys gen-1 / gen-2,
+    # with different names (initial default vs selected-repository form). Count=2
+    # must not replay the deleted gen-2 payload with a different name.
+    from uuid import NAMESPACE_URL, uuid5
+    legacy_ids = []
+    legacy_keys = []
+    for legacy_generation, legacy_name in ((1, "private-editor-7"), (2, f"private-editor-7-{selected_repository.repository_id}")):
+        legacy_key = f"private-editor:{uuid5(NAMESPACE_URL, f'training-workspace/private-editor/{project_id}/7/gen-{legacy_generation}')}"
+        legacy = service.create_workspace(_actor(7), project_id=project_id, value={
+            "name": legacy_name, "resource_class": "private-editor-default", "repository_name": selected_repository.name,
+            "runtime_template_version_id": template_id, "cpu_millicores": 2000, "memory_bytes": 4 << 30,
+            "disk_bytes": 20 << 30, "idle_timeout_seconds": 1800, "idempotency_key": legacy_key,
+        }, repository_binding=selected_repository)
+        legacy_id = legacy["workspace"]["id"]
+        legacy_ids.append(legacy_id); legacy_keys.append(legacy_key)
+        finished = lifecycle_service.complete_create(operation_id=legacy["operation"]["id"], workspace_id=legacy_id,
+            expected_version=legacy["workspace"]["version"], result={"provisioned": True})
+        deleting = lifecycle_service.request_delete(workspace_id=legacy_id, project_id=project_id, actor_user_id=7,
+            expected_version=finished["workspace"]["version"], operation_id=str(uuid4()),
+            idempotency_key=f"workspace-delete:legacy-{legacy_generation}")
+        _complete_delete_operation(lifecycle_repo, operation_id=deleting["operation"]["id"], workspace_id=legacy_id,
+            expected_version=deleting["workspace"]["version"], now=now)
+        outbox = WorkspaceStorageAccountingRepository(host.context().data)
+        for kind in ("usage_publish", "reservation_release"):
+            claim = outbox.claim(now=now)
+            assert claim is not None and claim.event_kind == kind
+            outbox.complete(claim, now=now)
+    models = host.gateway.declared_v3_models
+    assert len(models["Workspace"].rows) == 2
+    assert {row["state"] for row in models["Workspace"].rows} == {"deleted"}
     first = service.open_private_editor(_actor(7), project_id=project_id)
     assert first["created"] is True
-    ws1_id = first["workspace"]["id"]
-    assert first["workspace"]["name"] == "private-editor-7"
-    assert first["workspace"]["state"] == "provisioning"
-
-    # 2. 完成创建：create 操作 succeeded，工作区 stopped
-    create_op = next(row for row in models["WorkspaceOperation"].rows if row["kind"] == "create")
-    completed = lifecycle_service.complete_create(
-        operation_id=str(create_op["id"]),
-        workspace_id=ws1_id,
-        expected_version=int(models["Workspace"].rows[0]["version"]),
-        result={"provisioned": True},
-    )
-    assert models["WorkspaceOperation"].rows[0]["state"] == "succeeded"
-    assert models["Workspace"].rows[0]["state"] == "stopped"
-
-    # 3. 显式删除（stopped→deleting）
-    deleting = lifecycle_service.request_delete(
-        workspace_id=ws1_id,
-        project_id=project_id,
-        actor_user_id=7,
-        expected_version=int(completed["workspace"]["version"]),
-        operation_id=str(uuid4()),
-        idempotency_key="workspace-delete:r5",
-    )
-
-    # 4. worker 收尾：deleting→deleted 墓碑，存储预留释放
-    _complete_delete_operation(
-        lifecycle_repo,
-        operation_id=str(deleting["operation"]["id"]),
-        workspace_id=ws1_id,
-        expected_version=int(deleting["workspace"]["version"]),
-        now=now,
-    )
-    # FakeHost transactions replace model snapshots at commit; inspect the current store.
+    assert first["workspace"]["id"] not in legacy_ids
+    assert first["workspace"]["name"].startswith("private-editor-7-")
     models = host.gateway.declared_v3_models
-    assert models["Workspace"].rows[0]["state"] == "deleted"
-    assert models["Workspace"].rows[0]["deleted_at"] is not None
-    assert models["WorkspaceReservation"].rows[0]["state"] == "released"
-
-    # The local tombstone is committed before the central release outbox is
-    # delivered. Never discard it or make another reservation in that window.
-    assert len(reservation_ids) == 1
-    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
-        service.open_private_editor(_actor(7), project_id=project_id)
-    models = host.gateway.declared_v3_models
-    assert len(reservation_ids) == 1
-    assert models["Workspace"].rows[0]["id"] == ws1_id
-    outbox = WorkspaceStorageAccountingRepository(host.context().data)
-    # Native destruction produces a terminal zero-usage receipt before the
-    # reservation can be released. The new editor must not bypass either.
-    terminal_claim = outbox.claim(now=now)
-    assert terminal_claim is not None and terminal_claim.event_kind == "usage_publish"
-    assert terminal_claim.payload["logical_bytes"] == 0
-    assert terminal_claim.payload["deletion_receipt"]["volume_ref"] == f"workspace-volume://{ws1_id}"
-    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
-        service.open_private_editor(_actor(7), project_id=project_id)
-    outbox.complete(terminal_claim, now=now)
-    release_claim = outbox.claim(now=now)
-    assert release_claim is not None and release_claim.event_kind == "reservation_release"
-    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
-        service.open_private_editor(_actor(7), project_id=project_id)
-    models = host.gateway.declared_v3_models
-    outbox.complete(release_claim, now=now)
-
-    # 5. 再次打开：墓碑被过滤→existing=None→代际键 gen-1→丢弃墓碑→重建
-    reopened = service.open_private_editor(_actor(7), project_id=project_id)
-    assert reopened["created"] is True
-    ws2 = reopened["workspace"]
-    assert ws2["id"] != ws1_id
-    assert ws2["name"] == "private-editor-7"
-    assert ws2["state"] == "provisioning"
-    # 墓碑及其残留（工作区 / create 操作 / image·git 绑定 / 预留）被丢弃，仅剩新一代
-    assert len(models["Workspace"].rows) == 1
-    assert str(models["Workspace"].rows[0]["id"]) == ws2["id"]
-    assert models["Workspace"].rows[0]["deleted_at"] is None
-    assert len(models["WorkspaceReservation"].rows) == 1
-    # image / git 绑定随墓碑一并丢弃，仅剩新一代绑定
-    assert len(models["WorkspaceImageBinding"].rows) == 1
-    assert len(models["WorkspaceGitBinding"].rows) == 1
+    assert {row["id"] for row in models["Workspace"].rows} == {*legacy_ids, first["workspace"]["id"]}
     create_ops = [row for row in models["WorkspaceOperation"].rows if row["kind"] == "create"]
-    assert len(create_ops) == 1
-    # 幂等键按代际递增：新一代 create 操作键含 gen-1，且与上一代 gen-0 不同
-    expected_gen1 = uuid5(NAMESPACE_URL, f"training-workspace/private-editor/{project_id}/7/gen-1")
-    legacy_gen0 = uuid5(NAMESPACE_URL, f"training-workspace/private-editor/{project_id}/7/gen-0")
-    assert create_ops[0]["idempotency_key"] == f"private-editor:{expected_gen1}"
-    assert create_ops[0]["idempotency_key"] != f"private-editor:{legacy_gen0}"
-
-    # 6. 再次打开同一活会话：幂等返回既有工作区，不再新建
-    again = service.open_private_editor(_actor(7), project_id=project_id)
-    assert again["created"] is False
-    assert again["workspace"]["id"] == ws2["id"]
-    assert len(models["Workspace"].rows) == 1
-
-    # 7. 第二个 delete→recreate 周期：墓碑计数稳定（恒为 1）→ 同一 gen-1
-    #    幂等键将重放上一代已成功的 create 操作（R8 场景）
-    ws2_id = ws2["id"]
-    ws2_create_op = next(
-        row for row in models["WorkspaceOperation"].rows
-        if row["kind"] == "create" and row["workspace_id"] == ws2_id
-    )
-    completed2 = lifecycle_service.complete_create(
-        operation_id=str(ws2_create_op["id"]),
-        workspace_id=ws2_id,
-        expected_version=int(models["Workspace"].rows[0]["version"]),
-        result={"provisioned": True},
-    )
-    deleting2 = lifecycle_service.request_delete(
-        workspace_id=ws2_id,
-        project_id=project_id,
-        actor_user_id=7,
-        expected_version=int(completed2["workspace"]["version"]),
-        operation_id=str(uuid4()),
-        idempotency_key="workspace-delete:r8",
-    )
-    _complete_delete_operation(
-        lifecycle_repo,
-        operation_id=str(deleting2["operation"]["id"]),
-        workspace_id=ws2_id,
-        expected_version=int(deleting2["workspace"]["version"]),
-        now=now,
-    )
+    assert len(create_ops) == 3
+    assert {row["idempotency_key"] for row in create_ops} >= set(legacy_keys)
+    # Two more repeated delete→recreate cycles, even with a frozen clock. No
+    # key/name is recycled and every released central ledger remains untouched.
+    seen_ids, seen_keys = set(legacy_ids), set(legacy_keys)
+    seen_names = {row["name"] for row in models["Workspace"].rows if row["id"] in seen_ids}
+    current = first
+    for iteration in range(2):
+        workspace = current["workspace"]
+        wid = workspace["id"]
+        assert wid not in seen_ids and workspace["name"] not in seen_names
+        assert workspace["state"] == "provisioning"
+        models = host.gateway.declared_v3_models
+        operation = next(row for row in models["WorkspaceOperation"].rows if row["kind"] == "create" and row["workspace_id"] == wid)
+        key = operation["idempotency_key"]
+        assert key.startswith("private-editor-lineage-v2:") and key not in seen_keys
+        seen_ids.add(wid); seen_keys.add(key); seen_names.add(workspace["name"])
+        again = service.open_private_editor(_actor(7), project_id=project_id)
+        assert again["created"] is False and again["workspace"]["id"] == wid
+        assert len(host.gateway.declared_v3_models["Workspace"].rows) == len(seen_ids)
+        finish = lifecycle_service.complete_create(operation_id=operation["id"], workspace_id=wid,
+            expected_version=workspace["version"], result={"provisioned": True})
+        deleting = lifecycle_service.request_delete(workspace_id=wid, project_id=project_id, actor_user_id=7,
+            expected_version=finish["workspace"]["version"], operation_id=str(uuid4()),
+            idempotency_key=f"workspace-delete:v2-cycle-{iteration}")
+        _complete_delete_operation(lifecycle_repo, operation_id=deleting["operation"]["id"], workspace_id=wid,
+            expected_version=deleting["workspace"]["version"], now=now)
+        outbox = WorkspaceStorageAccountingRepository(host.context().data)
+        for kind in ("usage_publish", "reservation_release"):
+            with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
+                service.open_private_editor(_actor(7), project_id=project_id)
+            assert len(reservation_ids) == len(seen_ids)
+            claim = outbox.claim(now=now)
+            assert claim is not None and claim.event_kind == kind
+            outbox.complete(claim, now=now)
+        # A direct stale idempotency replay must not discard the old v2 data.
+        with pytest.raises(WorkspaceConflictError, match="lineage replay is stale"):
+            service.create_workspace(_actor(7), project_id=project_id, value={
+                "name": workspace["name"], "resource_class": "private-editor-default", "repository_name": selected_repository.name,
+                "runtime_template_version_id": template_id, "cpu_millicores": 2000, "memory_bytes": 4 << 30,
+                "disk_bytes": 20 << 30, "idle_timeout_seconds": 1800, "idempotency_key": key,
+            }, repository_binding=selected_repository)
+        assert len(host.gateway.declared_v3_models["Workspace"].rows) == len(seen_ids)
+        current = service.open_private_editor(_actor(7), project_id=project_id)
+        assert current["created"] is True
+    final = current["workspace"]
+    assert final["id"] not in seen_ids and final["name"] not in seen_names
     models = host.gateway.declared_v3_models
-    assert models["Workspace"].rows[0]["state"] == "deleted"
-    assert models["WorkspaceReservation"].rows[0]["state"] == "released"
-
-    # Stable gen-1 replay uses the same protection as a fresh generation.
-    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
-        service.open_private_editor(_actor(7), project_id=project_id)
-    models = host.gateway.declared_v3_models
-    assert len(reservation_ids) == 2
-    terminal_claim = outbox.claim(now=now)
-    assert terminal_claim is not None and terminal_claim.event_kind == "usage_publish"
-    assert terminal_claim.payload["deletion_receipt"]["volume_ref"] == f"workspace-volume://{ws2_id}"
-    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
-        service.open_private_editor(_actor(7), project_id=project_id)
-    outbox.complete(terminal_claim, now=now)
-    release_claim = outbox.claim(now=now)
-    assert release_claim is not None and release_claim.event_kind == "reservation_release"
-    outbox.complete(release_claim, now=now)
-
-    # 8. 再次打开：重放命中上一代 succeeded create 操作 + 墓碑，必须丢弃
-    #    残留并以同一幂等键重建，而不是返回已删除会话
-    reopened2 = service.open_private_editor(_actor(7), project_id=project_id)
-    models = host.gateway.declared_v3_models
-    assert reopened2["created"] is True
-    ws3 = reopened2["workspace"]
-    assert ws3["id"] not in {ws1_id, ws2_id}
-    assert ws3["name"] == "private-editor-7"
-    assert ws3["state"] == "provisioning"
-    assert len(models["Workspace"].rows) == 1
-    assert str(models["Workspace"].rows[0]["id"]) == ws3["id"]
-    assert models["Workspace"].rows[0]["deleted_at"] is None
-    create_ops_final = [row for row in models["WorkspaceOperation"].rows if row["kind"] == "create"]
-    assert len(create_ops_final) == 1
-    # 新一代复用同一 gen-1 键：上一代残留（含操作行）已被丢弃、键已释放
-    assert create_ops_final[0]["idempotency_key"] == f"private-editor:{expected_gen1}"
+    assert {row["id"] for row in models["Workspace"].rows} == {*seen_ids, final["id"]}
+    create_operations = [row for row in models["WorkspaceOperation"].rows if row["kind"] == "create"]
+    assert len(create_operations) == len({row["idempotency_key"] for row in create_operations}) == len(seen_ids) + 1
+    assert len(reservation_ids) == len(create_operations)
 
 
 def _ws_row(
@@ -1611,28 +1540,364 @@ def test_v3_access_workspace_repository_resolves_and_rejects_scope_mismatch() ->
         repository.workspace_repository(other_workspace_id, project_id)
 
 
-def test_recovery_restart_requires_exact_latest_successful_system_stop():
+def _recovery_restart_fixture():
     from backend.repositories import WorkspaceAccessRepository, WorkspaceLifecycleRepository
+    from backend.repositories.lifecycle import _stop_binding_identity, _stop_hash, _stop_reservation_digest
     from backend.services.lifecycle import WorkspaceLifecycleService
+    from src.plugin_sdk.data import RecordKey
     from test_v3_lifecycle import _create_payload
 
     host = _host()
     now = datetime.now(timezone.utc)
-    created = WorkspaceLifecycleService(WorkspaceLifecycleRepository(host.context().data), clock=lambda: now).create(_create_payload(now))
+    lifecycle = WorkspaceLifecycleService(WorkspaceLifecycleRepository(host.context().data), clock=lambda: now)
+    created = lifecycle.create(_create_payload(now))
     wid, pid = created["workspace"]["id"], created["workspace"]["project_id"]
     models = host.gateway.declared_v3_models
     w = models["Workspace"].rows[0]
-    w.update(state="stopped", desired_state="stopped", storage_recovery_mode=False, deleted_at=None)
-    op = models["WorkspaceOperation"].rows[0]
-    op.update(kind="stop", state="succeeded", actor_user_id=0, expected_workspace_version=1, request_json={"reason": "storage_recovery_ready"})
-    repo = WorkspaceAccessRepository(host.context().data)
+    started = now - timedelta(seconds=20)
+    completed = now - timedelta(seconds=15)
+    # The genuine recovery lease may publish its first measurement before startup completes.
+    measured = now - timedelta(seconds=18)
+    generation = 9
+    w.update(name="private-editor-7", resource_class="private-editor-default",
+             state="stopped", desired_state="stopped", storage_recovery_mode=False,
+             deleted_at=None, last_started_at=completed, stopped_at=now, version=20,
+             storage_usage_generation=generation, storage_measured_at=measured,
+             storage_logical_bytes=10, storage_physical_bytes=5, storage_inodes=2,
+             storage_status="within_limit")
+    reservation = models["WorkspaceReservation"].rows[0]
+    allocation_id = str(uuid4())
+    reservation.update(storage_allocation_id=allocation_id, state="released", released_at=now)
+    binding = {
+        "id": str(uuid4()), "workspace_id": wid, "pool_id": w["runtime_pool_id"],
+        "placement_id": str(uuid4()), "placement_version": 8, "runtime_state": "released",
+        "lease_id": None, "runtime_operation_id": None, "sync_version": 1,
+        "pool_name": "runtime-test", "pool_target_kind": "fixed_node", "pool_storage_mode": "node_local",
+    }
+    models["WorkspaceRuntimeBinding"].rows.append(binding)
+    create = models["WorkspaceOperation"].rows[0]
+    create.update(state="succeeded", created_at=started-timedelta(minutes=1))
+    start = {**create, "id": str(uuid4()), "idempotency_key": "recovery-test:start", "kind": "start",
+             "expected_workspace_version": 3, "state": "succeeded",
+             "request_json": {"storage_recovery": True},
+             "started_at": started, "completed_at": completed, "created_at": started,
+             "runtime_start_cleanup_state": "complete"}
+    reservation.update(operation_id=start["id"])
+    reservation_record = host.context().data.repository("WorkspaceReservation").get(key=RecordKey(reservation["id"]))
+    stop = {**create, "id": str(uuid4()), "idempotency_key": "recovery-test:stop", "kind": "stop",
+            "expected_workspace_version": 18, "state": "succeeded", "actor_user_id": 0,
+            "started_at": now-timedelta(seconds=1), "completed_at": now,
+            "created_at": now-timedelta(seconds=2),
+            "request_json": {"reason": "storage_recovery_ready", "stop_fence": {
+                "schema": 1, "binding_identity": _stop_binding_identity(binding["id"], binding),
+                "lease": _stop_hash([str(uuid4()), binding["placement_version"]]),
+                "reservation": _stop_reservation_digest(reservation_record),
+            }}}
+    models["WorkspaceOperation"].rows.extend([start, stop])
+    usage = {"id": str(uuid4()), "workspace_id": wid, "generation": generation,
+             "logical_bytes": 10, "physical_bytes": 5, "inodes": 2, "source": "runtime_agent",
+             "measured_at": measured, "created_at": measured + timedelta(milliseconds=1),
+             "idempotency_key": f"workspace-volume-usage:{wid}:{generation}"}
+    models["WorkspaceStorageUsage"].rows.append(usage)
+    key = f"workspace-storage-publish:{wid}:{generation}"
+    outbox = {"id": str(uuid4()), "workspace_id": wid, "event_kind": "usage_publish", "generation": generation,
+              "state": "pending", "created_at": measured + timedelta(milliseconds=2),
+              "delivered_at": None, "version": 1, "idempotency_key": key,
+              "payload_json": {"owner_plugin_id": "training-workspace", "project_id": pid,
+                 "user_id": 7, "workspace_id": wid, "resource_kind": "workspace_volume", "allocation_id": allocation_id,
+                 "generation": generation, "logical_bytes": 10, "physical_bytes": 5, "inodes": 2,
+                 "measured_at": measured.isoformat(), "accounting_complete": True, "idempotency_key": key}}
+    models["WorkspaceStorageAccountingOutbox"].rows.append(outbox)
     args = dict(workspace_id=wid, project_id=pid, owner_user_id=7, expected_version=w["version"])
+    return host, lifecycle, WorkspaceAccessRepository(host.context().data), args, w, start, stop, binding, usage, outbox
+
+
+def test_recovery_restart_requires_exact_latest_successful_system_stop():
+    host, _, repo, args, w, start, stop, binding, usage, outbox = _recovery_restart_fixture()
+    assert repo.current_recovery_restart_required(**args) is False  # local measurement not committed to accounting yet
+    assert repo.current_recovery_restart_usage(**args) == {
+        "workspace_id": w["id"], "stop_operation_id": stop["id"], "placement_version": binding["placement_version"],
+        "generation": usage["generation"], "outbox_id": outbox["id"], "outbox_version": outbox["version"],
+        "outbox_state": "pending", "delivered": False,
+    }
+    outbox.update(state="processing")
+    assert repo.current_recovery_restart_required(**args) is False
+    outbox.update(state="failed")
+    assert repo.current_recovery_restart_required(**args) is False
+    outbox.update(state="delivered", delivered_at=stop["completed_at"] + timedelta(seconds=5))
     assert repo.current_recovery_restart_required(**args) is True
-    op["request_json"] = {"reason": "idle_timeout"}
+    stop["request_json"]["reason"] = "idle_timeout"
     assert repo.current_recovery_restart_required(**args) is False
-    op["request_json"] = {"reason": "storage_recovery_ready"}
-    op["actor_user_id"] = 7
+    stop["request_json"]["reason"] = "storage_recovery_ready"
+    stop["actor_user_id"] = 7
     assert repo.current_recovery_restart_required(**args) is False
-    op["actor_user_id"] = 0
+    stop["actor_user_id"] = 0
     assert repo.current_recovery_restart_required(**{**args,"owner_user_id":8}) is False
+    assert repo.current_recovery_restart_required(**{**args,"project_id":str(uuid4())}) is False
     assert repo.current_recovery_restart_required(**{**args,"expected_version":w["version"]+1}) is False
+
+    # Reject an older generation, even though that accounting row was delivered.
+    w["storage_usage_generation"] += 1
+    assert repo.current_recovery_restart_required(**args) is False
+    w["storage_usage_generation"] -= 1
+    assert repo.current_recovery_restart_required(**args) is True
+    for key, bad in (("allocation_id", str(uuid4())), ("workspace_id", str(uuid4())),
+                     ("project_id", str(uuid4())), ("user_id", 8), ("generation", 8),
+                     ("logical_bytes", 11), ("physical_bytes", 4), ("inodes", 3),
+                     ("accounting_complete", False), ("measured_at", start["started_at"].isoformat())):
+        payload = outbox["payload_json"]
+        original = payload[key]
+        payload[key] = bad
+        assert repo.current_recovery_restart_required(**args) is False, key
+        payload[key] = original
+    assert repo.current_recovery_restart_required(**args) is True
+
+    previous_generation_created = usage["created_at"]
+    usage["created_at"] = start["started_at"] - timedelta(seconds=1)
+    assert repo.current_recovery_restart_required(**args) is False
+    usage["created_at"] = previous_generation_created
+    binding["placement_version"] += 1
+    assert repo.current_recovery_restart_required(**args) is False
+    binding["placement_version"] -= 1
+    binding["runtime_state"] = "active"
+    assert repo.current_recovery_restart_required(**args) is False
+    binding["runtime_state"] = "released"
+    fence = stop["request_json"].pop("stop_fence")
+    assert repo.current_recovery_restart_required(**args) is False
+    stop["request_json"]["stop_fence"] = fence
+    start["request_json"]["storage_recovery"] = False
+    assert repo.current_recovery_restart_required(**args) is False
+    start["request_json"]["storage_recovery"] = True
+    assert repo.current_recovery_restart_required(**args) is True
+    host.gateway.declared_v3_models["WorkspaceOperation"].rows.append({
+        **stop, "id": str(uuid4()), "idempotency_key": "user-stop-new", "actor_user_id": 7,
+        "created_at": stop["created_at"]+timedelta(seconds=10), "expected_workspace_version": 19,
+    })
+    assert repo.current_recovery_restart_required(**args) is False
+
+
+def test_recovery_restart_requires_exact_released_reservation():
+    from backend.repositories.lifecycle import _stop_reservation_digest
+    from src.plugin_sdk.data import RecordKey
+
+    host, _, repo, args, _, start, stop, _, _, outbox = _recovery_restart_fixture()
+    outbox.update(state="delivered", delivered_at=stop["completed_at"] + timedelta(seconds=5))
+    assert repo.current_recovery_restart_required(**args) is True
+    reservation = host.gateway.declared_v3_models["WorkspaceReservation"].rows[0]
+    fence = stop["request_json"]["stop_fence"]
+    old_digest = fence["reservation"]
+    old_operation = reservation["operation_id"]
+    reservation["operation_id"] = str(uuid4())
+    # Even a correctly hashed but unrelated reservation must not resume this recovery.
+    record = host.context().data.repository("WorkspaceReservation").get(key=RecordKey(reservation["id"]))
+    fence["reservation"] = _stop_reservation_digest(record)
+    assert repo.current_recovery_restart_required(**args) is False
+    reservation["operation_id"] = old_operation
+    assert reservation["operation_id"] == start["id"]
+    assert repo.current_recovery_restart_required(**args) is False
+    fence["reservation"] = old_digest
+    assert repo.current_recovery_restart_required(**args) is True
+    del fence["reservation"]
+    assert repo.current_recovery_restart_required(**args) is False
+
+
+def test_guarded_recovery_restart_never_creates_or_resumes_another_session(monkeypatch):
+    from backend.exceptions import WorkspaceConflictError
+    from backend.services.access import WorkspaceAccessService
+
+    host, lifecycle, repo, args, w, start, stop, binding, usage, outbox = _recovery_restart_fixture()
+    service = WorkspaceAccessService(
+        repo, lifecycle=lifecycle, resolve_project_role=lambda actor, project: "member",
+        list_runtime_pools=lambda _actor: [], require_code_access=lambda project,user: 1,
+    )
+    outbox.update(state="delivered", delivered_at=stop["completed_at"]+timedelta(seconds=5))
+    values = {name: args[name] for name in ("workspace_id", "project_id", "expected_version")}
+    calls = []
+    def no_create(*args, **kwargs):
+        raise AssertionError("guarded resume may not resolve/create a replacement workspace")
+    monkeypatch.setattr(service, "ensure_private_editor", no_create)
+    def guarded_request(kind, actor, **request):
+        calls.append((kind, actor.user_id, request))
+        return {"workspace": {**w, "state": "queued", "version": w["version"] + 1}}
+    monkeypatch.setattr(service, "_request", guarded_request)
+    for changed in ({"workspace_id": str(uuid4())}, {"project_id": str(uuid4())},
+                    {"expected_version": w["version"] - 1}):
+        with pytest.raises(WorkspaceConflictError):
+            service.resume_recovered_private_editor(_actor(7), **{**values, **changed})
+    with pytest.raises(WorkspaceConflictError):
+        service.resume_recovered_private_editor(_actor(8, superuser=True), **values)
+    outbox["state"] = "pending"
+    with pytest.raises(WorkspaceConflictError):
+        service.resume_recovered_private_editor(_actor(7), **values)
+    assert not calls
+    outbox["state"] = "delivered"
+    result = service.resume_recovered_private_editor(_actor(7), **values)
+    assert result["workspace"]["id"] == w["id"]
+    assert result["workspace"]["state"] == "queued"
+    assert calls[0][0:2] == ("start", 7)
+    assert calls[0][2]["require_recovery_restart"] is True
+    assert calls[0][2]["workspace_id"] == values["workspace_id"]
+    assert calls[0][2]["expected_version"] == values["expected_version"]
+
+
+
+def test_guarded_recovery_restart_rechecks_after_initial_snapshot_before_dispatch(monkeypatch):
+    from backend.exceptions import WorkspaceConflictError
+    from backend.services.access import WorkspaceAccessService
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.repositories import WorkspaceLifecycleRepository
+
+    host, _, repo, args, w, start, stop, binding, usage, outbox = _recovery_restart_fixture()
+    dispatched = []
+    lifecycle = WorkspaceLifecycleService(WorkspaceLifecycleRepository(host.context().data), dispatched.append)
+    service = WorkspaceAccessService(
+        repo, lifecycle=lifecycle, resolve_project_role=lambda actor, project: "member",
+        list_runtime_pools=lambda _actor: [], require_code_access=lambda project,user: 1,
+    )
+    outbox.update(state="delivered", delivered_at=stop["completed_at"]+timedelta(seconds=5))
+    original = service.get_workspace
+    operations = host.gateway.declared_v3_models["WorkspaceOperation"].rows
+    before = len(operations)
+    def get_and_revoke(*args, **kwargs):
+        value = original(*args, **kwargs)
+        # Simulate a user operation becoming authoritative while startup was resolving facts.
+        stop["actor_user_id"] = 7
+        return value
+    monkeypatch.setattr(service, "get_workspace", get_and_revoke)
+    values = {name: args[name] for name in ("workspace_id", "project_id", "expected_version")}
+    with pytest.raises(WorkspaceConflictError, match="recovery restart"):
+        service.resume_recovered_private_editor(_actor(7), **values)
+    assert len(operations) == before
+    assert w["state"] == "stopped"
+    assert not dispatched
+
+
+def test_guarded_recovery_restart_dispatches_one_real_lifecycle_start_only_for_confirmed_original():
+    from backend.services.access import WorkspaceAccessService
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.repositories import WorkspaceLifecycleRepository
+
+    host, _, repo, args, w, start, stop, binding, usage, outbox = _recovery_restart_fixture()
+    dispatched = []
+    lifecycle = WorkspaceLifecycleService(WorkspaceLifecycleRepository(host.context().data), dispatched.append)
+    service = WorkspaceAccessService(
+        repo, lifecycle=lifecycle, resolve_project_role=lambda actor, project: "member",
+        list_runtime_pools=lambda _actor: [], require_code_access=lambda project,user: 1,
+    )
+    outbox.update(state="delivered", delivered_at=stop["completed_at"]+timedelta(seconds=5))
+    operations = host.gateway.declared_v3_models["WorkspaceOperation"].rows
+    before = len(operations)
+    values = {name: args[name] for name in ("workspace_id", "project_id", "expected_version")}
+    result = service.resume_recovered_private_editor(_actor(7), **values)
+    assert result["workspace"]["id"] == w["id"]
+    assert result["workspace"]["state"] == "queued"
+    assert len(operations) == before+1
+    assert operations[-1]["kind"] == "start"
+    assert len(dispatched) == 1
+    from backend.exceptions import WorkspaceConflictError
+    with pytest.raises(WorkspaceConflictError):
+        service.resume_recovered_private_editor(_actor(7), **values)
+    assert len(dispatched) == 1
+
+
+def test_private_editor_lineage_is_sorted_paginated_and_scoped():
+    from backend.repositories.private_editor_lineage import private_editor_create_identity
+
+    host = _host()
+    project, repository, other_project, other_repo = (str(uuid4()) for _ in range(4))
+    now = datetime.now(timezone.utc)
+    models = host.gateway.declared_v3_models
+    def add(index, pid=project, user=7, repo=repository, private=True):
+        row = _ws_row(project_id=pid, owner_user_id=user, index=index, now=now, deleted=True,
+            name=f"private-editor-{user}-{index}", resource_class="private-editor-default" if private else "cpu-small")
+        models["Workspace"].rows.append(row)
+        models["WorkspaceGitBinding"].rows.append(_git_binding_row(workspace_id=row["id"],
+            project_id=pid, code_repository_id=repo, index=index))
+        return row["id"]
+    ids = {add(index) for index in range(501)}
+    def identity():
+        return private_editor_create_identity(host.context().data, project_id=project,
+            owner_user_id=7, repository_id=repository)
+    key, name, rows = identity()
+    assert len(rows) == 501 and {str(row.key.id) for row in rows} == ids
+    assert [str(row.key.id) for row in rows] == sorted(ids)
+    add(502, user=8); add(503, pid=other_project); add(504, repo=other_repo); add(505, private=False)
+    models["Workspace"].rows.reverse(); models["WorkspaceGitBinding"].rows.reverse()
+    assert identity()[:2] == (key, name)
+    new_id = add(506)
+    new_key, new_name, updated = identity()
+    assert new_key != key and new_name != name and len(updated) == 502
+    assert str(updated[-1].key.id) in ids | {new_id}
+    max_user = (1 << 63) - 1
+    max_key, max_name, _ = private_editor_create_identity(host.context().data, project_id=project,
+        owner_user_id=max_user, repository_id=repository)
+    other_key, other_name, _ = private_editor_create_identity(host.context().data, project_id=project,
+        owner_user_id=max_user, repository_id=other_repo)
+    assert max_key != other_key and max_name != other_name and len(max_name) <= 100
+    assert private_editor_create_identity(host.context().data, project_id=project,
+        owner_user_id=max_user, repository_id=repository)[:2] == (max_key, max_name)
+    from base64 import urlsafe_b64decode
+    from uuid import UUID
+    prefix = f"private-editor-{max_user}-v2-"
+    suffix = max_name[len(prefix):]
+    assert len(suffix) == 45 and suffix[22] == "-"
+    assert UUID(bytes=urlsafe_b64decode(suffix[:22] + "==")) == UUID(repository)
+    assert UUID(bytes=urlsafe_b64decode(suffix[23:] + "==")) == UUID(max_key.split(":", 1)[1])
+
+
+def test_private_editor_different_repository_pending_release_does_not_block():
+    from backend.repositories import WorkspaceLifecycleRepository
+    from backend.repositories.private_editor_lineage import private_editor_create_identity
+    from backend.services.lifecycle import WorkspaceLifecycleService, WorkspaceConflict
+    from test_v3_lifecycle import _create_payload, _complete_delete_operation
+    from uuid import uuid5, NAMESPACE_URL
+
+    host = _host()
+    now = datetime.now(timezone.utc)
+    data = host.context().data
+    lifecycle = WorkspaceLifecycleService(WorkspaceLifecycleRepository(data), clock=lambda: now)
+    payload = _create_payload(now)
+    project, repo_a, repo_b = (str(uuid4()) for _ in range(3))
+    legacy_key = f"private-editor:{uuid5(NAMESPACE_URL, f'training-workspace/private-editor/{project}/7/gen-1')}"
+    a = lifecycle.create({**payload, "project_id": project, "name": "private-editor-7",
+        "resource_class": "private-editor-default", "code_repository_id": repo_a,
+        "repository_source": "project", "repository_default_branch": "main", "idempotency_key": legacy_key})
+    wid = a["workspace"]["id"]
+    completed = lifecycle.complete_create(operation_id=a["operation"]["id"], workspace_id=wid,
+        expected_version=a["workspace"]["version"], result={"provisioned": True})
+    delete = lifecycle.request_delete(workspace_id=wid, project_id=project, actor_user_id=7,
+        expected_version=completed["workspace"]["version"], operation_id=str(uuid4()),
+        idempotency_key="private-editor:delete-other-repo")
+    _complete_delete_operation(WorkspaceLifecycleRepository(data), operation_id=delete["operation"]["id"],
+        workspace_id=wid, expected_version=delete["workspace"]["version"], now=now)
+    # Simulate actual legacy local deletion while the central reservation has not
+    # yet been released. The target repository is the only one allowed to wait.
+    models = host.gateway.declared_v3_models
+    reservation = models["WorkspaceReservation"].rows[0]
+    reservation.update(storage_reservation_id=str(uuid4()), storage_allocation_id=str(uuid4()))
+    release_key = "workspace-storage-release-outbox:" + reservation["storage_reservation_id"]
+    models["WorkspaceStorageAccountingOutbox"].rows.append({
+        "id": str(uuid4()), "workspace_id": wid, "event_kind": "reservation_release",
+        "generation": 0, "payload_json": {}, "state": "pending", "delivered_at": None,
+        "version": 1, "idempotency_key": release_key,
+    })
+    a_key, a_name, a_lineage = private_editor_create_identity(data, project_id=project,
+        owner_user_id=7, repository_id=repo_a)
+    assert [str(row.key.id) for row in a_lineage] == [wid]
+    with pytest.raises(WorkspaceConflict, match="storage release is pending"):
+        lifecycle.create({**payload, "project_id": project, "name": a_name,
+            "resource_class": "private-editor-default", "code_repository_id": repo_a,
+            "repository_source": "project", "repository_default_branch": "main",
+            "idempotency_key": a_key, "operation_id": str(uuid4()), "volume_id": str(uuid4())})
+    b_key, b_name, b_lineage = private_editor_create_identity(data, project_id=project,
+        owner_user_id=7, repository_id=repo_b)
+    assert b_lineage == () and b_key != a_key
+    result = lifecycle.create({**payload, "project_id": project, "name": b_name,
+        "resource_class": "private-editor-default", "code_repository_id": repo_b,
+        "repository_source": "project", "repository_default_branch": "main",
+        "idempotency_key": b_key, "operation_id": str(uuid4()), "volume_id": str(uuid4())})
+    assert result["workspace"]["id"] != wid
+    models = host.gateway.declared_v3_models
+    assert len(models["Workspace"].rows) == 2
+    assert next(row for row in models["Workspace"].rows if row["id"] == wid)["state"] == "deleted"
+    assert next(row for row in models["WorkspaceStorageAccountingOutbox"].rows if row["idempotency_key"] == release_key)["state"] == "pending"

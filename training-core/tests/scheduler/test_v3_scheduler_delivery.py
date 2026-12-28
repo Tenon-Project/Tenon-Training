@@ -1954,6 +1954,7 @@ def test_v3_delivery_source_and_live_v2_boundary() -> None:
             "unicodedata",
             "src.plugin_sdk",
             "src.plugin_sdk.data",
+        "src.plugin_sdk.optional_member",
             "src.plugin_sdk.runner_dispatch",
         "src.plugin_sdk.workload",
         "repositories",
@@ -1961,6 +1962,15 @@ def test_v3_delivery_source_and_live_v2_boundary() -> None:
         "scheduler_runner_envelope_v3",
         "scheduler_tick_v3",
     }
+    # This public pure helper reads an optional declared SDK error field.
+    # It is not a dispatch, transaction, network, or plugin bypass.
+    assert {
+        (alias.name, alias.asname)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "src.plugin_sdk.optional_member"
+        for alias in node.names
+    } == {("read_optional_member", None)}
     forbidden_import_roots = {
         "django",
         "requests",

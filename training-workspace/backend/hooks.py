@@ -132,6 +132,24 @@ def _r_runtime_pools(request, *args, **kwargs):
     return list_pools(request, *args, **kwargs)
 
 
+@route(path="me/running-workspaces", methods=["GET"], required_permission="plugin.training-workspace.workspace.write")
+def _r_my_running_workspaces(request, *args, **kwargs):
+    from .api.workspaces import list_my_running_workspaces
+    return list_my_running_workspaces(request, *args, **kwargs)
+
+
+@route(path="me/projects/<uuid:project_id>/workspaces/<uuid:workspace_id>/stop", methods=["GET"], required_permission="plugin.training-workspace.workspace.write")
+def _r_my_workspace_stop_detail(request, *args, **kwargs):
+    from .api.workspaces import get_my_workspace_stop
+    return get_my_workspace_stop(request, *args, **kwargs)
+
+
+@route(path="me/projects/<uuid:project_id>/workspaces/<uuid:workspace_id>/stop", methods=["POST"], required_permission="plugin.training-workspace.workspace.write")
+def _r_my_workspace_stop(request, *args, **kwargs):
+    from .api.workspaces import stop_my_workspace
+    return stop_my_workspace(request, *args, **kwargs)
+
+
 @route(
     path="admin/workspaces",
     methods=["GET"],
@@ -595,6 +613,7 @@ def _frontend_workspace_ai_governance():
     component_type="page",
     name="WorkspacePrivateEditorEntry",
     entry="WorkspacePrivateEditorEntry.vue",
+    frontend_version="workspace-user-confirmed-stop-v1",
     route="/plugins/training-workspace/projects/:projectId/editor",
     title="编辑代码",
     icon="mdi-code-tags",
@@ -602,6 +621,22 @@ def _frontend_workspace_ai_governance():
     frontend_dependencies=["vue-router"],
 )
 def _frontend_workspace_private_editor_entry():
+    return None
+
+
+# Compatibility target for already-issued Gateway ended-page links. This page
+# never starts a new workspace and never grants the administrative list to users.
+@frontend_component(
+    component_type="page",
+    name="WorkspaceProjectReturn",
+    entry="WorkspaceProjectReturn.vue",
+    route="/plugins/training-workspace/projects/:projectId/workspaces",
+    title="返回面板",
+    icon="mdi-monitor-edit",
+    required_permission="plugin.training-workspace.workspace.write",
+    frontend_dependencies=["vue-router"],
+)
+def _frontend_workspace_project_return():
     return None
 
 
@@ -619,6 +654,7 @@ def _frontend_workspace_project_summary():
     component_type="page",
     name="WorkspaceManager",
     entry="WorkspaceManager.vue",
+    frontend_version="workspace-user-confirmed-stop-v1",
     route="/plugins/training-workspace/sessions",
     title="工作区管理",
     icon="mdi-monitor-edit",

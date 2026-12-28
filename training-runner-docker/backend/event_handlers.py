@@ -13,6 +13,7 @@ Handlers wired in manifest under ``events``:
 """
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import base64
 import hashlib
 import json
@@ -98,7 +99,7 @@ def _default_build_lifecycle_deps(plugin, actor_context: dict):
     return LifecycleDeps(
         actor_context=dict(actor_context or {}),
         dispatch_docker_action=dispatch_docker_action,
-        dispatch_node_action=bind_context(getattr(plugin,"host_dispatch_node_action",None)),
+        dispatch_node_action=bind_context(read_optional_member(plugin, lambda member: member.host_dispatch_node_action, None)),
         get_node_operation_result=get_node_operation_result,
         publish_event=publish_event,
         open_realtime_stream=open_realtime_stream,
@@ -339,12 +340,18 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             publish_event=plugin.publish_event,
         )
 
+        observed_container_state = None
+
         def inspect_call(node_uuid_arg, container_id_arg, _deps=deps_local, _actor=actor):
+            nonlocal observed_container_state
+            from .services.monitor import _parse_inspect_state
             result = _dispatch_and_wait(
                 _deps, _actor, node_uuid_arg, DOCKER_OP_INSPECT,
                 {"container": container_id_arg, "container_id": container_id_arg},
             ) or {}
-            return _unwrap_docker_data(result)
+            data = _unwrap_docker_data(result)
+            observed_container_state, _ = _parse_inspect_state(data)
+            return data
 
         def gang_compatibility_logs_call(node_uuid_arg, container_id_arg, off_out, off_err,
                       _deps=deps_local, _actor=actor):
@@ -371,9 +378,17 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             if gang_compatibility:
                 return gang_compatibility_logs_call(node_uuid_arg,container_id_arg,off_out,off_err)
             # Status and ACK receipt only. No node log byte reads.
-            from .services.reliable_log_control import command, capture_state, seal_capture
+            from .services.reliable_log_control import (
+                command, capture_state, seal_capture,
+                DEFAULT_COMMAND_TIMEOUT_SECONDS, RUNNING_FOLLOW_TIMEOUT_SECONDS,
+            )
+            from .services.monitor import STATE_RUNNING, STATE_PAUSED
+            timeout = (RUNNING_FOLLOW_TIMEOUT_SECONDS
+                       if observed_container_state in (STATE_RUNNING, STATE_PAUSED)
+                       else DEFAULT_COMMAND_TIMEOUT_SECONDS)
             result = command(plugin.host_dispatch_node_action,
-                             plugin.host_get_node_operation_result, exec_state, "follow")
+                             plugin.host_get_node_operation_result, exec_state, "follow",
+                             timeout_seconds=timeout)
             closed,done,incomplete = capture_state(result)
             stderr_tail=""
             if closed:

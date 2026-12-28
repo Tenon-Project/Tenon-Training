@@ -292,7 +292,7 @@ def test_project_workspace_saga_waits_for_reclaim_and_guard_receipt(monkeypatch)
         project_id=project.id, event_type="training.project.deleted").exists()
 
 
-@pytest.mark.parametrize("scenario", ["complete", "new_foreign_reference", "partial_resume"])
+@pytest.mark.parametrize("scenario", ["complete", "new_foreign_reference", "partial_resume", "workspace_first"])
 def test_project_repository_saga_only_reclaims_approved_exclusive_repository(monkeypatch, scenario):
     from uuid import uuid4
     import training_core_test_factories as F
@@ -339,11 +339,14 @@ def test_project_repository_saga_only_reclaims_approved_exclusive_repository(mon
     shared_scope = snapshot(shared_provider_id, "shared", 3)
     plugin = _get_plugin()
     assert saga._repo_bindings(plugin.ctx.data, pid, tuple(scope + [shared_scope]), omit_shared=True) == tuple(scope)
+    workspace_scope = ([{"id": str(uuid4()), "version": 5, "owner_user_id": owner.id,
+                         "state": "stopped", "recovery_points": []}]
+                       if scenario == "workspace_first" else [])
     created = request_plugin_operation_approval(
         owner_plugin_id="training-core", requester_user_id=owner.id,
         operation=saga.REPOSITORY_OPERATION, resource_id=pid, reason="delete exclusive managed repository",
         context={"project_id": pid, "project_name": project.name, "resource_name": project.name,
-                 "actor_is_superuser": False, "workspace_scope": [], "repository_scope": scope},
+                 "actor_is_superuser": False, "workspace_scope": workspace_scope, "repository_scope": scope},
         idempotency_token=f"delete-repo-assets-{pid}", kind="project_delete", risk="high",
     )
     host = GuardRequest.objects.get(id=created["approval_id"])
@@ -364,8 +367,31 @@ def test_project_repository_saga_only_reclaims_approved_exclusive_repository(mon
     first_approval_id = str(host.id)
     resumed = False
     completed_first = next((item for item in scope if item["code_repository_id"] == str(provider_id)), None)
+    workspace_calls = []
     def reclaim(plugin_id, operation, request):
+        if plugin_id == "training-workspace":
+            assert scenario == "workspace_first" and operation == "workspace.project_delete.reclaim"
+            assert request == {"project_id": pid, "approval_id": str(host.id),
+                               "actor_user_id": owner.id, "workspaces": workspace_scope}
+            from backend.exceptions import IDORError
+            invocation = create_invocation_context(caller_plugin_id="training-workspace",
+                target_plugin_id="training-core", capability="plugin.api",
+                callable_name="training.project_delete.verify_workspace_scope",
+                actor_user_id=owner.id, project_ids=(pid,))
+            with InvocationContextManager(invocation):
+                assert saga.verify_workspace_scope(request)["approved"] is True
+                with pytest.raises(IDORError):
+                    saga.verify_workspace_scope(request | {"actor_user_id": reviewer.id})
+                changed = [workspace_scope[0] | {"version": workspace_scope[0]["version"] + 1}]
+                with pytest.raises(IDORError):
+                    saga.verify_workspace_scope(request | {"workspaces": changed})
+            workspace_calls.append(request)
+            done = len(workspace_calls) >= 2
+            return {"project_id": pid, "state": "complete" if done else "pending",
+                    "completed_workspace_ids": [workspace_scope[0]["id"]] if done else []}
         assert plugin_id == "scm-gitea" and operation == "scm.project_delete.reclaim"
+        if scenario == "workspace_first":
+            assert len(workspace_calls) >= 2
         assert request == {"project_id": pid, "approval_id": str(host.id),
                            "actor_user_id": owner.id, "repositories": scope}
         invocation = create_invocation_context(caller_plugin_id="scm-gitea", target_plugin_id="training-core",
@@ -394,6 +420,21 @@ def test_project_repository_saga_only_reclaims_approved_exclusive_repository(mon
             assert host.status == "failed", host.result
             assert not calls and owned.status == "active"
             assert type(project).objects.filter(pk=project.pk).exists()
+        elif scenario == "workspace_first":
+            assert host.status == "dispatched" and owned.status == "active"
+            assert len(workspace_calls) == 1 and not calls
+            assert type(project).objects.filter(pk=project.pk).exists()
+            saga.reconcile(plugin, {})
+            host.refresh_from_db()
+            owned.refresh_from_db()
+            assert host.status == "dispatched" and owned.status == "active"
+            assert len(workspace_calls) == 2 and len(calls) == 1
+            saga.reconcile(plugin, {})
+            host.refresh_from_db()
+            owned.refresh_from_db()
+            assert host.status == "succeeded" and owned.status == "deleted"
+            assert len(calls) == 2
+            assert not type(project).objects.filter(pk=project.pk).exists()
         elif scenario == "partial_resume":
             assert host.status == "failed", host.result
             assert owned.status == "deleted" and second is not None

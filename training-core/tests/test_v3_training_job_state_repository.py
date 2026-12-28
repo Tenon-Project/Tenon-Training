@@ -2117,6 +2117,7 @@ def test_each_operation_uses_one_transaction_and_replay_uses_no_update() -> None
         ],
         [
             "data:_transaction:begin",
+            "data:JobOutboxEvent:list",
             "data:TrainingJob:list",
             "data:TrainingJob:update",
             "data:TrainingJobAttempt:list",
@@ -2127,6 +2128,7 @@ def test_each_operation_uses_one_transaction_and_replay_uses_no_update() -> None
         ],
         [
             "data:_transaction:begin",
+            "data:JobOutboxEvent:list",
             "data:TrainingJob:list",
             "data:TrainingJobAttempt:list",
             "data:JobOutboxEvent:create",

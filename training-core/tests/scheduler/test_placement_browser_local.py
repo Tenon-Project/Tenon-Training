@@ -1,4 +1,9 @@
+import base64
+import hashlib
+import io
 import json
+import tarfile
+from pathlib import Path
 import os
 import socket
 import subprocess
@@ -14,7 +19,11 @@ from test_http_api import _seed_enabled_plugin, _token_with_permissions, _user
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.skipif(os.getenv('TRAINING_PLACEMENT_BROWSER') != '1', reason='需要本地 Chromium 和 Vite')
-def test_cpu_and_distributed_placement_in_the_browser(request, settings):
+def test_cpu_and_distributed_placement_in_the_browser(request, settings, monkeypatch):
+    """Opt-in Chromium placement test; TENON_PLACEMENT_GITEA_CONNECTION
+    names a 0600 file containing disposable loopback Gitea port and service token.
+    The runner owns and removes that entire isolated Gitea instance.
+    """
     from src.apps.group.manager.models import NodeGroupMembership, Node_Group
     from src.apps.install.api.install_state import mark_system_installed
     from src.apps.node_manager.models import Node, Node_BaseInfo, NodeInventorySnapshot
@@ -75,10 +84,89 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings):
         preset_id=preset.id, project_id=project.id, version=1, kind='docker',
         spec_json={'kind': 'docker', 'docker_image': 'python:3.13'}, created_by_id=user.id,
     )
-    model('CodeSnapshot').objects.create(
-        project_id=project.id, created_by_id=user.id, source_kind='upload', status='ready',
-        content_hash='a' * 64, object_key='browser-placement/archive.zip', size_bytes=1,
+    # The placement page now requires a managed code repository. Prepare a
+    # genuine commit and archive against a dedicated local Gitea test instance.
+    # Only the cross-plugin SCM transport is replaced in this focused test;
+    # the browser, Panel HTTP submission, permission and scheduling paths are real.
+    from src.tests.plugin_modules import load_plugin_module
+    from src.apps.plugin.core.manager import plugin_manager
+    from src.apps.s3_storage import local_backend
+    import requests
+
+    evidence = Path(os.environ["TENON_PLACEMENT_GITEA_CONNECTION"])
+    assert evidence.parent.name.startswith("tenon-placement-gitea-")
+    remote_port, token = evidence.read_text().splitlines()
+    assert remote_port.isdecimal() and 1 <= int(remote_port) <= 65535 and token
+    remote = f"http://127.0.0.1:{remote_port}"
+    origin = "http://127.0.0.1:33000/api/v1"
+
+    def local_scm_request(method, url, **kwargs):
+        assert url.startswith(origin + "/")
+        assert kwargs.pop("egress")
+        return requests.request(method, url.replace(origin, remote + "/api/v1", 1), **kwargs)
+
+    client_module = load_plugin_module("scm-gitea", "client")
+    refs_module = load_plugin_module("scm-gitea", "services/repository_refs")
+    client = client_module.GiteaClient(
+        request=local_scm_request, token_provider=lambda: token, base_url=origin,
     )
+    assert client.request("GET", "/user")["login"] == "tenon-test-service"
+    repo_name = "placement-" + uuid4().hex[:12]
+    raw_repo = client.request("POST", "/user/repos", json={
+        "name": repo_name, "private": True, "auto_init": True, "default_branch": "main",
+    })
+    owner = raw_repo["owner"]["login"]
+    assert owner == "tenon-test-service" and raw_repo["name"] == repo_name
+    ref = raw_repo["default_branch"]
+    code = b'print("placement fixture")\n'
+    client.request("POST", f"/repos/{owner}/{repo_name}/contents/train.py", json={
+        "content": base64.b64encode(code).decode("ascii"), "message": "placement fixture", "branch": ref,
+    })
+    binding = {"organization_name": owner, "repository_name": repo_name, "default_branch": ref}
+
+    class TestBindings:
+        def get_user_mapping(self, uid):
+            return None
+
+    refs = refs_module.RepositoryRefService(client=client, bindings=TestBindings())
+    actual = refs.commits(binding, ref=ref, page=1, limit=1)["list"][0]
+    commit = actual["sha"]
+    archive = requests.get(f"{remote}/api/v1/repos/{owner}/{repo_name}/archive/{commit}.tar.gz",
+                           headers={"Authorization": f"token {token}"}, timeout=15)
+    archive.raise_for_status()
+    with tarfile.open(fileobj=io.BytesIO(archive.content), mode="r:gz") as tar:
+        entries = [member for member in tar.getmembers() if member.name.endswith("/train.py")]
+        assert len(entries) == 1 and tar.extractfile(entries[0]).read() == code
+    external_id = uuid4()
+    repository = model("CodeRepository").objects.create(
+        external_id=external_id, project_id=project.id, created_by_id=user.id,
+        url=f"{remote}/{owner}/{repo_name}.git", default_branch=ref, status="active",
+    )
+    object_key = f"browser-placement/{project.id}/{commit}.tar.gz"
+    local_backend.put_bytes("file-distribution", object_key, archive.content)
+    model("CodeSnapshot").objects.create(
+        project_id=project.id, repository_id=repository.id, created_by_id=user.id,
+        source_kind="git", status="ready", commit_sha=commit, branch=ref, ref=commit,
+        branch_name=ref, content_hash=hashlib.sha256(archive.content).hexdigest(),
+        object_key=object_key, size_bytes=len(archive.content),
+    )
+    adapter = plugin_manager.registry.get_plugin("training-core")
+    assert adapter is not None
+    plugin = adapter.sdk_service
+    assert plugin is not None
+
+    def scoped_fixture_provider(operation, payload):
+        assert payload["project_id"] == str(project.id)
+        assert payload["code_repository_id"] == str(external_id)
+        assert payload["actor"]["user_id"] == user.id
+        arguments = {"page": payload["page"], "limit": payload["limit"]}
+        if operation == "repository.branches":
+            return refs.branches(binding, **arguments)
+        if operation == "repository.commits":
+            return refs.commits(binding, ref=payload["ref"], **arguments)
+        raise AssertionError(f"Unexpected SCM operation: {operation}")
+
+    monkeypatch.setattr(plugin, "host_call_scm_provider", scoped_fixture_provider)
     with socket.socket() as address:
         address.bind(('127.0.0.1', 0))
         port = address.getsockname()[1]
@@ -88,6 +176,7 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings):
         'PLACEMENT_BROWSER_FIXTURE': json.dumps({
             'username': username, 'password': password, 'experimentId': str(experiment.id),
             'nodeId': str(node.uuid), 'secondNodeId': str(second.uuid), 'base': f'http://127.0.0.1:{port}',
+            'repositoryId': str(external_id), 'commit': commit, 'branch': ref,
         }),
     }
     vite = subprocess.Popen(
@@ -146,12 +235,22 @@ try {
   await expect(page.getByRole('radio', { name: '本机 CPU 验收节点' })).toBeChecked()
   await page.setViewportSize({ width: 1440, height: 980 })
   const preset = page.getByLabel('环境预设', { exact: true })
+  const versions = page.waitForResponse(response => /\/env-presets\/[^/]+\/versions(?:\?|$)/.test(response.url()))
   await preset.locator('xpath=ancestor::div[contains(@class,"v-field")][1]').click()
   await page.getByRole('option', { name: 'Python Docker' }).click()
+  const versionResponse = await versions
+  assert.equal(versionResponse.status(), 200)
+  const source = page.locator('select[name="code_version"]')
+  await expect(source.locator(`option[value="git:${fixture.repositoryId}"]`)).toHaveCount(1, { timeout: 15000 })
+  await source.selectOption('git:' + fixture.repositoryId)
+  await expect(page.locator('select[name="code_branch"]')).toHaveValue(fixture.branch)
+  await expect(page.locator('select[name="code_commit"]')).toHaveValue(fixture.commit)
+  await expect(page.locator('.training-job-submit__actions-submit').first()).toBeEnabled({ timeout: 20000 })
   const request = page.waitForResponse(response => response.url().endsWith('/jobs/submit') && response.request().method() === 'POST')
   await page.getByRole('button', { name: '提交任务', exact: true }).first().click()
   const response = await request
   assert.equal(response.status(), 201)
+  assert.deepEqual(response.request().postDataJSON().code_git_ref, { repository_id: fixture.repositoryId, commit_sha: fixture.commit })
   assert.deepEqual(response.request().postDataJSON().node_constraint, {
     node_uuids: [fixture.nodeId], compute: { cpu_cores: 4, memory_gib: 8 },
   })
@@ -161,8 +260,11 @@ try {
   await page.getByRole('checkbox', { name: '本机 CPU 验收节点' }).check()
   await page.getByRole('checkbox', { name: '第二验收节点' }).check()
   await page.getByLabel(/第二验收节点.*卡数/).selectOption('2')
+  const gangVersions = page.waitForResponse(response => /\/env-presets\/[^/]+\/versions(?:\?|$)/.test(response.url()))
   await preset.locator('xpath=ancestor::div[contains(@class,"v-field")][1]').click()
   await page.getByRole('option', { name: 'Python Docker' }).click()
+  assert.equal((await gangVersions).status(), 200)
+  await expect(page.locator('.training-job-submit__actions-submit').first()).toBeEnabled({ timeout: 20000 })
   const gangRequest = page.waitForResponse(response => response.url().endsWith('/jobs/submit') && response.request().method() === 'POST')
   await page.getByRole('button', { name: '提交任务', exact: true }).first().click()
   const gangResponse = await gangRequest

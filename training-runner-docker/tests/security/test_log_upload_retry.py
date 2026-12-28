@@ -62,7 +62,18 @@ def test_secret_cleanup_failure_does_not_reverse_confirmed_resource_compensation
     plugin.host_delete_secrets = lambda *_args: (_ for _ in ()).throw(ConnectionError('storage down'))
     receipt = RunnerDispatchReceipt(dispatch_id=fixtures.DISPATCH_ID, job_id='job-1', runner_kind=fixtures.RUNNER_KIND,
         runner_plugin_id=fixtures.PLUGIN_ID, exec_handle_id=handle, node_uuid='node-1', resource_id='123')
-    assert _compensate_unregistered_execution(plugin, fixtures._payload(), receipt) is True
+    payload = fixtures._payload()
+    # Confirmed singleton executions cannot be destroyed on a registration failure.
+    assert _compensate_unregistered_execution(plugin, payload, receipt) is False
+    assert not plugin.dispatch_calls and not queued
+    assert plugin.secret_contexts
+    # A compensated, formally assigned gang member may remove the exact resource.
+    payload["allocation"]["assignments"][0]["rendezvous"] = {
+        "master_addr": "192.0.2.1", "master_port": 29500, "world_size": 2,
+        "rank": 0, "node_rank": 0, "rdzv_secret": "fixture-only", "gang_id": "gang-1",
+    }
+    assert _compensate_unregistered_execution(plugin, payload, receipt) is True
+    assert plugin.dispatch_calls == [("container", "remove")]
     assert queued[0][0][2] == {'exec_handle_id': handle, 'redactions_only': True}
     plugin.host_delete_secrets = original
     event_handlers.cleanup_task_handler(plugin, queued[0][0][2])

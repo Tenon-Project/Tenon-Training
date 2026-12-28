@@ -29,6 +29,15 @@ pytestmark = [
 ROOT = REPOSITORY_ROOT
 
 
+@pytest.fixture(autouse=True)
+def _unload_test_plugins():
+    yield
+    from src.apps.plugin.core.manager import plugin_manager
+
+    for plugin_id in ("training-workspace", "training-core"):
+        plugin_manager.unload_plugin(plugin_id)
+
+
 def _http_json(
     url: str,
     *,
@@ -56,12 +65,12 @@ def _http_json(
 
 
 def _load_enabled_plugin(plugin_id: str):
-    from django.conf import settings
+    from src.tests.plugin_modules import resolve_plugin_dir
 
     from src.apps.plugin.core.manager import PermissionNotApprovedError, plugin_manager
     from src.apps.plugin.permissions import get_manifest_approval_ids
 
-    plugin_dir = Path(settings.PLUGINS_DIR) / plugin_id
+    plugin_dir = resolve_plugin_dir(plugin_id)
     manifest = plugin_manager._loader.load_manifest(str(plugin_dir))
     record = plugin_manager._sync_manifest_to_db(
         manifest,
@@ -100,7 +109,7 @@ def _load_enabled_plugin(plugin_id: str):
 
 
 def _create_panel_user() -> tuple[object, str]:
-    from src.apps.permission_manager.models import Role, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionGroup, UserGroupMembership
     from src.apps.user_manager.models import User
     from src.util.passwordUtils import encrypt_password
 
@@ -115,7 +124,7 @@ def _create_panel_user() -> tuple[object, str]:
         disable=False,
         isNewUser=False,
     )
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key="super_admin",
         defaults={
             "name": "超级管理员(super_admin)",
@@ -124,7 +133,7 @@ def _create_panel_user() -> tuple[object, str]:
             "builtin": True,
         },
     )
-    UserRoleAssignment.objects.create(user=user, role=role)
+    UserGroupMembership.objects.create(user=user, group=role)
     return user, password
 
 
@@ -141,18 +150,25 @@ def _create_running_workspace(*, plugin, user_id: int):
     project_id = str(uuid.uuid4())
     template_id = str(uuid.uuid4())
     pool, _host = create_runtime_inventory()
+    Project = PluginModelRegistry.get("training-core", "Project")
+    ProjectMember = PluginModelRegistry.get("training-core", "ProjectMember")
+    project = Project.objects.create(
+        id=project_id, name="Workspace Panel HTTP E2E", slug=f"panel-http-{project_id[:8]}",
+        owner_user_id=user_id, budget_source_user_id=user_id, created_by_id=user_id,
+    )
+    ProjectMember.objects.create(project_id=project_id, user_id=user_id, role="owner")
     Workspace = PluginModelRegistry.get("training-workspace", "Workspace")
     now = timezone.now()
     Workspace.objects.create(
         id=workspace_id,
         project_id=project_id,
         owner_user_id=user_id,
-        name="panel-http-e2e",
+        name=f"private-editor-{user_id}",
         state="running",
         desired_state="running",
         runtime_pool_id=pool.id,
         runtime_template_version_id=template_id,
-        resource_class="standard-2c4g",
+        resource_class="private-editor-default",
         volume_ref=f"workspace-volume://{workspace_id}",
         version=3,
         last_activity_at=now,
@@ -160,6 +176,10 @@ def _create_running_workspace(*, plugin, user_id: int):
         idle_deadline=now + timedelta(minutes=30),
         max_run_deadline=now + timedelta(hours=1),
     )
+    Policy = PluginModelRegistry.get("training-workspace", "WorkspaceCodeAccessPolicy")
+    Policy.objects.create(workspace_id=workspace_id, project_id=project_id,
+        owner_user_id=user_id, source_version=project.membership_version,
+        role="admin", applied_version=project.membership_version)
     spec = runtime_spec_payload(
         workspace_id=workspace_id,
         owner_user_id=user_id,
@@ -182,7 +202,7 @@ def _create_running_workspace(*, plugin, user_id: int):
         request_id=str(uuid.uuid4()),
         idempotency_key=f"panel-http-e2e:{workspace_id}",
         spec_value=host_spec,
-        resolve_secret=lambda _ref: pytest.fail("ticket setup requested a secret"),
+        resolve_secret=lambda ref: ("e2e-fixture:" + ref).encode(),
     )
     return workspace_id, project_id, binding
 
@@ -217,9 +237,6 @@ def test_real_panel_login_and_plugin_route_issue_authoritative_ide_ticket(
             "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}
         },
         STATIC_URL="/static/",
-        # 插件加载只读取 manifest 与源码；测试数据库隔离插件记录和模型。
-        # 直接使用工作区源码，避免每次 E2E 复制数十 MB 的无关前端、测试和 venv 文件。
-        PLUGINS_DIR=str(ROOT / "plugins"),
         RUNTIME_TICKET_KEY_ID="panel-http-e2e-key",
         RUNTIME_TICKET_PRIVATE_KEY_FILE=str(private_key_path),
     ):
@@ -246,20 +263,21 @@ def test_real_panel_login_and_plugin_route_issue_authoritative_ide_ticket(
             plugin=workspace_plugin,
             user_id=user.id,
         )
+        from src.tests.base import encrypt_transport_password
         from pytest_django.live_server_helper import LiveServer
 
         live_server = LiveServer("localhost")
         try:
             login_status, login, _headers = _http_json(
                 f"{live_server.url}/api/auth/login",
-                body={"username": user.userName, "password": password},
+                body={"username": user.userName, "encrypted_password": encrypt_transport_password(password)},
             )
             assert login_status == 200
             token = str(login["data"]["access"])
 
             ticket_url = (
                 f"{live_server.url}/api/plugins/training-workspace/projects/"
-                f"{project_id}/workspaces/{workspace_id}/ide-ticket"
+                f"{project_id}/editor/ide-ticket"
             )
             ingress_headers = {
                 "X-Runtime-Ingress-Workspace-Origin": "https://workspaces.example.test",
@@ -277,7 +295,7 @@ def test_real_panel_login_and_plugin_route_issue_authoritative_ide_ticket(
                     token=token,
                     extra_headers=invalid_headers,
                 )
-                assert rejected_status == 502
+                assert rejected_status == 502, rejected_response
                 assert rejected_response["code"] == "training_workspace.protocol_error"
 
             ticket_status, ticket_response, ticket_headers = _http_json(

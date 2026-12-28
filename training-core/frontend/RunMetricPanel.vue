@@ -13,7 +13,7 @@
       </template>
     </v-alert>
     <div v-else-if="!hasMetrics" class="run-metric-panel__empty" data-test="run-metric-empty">
-      <v-icon icon="mdi-chart-line-variant" size="34" class="run-metric-panel__empty-icon" />
+      <StateIllustration name="no-training-metrics" :width="128" />
       <div class="run-metric-panel__empty-title">{{ t('training_core.runMetrics.empty', '暂无指标数据') }}</div>
       <div class="run-metric-panel__empty-hint">
         {{ t('training_core.runMetrics.emptyHint', 'SDK 上报或框架解析的指标会显示在这里') }}
@@ -79,6 +79,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useJobTelemetryStream } from './composables/useJobTelemetryStream.ts'
@@ -474,11 +475,6 @@ function parseMetricsResponse(value: unknown, expectedRunId: string, expectedRan
   min-block-size: 180px;
   padding: 24px 16px;
   text-align: center;
-}
-
-.run-metric-panel__empty-icon {
-  margin-block-end: 2px;
-  color: rgba(var(--v-theme-on-surface), 0.32);
 }
 
 .run-metric-panel__empty-title {

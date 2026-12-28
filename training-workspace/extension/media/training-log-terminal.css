@@ -1,0 +1,13 @@
+/* xterm owns its viewport, selection, wrapping and rendering. */
+.log-box.training-log-terminal {
+  overflow: hidden;
+  min-height: 180px;
+  padding: 8px 10px;
+  white-space: normal;
+  overflow-wrap: normal;
+  resize: vertical;
+}
+.training-log-terminal .xterm { width: 100%; height: 100%; }
+.training-log-terminal .xterm-viewport { overscroll-behavior: contain; }
+.training-log-terminal .xterm-helper-textarea { resize: none; }
+.training-log-terminal .xterm-helper-textarea { min-height: 0; min-width: 0; }

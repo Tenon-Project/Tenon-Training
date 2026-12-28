@@ -78,7 +78,9 @@ def validate(job, body):
             raise ValueError("Invalid package name")
         if kind == "extension" and name.lower() in ("tenon.tenon-workspace-control", "ms-ceintl.vscode-language-pack-zh-hans"):
             raise ValueError("Platform-managed extension cannot be replaced")
-        if version is not None and (type(version) is not str or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_.+~-]{0,127}", version)):
+        pin_pattern = (r"(?:[0-9]+:[0-9][0-9A-Za-z_.+~-]*|[0-9A-Za-z][0-9A-Za-z_.+~-]*)"
+                       if kind == "system" else r"[0-9A-Za-z][0-9A-Za-z_.+~-]*")
+        if version is not None and (type(version) is not str or len(version) > 128 or not re.fullmatch(pin_pattern, version)):
             raise ValueError("Invalid package version")
         key = kind, re.sub(r"[-_.]+", "-", name.lower()) if kind == "pip" else name.lower()
         if key in seen:

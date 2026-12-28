@@ -1,9 +1,16 @@
+import { trainingEndpoints } from './trainingEndpoints.ts'
+
 export function useGuardedArtifactDownload() {
   return async (source: unknown, url: string, kind: 'artifacts' | 'model-versions', id: string): Promise<string> => {
     if (!source || typeof source !== 'object' || !('download_mode' in source) || source.download_mode !== 'guarded_stream') return url
     const canonical = id.toLowerCase().replace(/^([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/, '$1-$2-$3-$4-$5')
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(canonical)) throw new Error('Invalid protected artifact download ticket')
+    if (kind !== 'artifacts' && kind !== 'model-versions') throw new Error('Invalid protected artifact download ticket')
+    const expectedPath = kind === 'artifacts'
+      ? trainingEndpoints.artifacts.guardedDownload(canonical)
+      : trainingEndpoints.modelVersions.guardedDownload(canonical)
     const target = new URL(url, window.location.origin)
-    if (target.origin !== window.location.origin || target.pathname !== `/api/plugins/training-core/${kind}/${canonical}/download` || target.hash || target.username || target.password || [...target.searchParams.keys()].length !== 1 || !target.searchParams.get('download_ticket')) throw new Error('Invalid protected artifact download ticket')
+    if (target.origin !== window.location.origin || target.pathname !== expectedPath || target.hash || target.username || target.password || [...target.searchParams.keys()].length !== 1 || !target.searchParams.get('download_ticket')) throw new Error('Invalid protected artifact download ticket')
     return target.href
   }
 }

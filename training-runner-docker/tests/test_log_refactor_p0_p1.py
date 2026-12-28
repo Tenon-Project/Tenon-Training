@@ -13,6 +13,7 @@ from backend.services.monitor import (
     MonitorContext,
     MonitorDeps,
     STATE_COMPLETED,
+    STATE_FAILED,
     STATE_RUNNING,
     TERMINAL_LOG_GRACE_SECONDS,
     poll_once,
@@ -42,7 +43,7 @@ def _deps(
     )
 
 
-def test_p0_2_running_logs_incomplete_does_not_terminate_container():
+def test_p0_2_running_closed_incomplete_capture_requests_exact_termination():
     events: list = []
     signals: list = []
     ctx = MonitorContext(
@@ -62,10 +63,11 @@ def test_p0_2_running_logs_incomplete_does_not_terminate_container():
     outcome = poll_once(ctx, deps)
     assert outcome["state"] == STATE_RUNNING
     assert outcome["logs_incomplete"] is True
-    assert signals == []
+    assert signals == ["TERM"]
+    assert not outcome["terminal_committed"] and events == []
 
 
-def test_p0_2_completed_zero_exit_with_logs_incomplete_stays_completed():
+def test_p0_2_completed_zero_exit_with_logs_incomplete_is_failed():
     events: list = []
     saved: list = []
     ctx = MonitorContext(
@@ -83,19 +85,19 @@ def test_p0_2_completed_zero_exit_with_logs_incomplete_stays_completed():
         saved=saved,
     )
     outcome = poll_once(ctx, deps)
-    assert outcome["state"] == STATE_COMPLETED
+    assert outcome["state"] == STATE_FAILED
     assert outcome["terminal_committed"] is True
     assert outcome["logs_incomplete"] is True
-    assert saved == [STATE_COMPLETED]
+    assert saved == [STATE_FAILED]
     assert len(events) == 1
     assert events[0][0] == "runner.exec.state_changed"
-    assert events[0][1]["state"] == STATE_COMPLETED
+    assert events[0][1]["state"] == STATE_FAILED
     assert events[0][1]["exit_code"] == 0
     assert events[0][1]["logs_incomplete"] is True
-    assert "failure_type" not in events[0][1]
+    assert events[0][1]["failure_type"] == "logs_incomplete"
 
 
-def test_p0_4_formal_dispatch_terminal_logs_exception_uses_bounded_grace(monkeypatch):
+def test_p0_4_formal_dispatch_terminal_logs_exception_never_forges_capture_closure(monkeypatch):
     events: list = []
     now = [1_000.0]
     monkeypatch.setattr("backend.services.monitor.time.time", lambda: now[0])
@@ -119,24 +121,26 @@ def test_p0_4_formal_dispatch_terminal_logs_exception_uses_bounded_grace(monkeyp
         events=events,
     )
 
-    # Within grace window: defers terminal commit
+    # Unlike the historical gang lane, a formal capture must never infer
+    # a terminal receipt solely from the process exit or elapsed time.
     first = poll_once(ctx, deps)
     assert first["terminal_committed"] is False
-    assert ctx.terminal_log_failed_since_ms == 1_000_000
     assert events == []
-
-    # After grace window: settles cleanly with logs_incomplete=True (no deadlock!)
     now[0] += TERMINAL_LOG_GRACE_SECONDS + 1
     second = poll_once(ctx, deps)
-    assert second["terminal_committed"] is True
-    assert second["state"] == STATE_COMPLETED
-    assert second["logs_incomplete"] is True
-    assert len(events) == 1
+    assert second["terminal_committed"] is False
+    assert events == []
+    # Exact authenticated closure is still required; only then may it settle.
+    deps = _deps(
+        inspect_result={"State": {"Status": "exited", "ExitCode": 0}},
+        logs_fn=lambda *_: {"has_more": False, "capture_closed": True, "logs_incomplete": False},
+        events=events,
+    )
+    assert poll_once(ctx, deps)["terminal_committed"] is True
     assert events[0][1]["state"] == STATE_COMPLETED
-    assert events[0][1]["logs_incomplete"] is True
 
 
-def test_p0_3_missing_redaction_context_continues_monitoring_without_leaking_logs(in_memory_cache):
+def test_p0_3_missing_redaction_context_defers_gang_without_leaking_logs(in_memory_cache):
     state_cache.configure_cache_namespace(in_memory_cache.namespace)
     event_handlers._SECRET_REDACTIONS.clear()
     event_handlers._LOG_REDACTORS.clear()
@@ -191,15 +195,13 @@ def test_p0_3_missing_redaction_context_continues_monitoring_without_leaking_log
     plugin = _GangMissingRedactionPlugin()
     stats = event_handlers.monitor_tick_handler(plugin, {})
 
-    # Must NOT skip poll_once; inspects container and settles terminal state without reading logs
-    assert stats["polled"] == 1
-    assert stats["terminated"] == 1
+    # A missing durable redaction context blocks the entire gang poll,
+    # so it cannot read raw logs or forge a successful terminal event.
+    assert stats["polled"] == 0
+    assert stats["terminated"] == 0
     assert stats["errors"] == 1
-    assert ("container", "inspect") in plugin.docker_calls
-    assert ("container", "logs") not in plugin.docker_calls
-    assert len(plugin.published) == 1
-    assert plugin.published[0][1]["state"] == STATE_COMPLETED
-    assert plugin.published[0][1]["logs_incomplete"] is True
+    assert plugin.docker_calls == [] and plugin.published == []
+    assert handle_id in state_cache.list_active_execs()
 
 
 def test_p0_3_redaction_context_renew_extends_expiry():

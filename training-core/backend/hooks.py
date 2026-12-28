@@ -105,6 +105,24 @@ def _r_scheduler_queue_list(request, *a, **kw):
     from .api.scheduler_facade import list_queue
     return list_queue(request, *a, **kw)
 
+@route(path="queue/telemetry-stream-ticket", methods=["POST"], required_permission="plugin.training-core.training.scheduler.read")
+def _r_queue_telemetry_ticket(request, *a, **kw):
+    from .api.scheduler_facade import get_queue_telemetry_stream_ticket
+    return get_queue_telemetry_stream_ticket(request, *a, **kw)
+
+
+@plugin_api(name="training.queue.user.telemetry.authorized")
+def _api_queue_user_telemetry_authorized(user_id):
+    from .services.queue_realtime_stream import authorize_queue_user_subscription
+    return authorize_queue_user_subscription(user_id)
+
+
+@plugin_api(name="training.queue.admin.telemetry.authorized")
+def _api_queue_admin_telemetry_authorized():
+    from .services.queue_realtime_stream import authorize_queue_admin_subscription
+    return authorize_queue_admin_subscription()
+
+
 @route(path="queue/<uuid:job_id>/priority", methods=["POST"], required_permission="plugin.training-core.training.scheduler.admin")
 def _r_scheduler_queue_priority(request, *a, **kw):
     from .api.scheduler_facade import adjust_queue_priority
@@ -160,6 +178,11 @@ def _r_projects_resource_pool_options(request, *a, **kw):
 def _r_projects_resource_pool_update(request, *a, **kw):
     from .api.projects import update_resource_pool
     return update_resource_pool(request, *a, **kw)
+
+@route(path="projects/<uuid:project_id>/resource-settings", methods=["POST"], required_permission="plugin.training-core.project.admin")
+def _r_projects_resource_settings_update(request, *a, **kw):
+    from .api.projects import update_resource_settings
+    return update_resource_settings(request, *a, **kw)
 
 @route(path="projects/<uuid:project_id>/pool/preview", methods=["POST"], required_permission="plugin.training-core.project.read")
 def _r_projects_pool_preview(request, *a, **kw):
@@ -2118,6 +2141,14 @@ def _managed_repository_reconciler(payload):
     return reconcile(_require_plugin(), payload)
 
 
+@scheduler_job(schedule={'interval_seconds': 300}, id='workspace-storage-metering',
+    task_type='training_core.workspace_storage_metering', payload={}, single_instance=True)
+def _workspace_storage_metering(payload):
+    from . import _require_plugin
+    from .repositories.storage_accounting import StorageAccountingRepository
+    return StorageAccountingRepository(_require_plugin().ctx.data).migrate_workspace_allocations(payload)
+
+
 @scheduler_job(schedule={'interval_seconds': 300}, id='managed-repository-backfill',
     task_type='training_core.managed_repository_backfill', payload={}, single_instance=True)
 def _managed_repository_backfill(payload: dict[str, object]) -> dict[str, int]:
@@ -3294,10 +3325,33 @@ def _audit_over_commit_cleared(): pass
 def _audit_job_settled(): pass
 
 
-@frontend_component(component_type="page", name="TrainingProjectsList", entry="TrainingProjectsList.vue", frontend_version="project-list-v5-activity-status", route="/plugins/training-core/projects", menu_title="训练项目", menu_title_key="navigation.training.projects", menu_icon="mdi-rocket-launch", menu_order=70, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
+@frontend_component(
+    component_type="dashboard",
+    name="PersonalQuotaCard",
+    entry="HostSlots/PersonalQuotaCard.vue",
+    frontend_version="personal-quota-dashboard-v1",
+    title="个人额度",
+    icon="mdi-gauge",
+    required_permission="plugin.training-core.project.read",
+    props={"embedded": True},
+    dashboard={
+        "moduleType": "plugin.training-core.personal-quota",
+        "default_hidden": True,
+        "category": "plugin",
+        "color": "primary",
+        "minW": 4, "minH": 4,
+        "defaultW": 6, "defaultH": 4,
+        "maxW": 12, "maxH": 8,
+        "displayModes": [{"mode": "card", "label": "卡片", "icon": "mdi-card-text-outline"}],
+    },
+)
+def _fe_personal_quota_dashboard(): pass
+
+
+@frontend_component(component_type="page", name="TrainingProjectsList", entry="TrainingProjectsList.vue", frontend_version="project-list-v7-resource-pool-multi", route="/plugins/training-core/projects", menu_title="训练项目", menu_title_key="navigation.training.projects", menu_icon="mdi-rocket-launch", menu_order=70, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
 def _fe_projects_list(): pass
 
-@frontend_component(component_type="page", name="TrainingProjectDetail", entry="TrainingProjectDetail.vue", frontend_version="project-detail-v8-activity-status", route="/plugins/training-core/projects/:projectId", menu_active_route="/plugins/training-core/projects", title="项目详情", icon="mdi-folder-cog", required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingProjectDetail", entry="TrainingProjectDetail.vue", frontend_version="project-detail-v11-resource-pool-multi", route="/plugins/training-core/projects/:projectId", menu_active_route="/plugins/training-core/projects", title="项目详情", icon="mdi-folder-cog", required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"])
 def _fe_project_detail(): pass
 
 @frontend_component(component_type="page", name="TrainingExperimentDetail", entry="TrainingExperimentDetail.vue", frontend_version="experiment-diagnosis-v1", route="/plugins/training-core/experiments/:experimentId", menu_active_route="/plugins/training-core/projects", title="实验详情", icon="mdi-flask", required_permission="plugin.training-core.experiment.read", frontend_dependencies=["vue-router"])
@@ -3344,10 +3398,10 @@ def _fe_dataset_slice(): pass
 @frontend_component(component_type="page", name="TrainingLineageGraph", entry="TrainingLineageGraph.vue", route="/plugins/training-core/projects/:projectId/lineage", menu_active_route="/plugins/training-core/projects", title="数据关联", icon="mdi-graph-outline", required_permission="plugin.training-core.dataset.governance.read", frontend_dependencies=["vue-router"])
 def _fe_lineage_graph(): pass
 
-@frontend_component(component_type="page", name="TrainingUserPools", entry="TrainingUserPools.vue", route="/plugins/training-core/pools/users", menu_title="用户额度", menu_title_key="navigation.training.userQuota", menu_icon="mdi-account-cash", menu_order=97, required_permission="plugin.manage", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core-resources", menu_parent_title="训练资源管理", menu_parent_title_key="navigation.training.resources", menu_parent_icon="mdi-tune-vertical", menu_parent_order=97)
+@frontend_component(component_type="page", name="TrainingUserPools", entry="TrainingUserPools.vue", frontend_version="storage-quota-config-v1", route="/plugins/training-core/pools/users", menu_title="用户额度", menu_title_key="navigation.training.userQuota", menu_icon="mdi-account-cash", menu_order=97, required_permission="plugin.manage", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core-resources", menu_parent_title="训练资源管理", menu_parent_title_key="navigation.training.resources", menu_parent_icon="mdi-tune-vertical", menu_parent_order=97)
 def _fe_user_pools(): pass
 
-@frontend_component(component_type="page", name="TrainingQueueView", entry="TrainingQueueView.vue", frontend_version="queue-presentation-v1", route="/plugins/training-core/queue", menu_title="调度队列", menu_title_key="navigation.training.queue", menu_icon="mdi-format-list-numbered", menu_order=71, required_permission="plugin.training-core.training.scheduler.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
+@frontend_component(component_type="page", name="TrainingQueueView", entry="TrainingQueueView.vue", frontend_version="queue-presentation-v4-sse-acl", route="/plugins/training-core/queue", menu_title="调度队列", menu_title_key="navigation.training.queue", menu_icon="mdi-format-list-numbered", menu_order=71, required_permission="plugin.training-core.training.scheduler.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
 def _fe_queue_view(): pass
 
 @frontend_component(component_type="page", name="TrainingAlerts", entry="TrainingAlerts.vue", frontend_version="alerts-presentation-v2-card-surface", route="/plugins/training-core/alerts", menu_title="告警中心", menu_title_key="navigation.training.alerts", menu_icon="mdi-bell-alert", menu_order=72, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)

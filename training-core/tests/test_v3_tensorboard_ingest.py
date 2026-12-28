@@ -6,6 +6,7 @@ import pytest
 
 from src.plugin_sdk.data import CreateRecord
 from src.plugin_sdk.testing import FakeHost
+from training_core_manifest_utils import declare_fake_guard
 from src.plugin_sdk.testing.fake_host import FakeHostGateway
 
 
@@ -32,7 +33,7 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         "parsed_at": "datetime", "version": "int", "idempotency_key": "str",
         "created_at": "datetime", "updated_at": "datetime",
     }
-    return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
+    return declare_fake_guard(FakeHost(plugin_id="training-core", gateway=gateway), "ProjectDeletionIntent").declare_model(
         "TensorBoardEventFile", fields=event_fields,
         operations=("get", "list", "count", "create", "update"),
         readable_fields=tuple(name for name in event_fields if name not in {"id", "idempotency_key", "created_at", "updated_at"}),

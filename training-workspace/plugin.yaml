@@ -546,6 +546,9 @@ database_models:
       stopped_at:
       - is_null
       - lte
+      expires_at:
+      - is_null
+      - lte
     ordering:
     - id
     max_page_size: 500
@@ -5341,6 +5344,15 @@ docs:
   required_permissions:
   - plugin.training-workspace.workspace.read
 security_matrix:
+- id: training_workspace.expiry_reclaim
+  area: training_workspace
+  surface: 工作区过期与私有卷回收
+  required_permissions:
+  - runtime.connect
+  must_cover:
+  - 私有卷按写入分配空间，保留单卷上限与卷标识校验
+  - 只回收已过期且停止的工作区，拒绝旧版本和活跃实例
+  - 删除回执校验成功后归还额度，保留远端仓库和独立训练快照
 - id: training_workspace.agent_lifecycle
   area: training_workspace
   surface: 工作区运行时租约与卷写入权回收
@@ -5695,3 +5707,39 @@ security_matrix:
   - 连接限流与持续异常分别通知所有者，同一工作区同类提醒十分钟内只发一次，孤立异常仅计入流量统计
   - Prometheus 标签不得包含 workspace、user、repository 等无界身份，插件流量事实不得包含 Host、物理路径、Token 或正文
   - Django 仅校验并路由控制面事件及返回聚合摘要，不代理 IDE、Git、上传下载或 WebSocket 数据流
+- id: training_workspace.recovery_resume_fence
+  area: plugin
+  surface: private editor recovery restart and confirmed storage-accounting lineage
+  required_permissions:
+  - plugin.training-workspace.workspace.write
+  must_cover:
+  - automatic recovery resume requires the same authenticated owner/project/repository session ID and exact workspace version; even a project administrator cannot resume another owner's private editor
+  - only the latest successful system storage-recovery stop and its released placement fence permit resume, never a manual/idle stop, newer lifecycle operation, deleted or substituted session
+  - the exact latest workspace storage generation, allocation, bytes/inodes, measurement time and corresponding delivered usage_publish accounting receipt are required
+  - recovery start revalidates lineage immediately before optimistic-version lifecycle dispatch; a changed confirmation never creates or starts an alternative workspace
+  - the editor re-reads the exact confirmed session after at most one generic 409, without retrying permissions, capacity, quota or repository conflicts or extending the opening deadline
+- id: training_workspace.private_editor_create_lineage
+  area: plugin
+  surface: private editor retained create lineage and storage-safe recreation
+  required_permissions:
+  - plugin.training-workspace.workspace.write
+  must_cover:
+  - new create identities are isolated by exact project, owner and Git repository, and mismatched or missing binding facts fail closed
+  - new identity and name remain deterministic for simultaneous requests; the admission transaction rejects a stale generation and a deleted v2 create replay
+  - retained tombstones and create operations are not hard deleted or reused, and the same repository's central reservation release must be delivered before recreation
+  - a pending release for an unrelated repository does not authorize deletion or block valid creation in the requested repository
+- id: training_workspace.tool_storage_boundary
+  area: plugin
+  surface: quota-backed workspace package and temporary file storage
+  required_permissions:
+  - plugin.training-workspace.workspace.write
+  must_cover:
+  - default package scratch and pip/uv cache resolve inside the existing hard-quota workspace HOME; explicit user paths are preserved
+  - reserved workspace tool directories are opened relative to directory descriptors without following symlinks, require runtime ownership and mode 0700, and never alter other paths
+  - large package download succeeds even with a 1 MiB system tmpfs fallback; installed files remain within the user workspace quota
+  - ZFS /tmp alias pins only the exact quota-backed HOME inode, atomically attaches nosuid,nodev,noexec before container startup and proves propagated and actual mount restrictions
+  - host-only root-private receipt fences workspace, volume, writer epoch, mount ID and inode; stale or mutated receipt and foreign aliases fail closed; interrupted prepare and renamed HOME source clean only the exact host mount
+  - recovery and unsupported backends preserve the original secure tmpfs; preview and normal startup receive workspace temporary paths without exposing credential environment or changing the read-only root and container isolation
+stream_authorization:
+- path: admin/workspaces/telemetry
+  host_superuser: true

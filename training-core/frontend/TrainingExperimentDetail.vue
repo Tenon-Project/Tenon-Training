@@ -94,7 +94,7 @@
             </div>
             <div v-else-if="loading" class="text-body-2 text-medium-emphasis py-4">{{ t('training_core.common.loading', '加载中...') }}</div>
             <div v-else-if="recentJobs.length === 0" class="training-experiment-detail__overview-empty">
-              <v-icon icon="mdi-rocket-outline" size="24" />
+              <StateIllustration name="no-training-jobs" :width="112" />
               <span>{{ t('training_core.experimentDetail.overview.noJobs', '尚无训练任务') }}</span>
               <v-btn v-if="canSubmitJob" size="small" color="primary" variant="tonal" rounded="lg" @click="goSubmit">{{ t('training_core.experimentDetail.actions.submitFirstJob', '提交第一个任务') }}</v-btn>
             </div>
@@ -504,7 +504,7 @@
 
         <div v-if="loading" class="text-center py-6 text-body-2 text-medium-emphasis">{{ t('training_core.common.loading', '加载中...') }}</div>
         <div v-else-if="!loadError && jobs.length === 0" class="training-experiment-detail__empty">
-          <v-icon icon="mdi-rocket-outline" size="40" />
+          <StateIllustration name="no-training-jobs" :width="164" />
           <p class="text-body-2 text-medium-emphasis mt-2 mb-0">{{ t('training_core.experimentDetail.jobs.empty', '还没有训练任务') }}</p>
           <v-btn v-if="canSubmitJob" class="mt-2" size="small" color="primary" prepend-icon="mdi-send" @click="goSubmit">{{ t('training_core.experimentDetail.actions.submitFirstJob', '提交第一个任务') }}</v-btn>
         </div>
@@ -556,6 +556,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import JobStateBadge from './components/JobStateBadge.vue'
@@ -1584,11 +1585,16 @@ onUnmounted(() => { destroyed = true; scopeGeneration++ })
 
 .training-experiment-detail__overview-empty {
   display: flex;
+  justify-content: center;
   align-items: center;
   gap: 10px;
   min-height: 72px;
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
   flex-wrap: wrap;
+}
+
+.training-experiment-detail__overview-empty:has(.state-illustration) {
+  flex-direction: column;
 }
 
 .training-experiment-detail__recent-card { container: experiment-recent / inline-size; }
@@ -1814,8 +1820,6 @@ onUnmounted(() => { destroyed = true; scopeGeneration++ })
   justify-content: space-between;
   gap: 12px;
   padding: 16px;
-  border: 1px dashed rgba(var(--v-border-color), 0.28);
-  border-radius: 8px;
 }
 
 .training-experiment-detail__analysis-grid {
@@ -1896,8 +1900,6 @@ onUnmounted(() => { destroyed = true; scopeGeneration++ })
   flex-direction: column;
   align-items: center;
   padding: 56px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.3);
-  border-radius: 8px;
   text-align: center;
 }
 

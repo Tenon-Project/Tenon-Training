@@ -92,6 +92,20 @@ def _body(confirmed,token=True):
     return value
 
 
+def test_manager_confirmed_stop_requires_current_intent_and_matches_replay_mode(workspace_database,monkeypatch):
+    data,dispatch,access,intents,now,wid,pid,lease,binding,resolve,usage=_intent_setup(workspace_database,monkeypatch)
+    intent=_get(pid,wid)['stop_intent']
+    body=_body(intent)
+    assert _post(pid,wid,{**body,'allow_unsaved':True,'stop_intent':'bad'})[0]==409
+    assert _post(pid,wid,{**{k:v for k,v in body.items() if k!='stop_intent'},'allow_unsaved':True})[0]==409
+    status,result=_post(pid,wid,{**body,'allow_unsaved':True})
+    assert status==202,result
+    record=data.repository('WorkspaceOperation').get(key=RecordKey(body['operation_id']))
+    assert record.fields['request_json']['stop_allow_unsaved'] is True
+    assert _post(pid,wid,body)[0]==409
+    assert _post(pid,wid,{**body,'allow_unsaved':True})[0]==202
+
+
 def test_actual_stop_intent_admits_only_telemetry_drift_and_idempotent_replay(workspace_database,monkeypatch):
     from backend.api.workspaces import get_workspace
     data,dispatch,access,intents,now,wid,pid,lease,binding,resolve,usage=_intent_setup(workspace_database,monkeypatch)
@@ -141,3 +155,25 @@ def test_actual_intent_requires_new_confirmation_for_changed_facts(workspace_dat
     assert status in {409,404}
     if status==409: assert result['code']=='training_workspace.stop_intent_stale'
     assert workspace_database['WorkspaceOperation'].objects.filter(workspace_id=wid,kind='stop').count()==(1 if mutation=='newer' else 0)
+
+
+def test_require_new_stop_confirmation_after_cache_loss(workspace_database, monkeypatch):
+    from hashlib import sha256
+
+    data, dispatch, access, intents, now, wid, pid, lease, binding, resolve, usage = _intent_setup(workspace_database, monkeypatch)
+    confirmed = _get(pid, wid)['stop_intent']
+    lost_digest = sha256(confirmed['token'].encode()).hexdigest()
+    original = intents._cache
+    def get_after_loss(*, key):
+        if key.fields['token_hash'] == lost_digest:
+            return None
+        return original.get(key=key)
+    monkeypatch.setattr(intents, '_cache', SimpleNamespace(add=original.add, get=get_after_loss))
+    status, result = _post(pid, wid, _body(confirmed))
+    assert status == 409 and result['code'] == 'training_workspace.stop_intent_stale'
+    assert workspace_database['WorkspaceOperation'].objects.filter(workspace_id=wid, kind='stop').count() == 0
+    fresh = _get(pid, wid)['stop_intent']
+    assert fresh['token'] != confirmed['token']
+    status, result = _post(pid, wid, _body(fresh))
+    assert status == 202, result
+    assert workspace_database['WorkspaceOperation'].objects.filter(workspace_id=wid, kind='stop').count() == 1

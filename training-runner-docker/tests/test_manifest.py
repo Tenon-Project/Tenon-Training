@@ -62,7 +62,9 @@ def test_manifest_name(manifest):
 
 
 def test_manifest_version(manifest):
-    assert manifest["version"] == "0.1.0"
+    assert manifest["version"] == "0.1.1"
+    from backend.runner import TrainingRunnerDocker
+    assert TrainingRunnerDocker.version == manifest["version"]
 
 
 def test_api_version(manifest):

@@ -507,9 +507,11 @@ def _proxy_target(
         "SM_EGRESS_BPS",
         "SM_EGRESS_MAX_CONNECTIONS",
     }
-    optional = {"SM_EGRESS_HOST_GATEWAY_MAP"}
+    optional = {"SM_EGRESS_HOST_GATEWAY_MAP", "SM_EGRESS_PUBLIC_WEB"}
     if not set(values).issubset(required | optional) or not required.issubset(values):
         raise ValueError("egress proxy limits are incomplete")
+    if values.get("SM_EGRESS_PUBLIC_WEB", "1") != "1":
+        raise ValueError("egress public web flag is invalid")
     gateway_map = values.get("SM_EGRESS_HOST_GATEWAY_MAP", "")
     if gateway_map:
         entries = gateway_map.split(",")

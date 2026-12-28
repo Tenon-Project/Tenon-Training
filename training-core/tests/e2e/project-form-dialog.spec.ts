@@ -106,6 +106,9 @@ test('新建训练项目模态框交互、折叠配置与创建提交流程', as
         return route.fulfill({ status: 404 })
       }
     }
+    if (pathname === '/api/plugins/training-core/pools/me' && method === 'GET') {
+      return route.fulfill(apiData({ is_system_admin: true, configured: true, unlimited: true, remaining_this_cycle: null }))
+    }
     if (pathname === '/api/plugins/training-core/projects' && method === 'GET') {
       return route.fulfill(apiData({ list: sampleProjects, maxPage: 1, currentPage: 1 }))
     }

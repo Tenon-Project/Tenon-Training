@@ -590,7 +590,7 @@ watch(
   font-size: 0.75rem;
   line-height: 1.4;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: none;
 }
 
 .metric-chart-grid__group-pill:hover {
@@ -676,7 +676,7 @@ watch(
   border: 1px solid rgba(var(--v-border-color), 0.15);
   border-radius: 10px;
   background: rgb(var(--v-theme-surface));
-  transition: border-color 0.15s ease;
+  transition: none;
 }
 
 .metric-chart-grid__card:hover {

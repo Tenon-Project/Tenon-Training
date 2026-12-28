@@ -62,6 +62,52 @@ class Plugin:
         self.tasks.append((args, kwargs))
 
 
+def test_worker_notifies_committed_terminal_code_states_without_waiting_for_outbox():
+    from backend.services.managed_repositories import worker
+
+    host, repository, project_id = environment()
+    record, _ = repository.request(request(project_id))
+    plugin = Plugin(host, repository)
+    payload = {'operation_id': record.id, 'generation': 1}
+    states = []
+
+    def on_update(pid, *, kind):
+        assert pid == project_id and kind == 'code'
+        states.append(repository.get(record.id).state)
+        assert any(row['event_type'] == 'training.code_repository.ready'
+                   for row in host.gateway.declared_v3_models['JobOutboxEvent'].rows)
+        assert host.gateway.declared_v3_models['CodeRepository'].rows[0]['status'] == 'active'
+
+    with patch('backend.services.view_realtime_stream.publish_project_update', side_effect=on_update) as publish:
+        worker(plugin, payload)
+        assert not publish.called
+        plugin.ready = True
+        assert worker(plugin, payload)['state'] == 'completed'
+        assert worker(plugin, payload)['state'] == 'skipped'
+    assert states == ['completed']
+
+
+def test_failed_transition_is_committed_even_when_code_notification_fails():
+    from backend.services.managed_repositories import worker
+
+    host, repository, project_id = environment()
+    record, _ = repository.request(request(project_id))
+    plugin = Plugin(host, repository)
+    plugin.error = PluginUnavailableError()
+
+    def notify(pid, *, kind):
+        assert pid == project_id and kind == 'code'
+        assert repository.get(record.id).state == 'failed'
+        assert any(row['event_type'] == 'training.code_repository.failed'
+                   for row in host.gateway.declared_v3_models['JobOutboxEvent'].rows)
+        raise RuntimeError('SSE unavailable')
+
+    with patch('backend.services.view_realtime_stream.publish_project_update', side_effect=notify) as publish:
+        result = worker(plugin, {'operation_id': record.id, 'generation': 1})
+    assert result['state'] == 'failed'
+    publish.assert_called_once_with(project_id, kind='code')
+
+
 def test_worker_creates_pending_metadata_then_waits_for_real_permission_progress():
     from backend.services.managed_repositories import worker
 

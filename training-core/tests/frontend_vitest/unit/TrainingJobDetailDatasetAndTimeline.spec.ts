@@ -289,7 +289,7 @@ describe('paused artifact delivery', () => {
     })
     await flushPromises()
     const alert=wrapper.get('[data-test="job-artifact-publication-paused"]')
-    const retry=alert.findAll('div').find(el=>el.text()==='重新收集')
+    const retry=alert.findAll('div').find(el=>el.text()==='training_core.artifactDelivery.recheckPublication')
     const discard=alert.findAll('div').find(el=>el.text()==='training_core.artifactDelivery.discardUnpublished')
     expect(retry).toBeTruthy();expect(discard).toBeTruthy()
     await retry!.trigger('click');await flushPromises()

@@ -101,6 +101,8 @@ Workspace/epoch 子目录，不开放额外 TCP 端口。该管理卷不保存 W
 
 ### 可选：专用 Linux 硬磁盘容量后端
 
+新建 loop ext4 卷使用稀疏镜像。文件长度表示容量上限，实际磁盘占用包括 ext4 元数据和写入的数据块。可写挂载启用 discard，回收效果取决于底层文件系统和 loop 设备。已有厚制备镜像不会自动打洞。部署时须监控宿主可用空间，薄制备不保证所有卷能同时写满。
+
 1. 使用固定摘要的最新 Agent 作为 `python/workspace_runtime_agent/Dockerfile.loop-ext4`
    的 `AGENT_BASE_IMAGE` 构建参数，构建并发布独立的带 e2fsprogs/util-linux 工具镜像。
    默认命名卷镜像不安装这些工具。
@@ -130,7 +132,7 @@ Workspace/IDE 容器没有 ZFS CLI、/dev/zfs、helper socket 或额外挂载能
 
 * 默认仍为 `named`；切换必须先备份、停写、显式迁移旧卷并确认数据完整，
   不能用修改环境变量的方式接管旧数据。
-* 每卷使用 `refquota` 和等容量 `refreservation`（需实际可用池空间）。
+* 每卷使用 `refquota` 限制容量，`refreservation=none`。历史等额预留在身份、挂载与依赖校验通过后的下次可写挂载或调整容量时解除。
   禁用压缩和 dedup、固定 copies=1 避免物理计费和逻辑文件大小差距被放大。
   原生限额按 ZFS referenced 空间执行，不是文件逻辑字节的严格等价；元数据
   会占空间，触发 EDQUOT 时 reported referenced 可略超 refquota。
@@ -189,19 +191,8 @@ python3 -m workspace_runtime_agent.offline_volume_conversion finalize \
 工具不会自动删除任何旧命名卷。应按实际数据量预留旧卷、候选卷及镜像校验所需空间
 和时间；单个复制操作超时（120 秒）保留源并报告失败，不可视为迁移成功。
 
-`loop_ext4` 及离线迁移需要按目标 Linux 主机实际验收。ARM64 Linux 隔离测试已验证
-真实 ext4 降额、超额拒绝、文件导出/删除、链接与权限保留、ENOSPC；命名卷只读源到
-真实 ext4 的持久日志/撤回/提交算法也已通过隔离测试。x86_64 面板 Linux 的独立临时 ext4 测试也验证了 Host 私有挂载命名空间到 Host 的共享传播、
-非 root Docker 子容器真实 ENOSPC、降额拒绝和恢复后保留数据，以及隔离合成命名卷的
-只读复制、撤回、提交与元数据校验。该面板当前 ZFS 数据根未通过物理分配校验；
-临时外层 ext4 镜像也不是生产的厚预留存储。Agent 容器内实际 loop mount 在该面板
-返回 EBUSY，尚未通过完整 Agent 注册/启动自检。生产应准备可验证物理预留的专用
-后端（例如专用厚预留块设备上的 ext4），并独立验收完整容器挂载传播、主机登记连续性
-和实际数据规模；不要据此直接切换生产。x86_64 训练节点的原生 XFS 临时目录已通过
-32 MiB 全物理预分配、真实 loop ext4/inode 容量、共享挂载传播至非 root Docker 子容器的
-ENOSPC、降额恢复和合成命名卷只读迁移/撤回/提交测试；未对在运行的 GPU 服务进行
-更改，也未启动第二个 Agent 或验证完整 Agent 容器挂载/登记。该节点仍须独立完成完整
-Agent 验收后才能用于生产。
+`loop_ext4` 及离线迁移需要在目标 Linux 主机验证稀疏文件、实际挂载传播、容器内写入上限及删除后的空间回收。
+卷容量上限之和可以超过宿主可用空间，应监控底层存储余量。已有厚制备镜像不会因升级自动缩小。
 
 ### 自动构建镜像仓库
 
@@ -420,3 +411,11 @@ receiving a verified pending marker have a bounded 720-second UI window.
 The Agent performs a bounded pull, without allocating GPU or changing any
 user/project files. A timed-out or canceled operation cannot turn into a
 late start even if an already-authorized shared cache pull finishes.
+
+### ZFS 工作区临时目录与安全生命周期
+
+Linux 5.12+ 的原生 ZFS 工作区、环境预览默认把现有硬配额 Dataset 内 HOME/.tenon-tools/tmp 的独占目录绑定至容器 /tmp。仅原受信宿主 ZFS helper 使用 open_tree / mount_setattr / move_mount：从经 writer fence 验证的目录 FD 克隆，在挂载前原子设置 nosuid,nodev,noexec，绑定到 root-only control/runtime-tmp/<workspace-id>，不增加任何容器权限、可用磁盘或内存额度。Agent 验证传播后的 mountinfo、Dataset 与 inode；仅将该路径传给 Docker，镜像入口再次确认实际 /tmp 的挂载限制及同一 UID/inode。
+
+helper 为每个活动绑定保存 root-only 0600 的 mount ID、device/inode、Dataset/volume/writer 证明。停止、失败恢复及 Agent 重启时先拒绝任何仍活跃或外来的 Dataset mount（包含容器 /tmp），再按精确绑定证明正常解除宿主临时 alias，最后解除 Dataset；用户重命名原临时子目录不会导致误删文件。未知、堆叠或不匹配的 mount/receipt 始终 fail closed，不进行强制、惰性 unmount 或删除用户文件。
+
+此功能要求同步部署宿主 ZFS helper 和 Runtime Agent，不能只换 IDE 镜像；不支持对应内核 syscall 时记录安全 tmpfs fallback，传统 Docker named-volume 和 loop_ext4 后端保留原安全 tmpfs，同时继续使用用户工具的配额内 TMPDIR 默认路径。存储恢复不初始化或绑定该用户工具目录。

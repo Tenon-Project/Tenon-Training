@@ -25,6 +25,7 @@ def _job_payload() -> dict[str, object]:
             "mig_profile": "",
         },
         "node_constraint_json": {"node_uuids": []},
+        "compute_pool_limits": {"cpu_cores_limit": None, "memory_gib_limit": None, "cpu_model": ""},
         "env_preset_version_id": "env-a",
         "entrypoint": "train.py",
         "args": ["--epochs", "1"],
@@ -139,8 +140,8 @@ def test_v3_host_adapter_limits_online_nodes_to_project_resource_pool(monkeypatc
     payload["default_resource_pool_slug"] = "project-pool"
     plugin = SimpleNamespace(
         get_inventory_nodes=lambda: (
-            SimpleNamespace(node_id="node-a", status="online"),
-            SimpleNamespace(node_id="node-outside", status="online"),
+            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+            SimpleNamespace(node_id="node-outside", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
         ),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
@@ -165,6 +166,47 @@ def test_v3_host_adapter_limits_online_nodes_to_project_resource_pool(monkeypatc
     assert scope.allows("node-a", "gpu-0") is not device_only
 
 
+def test_v3_host_adapter_unions_only_bound_enabled_device_pools(monkeypatch) -> None:
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
+
+    _host, repository, _candidate = _waiting_dispatch_fixture()
+    monkeypatch.setattr(
+        SchedulerDataRepository, "get_resource_pool_by_slug",
+        lambda self, slug: SimpleNamespace(id=slug, slug=slug, enabled=slug != "retired"),
+    )
+    monkeypatch.setattr(SchedulerDataRepository, "list_resource_pool_nodes", lambda self, pool_id: ())
+    monkeypatch.setattr(
+        SchedulerDataRepository, "list_resource_pool_devices",
+        lambda self, pool_id: {
+            "p4": (("node-a", "gpu-0", ""),),
+            "v100": (("node-a", "gpu-1", ""),),
+            "retired": (("node-z", "gpu-9", ""),),
+        }[pool_id],
+    )
+    payload = _job_payload()
+    payload["default_resource_pool_slug"] = "p4"
+    payload["default_resource_pool_slugs"] = ["v100", "retired", "p4"]
+    adapter = SchedulerHostAdapterV3(
+        SimpleNamespace(get_inventory_nodes=lambda: (
+            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+            SimpleNamespace(node_id="node-z", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+        )),
+        repository,
+        call_training_core=lambda api_name, **_kwargs: (
+            dict(payload) if api_name == "training.job.get"
+            else {"kind": "docker", "spec_json": {"docker_image": "python:3.13"}}
+        ),
+    )
+    job = adapter.resolve_job("job-a")
+    assert job is not None and job.online_node_uuids == ("node-a",)
+    scope = job.allocation_request().scope
+    assert scope.allows("node-a", "gpu-0")
+    assert scope.allows("node-a", "gpu-1")
+    assert not scope.allows("node-a", "gpu-2")
+    assert not scope.allows("node-z", "gpu-9")
+
+
 def test_v3_host_adapter_waits_when_project_resource_pool_has_no_online_node(monkeypatch) -> None:
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
@@ -187,7 +229,7 @@ def test_v3_host_adapter_waits_when_project_resource_pool_has_no_online_node(mon
     adapter = SchedulerHostAdapterV3(
         SimpleNamespace(
             get_inventory_nodes=lambda: (
-                SimpleNamespace(node_id="node-a", status="online"),
+                SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
             ),
         ),
         repository,
@@ -209,7 +251,7 @@ def test_v3_host_adapter_rejects_blank_gpu_vendor() -> None:
     payload = _job_payload()
     payload["gpu_request_json"]["vendor"] = ""
     plugin = SimpleNamespace(
-        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online"),),
+        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
     adapter = SchedulerHostAdapterV3(
@@ -251,7 +293,7 @@ def test_v3_host_adapter_resolves_uuid_gpu_from_trusted_telemetry_index(monkeypa
         "state": "online",
     })
     plugin = SimpleNamespace(
-        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online"),),
+        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
     monkeypatch.setattr(
@@ -291,7 +333,7 @@ def test_v3_host_adapter_normalizes_declared_empty_working_dir_to_runner_root() 
 
     _host, repository, candidate = _waiting_dispatch_fixture()
     plugin = SimpleNamespace(
-        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online"),),
+        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
     payload = _job_payload()
@@ -323,8 +365,9 @@ def test_v3_host_adapter_rebuilds_core_allocating_state_for_exact_dispatch_repla
 
     _host, repository, _candidate = _waiting_dispatch_fixture()
     plugin = SimpleNamespace(
+        ctx=_host.context(),
         get_inventory_nodes=lambda: (
-            SimpleNamespace(node_id="node-a", status="online"),
+            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
         ),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
@@ -541,7 +584,7 @@ def test_v3_host_adapter_waits_when_constrained_node_is_offline() -> None:
     adapter = SchedulerHostAdapterV3(
         SimpleNamespace(
             get_inventory_nodes=lambda: (
-                SimpleNamespace(node_id="node-a", status="online"),
+                SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
             ),
         ),
         repository,

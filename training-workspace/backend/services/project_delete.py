@@ -459,7 +459,6 @@ def reclaim_recovery_points(workspace, operation, *, plugin=None, delete_recover
         from ..api._helpers import plugin_service
         plugin = plugin_service()
     delete = delete_recovery or workspace_runtime_host(plugin).delete_recovery_point
-    from ..repositories.maintenance import WorkspaceMaintenanceRepository
     data = plugin.ctx.data
     workspace_id = _uuid(workspace["id"])
     request_scope = _normalized_request(operation["request_json"]["approved_project_delete"])
@@ -469,6 +468,21 @@ def reclaim_recovery_points(workspace, operation, *, plugin=None, delete_recover
     approved = {point["id"]: point["version"] for point in item["recovery_points"]}
     if any(str(row.key.id) not in approved for row in _recovery_rows(data, workspace_id)):
         raise WorkspaceConflictError("workspace recovery scope changed after approval")
+    _delete_points(data, workspace, approved, delete)
+
+
+def reclaim_private_recovery_points(workspace, *, data, delete_recovery):
+    workspace_id = _uuid(workspace["id"])
+    if (workspace["state"] != "deleting" or workspace["desired_state"] != "deleted"
+            or workspace["volume_ref"] != f"workspace-volume://{workspace_id}"):
+        raise WorkspaceConflictError("workspace recovery deletion scope differs")
+    versions = {str(row.key.id): row.version for row in _recovery_rows(data, workspace_id)}
+    _delete_points(data, workspace, versions, delete_recovery)
+
+
+def _delete_points(data, workspace, approved, delete):
+    from ..repositories.maintenance import WorkspaceMaintenanceRepository
+    workspace_id = _uuid(workspace["id"])
     for recovery_id, approved_version in approved.items():
         with data.transaction() as transaction:
             repository = transaction.repository("WorkspaceRecoveryPoint")

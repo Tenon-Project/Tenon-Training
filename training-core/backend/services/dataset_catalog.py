@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import has_optional_member, read_optional_member
 from datetime import datetime, timezone
 from typing import Iterable
 
@@ -62,7 +63,7 @@ def _fields(row) -> dict[str, object]:
     Returns:
         字段字典。
     """
-    return getattr(row, 'fields', {}) or {}
+    return read_optional_member(row, lambda member: member.fields, {}) or {}
 
 
 def _record_id(row) -> str:
@@ -74,8 +75,8 @@ def _record_id(row) -> str:
     Returns:
         主键字符串。
     """
-    key = getattr(row, 'key', None)
-    return str(getattr(key, 'id', '') or '')
+    key = read_optional_member(row, lambda member: member.key, None)
+    return str(read_optional_member(key, lambda member: member.id, '') or '')
 
 
 def _require_member(actor: ActorContext, project_id: str) -> None:
@@ -125,7 +126,7 @@ def _iso(value: object) -> str | None:
     """
     if value in (None, ''):
         return None
-    if hasattr(value, 'isoformat'):
+    if has_optional_member(value, lambda member: member.isoformat):
         return value.isoformat()
     text = str(value).strip()
     return text or None

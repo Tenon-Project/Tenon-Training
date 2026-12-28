@@ -905,6 +905,18 @@ def test_v3_lifecycle_stop_and_delete_release_runtime_facts_and_grants() -> None
         expected_version=stopping["workspace"]["version"],
         result={"runtime_absent": True, "forced_with_unsaved_risk": False},
     )
+    models["WorkspaceOperation"].rows.append({
+        "id": str(uuid4()), "workspace_id": workspace_id, "kind": "submit_training",
+        "state": "running", "version": 1, "idempotency_key": "runtime-submit:release",
+    })
+    with pytest.raises(ValueError, match="训练提交尚未完成"):
+        service.request_delete(
+            workspace_id=workspace_id, project_id=project_id, actor_user_id=7,
+            expected_version=stopped["workspace"]["version"], operation_id=str(uuid4()),
+            idempotency_key="workspace-delete:release",
+        )
+    models = host.gateway.declared_v3_models
+    models["WorkspaceOperation"].rows[-1]["state"] = "succeeded"
     deleting = service.request_delete(
         workspace_id=workspace_id, project_id=project_id, actor_user_id=7,
         expected_version=stopped["workspace"]["version"], operation_id=str(uuid4()),
@@ -1127,19 +1139,20 @@ def test_v3_lifecycle_create_committed_reserve_keeps_conflict_even_after_delete(
     assert models["WorkspaceReservation"].rows[0]["storage_reservation_id"] == reservation_id
 
 
-def test_quota_create_failure_remains_terminal_no_dispatch_and_idempotent_replay():
+@pytest.mark.parametrize("unconfigured", (False, True))
+def test_quota_create_failure_remains_terminal_no_dispatch_and_idempotent_replay(unconfigured):
     from backend.repositories import WorkspaceLifecycleRepository, WorkspaceStorageAccountingRepository
-    from backend.exceptions import WorkspaceStorageQuotaExceeded
+    from backend.exceptions import WorkspaceStorageQuotaExceeded, WorkspaceStorageQuotaUnconfigured
     from backend.services.lifecycle import WorkspaceLifecycleService
     from backend.services.storage_accounting import WorkspaceStorageAccountingService
-    from src.plugin_sdk.errors import PluginQuotaError
+    from src.plugin_sdk.errors import PluginQuotaError, PluginQuotaUnconfiguredError
 
     host = _host()
     now = datetime(2026, 7, 17, 10, tzinfo=timezone.utc)
     calls = []
     def reject(*args):
         calls.append(args)
-        raise PluginQuotaError("target plugin call failed: do not expose private trace")
+        raise (PluginQuotaUnconfiguredError if unconfigured else PluginQuotaError)("target plugin call failed: do not expose private trace")
     accounting = WorkspaceStorageAccountingService(WorkspaceStorageAccountingRepository(host.context().data),
         reserve=reject, commit=lambda *_: pytest.fail("must not commit"), release=lambda *_: {},
         publish=lambda *_: {}, summary=lambda *_: {}, clock=lambda: now)
@@ -1147,13 +1160,13 @@ def test_quota_create_failure_remains_terminal_no_dispatch_and_idempotent_replay
         lambda *_: pytest.fail("must not dispatch failed workspace"), clock=lambda: now, storage_accounting=accounting)
     payload = _create_payload(now)
     for _ in range(2):
-        with pytest.raises(WorkspaceStorageQuotaExceeded) as error:
+        with pytest.raises(WorkspaceStorageQuotaUnconfigured if unconfigured else WorkspaceStorageQuotaExceeded) as error:
             service.create(payload)
         assert error.value.details == {"requested_bytes": payload["disk_bytes"]}
     assert len(calls) == 1
     operation = host.gateway.declared_v3_models["WorkspaceOperation"].rows[0]
     workspace = host.gateway.declared_v3_models["Workspace"].rows[0]
-    assert operation["state"] == "failed" and operation["error_code"] == "storage_quota_exceeded"
+    assert operation["state"] == "failed" and operation["error_code"] == ("storage_quota_unconfigured" if unconfigured else "storage_quota_exceeded")
     assert workspace["state"] == "failed" and workspace["desired_state"] == "deleted"
     assert "private trace" not in operation["error_message"]
     assert not host.gateway.declared_v3_models["WorkspaceStorageAccountingOutbox"].rows

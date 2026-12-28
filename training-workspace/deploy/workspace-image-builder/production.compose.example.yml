@@ -43,7 +43,9 @@ services:
     environment:
       WORKSPACE_PACKAGE_PROXY_BIND: 172.31.240.3
       WORKSPACE_PACKAGE_PROXY_PROFILE: packages
-      WORKSPACE_PACKAGE_PROXY_HOSTS: pypi.org,files.pythonhosted.org,packages.wolfi.dev,registry.npmjs.org,open-vsx.org
+      # Opt in to Ubuntu system packages by adding only archive.ubuntu.com,
+      # security.ubuntu.com,ports.ubuntu.com to this operator-controlled set.
+      WORKSPACE_PACKAGE_PROXY_HOSTS: ${WORKSPACE_PACKAGE_PROXY_HOSTS:-pypi.org,files.pythonhosted.org,packages.wolfi.dev,registry.npmjs.org,open-vsx.org}
     networks:
       exec: {ipv4_address: 172.31.240.3}
       egress: {}
@@ -65,7 +67,7 @@ services:
     memswap_limit: 3g
     pids_limit: 256
     security_opt: ["seccomp=unconfined","apparmor=unconfined","systempaths=unconfined"]
-    command: ["--config","/run/buildkit-pki/buildkitd.toml","--addr","tcp://0.0.0.0:1234","--tlscacert","/run/buildkit-pki/ca.pem","--tlscert","/run/buildkit-pki/cert.pem","--tlskey","/run/buildkit-pki/key.pem","--oci-worker-snapshotter=native"]
+    command: ["--config","/run/buildkit-pki/buildkitd.toml","--addr","tcp://0.0.0.0:1234","--tlscacert","/run/buildkit-pki/ca.pem","--tlscert","/run/buildkit-pki/cert.pem","--tlskey","/run/buildkit-pki/key.pem","--oci-worker-snapshotter=overlayfs"]
     volumes: ["${ROOT}/config/runner:/run/buildkit-pki:ro","${ROOT}/runner:/home/user/.local/share/buildkit"]
     networks: [exec]
   workspace-builder:

@@ -565,3 +565,110 @@ async def test_close_path_error_does_not_leak_egress_admission_slot():
     await proxy.handle(BrokenRequestReader(), BrokenCloseWriter())
     await proxy.handle(BrokenRequestReader(), BrokenCloseWriter())
     assert proxy._active == 0
+
+
+def _public_policy(**overrides):
+    from workspace_runtime_agent.egress_proxy import EgressPolicy
+    return EgressPolicy.from_environment({
+        "SM_EGRESS_ALLOWED_HOSTS": "192.168.1.112",
+        "SM_EGRESS_ALLOWED_PORTS": "18443,2222",
+        "SM_EGRESS_RAW_CONNECT_TARGETS": "192.168.1.112:2222",
+        "SM_EGRESS_BPS": "10485760",
+        "SM_EGRESS_MAX_CONNECTIONS": "64",
+        "SM_EGRESS_PUBLIC_WEB": "1",
+        **overrides,
+    })
+
+
+def test_public_web_grant_is_separate_from_existing_precise_internal_allowlist():
+    from workspace_runtime_agent.egress_proxy import EgressRejected, parse_connect_request
+
+    def connect(host, port, policy):
+        return parse_connect_request(
+            f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode(), policy
+        )
+
+    policy = _public_policy()
+    for hostname in ("open-vsx.org", "openvsx.eclipsecontent.org", "www.python.org"):
+        assert connect(hostname, 443, policy).public_web
+        assert not connect(hostname, 443, policy).raw_tunnel
+    assert connect("192.168.1.112", 2222, policy).raw_tunnel
+    assert not connect("192.168.1.112", 18443, policy).public_web
+    for host, port in (
+        ("192.168.1.112", 443), ("open-vsx.org", 2222), ("open-vsx.org", 18443),
+        ("169.254.169.254", 443), ("127.0.0.1", 443), ("8.8.8.8", 443),
+        ("metadata.google.internal", 443), ("x.localhost", 443), ("localhost", 443),
+    ):
+        with pytest.raises(EgressRejected):
+            connect(host, port, policy)
+    with pytest.raises(EgressRejected):
+        connect("open-vsx.org", 443, _public_policy(SM_EGRESS_PUBLIC_WEB=""))
+    with pytest.raises(ValueError):
+        _public_policy(SM_EGRESS_MODE="egress_only")
+    with pytest.raises(ValueError):
+        _public_policy(SM_EGRESS_PUBLIC_WEB="*")
+    with pytest.raises(ValueError):
+        _public_policy(SM_EGRESS_ALLOWED_HOSTS="", SM_EGRESS_ALLOWED_PORTS="", SM_EGRESS_RAW_CONNECT_TARGETS="")
+
+
+def test_public_plaintext_http_is_one_bodyless_request_without_upgrade():
+    from workspace_runtime_agent.egress_proxy import EgressRejected, parse_forward_request
+    policy = _public_policy()
+    result = parse_forward_request(b"GET http://example.com/path?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n", policy)
+    assert result.public_web and result.port == 80
+    assert result.request.startswith(b"GET /path?q=1 HTTP/1.1\r\n")
+    for request in (
+        b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nHost: other.com\r\n\r\n",
+        b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+        b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\n",
+        b"GET http://example.com:0/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET http://169.254.169.254/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
+        b"GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\n\r\n",
+    ):
+        with pytest.raises(EgressRejected):
+            parse_forward_request(request, policy)
+    with pytest.raises(EgressRejected):
+        parse_forward_request(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", _public_policy(SM_EGRESS_PUBLIC_WEB=""))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_ip", ["127.0.0.1", "169.254.169.254", "192.168.1.1", "10.0.0.1", "100.64.0.1",
+                                       "224.0.0.1", "168.63.129.16", "::1", "::ffff:10.0.0.1", "fc00::1", "fe80::1", "64:ff9b::a00:1"])
+async def test_public_web_dns_mixed_answers_rejected_before_connection(monkeypatch, bad_ip):
+    import socket
+    from workspace_runtime_agent.egress_proxy import EgressRejected, _open_public_web_connection
+
+    async def resolve(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 443)),
+                (socket.AF_INET6 if ":" in bad_ip else socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (bad_ip, 443))]
+
+    async def connect(*args, **kwargs):
+        pytest.fail("mixed public/private DNS must not open any upstream connection")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    with pytest.raises(EgressRejected, match="non-public"):
+        await _open_public_web_connection("example.com", 443)
+
+
+@pytest.mark.asyncio
+async def test_public_web_connection_pins_resolved_numeric_ip(monkeypatch):
+    import socket
+    from workspace_runtime_agent.egress_proxy import _open_public_web_connection
+    lookups, connections = [], []
+
+    async def resolve(host, port, **kwargs):
+        lookups.append((host, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", port))]
+
+    async def connect(host, port, **kwargs):
+        connections.append((host, port, kwargs))
+        return ("reader", "writer")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    assert await _open_public_web_connection("example.com", 443) == ("reader", "writer")
+    assert lookups == [("example.com", 443)]
+    assert connections == [("8.8.8.8", 443, {"family": socket.AF_INET, "flags": socket.AI_NUMERICHOST | socket.AI_NUMERICSERV})]

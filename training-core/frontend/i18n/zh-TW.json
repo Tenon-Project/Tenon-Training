@@ -1,5 +1,20 @@
 {
   "training_core": {
+    "personalQuota": {
+      "title": "個人額度",
+      "period": "本月 GPU·小時用量",
+      "refresh": "重新整理",
+      "loading": "正在載入個人額度…",
+      "loadFailed": "無法載入個人額度，請重新整理後再試。",
+      "total": "每月總額度",
+      "used": "已使用",
+      "reserved": "預留中",
+      "remaining": "剩餘額度",
+      "unlimited": "不限",
+      "unit": "GPU·小時",
+      "unconfigured": "個人額度尚未設定，目前可用額度為 0。",
+      "overQuota": "已使用與預留額度超過每月總額度。"
+    },
     "jobDelete": {
       "action": "永久刪除任務",
       "title": "永久刪除這個任務？",
@@ -51,7 +66,9 @@
     "artifactDelivery": {
       "discardUnpublished": "放棄未上傳產物",
       "discardConfirm": "通過安全審批後，永久放棄未完成上傳的產物並刪除節點原始檔案，不可撤銷。",
-      "publicationPaused": "產物上傳已暫停，系統已停止自動回收。",
+      "publicationPaused": "產物尚未完成上傳，已暫停自動回收。",
+      "recheckPublication": "重新驗證",
+      "pauseReasons": {"source_missing": "節點未找到原始產物。可恢復檔案後重新驗證。", "runtime_metadata_missing": "節點缺少執行記錄，無法驗證原始產物。", "output_not_verified": "必要產物尚未驗證，請核對輸出。"},
       "requiredFailed": "必需產物收集失敗，請核對輸出目錄",
       "outputs": "釋出產物",
       "inputs": "接收產物",
@@ -301,6 +318,7 @@
       "dispatching": "派發中",
       "running": "執行中",
       "finalizing": "收尾中",
+      "artifactCollectionPaused": "產物收集暫停",
       "completed": "已完成",
       "failed": "失敗",
       "cancelled": "已取消",
@@ -512,7 +530,7 @@
         "description": "描述",
         "owner": "所有者",
         "defaultImage": "預設環境",
-        "defaultPool": "預設資源池",
+        "defaultPool": "資源池",
         "status": "狀態",
         "updatedAt": "更新時間",
         "memberCount": "成員數",
@@ -580,10 +598,11 @@
         "nextPage": "下一頁",
         "pageInfo": "{page} / {total}"
       },
-      "noDefaultPool": "未繫結預設資源集區",
+      "noDefaultPool": "未綁定資源池",
       "noDescription": "暫無專案描述"
     },
     "projectForm": {
+      "quotaAdminOnly": "專案初始額度為 0，由系統管理員分配後才能提交訓練任務。",
       "title": "新建訓練專案",
       "subtitle": "配置專案基礎資訊、資源配額與預設執行引數。",
       "sections": {
@@ -824,19 +843,20 @@
         "delete": "刪除"
       },
       "resourcePool": {
-        "title": "預設資源池",
-        "subtitle": "選擇訓練任務預設使用的資源池。",
-        "field": "資源池",
-        "unset": "未繫結資源池",
+        "title": "專案資源池",
+        "subtitle": "選擇專案訓練任務可使用的資源池（可複選）。",
+        "field": "資源池（可複選）",
+        "unset": "未綁定資源池",
         "save": "儲存資源池",
         "empty": "當前沒有可繫結的資源池，請先在訓練排程中配置資源池。",
         "messages": {
-          "saved": "預設資源池已儲存"
+          "saved": "資源池已儲存"
         },
         "errors": {
           "loadFailed": "資源池列表載入失敗，請稍後重試",
-          "saveFailed": "預設資源池未儲存，請重試。"
+          "saveFailed": "資源池未儲存，請重試。"
         },
+        "selectionInvalid": "資源池選擇無效或超過數量上限。",
         "currentBinding": "當前繫結"
       },
       "experiments": {
@@ -991,8 +1011,8 @@
         "ariaLabel": "專案概覽",
         "cardsAria": "專案最新資訊",
         "resourcePoolWarning": {
-          "title": "未配置預設資源池",
-          "description": "當前專案未配置預設資源池，提交訓練任務時需要手動選擇資源。",
+          "title": "未設定專案資源池",
+          "description": "目前專案未綁定資源池，送出訓練任務時可依權限選擇資源。",
           "configure": "配置資源池"
         },
         "identity": {
@@ -1109,7 +1129,11 @@
         "notifications": "通知偏好",
         "integrations": "整合與憑據",
         "unsavedTitle": "放棄未儲存的修改？",
-        "unsavedDescription": "離開當前設定後，未儲存的通知偏好修改將丟失。"
+        "unsavedDescription": "離開目前設定後，未儲存的修改將遺失。",
+        "confirmResources": "確認儲存資源與調度設定",
+        "invalidResources": "請檢查設定中的錯誤後再儲存。",
+        "resourcesSaved": "資源與調度設定已儲存",
+        "resourcesSaveFailed": "儲存失敗，修改仍保留，請檢查後重試。"
       },
       "secrets": {
         "title": "專案金鑰",
@@ -2092,7 +2116,16 @@
       "budget": {
         "estimated": "預估消耗",
         "projectRemaining": "專案剩餘",
-        "userRemaining": "個人剩餘"
+        "userRemaining": "個人剩餘",
+        "title": "額度檢查",
+        "checking": "正在檢查專案額度，請稍候",
+        "checkFailed": "無法檢查專案額度，請重試。",
+        "projectInsufficient": "專案額度不足：需 {estimated} GPU·h，剩餘 {remaining} GPU·h。",
+        "projectOverCommitted": "專案額度已超額，請先調整專案額度。",
+        "sourceMissing": "專案額度來源使用者尚未設定資源池，請聯絡管理員。",
+        "userInsufficient": "額度來源使用者剩餘 GPU 卡時不足，請聯絡管理員。",
+        "editProject": "調整專案額度",
+        "sourceRemaining": "額度來源剩餘"
       },
       "retry": {
         "infrastructure": "基礎設施失敗自動重試",
@@ -3323,6 +3356,12 @@
       }
     },
     "projectPool": {
+      "projectQuotaTitle": "專案額度（GPU·小時）",
+      "budgetSourceRemaining": "額度歸屬人本週期剩餘額度（GPU·小時）",
+      "personalRemaining": "個人本週期剩餘額度（GPU·小時）",
+      "quotaUnlimited": "無限制",
+      "quotaUnconfigured": "未設定",
+      "adminOnly": "專案額度僅系統管理員可調整。",
       "transfer": {
         "title": "轉移額度歸屬",
         "member": "新額度歸屬成員",
@@ -3342,6 +3381,8 @@
         "cleared": "新配額可覆蓋已用 + 預留，將解除超額狀態。"
       },
       "metrics": {
+        "total": "總額度",
+        "remainingExplicit": "剩餘額度",
         "ariaLabel": "資源池用量",
         "used": "已使用",
         "reserved": "預留中",
@@ -3413,6 +3454,7 @@
         "cpuModelLimit": "處理器型號",
         "memoryGbLimit": "記憶體上限 (GB)",
         "storageGbLimit": "儲存上限 (GB)",
+        "storageGbLimitUnconfigured": "未設定（無法建立工作區）",
         "runnerKindLimit": "Runner 型別限制",
         "runnerAny": "不限制",
         "runnerDocker": "Docker",
@@ -3439,6 +3481,7 @@
       "empty": "暫無排程佇列條目",
       "emptyFiltered": "沒有符合當前篩選條件的佇列條目",
       "jobFallback": "未命名訓練任務",
+      "restrictedJob": "訓練任務",
       "filters": {
         "label": "佇列篩選",
         "search": "搜尋任務入口點或專案",
@@ -3515,6 +3558,11 @@
         "nodeCount": "{count} 個節點",
         "visibleCapacity": "可見 GPU 容量",
         "capacityLegend": "空閒 / 總數",
+        "gpuMemoryPerCard": "{memory} GB/卡",
+        "capacityUnspecifiedModel": "{vendor}（型號未提供）",
+        "finalizingReleased": "訓練程序已退出，運算資源已釋放，正在完成產物交付與結算",
+        "finalizingWaiting": "訓練程序已退出，正在完成產物交付與結算",
+        "artifactPaused": "產物收集暫停，等待恢復",
         "noPools": "暫無可見資源池",
         "events": "事件軌跡",
         "event": "佇列事件",
@@ -5583,6 +5631,7 @@
         "copyFailed": "複製失敗，請在編輯器中選擇草稿並複製。"
       },
       "actions": {
+        "inferenceSource": "AI 模型來源",
         "edit": "線上編輯",
         "refresh": "重新整理",
         "retry": "重試",
@@ -5640,7 +5689,7 @@
       },
       "empty": {
         "autoProvisionTitle": "程式碼倉庫正在自動準備",
-        "autoProvisionDescription": "程式碼倉庫隨專案自動建立，稍後重新整理即可瀏覽分支、提交與檔案；長時間未就緒可在「建立記錄」中檢視原因。"
+        "autoProvisionDescription": "程式碼倉庫就緒後將自動顯示程式碼。"
       },
       "hints": {
         "provisioningDescription": "程式碼倉庫正在建立中，完成後即可瀏覽分支與提交。"

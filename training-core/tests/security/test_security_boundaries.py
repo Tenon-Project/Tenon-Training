@@ -184,6 +184,8 @@ def test_project_reader_can_view_own_pool_without_management_permission():
     assert missing_data['reserved_this_cycle'] == '0'
     assert missing_data['remaining_this_cycle'] == '0'
     assert missing_data['unlimited'] is False
+    assert missing_data['configured'] is False
+    assert missing_data['is_system_admin'] is False
 
     F.make_user_pool(user_id=user.id, total='10', used='2', reserved='3')
     resp = get_with_token(Client(), '/api/plugins/training-core/pools/me', token=token)
@@ -196,6 +198,40 @@ def test_project_reader_can_view_own_pool_without_management_permission():
     assert data['reserved_this_cycle'] == '3.000000'
     assert data['remaining_this_cycle'] == '5.000000'
     assert data['unlimited'] is False
+    assert data['configured'] is True
+    assert data['is_system_admin'] is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_pools_me_refuses_target_user_and_reports_unlimited_only_when_configured():
+    reader, token = bootstrap_plain_user(username='sb-pool-self-unlimited')
+    _grant_plugin_permissions(
+        reader,
+        role_key='training_project_reader_pool_self_unlimited',
+        permissions=('plugin.training-core.project.read',),
+    )
+    admin, admin_token = bootstrap_super_admin(username='sb-pool-self-admin')
+    F.make_user_pool(user_id=reader.id, total=None, used='2', reserved='3')
+    F.make_user_pool(user_id=admin.id, total='10', used='1', reserved='2')
+    own = get_with_token(Client(), '/api/plugins/training-core/pools/me', token=token)
+    assert own.status_code == 200, own.content
+    data = own.json()['data']
+    assert data['user_id'] == reader.id
+    assert data['configured'] is True
+    assert data['unlimited'] is True
+    assert data['total_gpu_hours_per_month'] is None
+    assert data['remaining_this_cycle'] is None
+    assert data['used_this_cycle'] == '2.000000'
+    assert data['reserved_this_cycle'] == '3.000000'
+    assert data['is_system_admin'] is False
+    forged = get_with_token(Client(), f'/api/plugins/training-core/pools/me?user_id={admin.id}', token=token)
+    assert forged.status_code == 400, forged.content
+    admin_own = get_with_token(Client(), '/api/plugins/training-core/pools/me', token=admin_token)
+    assert admin_own.status_code == 200, admin_own.content
+    assert admin_own.json()['data']['user_id'] == admin.id
+    assert admin_own.json()['data']['is_system_admin'] is True
+    admin_forged = get_with_token(Client(), f'/api/plugins/training-core/pools/me?user_id={reader.id}', token=admin_token)
+    assert admin_forged.status_code == 400, admin_forged.content
 
 
 @pytest.mark.django_db(transaction=True)
@@ -572,7 +608,13 @@ def test_artifact_download_url_rejects_unknown_fields_and_deleted_artifacts():
         assert unknown_resp.json()['code'] == 'training.unknown_fields'
 
         delete_resp = post_json(Client(), f'/api/plugins/training-core/artifacts/{artifact.id}/delete', {}, token=token)
-        assert delete_resp.status_code == 200, delete_resp.content
+        assert delete_resp.status_code == 409, delete_resp.content
+        assert delete_resp.json()['code'] == 'training.conflict'
+        artifact.refresh_from_db()
+        assert artifact.deleted is False
+        # A task-level guarded cleanup can leave a tombstone. Seed that state directly
+        # to test that download authorization rejects it without reintroducing standalone deletion.
+        F.get_model('TrainingArtifact').objects.filter(pk=artifact.pk).update(deleted=True)
 
         deleted_resp = post_json(
             Client(),

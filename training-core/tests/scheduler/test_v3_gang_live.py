@@ -24,6 +24,7 @@ def _job(job_id: str) -> dict[str, object]:
         "runner_kind": "docker",
         "gpu_request_json": {"count": 1, "vendor": "nvidia", "min_memory_gb": 1},
         "node_constraint_json": {"node_uuids": ["node-a", "node-b"]},
+        "compute_pool_limits": {"cpu_cores_limit": 4, "memory_gib_limit": 8, "cpu_model": "Example CPU"},
         "env_preset_version_spec": {"kind": "docker", "docker_image": "python:3.13"},
         "entrypoint": "train.py",
         "args": [],
@@ -92,8 +93,8 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
         return call_plugin_api(plugin_id, api_name, payload)
 
     node_summaries = (
-        NodeSummary(node_id="node-a", name="node-a", status="online"),
-        NodeSummary(node_id="node-b", name="node-b", status="online"),
+        NodeSummary(node_id="node-a", name="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+        NodeSummary(node_id="node-b", name="node-b", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
     )
     node_details = {
         "node-a": NodeDetail(
@@ -171,6 +172,7 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
         assert stats["dispatched"] == 0
         assert not launches
         assert not repository.list_active_gpu_allocations()
+        assert repository.reserved_compute(job_id) == {}
         assert job_state["state"] == "failed"
         assert repository.get_queue_entry_by_job(job_id).state == "done"
         return
@@ -204,3 +206,5 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
         f"sm-training-{entry.gang_id}-0",
     }
     assert repository.list_active_gpu_allocations() and len(repository.list_active_gpu_allocations()) == 2
+    from backend.scheduler.compute_resources import ComputeResources
+    assert repository.reserved_compute(job_id) == {node: ComputeResources(4, 8 * 1024**3) for node in ("node-a", "node-b")}

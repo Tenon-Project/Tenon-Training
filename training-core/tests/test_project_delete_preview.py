@@ -114,6 +114,41 @@ def test_preview_read_only_scope_and_stale_review_rejected(monkeypatch):
     assert _body(get_with_token(client, url, token=token))["deletion_state"] == "failed"
 
 
+def test_request_new_project_delete_preview_after_cache_loss(monkeypatch):
+    from src.apps.plugin.core.plugin_cache import PluginCacheGateway, cache
+
+    _configure(monkeypatch)
+    owner, token, _, _, _ = _users()
+    project = F.make_project(owner_user_id=owner.id)
+    captured = set()
+    original = PluginCacheGateway._canonical_key
+
+    def capture_key(gateway, grant, request):
+        key = original(gateway, grant, request)
+        if gateway._plugin_id == "training-core" and grant.name == "project_delete_preview":
+            captured.add(key)
+        return key
+
+    monkeypatch.setattr(PluginCacheGateway, "_canonical_key", capture_key)
+    url = f"/api/plugins/training-core/projects/{project.id}"
+    client = Client()
+    confirmed = _body(get_with_token(client, url + "/delete-preview", token=token))
+    assert len(captured) == 1
+    key = captured.pop()
+    assert cache.get(key) is not None
+    cache.delete(key)
+    assert cache.get(key) is None
+    rejected = post_json(client, url + "/delete", {"preview_token": confirmed["preview_token"]}, token=token)
+    assert rejected.status_code == 409
+    assert not F.get_model("ProjectDeletionIntent").objects.filter(project_id=project.id).exists()
+    assert type(project).objects.filter(pk=project.pk).exists()
+    # Reissue a verified preview rather than using the lost cached fact.
+    renewed = _body(get_with_token(client, url + "/delete-preview", token=token))
+    accepted = post_json(client, url + "/delete", {"preview_token": renewed["preview_token"]}, token=token)
+    assert accepted.status_code in {200, 202}, accepted.content
+    assert F.get_model("ProjectDeletionIntent").objects.filter(project_id=project.id).count() == 1
+
+
 def test_approved_preview_runs_pure_assets_in_background(monkeypatch):
     plugin = _configure(monkeypatch)
     owner, token, reviewer, outsider, outsider_token = _users()
@@ -154,6 +189,7 @@ def test_approved_preview_runs_pure_assets_in_background(monkeypatch):
     assert _body(get_with_token(client, status_url, token=token))["state"] == "deleted"
 
 
+@pytest.mark.postgresql
 def test_progress_additive_database_default_allows_previous_release_insert():
     from django.db import connection
     Intent = F.get_model("ProjectDeletionIntent")

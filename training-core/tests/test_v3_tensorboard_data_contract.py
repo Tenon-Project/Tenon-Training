@@ -13,7 +13,9 @@ def test_tensorboard_live_v3_access_contract_compiles_with_exact_grants() -> Non
     grants = {grant.name: grant for grant in contract.plugin_models}
 
     event = grants["TensorBoardEventFile"]
-    assert event.operations == frozenset({"get", "list", "count", "create", "update"})
+    # Approved project/experiment reclamation removes only the owned event rows.
+    # test_actual_reference_writer_fences_parent_delete checks the real DB path.
+    assert event.operations == frozenset({"get", "list", "count", "create", "update", "delete"})
     assert dict(event.filters) == {
         "status": frozenset({"eq", "in"}),
         "job_id": frozenset({"eq"}),
@@ -31,7 +33,8 @@ def test_tensorboard_live_v3_access_contract_compiles_with_exact_grants() -> Non
     assert {field for field, _operators in metric.filters} <= metric.readable_fields
 
     session = grants["TensorBoardSession"]
-    assert session.operations == frozenset({"get", "list", "create", "update"})
+    # Reclamation is allowed only after the session is stopped and scoped to its project.
+    assert session.operations == frozenset({"get", "list", "create", "update", "delete"})
     assert session.concurrency.version_field == "version"
     assert session.concurrency.idempotency_field == "idempotency_key"
     assert session.max_page_size == 500

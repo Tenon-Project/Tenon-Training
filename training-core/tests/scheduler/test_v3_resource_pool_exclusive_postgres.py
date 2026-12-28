@@ -11,7 +11,7 @@ from src.plugin_sdk.errors import PluginConflictError
 from test_v3_job_allocation_guard_postgres import _repository
 from test_v3_plugin_api_facade import _device
 
-pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
+pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True), pytest.mark.postgresql]
 
 
 def _pool(repo, slug, nodes=(), devices=(), **kwargs):
@@ -258,3 +258,127 @@ def test_hidden_pool_membership_conflict_does_not_expose_pool_or_hidden_node():
         assert private not in str(raised.value)
     assert repo.get_resource_pool_by_slug("new") is None
     assert repo.get_resource_pool_by_slug(existing.pool.slug).version == existing.pool.version
+
+
+def test_real_relation_batch_grouping_and_bounded_capacity_fallback():
+    from src.apps.plugin.core.database import PluginModelRegistry
+    from src.plugin_sdk.data import DataClient, DataQuery, DataSort, RelationPath
+    from src.plugin_sdk.errors import PluginQuotaError
+    from test_v3_job_allocation_guard_postgres import _ThreadGateway
+    from backend.scheduler.repositories import SchedulerDataRepository
+
+    calls = []
+    data = DataClient(_ThreadGateway(calls=calls))
+    repo = SchedulerDataRepository(data)
+    a, b, c = [str(uuid4()) for _ in range(3)]
+    _make_device(repo, a, "gpu-a")
+    _make_device(repo, b, "gpu-b")
+    _make_device(repo, c, "gpu-c")
+    small = _pool(repo, "batch-small", nodes=(b, a))
+    large = _pool(repo, "batch-large", nodes=(c,))
+    Member = PluginModelRegistry.get("training-core", "GpuResourcePoolNode")
+
+    query = DataQuery(ordering=(DataSort("slug"), DataSort("id")), page_size=500,
+        include=(RelationPath("node_members"), RelationPath("device_members")))
+    pools = data.repository("GpuResourcePool")
+    page = pools.list(query)
+    assert len(page.records) == 2
+    for record in page.records:
+        expected = sorted((a, b)) if record.fields["slug"] == "batch-small" else [c]
+        members = record.relations["node_members"].records
+        assert [m.fields["node_uuid"] for m in members] == expected
+        assert all(str(m.fields["pool"]) == str(record.key.id) for m in members)
+        assert not record.relations["device_members"].records
+    baseline = repo.list_resource_pool_capacities()
+    assert {row.slug: row.total_capacity for row in baseline} == {"batch-small": 2, "batch-large": 1}
+
+    # Total expansion > 500 rows, while each parent's individual read is
+    # still bounded. These rows are real PostgreSQL rows, not a forced error.
+    Member.objects.bulk_create([Member(id=uuid4(), pool_id=large.pool.id,
+        node_uuid=str(uuid4()), note="", idempotency_key=f"batch-{uuid4()}") for _ in range(498)])
+    with pytest.raises(PluginQuotaError):
+        pools.list(query)
+    calls.clear()
+    after = repo.list_resource_pool_capacities()
+    assert {row.slug: row.total_capacity for row in after} == {"batch-small": 2, "batch-large": 1}
+    assert [(r.slug, r.total_capacity, r.idle_capacity) for r in after] == [
+        (r.slug, r.total_capacity, r.idle_capacity) for r in baseline]
+    assert calls.count(("GpuResourcePoolNode", "list")) >= 2
+    assert len(repo.list_resource_pool_nodes(large.pool.id)) == 499
+
+
+def test_legacy_single_and_multipool_busy_p4_queue_without_foreign_fallback():
+    """Real PG scheduler reservations with disposable P4/V100 inventory, no physical GPU."""
+    from types import SimpleNamespace
+    from src.apps.plugin.core.database import PluginModelRegistry
+    from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
+    from backend.scheduler.services.allocation_v3 import (
+        GpuCapacityUnavailable, claim_and_reserve_single_node_gpu_allocation,
+    )
+    from test_v3_scheduler_host_adapter import _job_payload
+
+    repo = _repo()
+    local, outside = str(uuid4()), str(uuid4())
+    p4 = repo.save_gpu_device({**_device(node_uuid=local, accelerator_id="p4"),
+                               "model":"Tesla P4", "total_memory_bytes":8*1024**3})
+    v100 = repo.save_gpu_device({**_device(node_uuid=local, accelerator_id="v100"),
+                                "model":"Tesla V100", "total_memory_bytes":16*1024**3})
+    remote_p4 = repo.save_gpu_device({**_device(node_uuid=outside, accelerator_id="other-p4"),
+                                     "model":"Tesla P4", "total_memory_bytes":8*1024**3})
+    first = _pool(repo, "p4", devices=((local,"p4"),))
+    second = _pool(repo, "v100", devices=((local,"v100"),))
+    _pool(repo, "outside", devices=((outside,"other-p4"),))
+    # New writes reject overlapping pools. A defensive regression also
+    # exercises a historical duplicate membership row, which cannot inflate
+    # capacity or let a device be reserved twice.
+    Member = PluginModelRegistry.get("training-core", "GpuResourcePoolDevice")
+    Member.objects.create(id=uuid4(), pool_id=second.pool.id, node_uuid=local,
+                          accelerator_id="p4", note="", idempotency_key=f"legacy-overlap-{uuid4()}")
+    inventory = SimpleNamespace(get_inventory_nodes=lambda:tuple(SimpleNamespace(
+        node_id=node,status="online",cpu_model="Fixture CPU",cpu_count=16,memory_bytes=64*1024**3)
+        for node in (local,outside)))
+    def request(job_id, multipool):
+        payload = _job_payload()
+        payload.update(id=job_id,default_resource_pool_slug="p4")
+        payload["gpu_request_json"] = {"count":1,"vendor":"nvidia","model":"Tesla P4","min_memory_gb":1,"mig_profile":""}
+        if multipool:
+            payload["default_resource_pool_slugs"] = ["p4", "v100"]
+        adapter = SchedulerHostAdapterV3(inventory,repo,call_training_core=lambda api, **kw:(
+            payload if api=="training.job.get" else {"kind":"docker","spec_json":{"docker_image":"python:3.13"}}))
+        return adapter.resolve_job(job_id).allocation_request()
+
+    old_job, new_job = str(uuid4()), str(uuid4())
+    old = repo.enqueue_queue_entry(job_id=old_job, priority=0)
+    new = repo.enqueue_queue_entry(job_id=new_job, priority=0)
+    legacy = request(old_job, False)
+    modern = request(new_job, True)
+    assert legacy.scope.allows(local,"p4") and not legacy.scope.allows(local,"v100")
+    assert modern.scope.allows(local,"p4") and modern.scope.allows(local,"v100")
+    assert not modern.scope.allows(outside,"other-p4")
+    assert len(modern.scope.devices)==2
+    def reserve(entry, allocation):
+        return claim_and_reserve_single_node_gpu_allocation(repo, entry_id=entry.id,
+            request=allocation, expected_entry_state="waiting",expected_entry_version=entry.version)
+    before = tuple(repo.list_online_gpu_capacity_slots())
+    old_result = reserve(old,legacy)
+    assert old_result.node_uuid == local and len(old_result.allocations)==1
+    assert old_result.allocations[0].gpu_device_id==p4.id
+    with pytest.raises(GpuCapacityUnavailable):
+        reserve(new,modern)
+    durable = repo.get_queue_entry_by_job(new_job)
+    assert durable.state=="waiting" and durable.version==new.version
+    assert not repo.list_job_gpu_allocations(new_job)
+    slots = tuple(repo.list_online_gpu_capacity_slots())
+    assert any(slot.accelerator_id=="other-p4" and not slot.busy for slot in slots)
+    repo.mark_queue_entry_dispatched(old_result.entry.id)
+    repo.complete_terminal_queue_entry(job_id=old_job)
+    repo.release_job_gpu_allocations(old_job)
+    new_result = reserve(new,modern)
+    assert new_result.node_uuid==local and new_result.allocations[0].gpu_device_id==p4.id
+    repo.mark_queue_entry_dispatched(new_result.entry.id)
+    repo.complete_terminal_queue_entry(job_id=new_job)
+    repo.release_job_gpu_allocations(new_job)
+    assert not repo.list_job_gpu_allocations(old_job) or all(a.state=="released" for a in repo.list_job_gpu_allocations(old_job))
+    assert not repo.list_job_gpu_allocations(new_job) or all(a.state=="released" for a in repo.list_job_gpu_allocations(new_job))
+    assert {slot.accelerator_id:slot.busy for slot in repo.list_online_gpu_capacity_slots()}=={
+        slot.accelerator_id:slot.busy for slot in before}

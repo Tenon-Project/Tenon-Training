@@ -70,6 +70,9 @@ _ALLOWED_DISPATCH_STATE_IMPORTS = {
         "src.plugin_sdk.errors",
         "src.plugin_sdk.time",
         "..models",
+        "..scheduler.repositories",
+        ".cancellation_fence",
+        ".dispatch_ledger",
     },
     "v3_scheduler_job_state.py": {
         "__future__",
@@ -113,6 +116,19 @@ def test_dispatch_state_v3_uses_only_exact_public_and_local_imports(
             imports.add(f"{'.' * node.level}{node.module or ''}")
 
     assert imports == _ALLOWED_DISPATCH_STATE_IMPORTS[source_path.name]
+    if source_path.name == "training_job_states.py":
+        # The only new local dependencies are the durable dispatch and cancel
+        # fences, and the allocation-guard repository. Exact names only.
+        imports_by_module = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                key = f"{'.' * node.level}{node.module or ''}"
+                imports_by_module.setdefault(key, set()).update(alias.name for alias in node.names)
+        assert imports_by_module[".dispatch_ledger"] == {"active", "before_commit", "set_phase"}
+        assert imports_by_module[".cancellation_fence"] == {"pending_fence"}
+        assert imports_by_module["..scheduler.repositories"] == {
+            "SchedulerDataRepository", "CANCEL_CLEANUP_PENDING_MARKER",
+        }
 
 
 def test_dispatch_state_v3_has_no_removed_generic_transition_surface() -> None:

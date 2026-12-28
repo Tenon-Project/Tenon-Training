@@ -174,7 +174,7 @@ const stubs = {
   VTextField: {
     props: ['modelValue', 'label', 'placeholder'],
     emits: ['update:modelValue'],
-    template: '<input :aria-label="label || placeholder" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+    template: '<input :aria-label="label || placeholder" :placeholder="placeholder" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
   },
 }
 
@@ -291,6 +291,7 @@ describe('TrainingUserPools', () => {
     await flushPromises()
 
     const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.get('input[aria-label="存储上限 (GB)"]').attributes('placeholder')).toBe('未配置（无法创建工作区）')
     const monthlyInput = dialog.get('input[aria-label="月度 GPU 小时额度"]')
     await monthlyInput.setValue('250')
     const saveBtn = dialog.findAll('button').find(btn => btn.text().trim() === '保存')!
@@ -351,6 +352,7 @@ describe('TrainingUserPools', () => {
     await dialog.get('input[type="checkbox"][aria-label="覆盖计算规格与运行环境限制"]').setValue(true)
     await flushPromises()
 
+    expect(dialog.get('input[aria-label="存储上限 (GB)"]').attributes('placeholder')).toBe('未配置（无法创建工作区）')
     await dialog.get('input[aria-label="CPU 核数上限"]').setValue('32')
     const applyBtn = dialog.findAll('button').find(btn => btn.text().includes('应用到 1 位用户'))!
     await applyBtn.trigger('click')

@@ -23,6 +23,10 @@ VENDOR_HOSTS = frozenset({
     "pypi.org",
     "files.pythonhosted.org",
     "packages.wolfi.dev",
+    # Ubuntu official signed package repositories; operator must opt in.
+    "archive.ubuntu.com",
+    "security.ubuntu.com",
+    "ports.ubuntu.com",
     "registry.npmjs.org",
     "open-vsx.org",
 })

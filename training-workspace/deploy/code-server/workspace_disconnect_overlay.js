@@ -29,15 +29,15 @@
   }
 
   function syncPanelTheme() {
-    const theme = panelTheme();
-    if (!theme) return;
+    // Use the real VS Code workbench theme for the handoff only. A Panel
+    // preference must never mutate VS Code's persistent or live user theme.
+    const workbench = document.querySelector('.monaco-workbench');
+    const classes = workbench?.classList;
+    const theme = classes?.contains('vs') || classes?.contains('vs-light') || classes?.contains('hc-light')
+      ? 'light' : classes?.contains('vs-dark') || classes?.contains('hc-black')
+        ? 'dark' : panelTheme() || 'dark';
     document.body.classList.toggle('tenon-panel-dark', theme === 'dark');
     document.body.classList.toggle('tenon-panel-light', theme === 'light');
-    // VS Code Web uses these body classes as the root theme selectors. Keep
-    // them in sync with the Panel preference, including live storage changes.
-    document.body.classList.toggle('vs-dark', theme === 'dark');
-    document.body.classList.toggle('vs-light', theme === 'light');
-    document.documentElement.style.colorScheme = theme;
   }
 
   function isReconnectDialog(node) {
@@ -77,9 +77,7 @@
     overlay.innerHTML = `
       <div class="tenon-workspace-disconnected__card">
         <div class="tenon-workspace-disconnected__icon" aria-hidden="true">⌁</div>
-        <h1>工作区连接已关闭</h1>
-        <p>工作区可能已暂停或销毁。代码、Git 仓库和持久化配置不会因此丢失。</p>
-        <p class="tenon-workspace-disconnected__hint">请返回面板查看工作区状态；需要继续使用时，从面板重新启动并打开 code-server。</p>
+        <h1>工作区已关闭</h1>
         <div class="tenon-workspace-disconnected__actions">
           <button type="button" data-action="panel">返回面板</button>
         </div>
@@ -303,6 +301,7 @@
   function handleConfirmedEnd(panelUrl) {
     if (disposed || endedHandled) return;
     endedHandled = true;
+    syncPanelTheme();
     showLifecycleHandoff(panelUrl);
     leaveWorkbenchForTerminalPage();
   }

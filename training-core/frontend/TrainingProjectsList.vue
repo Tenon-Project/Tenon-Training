@@ -122,9 +122,9 @@
                     {{ item.name || t('training_core.common.unset', '未设置') }}
                   </button>
                   <div class="training-projects__card-sub">
-                    <v-chip v-if="item.default_resource_pool?.name" size="x-small" variant="tonal" color="primary" class="training-projects__pool-chip" :title="item.default_resource_pool.name">
+                    <v-chip v-if="poolLabel(item)" size="x-small" variant="tonal" color="primary" class="training-projects__pool-chip" :title="poolLabel(item)">
                       <v-icon start size="12">mdi-chip</v-icon>
-                      <span class="training-projects__pool-chip-label">{{ item.default_resource_pool.name }}</span>
+                      <span class="training-projects__pool-chip-label">{{ poolLabel(item) }}</span>
                     </v-chip>
                     <span v-else class="training-projects__card-pool-empty">{{ t('training_core.projects.noDefaultPool', '未绑定默认资源池') }}</span>
                   </div>
@@ -225,8 +225,8 @@
             </div>
           </template>
           <template #[`item.default_resource_pool`]="{ item }">
-            <v-chip v-if="item.default_resource_pool?.name" size="x-small" variant="tonal" color="primary" class="training-projects__pool-chip" :title="item.default_resource_pool.name">
-              <span class="training-projects__pool-chip-label">{{ item.default_resource_pool.name }}</span>
+            <v-chip v-if="poolLabel(item)" size="x-small" variant="tonal" color="primary" class="training-projects__pool-chip" :title="poolLabel(item)">
+              <span class="training-projects__pool-chip-label">{{ poolLabel(item) }}</span>
             </v-chip>
             <span v-else class="text-medium-emphasis">—</span>
           </template>
@@ -303,14 +303,14 @@
     </section>
 
     <div v-else class="training-projects__empty sm-list-table--page">
-      <v-icon icon="mdi-rocket-launch-outline" size="48" />
+      <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-projects'" />
       <h3 class="text-h6 mt-2">
-        {{ searchQuery ? t('training_core.projects.empty.noMatchTitle', '没有找到匹配的项目') : t('training_core.projects.empty.noProjectsTitle', '还没有训练项目') }}
+        {{ hasActiveFilters ? t('training_core.projects.empty.noMatchTitle', '没有找到匹配的项目') : t('training_core.projects.empty.noProjectsTitle', '还没有训练项目') }}
       </h3>
-      <p v-if="searchQuery" class="text-body-2 text-medium-emphasis">
+      <p v-if="searchQuery?.trim()" class="text-body-2 text-medium-emphasis">
         {{ t('training_core.projects.empty.noMatchText', '换个关键词试试') }}
       </p>
-      <v-btn v-if="!searchQuery && canCreateProject" color="primary" prepend-icon="mdi-plus" class="mt-3" @click="creating = true">
+      <v-btn v-if="!hasActiveFilters && canCreateProject" color="primary" prepend-icon="mdi-plus" class="mt-3" @click="creating = true">
         {{ t('training_core.projects.actions.createFirst', '新建第一个项目') }}
       </v-btn>
     </div>
@@ -320,6 +320,9 @@
       v-model="creating"
       v-model:form="form"
       :submitting="submitting"
+      :can-configure-quota="canConfigureInitialQuota"
+      :quota-loading="quotaPolicyLoading"
+      :personal-quota="personalQuota"
       @submit="onCreate"
     />
     <TrainingProjectDeleteDialog
@@ -346,6 +349,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { PluginStateView } from '@tenon/plugin-ui'
@@ -393,6 +397,7 @@ interface TrainingProjectListItem {
   current_user_role?: string
   can_manage_project?: boolean
   default_image?: string | null
+  default_resource_pools?: { slug: string; name: string }[]
   default_resource_pool?: {
     slug: string
     name: string
@@ -450,8 +455,24 @@ const loading = ref(false)
 const loadError = ref(false)
 const submitting = ref(false)
 const creating = ref(false)
+const canConfigureInitialQuota = ref(false)
+const quotaPolicyLoading = ref(false)
+const personalQuota = ref<{ configured: boolean; unlimited: boolean; remaining_this_cycle: string | null } | null>(null)
+let quotaPolicyRead: AbortController | null = null
+async function readQuotaPolicy() {
+  quotaPolicyRead?.abort(); const ctl = new AbortController(); quotaPolicyRead = ctl
+  canConfigureInitialQuota.value = false; personalQuota.value = null; quotaPolicyLoading.value = true
+  try {
+    const result = await apiCall<{ is_system_admin?: boolean; configured?: boolean; unlimited?: boolean; remaining_this_cycle?: string | null }>(c => c.get(trainingEndpoints.userPools.me(), {signal:ctl.signal}), {silent:true})
+    if (ctl.signal.aborted || !creating.value || destroyed) return
+    canConfigureInitialQuota.value = result?.is_system_admin === true
+    if (result && typeof result.configured === 'boolean' && typeof result.unlimited === 'boolean' && (result.remaining_this_cycle === null || typeof result.remaining_this_cycle === 'string')) personalQuota.value = { configured: result.configured, unlimited: result.unlimited, remaining_this_cycle: result.remaining_this_cycle }
+  } catch { /* no authorization claim means fail closed; zero-quota creation remains available */ }
+  finally { if (quotaPolicyRead === ctl) quotaPolicyLoading.value = false }
+}
 const searchQuery = ref('')
 const statusFilter = ref<ProjectStatusFilter>('all')
+const hasActiveFilters = computed(() => Boolean(searchQuery.value?.trim()) || statusFilter.value !== 'all')
 const viewMode = useTrainingViewMode('projects', 'cards')
 const projects = ref<TrainingProjectListItem[]>([])
 const selectedProjectIds = ref<Array<string | number>>([])
@@ -459,6 +480,7 @@ const batchDeleteQueue = ref<TrainingProjectListItem[]>([])
 const canCreateProject = computed(() => hasPermission('plugin.training-core.project.write'))
 const canAdminProjects = computed(() => hasPermission('plugin.training-core.project.admin'))
 const canReadProjectJobs = computed(() => hasPermission('plugin.training-core.job.read'))
+function poolLabel(item: TrainingProjectListItem): string { return (Array.isArray(item.default_resource_pools) ? item.default_resource_pools : item.default_resource_pool ? [item.default_resource_pool] : []).map(pool => pool.name).join('、') }
 const deleteTarget = ref<TrainingProjectListItem | null>(null)
 const deleteSubmitting = ref(false)
 const activeDeletionId = ref('')
@@ -501,7 +523,9 @@ const defaultForm = (): TrainingProjectFormModel => ({
 const form = ref<TrainingProjectFormModel>(defaultForm())
 
 watch(creating, (open, prev) => {
+  if (open) void readQuotaPolicy()
   if (prev && !open) {
+    quotaPolicyRead?.abort(); quotaPolicyLoading.value = false; canConfigureInitialQuota.value = false; personalQuota.value = null
     form.value = defaultForm()
     creationIntent = null
   }
@@ -733,6 +757,7 @@ watch([() => projects.value.some(isDeletionActive), () => projectsStream.status.
 }, { immediate: true })
 
 onUnmounted(() => {
+  quotaPolicyRead?.abort()
   destroyed = true
   listRequest++
   listController?.abort()
@@ -831,10 +856,10 @@ async function onDeleteConfirm(payload: ProjectDeletionSubmission): Promise<void
 }
 
 async function onCreate(): Promise<void> {
-  if (destroyed || submitting.value || !hasPermission('plugin.training-core.project.write') || !form.value.name?.trim()) return
+  if (destroyed || submitting.value || quotaPolicyLoading.value || !hasPermission('plugin.training-core.project.write') || !form.value.name?.trim()) return
   submitting.value = true
   try {
-    const trimmedQuota = (form.value.pool_total_gpu_hours || '').trim()
+    const trimmedQuota = canConfigureInitialQuota.value ? (form.value.pool_total_gpu_hours || '').trim() : '0'
     const trimmedSlug = (form.value.slug || '').trim()
     const trimmedDefaultImage = (form.value.default_image || '').trim()
     const trimmedThreshold = (form.value.agent_auto_approve_threshold_gpu_hours || '').trim()
@@ -1022,7 +1047,7 @@ onMounted(() => {
   border-radius: 12px;
   background: rgb(var(--v-theme-surface));
   cursor: pointer;
-  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+  transition: transform 150ms ease;
 }
 
 .training-projects__card:hover {
@@ -1623,7 +1648,8 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   justify-content: center;
   gap: 4px;
   padding: 64px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.3);
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.12));
+  background: rgb(var(--v-theme-surface));
   border-radius: 8px;
   color: rgba(var(--v-theme-on-surface), 0.6);
   text-align: center;

@@ -111,6 +111,7 @@
               :member-loading="summary.memberLoading.value"
               :repositories="repositories"
               :default-resource-pool="project?.default_resource_pool ?? null"
+              :project-quota="projectQuotaSummary"
               :can-open-code="canOpenCode"
               :can-manage-project="canManageProject"
               :can-create-experiment="canCreateExperiment"
@@ -154,7 +155,7 @@
                   </v-btn>
                 </div>
               </header>
-              <div class="training-project-detail__catalog-data" :class="{ 'training-project-detail__surface-panel': expViewMode === 'table' }">
+              <div class="training-project-detail__catalog-data" :class="{ 'training-project-detail__surface-panel': expViewMode === 'table' || !experiments.length }">
               <ProjectActivityTable kind="experiments" :view-mode="expViewMode" :items="experiments" :read-state="experimentReadState" :loading="loadingProject || experimentPage.loading.value" :time="formatTime"
                 :job-readable="canReadJobs" :can-delete-experiment="canDeleteExperiment" :deleting-id="deletingExperimentId" :batch-busy="batchBusy"
                 :total="experimentTotal" :page="experimentPage.page.value" :page-size="experimentPage.pageSize.value" :sort-by="experimentPage.sortBy.value" :descending="experimentPage.descending.value"
@@ -226,31 +227,28 @@
                 :loading="loadingProject"
                 :active="activeTab === 'settings'"
                 :can-manage-resource-pool="canManageProject"
+                :can-read-resource-settings="canOpenCode && !!project"
                 :resource-pool-binding="project?.default_resource_pool ?? null"
                 :can-manage-webhooks="canManageWebhooks"
                 :can-read-secrets="canReadSecrets"
                 :can-write-secrets="canWriteSecrets"
-                @resource-pool-updated="updateResourcePoolBinding"
+                :resource-form-integrated="true"
+                :resource-dirty="resourceSettingsDirty"
+                :resource-saving="resourceSettingsSaving"
               >
-                <template #resources>
-                  <form v-if="canEditThreshold" class="training-project-detail__threshold" @submit.prevent="saveThreshold">
-                    <v-text-field
-                      v-model="thresholdDraft" inputmode="decimal" variant="outlined" density="compact"
-                      :label="t('training_core.projectDetail.meta.agentThreshold')"
-                      :hint="t('training_core.projectDetail.meta.thresholdHint')" persistent-hint
-                      :error-messages="thresholdValid ? [] : [t('training_core.projectDetail.meta.thresholdInvalid')]"
-                      :disabled="savingThreshold || loadingProject" data-test="project-agent-threshold"
-                    />
-                    <v-btn type="submit" color="primary" :loading="savingThreshold"
-                      :disabled="!thresholdValid || loadingProject || !thresholdChanged" data-test="save-agent-threshold">
-                      {{ t('training_core.common.actions.save', '保存') }}
-                    </v-btn>
-                  </form>
+                <template #resources="{ active }">
                   <TrainingProjectPoolConfig
-                    v-if="canManageProject"
+                    v-if="canOpenCode && project"
                     :key="projectId"
                     :project="project"
-                    @updated="refreshProject"
+                    :read-only="!canManageProject"
+                    :can-configure-quota="canConfigureProjectQuota"
+                    :active="active"
+                    :can-edit-threshold="canEditThreshold"
+                    integrated
+                    @dirty="resourceSettingsDirty = $event"
+                    @saving="resourceSettingsSaving = $event"
+                    @updated="onResourceSettingsUpdated"
                   />
                 </template>
               </ProjectSettingsPanel>
@@ -294,7 +292,6 @@ const ProjectCodeWorkspace = defineAsyncComponent({ loader: () => import('./comp
 import ProjectOverview from './components/ProjectOverview.vue'
 const ProjectMembers = defineAsyncComponent({ loader: () => import('./components/ProjectMembers.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
 const ProjectSettingsPanel = defineAsyncComponent({ loader: () => import('./components/ProjectSettingsPanel.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
-import type { ProjectResourcePoolBinding } from './composables/projectResourcePool.ts'
 import type { UserIdentitySnapshot } from './components/UserIdentity.vue'
 import ProjectActivityTable from './components/ProjectActivityTable.vue'
 import TrainingLoadState from './components/TrainingLoadState.vue'
@@ -344,10 +341,13 @@ interface TrainingProjectDetailItem {
     slug: string
     name: string
   } | null
+  default_resource_pools?: { slug: string; name: string }[]
   created_by_id?: number | null
   created_by?: UserIdentitySnapshot | null
   current_user_role?: string
   can_manage_project?: boolean
+  can_configure_project_quota?: boolean
+  budget_source_quota?: { state: 'limited' | 'unlimited' | 'unconfigured'; remaining_gpu_hours: string | null }
   member_count?: number
   created_at?: string | null
   updated_at?: string | null
@@ -455,6 +455,8 @@ const canManageProject = computed(() => (
   && !project.value?.archived
   && hasPermission('plugin.training-core.project.admin')
 ))
+const canConfigureProjectQuota = computed(() => canManageProject.value && project.value?.can_configure_project_quota === true)
+const projectQuotaSummary = computed(() => project.value && typeof project.value.pool_total_gpu_hours === 'string' && typeof project.value.pool_remaining_gpu_hours === 'string' ? { total: project.value.pool_total_gpu_hours, used: project.value.pool_used_gpu_hours ?? null, reserved: project.value.pool_reserved_gpu_hours ?? null, remaining: project.value.pool_remaining_gpu_hours } : null)
 const canCreateExperiment = computed(() => hasPermission('plugin.training-core.experiment.write'))
 const canReadDatasets = computed(() => hasPermission('plugin.training-core.dataset.read'))
 const canReadEnvPresets = computed(() => hasPermission('plugin.training-core.env.read'))
@@ -891,50 +893,27 @@ async function loadOverviewResources(pid: string, current: () => boolean, expOpt
 }
 
 const canEditThreshold = computed(() => canManageProject.value && canOpenCode.value && hasPermission('plugin.training-core.project.write'))
-const savedThreshold = computed(() => project.value?.agent_auto_approve_threshold_gpu_hours ?? null)
-const thresholdDraft = ref('')
-const savingThreshold = ref(false)
-const thresholdValid = computed(() => /^(?:\d{1,12}(?:\.\d{1,6})?)?$/.test(thresholdDraft.value.trim()))
-const thresholdChanged = computed(() => thresholdDraft.value.trim() !== (savedThreshold.value ?? ''))
-let thresholdGeneration = 0
-watch([projectId, savedThreshold, canEditThreshold], () => {
-  thresholdGeneration++
-  savingThreshold.value = false
-  thresholdDraft.value = canEditThreshold.value ? savedThreshold.value ?? '' : ''
-}, { immediate: true })
-
-async function saveThreshold(): Promise<void> {
-  if (!canEditThreshold.value || savingThreshold.value || loadingProject.value || !thresholdValid.value || !thresholdChanged.value) return
-  const id = projectId.value
-  const generation = ++thresholdGeneration
-  const current = () => !destroyed && generation === thresholdGeneration && id === projectId.value && canEditThreshold.value
-  const payload = {
-    agent_auto_approve_threshold_gpu_hours: thresholdDraft.value.trim() || null,
-    expected_agent_threshold: savedThreshold.value,
-  }
-  savingThreshold.value = true
-  try {
-    const result = await apiCall<TrainingProjectDetailItem>(c => c.post<TrainingProjectDetailItem>(
-      trainingEndpoints.projects.update(id), payload,
-    ), { silent: true })
-    if (!current() || !project.value) return
-    if (!result || !sameUuid(result.id, id) || result.agent_auto_approve_threshold_gpu_hours === undefined) {
-      showError(t('training_core.common.errors.unknown', '未知错误'))
-      return
+const resourceSettingsDirty = ref(false), resourceSettingsSaving = ref(false)
+watch(projectId, () => { resourceSettingsDirty.value = false; resourceSettingsSaving.value = false })
+function onResourceSettingsUpdated(payload?: unknown): void {
+  const value = payload as Partial<TrainingProjectDetailItem> | undefined
+  if (value && project.value && value.id && sameUuid(String(value.id), projectId.value)) {
+    project.value = {
+      ...project.value,
+      default_resource_pool: value.default_resource_pool ?? null,
+      default_resource_pools: value.default_resource_pools,
+      agent_auto_approve_threshold_gpu_hours: value.agent_auto_approve_threshold_gpu_hours ?? null,
+      pool_total_gpu_hours: value.pool_total_gpu_hours ?? project.value.pool_total_gpu_hours,
+      pool_used_gpu_hours: value.pool_used_gpu_hours ?? project.value.pool_used_gpu_hours,
+      pool_reserved_gpu_hours: value.pool_reserved_gpu_hours ?? project.value.pool_reserved_gpu_hours,
+      pool_remaining_gpu_hours: value.pool_remaining_gpu_hours ?? project.value.pool_remaining_gpu_hours,
+      budget_source_quota: value.budget_source_quota,
+      can_configure_project_quota: value.can_configure_project_quota === true,
+      over_committed: value.over_committed ?? project.value.over_committed,
     }
-    project.value = { ...project.value, agent_auto_approve_threshold_gpu_hours: result.agent_auto_approve_threshold_gpu_hours }
-    thresholdDraft.value = result.agent_auto_approve_threshold_gpu_hours ?? ''
-    showSuccess(t('training_core.projectDetail.meta.thresholdSaved'))
-  } catch (error) {
-    if (current()) showError(trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误')))
-  } finally {
-    if (generation === thresholdGeneration) savingThreshold.value = false
   }
-}
-
-function updateResourcePoolBinding(binding: ProjectResourcePoolBinding | null): void {
-  if (!canManageProject.value || !canOpenCode.value || !project.value) return
-  project.value = { ...project.value, default_resource_pool: binding }
+  // Refresh server facts without unmounting the form or discarding unrelated drafts.
+  void load(true, true)
 }
 
 
@@ -1034,6 +1013,12 @@ useTrainingRealtimeStream<
   target: projectStreamTarget,
   active: computed(() => Boolean(project.value) && !loadError.value && hasPermission('plugin.training-core.project.read')),
   kinds: ['overview', 'experiments', 'jobs', 'datasets', 'env_presets', 'code', 'members', 'settings', 'deletion'],
+  onInitialOpen: () => {
+    if (activeTab.value === 'code') {
+      void summary.loadCode()
+      refreshOrMarkPanel('code')
+    }
+  },
   onUpdate: (kind) => {
     if (kind === 'code') {
       void summary.loadCode()

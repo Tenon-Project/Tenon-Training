@@ -159,7 +159,7 @@ def test_missing_object_fails_before_presigning_or_registering(artifact_case: Ar
 
 
 def test_artifact_actions_validate_fields_and_are_idempotent(artifact_case: ArtifactCase) -> None:
-    """非法字段不写入，重复标记/删除不重复发事件或执行对象删除。"""
+    """非法字段不写入，重复标记保持幂等，任务产物不可单独删除。"""
     case = artifact_case
     download = f'/api/plugins/training-core/artifacts/{case.artifact}/download-url'
     for body in ({'expires_seconds': False}, {'expires_seconds': 'bad'}, {'expires_seconds': 59},
@@ -181,13 +181,13 @@ def test_artifact_actions_validate_fields_and_are_idempotent(artifact_case: Arti
     delete = f'/api/plugins/training-core/artifacts/{case.artifact}/delete'
     for _ in range(2):
         response = post_json(Client(), delete, {}, token=case.writer)
-        assert response.status_code == 200, response.content
-        assert response.json()['data']['deleted'] is True
-    assert events.objects.filter(aggregate_id=case.artifact, event_type='training.artifact.deleted').count() == 1
-    assert len(case.storage.removed) == 1
-    assert F.get_model('TrainingArtifact').objects.get(id=case.artifact).deleted is True
-    assert not F.get_model('Checkpoint').objects.filter(id=case.checkpoint).exists()
-    assert post_json(Client(), download, {}, token=case.reader).status_code == 404
+        assert response.status_code == 409, response.content
+        assert response.json()['code'] == 'training.conflict'
+    assert events.objects.filter(aggregate_id=case.artifact, event_type='training.artifact.deleted').count() == 0
+    assert case.storage.removed == []
+    assert F.get_model('TrainingArtifact').objects.get(id=case.artifact).deleted is False
+    assert F.get_model('Checkpoint').objects.filter(id=case.checkpoint, is_best=True).exists()
+    assert post_json(Client(), download, {}, token=case.reader).status_code == 200
 
 
 def test_artifact_download_storage_failure_has_no_database_side_effects(artifact_case: ArtifactCase) -> None:

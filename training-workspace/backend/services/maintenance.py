@@ -121,6 +121,21 @@ class WorkspaceMaintenanceService:
             cutoff=now - timedelta(seconds=expire_after_seconds), limit=remaining,
         )
         remaining = max(0, remaining - expired_marked)
+        for expired in self._repository.expired_candidates(
+            now=now, cutoff=now - timedelta(seconds=expire_after_seconds), limit=limit,
+        ):
+            try:
+                self._lifecycle.request_delete(
+                    workspace_id=expired["id"], project_id=expired["project_id"],
+                    actor_user_id=0, expected_version=expired["version"],
+                    operation_id=str(uuid.uuid4()), system_reason="workspace_expired",
+                    idempotency_key=f"expire-delete:{expired['id']}:{expired['version']}",
+                )
+            except WorkspaceConflict:
+                continue
+            except Exception as error:
+                if dispatch_error is None:
+                    dispatch_error = error
         dormant_marked = self._repository.mark_state(
             current="stopped", target="dormant", timestamp_field="dormant_at", now=now,
             cutoff=now - timedelta(seconds=dormant_after_seconds), limit=remaining,

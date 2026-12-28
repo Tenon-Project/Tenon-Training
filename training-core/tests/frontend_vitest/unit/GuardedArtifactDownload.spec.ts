@@ -14,6 +14,16 @@ it('validates an exact server-issued path-bound ticket without any new host SDK 
   expect(await resolve(response,path+'?download_ticket=one-time','artifacts',id)).toBe(url+'?download_ticket=one-time')
   for(const bad of ['https://other.invalid'+path+'?download_ticket=x',path,path+'?other=1',path.replace('artifacts','model-versions')+'?download_ticket=x',path+'?download_ticket=x#fragment',path+'?download_ticket=x&download_ticket=y'])
     await expect(resolve(response,bad,'artifacts',id)).rejects.toThrow()
+  expect(await resolve(response,path+'?download_ticket=one-time','artifacts',id.replaceAll('-','').toUpperCase())).toBe(url+'?download_ticket=one-time')
+  expect(await resolve(response,path.replace('artifacts','model-versions')+'?download_ticket=one-time','model-versions',id)).toContain('/model-versions/')
+  for(const invalid of [id+'%2F', '../'+id, id+'/download', 'not-a-uuid'])
+    await expect(resolve(response,path+'?download_ticket=x','artifacts',invalid)).rejects.toThrow()
+  const credentialUrl = new URL(url+'?download_ticket=x')
+  credentialUrl.username='injected'
+  await expect(resolve(response,credentialUrl.href,'artifacts',id)).rejects.toThrow()
+  const differentPort = new URL(url+'?download_ticket=x')
+  differentPort.port = differentPort.port === '65535' ? '65534' : '65535'
+  await expect(resolve(response,differentPort.href,'artifacts',id)).rejects.toThrow()
   expect(await resolve({},'https://legacy.invalid/model?signature=1','artifacts',id)).toBe('https://legacy.invalid/model?signature=1')
   wrapper.unmount()
 })

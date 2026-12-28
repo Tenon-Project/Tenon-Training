@@ -136,7 +136,10 @@ def test_queue_facade_delegates_to_scheduler_service(monkeypatch):
     assert response.status_code == 200
     body = _json(response)
     assert body["status"] == 1
-    assert body["data"]["list"] == [{"job_id": "job-1", "state": "waiting"}]
+    assert body["data"]["list"] == [{
+        "job_id": "job-1", "state": "waiting",
+        "can_open_job_detail": False, "unscheduled_reason": "等待调度",
+    }]
     assert body["data"]["counts_by_state"] == {"waiting": 1}
     api_name, actor, kwargs = scheduler.calls[0]
     assert api_name == "scheduler.queue.detailed_snapshot"
@@ -422,7 +425,7 @@ def test_cluster_capacity_omits_pool_filter_when_project_has_no_default_pool(mon
     monkeypatch.setattr(
         project_service,
         "get_project_for_user",
-        lambda _actor, _project_id: SimpleNamespace(default_resource_pool_slug="   "),
+        lambda _actor, _project_id: SimpleNamespace(default_resource_pool_slug="   ", resource_pool_slugs=()),
     )
 
     response = facade.cluster_capacity(
@@ -448,7 +451,7 @@ def test_cluster_capacity_forwards_configured_default_pool(monkeypatch):
     monkeypatch.setattr(
         project_service,
         "get_project_for_user",
-        lambda _actor, _project_id: SimpleNamespace(default_resource_pool_slug="main-pool"),
+        lambda _actor, _project_id: SimpleNamespace(default_resource_pool_slug="main-pool", resource_pool_slugs=("main-pool",)),
     )
 
     facade.cluster_capacity(

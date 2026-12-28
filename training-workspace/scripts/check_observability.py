@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import sys
 from pathlib import Path
@@ -74,7 +75,6 @@ REQUIRED_SOURCE_FRAGMENTS = {
         '"volume_scan"',
         '"container"',
         '"extension"',
-        "_prepare_stop(command)",
         "take_start_failure",
         "_rollback_failed_start",
     ),
@@ -163,6 +163,22 @@ def _render_complete_sample() -> str:
     return metrics.render()
 
 
+def _stop_observations(source: str) -> bool:
+    tree = ast.parse(source)
+    methods = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
+               and node.name == "_stop"]
+    if len(methods) != 1:
+        return False
+    calls = [node for node in ast.walk(methods[0]) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute)
+             and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"]
+    prepare = [call for call in calls if call.func.attr == "_prepare_stop"
+               and [ast.unparse(arg) for arg in call.args] == ["command", "current", "observation"]]
+    phases = {call.args[1].value for call in calls if call.func.attr == "_log_stop_phase"
+              and len(call.args) == 3 and isinstance(call.args[1], ast.Constant)}
+    return len(prepare) == 1 and {"begin", "prepared", "runtime_absent", "usage_reported_or_deferred", "failed"} <= phases
+
+
 def check(repository_root: Path) -> list[str]:
     failures: list[str] = []
     rendered = _render_complete_sample()
@@ -184,6 +200,8 @@ def check(repository_root: Path) -> list[str]:
             failures.append(f"missing observability source: {relative_path}")
             continue
         source = path.read_text(encoding="utf-8")
+        if relative_path.endswith("/workspace_runtime_agent/runtime.py") and not _stop_observations(source):
+            failures.append(f"missing production stop observations in {relative_path}")
         for fragment in fragments:
             if fragment not in source:
                 failures.append(

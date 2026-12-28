@@ -4,10 +4,11 @@ import pytest
 
 from src.plugin_sdk.data import CreateRecord
 from src.plugin_sdk.testing import FakeHost
+from training_core_manifest_utils import declare_fake_guard
 
 
 def _comparison_host() -> FakeHost:
-    host = FakeHost(plugin_id="training-core").declare_model(
+    host = declare_fake_guard(FakeHost(plugin_id="training-core"), "ProjectDeletionIntent").declare_model(
         "Project", fields={"id":"str","membership_version":"int"},
         operations=("get","update"), readable_fields=("membership_version",), writable_fields=("membership_version",),
     ).declare_model(

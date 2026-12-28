@@ -9,8 +9,8 @@ const first = 'a0050000-0000-4000-8000-000000000001'
 const second = 'a0050000-0000-4000-8000-000000000002'
 
 async function render(manage = false) {
-  const post = vi.fn(async (_url: string, data: { agent_auto_approve_threshold_gpu_hours: string | null }, _options?: unknown) =>
-    ({ status: 1, data: { id: first, agent_auto_approve_threshold_gpu_hours: data.agent_auto_approve_threshold_gpu_hours } }))
+  let threshold: string | null = null
+  const post = vi.fn(async (_url: string, data: { agent_auto_approve_threshold_gpu_hours: string | null }, _options?: unknown) => { threshold = data.agent_auto_approve_threshold_gpu_hours; return {status:1,data:{id:first,default_resource_pool:null,pool_total_gpu_hours:'100',agent_auto_approve_threshold_gpu_hours:threshold}} })
   const httpPost = (url: string, data: { agent_auto_approve_threshold_gpu_hours: string | null }, options?: unknown) =>
     url.endsWith('/telemetry-stream-ticket') ? Promise.resolve({ status: 1, data: {} }) : post(url, data, options)
   const counts = { dataset: 0, environment: 0, removed: 0 }
@@ -26,14 +26,14 @@ async function render(manage = false) {
     return () => h('section', { 'data-test': 'cached-environment' })
   } })
   const SettingsPanel = defineComponent({ name: 'ProjectSettingsPanel', setup(_, { slots }) {
-    return () => h('div', slots.resources?.())
+    return () => h('div', slots.resources?.({active:true}))
   } })
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/plugins/training-core/projects/:projectId', component: TrainingProjectDetail }] })
   await router.push(`/plugins/training-core/projects/${first}?tab=datasets`)
   await router.isReady()
   const get = vi.fn(async (url: string) => {
     const projectId = url.includes(second) ? second : first
-    if (url.endsWith(`/projects/${projectId}`)) return { status: 1, data: { id: projectId, name: projectId, can_manage_project: manage } }
+    if (url.endsWith(`/projects/${projectId}`)) return { status: 1, data: { id: projectId, name: projectId, can_manage_project: manage, default_resource_pool:null, pool_total_gpu_hours:'100', pool_used_gpu_hours:'0', pool_reserved_gpu_hours:'0', pool_remaining_gpu_hours:'100', agent_auto_approve_threshold_gpu_hours:threshold } }
     return { status: 1, data: { list: [], total: 0, currentPage: 1, maxPage: 0, pageSize: 200 } }
   })
   const wrapper = mount(TrainingProjectDetail, { global: {
@@ -42,7 +42,7 @@ async function render(manage = false) {
       (manage && ['plugin.training-core.project.admin', 'plugin.training-core.project.write'].includes(permission)) ||
       permission === 'plugin.training-core.project.read' || permission === 'plugin.training-core.env.read' || (allowed.value && permission === 'plugin.training-core.dataset.read') } },
     stubs: { ProjectDetailHero: true, ProjectOverview: true, ProjectToolsMenu: true, ProjectActivityTable: true,
-      TrainingDatasetList: Dataset, TrainingEnvPresetList: Environment, ProjectSettingsPanel: SettingsPanel, TrainingProjectPoolConfig: true, ProjectMembers: true, ProjectCodeWorkspace: true },
+      TrainingDatasetList: Dataset, TrainingEnvPresetList: Environment, ProjectSettingsPanel: SettingsPanel, ProjectMembers: true, ProjectCodeWorkspace: true },
   } })
   await flushPromises()
   return { wrapper, router, counts, allowed, post }
@@ -54,7 +54,7 @@ describe('项目 Tab 缓存与作用域', () => {
     await router.push({ query: { tab: 'settings', settingsGroup: 'resources' } })
     await flushPromises()
     const field = wrapper.get('[data-test="project-agent-threshold"] input')
-    const submit = () => wrapper.get('[data-test="save-agent-threshold"]').element.closest('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    const submit = () => wrapper.get('[data-test="training-pool-save"]').element.closest('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
     await field.setValue('-1')
     submit()
     expect(post).not.toHaveBeenCalled()
@@ -63,7 +63,7 @@ describe('项目 Tab 缓存与作用域', () => {
     submit()
     await flushPromises()
     expect(post).toHaveBeenCalledTimes(1)
-    expect(post).toHaveBeenCalledWith(expect.stringContaining(first + '/update'), { expected_agent_threshold: null, agent_auto_approve_threshold_gpu_hours: '0' }, expect.objectContaining({ suppressErrorToast: true }))
+    expect(post).toHaveBeenCalledWith(expect.stringContaining(first + '/resource-settings'), { expected_agent_threshold: null, agent_auto_approve_threshold_gpu_hours: '0' }, expect.objectContaining({ suppressErrorToast: true }))
     await field.setValue('')
     submit()
     await flushPromises()

@@ -38,6 +38,8 @@ def test_plugin_registers_bounded_maintenance_workers_and_runtime_event_handler(
         stop_notice_worker_handler,
         storage_accounting_worker_handler,
         storage_governance_worker_handler,
+        storage_recovery_probe_worker_handler,
+        storage_recovery_usage_worker_handler,
         traffic_usage_worker_handler,
         training_submission_terminal_failure_handler,
         training_submission_worker_handler,
@@ -105,6 +107,8 @@ def test_plugin_registers_bounded_maintenance_workers_and_runtime_event_handler(
             "training_workspace.storage_accounting",
             storage_accounting_worker_handler,
         ),
+        ("training_workspace.storage_recovery_probe", storage_recovery_probe_worker_handler),
+        ("training_workspace.storage_recovery_usage", storage_recovery_usage_worker_handler),
         (
             "training_workspace.extension.reconcile",
             extension_reconcile_worker_handler,

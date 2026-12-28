@@ -6,6 +6,7 @@ entry point is the gate.
 """
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import hashlib
 import json
 import uuid as uuid_mod
@@ -92,6 +93,9 @@ def user_display_name(user_id: object) -> str:
 
 
 def project_to_dto(row) -> ProjectDTO:
+    from ..resource_pool_bindings import stored_pool_bindings
+    slug=read_optional_member(row, lambda member: member.default_resource_pool_slug, '') or ""
+    name=read_optional_member(row, lambda member: member.default_resource_pool_name, '') or ""
     return ProjectDTO(
         id=to_uuid_str(row.id),
         name=row.name,
@@ -107,6 +111,8 @@ def project_to_dto(row) -> ProjectDTO:
         archived=bool(row.archived),
         over_committed=bool(row.over_committed),
         default_image=row.default_image or '',
+        default_resource_pool_slug=slug, default_resource_pool_name=name,
+        default_resource_pools=stored_pool_bindings(read_optional_member(row, lambda member: member.default_resource_pools_json, None), slug, name),
         created_by_id=int(row.created_by_id),
         created_at=row.created_at,
         updated_at=row.updated_at,

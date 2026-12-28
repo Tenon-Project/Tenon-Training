@@ -1,12 +1,31 @@
 <template>
-  <section class="training-pool-config">
-    <div class="training-pool-config__content">
+  <section class="training-pool-config" :class="{ 'training-pool-config--integrated': integrated }">
+    <form class="training-pool-config__content" @submit.prevent="requestSave">
+      <template v-if="integrated">
+        <header class="training-pool-config__header training-pool-config__resource-header">
+          <div class="training-pool-config__title-block">
+            <h2>{{ t('training_core.projectDetail.resourcePool.title') }}</h2>
+            <p v-if="currentBindings.length">{{ t('training_core.projectDetail.resourcePool.currentBinding') }}: {{ currentBindings.map(pool => pool.name).join('、') }}</p>
+          </div>
+          <v-btn v-if="!readOnly" icon="mdi-refresh" type="button" variant="text" size="small" :loading="loadingOptions" :disabled="saving || confirmDialog" :aria-label="t('training_core.projectDetail.actions.refresh')" :title="t('training_core.projectDetail.actions.refresh')" @click="loadOptions" />
+        </header>
+        <v-alert v-if="optionsError" type="warning" variant="tonal" density="compact">{{ t('training_core.projectDetail.resourcePool.errors.loadFailed') }}</v-alert>
+        <div v-if="!readOnly" class="training-pool-config__field training-pool-config__compact-field">
+          <label for="project-resource-pool-select">{{ t('training_core.projectDetail.resourcePool.field') }}</label>
+          <v-select id="project-resource-pool-select" name="resource_pool_slugs" v-model="selection" multiple chips closable-chips :items="poolItems" item-title="name" item-value="slug" :item-props="poolItemProps" clearable :loading="loadingOptions" :disabled="saving || confirmDialog || loadingOptions || optionsError" :placeholder="t('training_core.projectDetail.resourcePool.unset')" variant="outlined" density="comfortable" hide-details="auto" />
+        </div>
+        <div v-if="canEditThreshold" class="training-pool-config__field training-pool-config__compact-field">
+          <v-text-field name="agent_auto_approve_threshold_gpu_hours" v-model="thresholdDraft" inputmode="decimal" variant="outlined" density="comfortable" :label="t('training_core.projectDetail.meta.agentThreshold')" :hint="t('training_core.projectDetail.meta.thresholdHint')" persistent-hint :error-messages="thresholdValid ? [] : [t('training_core.projectDetail.meta.thresholdInvalid')]" :disabled="saving || confirmDialog" data-test="project-agent-threshold" />
+        </div>
+        <v-alert v-if="saveError" type="error" variant="tonal" density="compact" role="alert">{{ saveError }}</v-alert>
+      </template>
       <header class="training-pool-config__header">
         <div class="training-pool-config__title-block">
           <h2>{{ t('training_core.projectPool.title', '资源池配置') }}</h2>
           <p v-if="budgetSourceText">
             {{ t('training_core.projectPool.budgetSource', '资源额度归属：{source}', { source: budgetSourceText }) }}
           </p>
+          <p v-if="budgetSourceRemaining !== null" data-test="budget-source-remaining">{{ t('training_core.projectPool.budgetSourceRemaining', '额度归属人本周期剩余额度（GPU·小时）') }}：{{ budgetSourceRemaining }}</p>
         </div>
       </header>
 
@@ -50,6 +69,7 @@
       </v-alert>
 
       <div class="training-pool-config__metrics" :aria-label="t('training_core.projectPool.metrics.ariaLabel', '资源池用量')">
+        <div><strong>{{ formatHours(project?.pool_total_gpu_hours) }}</strong><span>{{ t('training_core.projectPool.metrics.total', '总额度') }}</span></div>
         <div>
           <strong>{{ formatHours(project?.pool_used_gpu_hours) }}</strong>
           <span>{{ t('training_core.projectPool.metrics.used', '已使用') }}</span>
@@ -60,22 +80,23 @@
         </div>
         <div>
           <strong>{{ formatHours(project?.pool_remaining_gpu_hours) }}</strong>
-          <span>{{ t('training_core.projectPool.metrics.remaining', '剩余') }}</span>
+          <span>{{ t('training_core.projectPool.metrics.remainingExplicit', '剩余额度') }}</span>
         </div>
       </div>
 
-      <div v-if="!readOnly" class="training-pool-config__field">
+      <div v-if="quotaEditable" class="training-pool-config__field">
         <label for="training-pool-total-input">
           {{ t('training_core.projectPool.form.totalLabel', '池配额（GPU·小时）') }}<span aria-hidden="true">*</span>
         </label>
         <v-text-field
           id="training-pool-total-input"
+          name="pool_total_gpu_hours"
           v-model="poolTotal"
           type="number"
           density="comfortable"
           variant="outlined"
           hide-details="auto"
-          :disabled="saving"
+          :disabled="saving || confirmDialog"
           :error="Boolean(validationMessage)"
           :error-messages="validationMessage"
           data-test="training-pool-total-input"
@@ -84,15 +105,17 @@
         <p class="training-pool-config__hint">{{ hint }}</p>
       </div>
 
+      <p v-if="!quotaEditable && !readOnly" class="training-pool-config__hint" data-test="project-quota-read-only">{{ t('training_core.projectPool.adminOnly', '项目额度仅系统管理员可调整。') }}</p>
       <v-divider v-if="!readOnly" />
 
       <div v-if="!readOnly" class="training-pool-config__actions">
-        <v-btn variant="text" @click="openTransfer">
+        <v-btn type="button" variant="text" :disabled="saving || confirmDialog || transferring" @click="openTransfer">
           {{ t('training_core.projectPool.transfer.title', '转移额度归属') }}
         </v-btn>
         <v-btn
+          type="button"
           variant="outlined"
-          :disabled="!isDirty || saving"
+          :disabled="!settingsDirty || saving || confirmDialog"
           data-test="training-pool-reset"
           @click="reset"
         >
@@ -101,9 +124,10 @@
         <v-btn
           color="primary"
           :loading="saving"
-          :disabled="!isDirty || !isValid || !canSave || saving"
+          :type="integrated ? 'submit' : 'button'"
+          :disabled="!settingsDirty || saving || confirmDialog || transferring || (!integrated && (!isValid || !canSave))"
           data-test="training-pool-save"
-          @click="confirmDialog = true"
+          @click="!integrated && requestSave()"
         >
           {{ t('training_core.common.actions.save', '保存') }}
         </v-btn>
@@ -117,12 +141,14 @@
           {{ t('training_core.projectPool.transfer.view', '查看审批记录') }}
         </v-btn>
       </v-alert>
-    </div>
+    </form>
 
     <v-dialog v-if="!readOnly" v-model="confirmDialog" max-width="480">
       <v-card>
-        <v-card-title>{{ t('training_core.projectPool.confirm.title', '确认调整配额') }}</v-card-title>
+        <v-card-title>{{ integrated ? t('training_core.projectDetail.settings.confirmResources', '确认保存资源与调度配置') : t('training_core.projectPool.confirm.title', '确认调整配额') }}</v-card-title>
         <v-card-text>
+          <p v-if="resourceChanged">{{ t('training_core.projectDetail.resourcePool.title') }}：{{ currentBindings.map(pool => pool.name).join('、') || t('training_core.projectDetail.resourcePool.unset') }} → {{ selectedPools.map(id => poolItems.find(item => item.slug === id)?.name ?? id).join('、') || t('training_core.projectDetail.resourcePool.unset') }}</p>
+          <p v-if="thresholdChanged">{{ t('training_core.projectDetail.meta.agentThreshold') }}：{{ originalThreshold || '—' }} → {{ thresholdDraft.trim() || '—' }}</p>
           <p>
             {{ t('training_core.projectPool.confirm.previous', '原配额') }}:
             <code>{{ originalTotal || t('training_core.projectPool.confirm.unlimited', '无限制') }} GPU·h</code>
@@ -208,7 +234,9 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { useTrainingApi } from './composables/useTrainingApi.ts'
+import { useTrainingApi, trainingApiErrorMessage } from './composables/useTrainingApi.ts'
+import { canonicalResourcePoolSlugs, sameResourcePoolSlugs, projectResourcePoolBindings, parseProjectResourcePoolOptions, parseProjectResourcePoolBindings, type ProjectResourcePoolOption, type ProjectResourcePoolBinding } from './composables/projectResourcePool.ts'
+import { sameUuid } from './utils/uuid.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 
@@ -223,6 +251,10 @@ interface TrainingProjectPoolProject {
   pool_used_gpu_hours?: GpuHourInput
   pool_reserved_gpu_hours?: GpuHourInput
   pool_remaining_gpu_hours?: GpuHourInput
+  agent_auto_approve_threshold_gpu_hours?: string | null
+  default_resource_pool?: ProjectResourcePoolBinding | null
+  default_resource_pools?: ProjectResourcePoolBinding[]
+  budget_source_quota?: { state: 'limited' | 'unlimited' | 'unconfigured'; remaining_gpu_hours: string | null }
 }
 
 interface ProjectPoolPreview {
@@ -251,14 +283,35 @@ interface ProjectPoolUpdatePayload {
 const props = withDefaults(defineProps<{
   project: TrainingProjectPoolProject | null
   readOnly?: boolean
+  integrated?: boolean
+  active?: boolean
+  canEditThreshold?: boolean
+  canConfigureQuota?: boolean
 }>(), {
-  readOnly: false,
+  readOnly: false, integrated: false, active: true, canEditThreshold: false, canConfigureQuota: false,
 })
-const emit = defineEmits<{ (e: 'updated'): void }>()
+const emit = defineEmits<{ (e: 'updated', value?: TrainingProjectPoolProject): void; (e: 'dirty', value: boolean): void; (e: 'saving', value: boolean): void }>()
 
 const { apiCall, showSuccess } = useTrainingApi()
 const { t } = useTrainingI18n()
 
+const quotaEditable = computed(() => !props.readOnly && props.canConfigureQuota)
+const selectedPools = ref<string[]>([])
+const originalPools = ref<string[]>([])
+const selection = computed({get: () => selectedPools.value, set: (value: string[] | null) => { try { selectedPools.value = canonicalResourcePoolSlugs(value ?? []) } catch { saveError.value = t('training_core.projectDetail.resourcePool.selectionInvalid', '资源池选择无效或超过数量上限。') } }})
+const thresholdDraft = ref('')
+const originalThreshold = ref('')
+const poolOptions = ref<ProjectResourcePoolOption[]>([])
+const loadingOptions = ref(false), optionsError = ref(false), saveError = ref('')
+let optionController: AbortController | undefined
+const currentBindings = computed(() => projectResourcePoolBindings(props.project))
+const poolItems = computed(() => [...currentBindings.value.filter(current => !poolOptions.value.some(item => item.slug === current.slug)).map(current => ({...current, unavailable:true})), ...poolOptions.value])
+const poolItemProps = (item: ProjectResourcePoolBinding & {unavailable?: boolean}) => ({ disabled: item.unavailable === true && !selectedPools.value.includes(item.slug) })
+const resourceSelectionValid = computed(() => !loadingOptions.value && !optionsError.value && selectedPools.value.every(id => poolOptions.value.some(item => item.slug === id)))
+function decimalKey(value: string) { const input=value.trim(); if (!/^\d{1,12}(?:\.\d{1,6})?$/.test(input)) return input; const [whole,fraction='']=input.split('.'); const tail=fraction.replace(/0+$/, ''); return whole!.replace(/^0+(?=\d)/, '')+(tail ? '.'+tail : '') }
+const resourceChanged = computed(() => props.integrated && !sameResourcePoolSlugs(selectedPools.value, originalPools.value))
+const thresholdChanged = computed(() => props.integrated && props.canEditThreshold && decimalKey(thresholdDraft.value) !== decimalKey(originalThreshold.value))
+const thresholdValid = computed(() => /^(?:\d{1,12}(?:\.\d{1,6})?)?$/.test(thresholdDraft.value.trim()))
 const poolTotal = ref('0')
 const originalTotal = ref('0')
 const saving = ref(false)
@@ -277,7 +330,7 @@ let memberRequest: AbortController | undefined
 let transferIntent: { target: number; token: string } | undefined
 
 async function openTransfer() {
-  if (props.readOnly || !projectId.value || transferring.value) return
+  if (props.readOnly || !projectId.value || transferring.value || saving.value || confirmDialog.value) return
   memberRequest?.abort()
   const controller = new AbortController()
   memberRequest = controller
@@ -339,6 +392,7 @@ async function transferBudgetSource() {
 function clearProjectActions() {
   ++projectScope
   memberRequest?.abort()
+  optionController?.abort(); loadingOptions.value = false; optionsError.value = false; poolOptions.value = []
   clearPreview()
   transferIntent = undefined
   transferTarget.value = null
@@ -359,6 +413,18 @@ const projectId = computed(() => {
 })
 
 watch([projectId, () => props.readOnly], clearProjectActions, { flush: 'sync' })
+async function loadOptions() {
+  if (!props.integrated || !props.active || props.readOnly || !projectId.value || saving.value) return
+  optionController?.abort(); const ctl = new AbortController(); optionController = ctl
+  const id = projectId.value; loadingOptions.value = true; optionsError.value = false
+  try {
+    const response = await apiCall<unknown>(client => client.get(trainingEndpoints.projects.resourcePoolOptions(id), { signal: ctl.signal }), { silent: true })
+    if (!ctl.signal.aborted && props.active && projectId.value === id) poolOptions.value = parseProjectResourcePoolOptions(response)
+  } catch { if (!ctl.signal.aborted) optionsError.value = true }
+  finally { if (optionController === ctl) loadingOptions.value = false }
+}
+watch(() => props.canEditThreshold, allowed => { if (!allowed) { thresholdDraft.value = originalThreshold.value; confirmDialog.value = false } }, {flush:'sync'})
+watch(quotaEditable, allowed => { if (!allowed) { poolTotal.value = originalTotal.value; clearPreview(); confirmDialog.value = false } }, {flush:'sync'})
 
 const budgetSourceText = computed(() => {
   if (props.project?.budget_source_username) return props.project.budget_source_username
@@ -367,14 +433,26 @@ const budgetSourceText = computed(() => {
     : ''
 })
 
+const budgetSourceRemaining = computed(() => {
+  const budget = props.project?.budget_source_quota
+  if (!budget) return null
+  if (budget.state === 'unlimited') return t('training_core.projectPool.quotaUnlimited', '无限制')
+  if (budget.state === 'unconfigured') return t('training_core.projectPool.quotaUnconfigured', '未配置')
+  return formatHours(budget.remaining_gpu_hours)
+})
 const committedHours = computed(() => {
   return Number(props.project?.pool_used_gpu_hours || 0) + Number(props.project?.pool_reserved_gpu_hours || 0)
 })
 
-const isDirty = computed(() => String(poolTotal.value) !== String(originalTotal.value))
+const isDirty = computed(() => quotaEditable.value && (props.integrated ? decimalKey(String(poolTotal.value)) !== decimalKey(originalTotal.value) : String(poolTotal.value) !== String(originalTotal.value)))
+const settingsDirty = computed(() => isDirty.value || resourceChanged.value || thresholdChanged.value)
+watch(settingsDirty, value => emit('dirty', value), { immediate:true })
+watch(saving, value => emit('saving', value))
+watch([selectedPools, thresholdDraft, poolTotal], () => { if (!saving.value) saveError.value = '' })
 const validationMessage = computed(() => {
   if (poolTotal.value === '') return t('training_core.projectPool.validation.required', '配额必填')
   if (Number(poolTotal.value) < 0) return t('training_core.projectPool.validation.nonNegative', '配额不能为负')
+  if (props.integrated && !/^\d{1,12}(?:\.\d{1,6})?$/.test(String(poolTotal.value))) return t('training_core.projectDetail.meta.thresholdInvalid')
   return ''
 })
 const isValid = computed(() => !validationMessage.value)
@@ -400,6 +478,7 @@ const overCommitCleared = computed(() => {
 })
 
 const overCommitWarningText = computed(() => {
+  if (!quotaEditable.value) return ''
   if (preview.value?.will_be_over_committed && !preview.value.would_be_rejected) {
     return t(
       'training_core.projectPool.alerts.willOverCommit',
@@ -424,10 +503,10 @@ const overCommitWarningText = computed(() => {
 })
 
 function formatHours(v: GpuHourInput): string {
-  if (v === null || v === undefined || v === '') return '∞'
-  const n = Number(v)
-  if (Number.isNaN(n)) return String(v ?? '—')
-  return Number.isInteger(n) ? String(n) : n.toFixed(1)
+  if (v === null || v === undefined || v === '') return '—'
+  const value=String(v)
+  if (/^-?\d+\.\d+$/.test(value)) return value.replace(/0+$/, '').replace(/\.$/, '')
+  return value
 }
 
 function clearPreview() {
@@ -438,13 +517,14 @@ function clearPreview() {
 
 function onInput() {
   clearPreview()
-  if (!projectId.value || !isDirty.value || !isValid.value) {
+  if (!quotaEditable.value || !projectId.value || !isDirty.value || !isValid.value) {
     return
   }
   previewTimer = setTimeout(fetchPreview, 300)
 }
 
 async function fetchPreview() {
+  if (!quotaEditable.value) return
   const controller = new AbortController()
   previewRequest = controller
   try {
@@ -459,44 +539,79 @@ async function fetchPreview() {
   }
 }
 
-watch(() => props.project, (p: TrainingProjectPoolProject | null) => {
-  const v = (p?.pool_total_gpu_hours === null || p?.pool_total_gpu_hours === undefined)
-    ? ''
-    : String(p.pool_total_gpu_hours)
-  poolTotal.value = v
-  originalTotal.value = v
-  clearPreview()
-}, { immediate: true })
-
-function reset() {
-  poolTotal.value = originalTotal.value
-  clearPreview()
+let draftProject = ''
+function synchronize(p: TrainingProjectPoolProject | null, force = false) {
+  const id = p?.id == null ? '' : String(p.id)
+  const sameProject = id === draftProject
+  const v = p?.pool_total_gpu_hours == null ? '' : String(p.pool_total_gpu_hours)
+  if (force || !sameProject || !isDirty.value || !props.integrated) {
+    poolTotal.value = v; originalTotal.value = v; clearPreview()
+  }
+  if (force || !sameProject || !resourceChanged.value) {
+    const slugs = canonicalResourcePoolSlugs(projectResourcePoolBindings(p).map(pool => pool.slug))
+    selectedPools.value = slugs; originalPools.value = [...slugs]
+  }
+  if (force || !sameProject || !thresholdChanged.value) {
+    thresholdDraft.value = p?.agent_auto_approve_threshold_gpu_hours ?? ''; originalThreshold.value = thresholdDraft.value
+  }
+  draftProject = id
+  if (!sameProject || force) saveError.value = ''
 }
-
+watch(() => props.project, p => synchronize(p), { immediate: true })
+watch([projectId, () => props.active, () => props.integrated, () => props.readOnly], () => {
+  if (!props.active || props.readOnly) { optionController?.abort(); loadingOptions.value = false; if(!saving.value) reset(); return }
+  void loadOptions()
+}, { immediate: true, flush: 'post' })
+function reset() { synchronize(props.project, true) }
+function requestSave() {
+  if (props.readOnly || saving.value || transferring.value || !settingsDirty.value) return
+  if (props.integrated) {
+    if (thresholdChanged.value && !thresholdValid.value || resourceChanged.value && !resourceSelectionValid.value || isDirty.value && (!isValid.value || !canSave.value)) {
+      saveError.value = t('training_core.projectDetail.settings.invalidResources', '请检查配置中的错误后再保存。')
+      return
+    }
+    saveError.value = ''
+  } else if (!isDirty.value || !canSave.value || !isValid.value) return
+  if (isDirty.value) { confirmDialog.value = true; return }
+  void save()
+}
 async function save() {
-  if (props.readOnly || !projectId.value || !confirmDialog.value || !isDirty.value || !canSave.value || !isValid.value || saving.value) return
-  const scope = projectScope
+  if (props.readOnly || !projectId.value || !settingsDirty.value || saving.value || transferring.value || (isDirty.value && (!confirmDialog.value || !canSave.value || !isValid.value))) return
+  if (props.integrated && (!props.active || (thresholdChanged.value && !thresholdValid.value) || (resourceChanged.value && !resourceSelectionValid.value))) return
+  const scope = projectScope, id = projectId.value
   saving.value = true
   try {
-    const payload: ProjectPoolUpdatePayload = {
-      pool_total_gpu_hours: poolTotal.value,
+    const payload = props.integrated ? {
+      ...(resourceChanged.value ? {resource_pool_slugs:[...selectedPools.value],expected_resource_pool_slugs:[...originalPools.value]} : {}),
+      ...(thresholdChanged.value ? {agent_auto_approve_threshold_gpu_hours:thresholdDraft.value.trim() || null,expected_agent_threshold:originalThreshold.value || null} : {}),
+      ...(isDirty.value ? {pool_total_gpu_hours:String(poolTotal.value),expected_pool_total_gpu_hours:originalTotal.value} : {}),
+    } : {pool_total_gpu_hours:poolTotal.value} as ProjectPoolUpdatePayload
+    const endpoint = props.integrated ? trainingEndpoints.projects.resourceSettings(id) : trainingEndpoints.projects.poolUpdate(id)
+    const result = await apiCall<TrainingProjectPoolProject>(c => c.post<TrainingProjectPoolProject>(endpoint, payload), props.integrated ? {silent:true} : undefined)
+    if (scope !== projectScope || !result || (props.integrated ? !sameUuid(String(result.id), id) : String(result.id) !== id)) return
+    if (props.integrated) {
+      parseProjectResourcePoolBindings(result, id, 'resource_pool_slugs' in payload ? payload.resource_pool_slugs as string[] : undefined)
+      if (typeof result.pool_total_gpu_hours !== 'string' || result.agent_auto_approve_threshold_gpu_hours === undefined || ('pool_total_gpu_hours' in payload && decimalKey(result.pool_total_gpu_hours) !== decimalKey(String(payload.pool_total_gpu_hours))) || ('agent_auto_approve_threshold_gpu_hours' in payload && decimalKey(result.agent_auto_approve_threshold_gpu_hours ?? '') !== decimalKey(String(payload.agent_auto_approve_threshold_gpu_hours ?? '')))) throw Error('invalid project settings response')
+      synchronize(result, true)
+      showSuccess(t('training_core.projectDetail.settings.resourcesSaved', '资源与调度配置已保存'))
+      emit('updated', result)
+    } else {
+      originalTotal.value = String(payload.pool_total_gpu_hours)
+      showSuccess(t('training_core.projectPool.messages.updated', '配额已更新（已审计）'))
+      emit('updated')
     }
-    const result = await apiCall<TrainingProjectPoolProject>(c => c.post<TrainingProjectPoolProject>(
-      trainingEndpoints.projects.poolUpdate(projectId.value),
-      payload,
-    ))
-    if (scope !== projectScope || String(result?.id) !== projectId.value) return
-    originalTotal.value = payload.pool_total_gpu_hours
-    showSuccess(t('training_core.projectPool.messages.updated', '配额已更新（已审计）'))
     confirmDialog.value = false
     clearPreview()
-    emit('updated')
-  } catch {
-    /* API 组合器已统一展示错误，这里只负责恢复保存态。 */
+  } catch (error) {
+    if (scope === projectScope && props.integrated) {
+      confirmDialog.value = false
+      saveError.value = trainingApiErrorMessage(error, t('training_core.projectDetail.settings.resourcesSaveFailed', '保存失败，修改仍保留，请检查后重试。'))
+    }
   } finally {
     if (scope === projectScope) saving.value = false
   }
 }
+
 </script>
 
 <style scoped>
@@ -511,6 +626,9 @@ async function save() {
   gap: 20px;
 }
 
+.training-pool-config--integrated { margin-top: 0; }
+.training-pool-config__resource-header { justify-content: space-between; }
+.training-pool-config__compact-field { max-width: 560px; }
 .training-pool-config__header {
   display: flex;
   flex-wrap: wrap;
@@ -547,7 +665,7 @@ async function save() {
 
 .training-pool-config__metrics {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 16px;
 }
 

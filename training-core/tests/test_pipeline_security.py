@@ -326,7 +326,7 @@ def test_cache_lookup_does_not_leak_cross_pipeline(user_a_actor, user_a_project,
         project_id=str(user_a_project.id),
         step_key='train',
         cache_key=cache_key,
-        job_id='00000000-0000-0000-0000-000000000001',
+        job_id=str(F.make_completed_cache_source(user_a_project).id),
     )
 
     # pipeline-2 不应命中 pipeline-1 的缓存
@@ -361,13 +361,13 @@ def test_invalidate_cache_scoped_to_pipeline(user_a_actor, user_a_project, user_
         pipeline_id=result1['pipeline_id'],
         project_id=str(user_a_project.id),
         step_key='train', cache_key=cache_key,
-        job_id='00000000-0000-0000-0000-000000000001',
+        job_id=str(F.make_completed_cache_source(user_a_project).id),
     )
     save_cache_entry(
         pipeline_id=result2['pipeline_id'],
         project_id=str(user_b_project.id),
         step_key='train', cache_key=cache_key,
-        job_id='00000000-0000-0000-0000-000000000002',
+        job_id=str(F.make_completed_cache_source(user_b_project).id),
     )
 
     invalidate_cache(pipeline_id=result1['pipeline_id'])
@@ -440,7 +440,7 @@ def test_delete_cascades_all_related_models(user_a_actor, user_a_project, user_a
     save_cache_entry(
         pipeline_id=result['pipeline_id'], project_id=str(user_a_project.id),
         step_key='a', cache_key=compute_cache_key('a', {}, []),
-        job_id='00000000-0000-0000-0000-000000000001',
+        job_id=str(F.make_completed_cache_source(user_a_project).id),
     )
 
     delete_pipeline(user_a_actor.user_id, pipeline_id=result['pipeline_id'])

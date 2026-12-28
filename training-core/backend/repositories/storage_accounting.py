@@ -46,6 +46,10 @@ class StorageIdentity:
     workspace_id: str
     resource_kind: str
 
+    @property
+    def metered_volume(self) -> bool:
+        return self.owner_plugin_id == "training-workspace" and self.resource_kind == "workspace_volume"
+
 
 @dataclass(frozen=True)
 class StorageAmount:
@@ -669,6 +673,8 @@ class StorageAccountingRepository:
             current_inodes = sum(int(item.fields["inodes"]) for item in allocations)
             reserved_bytes = max(0, amount.logical_bytes - current_allocated)
             reserved_inodes = max(0, amount.inodes - current_inodes)
+            if identity.metered_volume:
+                reserved_bytes = reserved_inodes = 0
             net_reserved_bytes = reserved_bytes - expired_reserved_bytes
             net_reserved_inodes = reserved_inodes - expired_reserved_inodes
 
@@ -678,7 +684,9 @@ class StorageAccountingRepository:
                     reserved_logical_bytes=scope.reserved_logical_bytes - expired_reserved_bytes,
                     reserved_inodes=scope.reserved_inodes - expired_reserved_inodes,
                 )
-                self._assert_reservable(effective, logical_delta=reserved_bytes)
+                self._assert_reservable(
+                    effective, logical_delta=1 if identity.metered_volume and not allocations else reserved_bytes
+                )
             deltas = {
                 "reserved_logical_bytes": net_reserved_bytes,
                 "reserved_inodes": net_reserved_inodes,
@@ -824,6 +832,13 @@ class StorageAccountingRepository:
             old_allocations = self._active_allocations(transaction, identity)
             old_logical = sum(int(item.fields["logical_bytes"]) for item in old_allocations)
             old_inodes = sum(int(item.fields["inodes"]) for item in old_allocations)
+            usage = self._current_usage(transaction, identity)
+            if identity.metered_volume:
+                # Resize must not silently release unknown legacy use before a
+                # complete measurement. New volumes still start with zero charge.
+                measured = usage is not None and usage.fields["accounting_complete"] is True
+                amount = StorageAmount(logical_bytes=0 if measured else old_logical,
+                                       inodes=0 if measured else old_inodes)
             allocations = transaction.repository("StorageAllocation")
             for old in old_allocations:
                 allocations.update(
@@ -845,7 +860,6 @@ class StorageAccountingRepository:
                 "released_at": None,
             }), idempotency_key=f"storage-allocation:{reservation_id}", select=_ALLOCATION_SELECT)
 
-            usage = self._current_usage(transaction, identity)
             old_charged_logical = int(usage.fields["charged_logical_bytes"]) if usage else 0
             old_charged_inodes = int(usage.fields["charged_inodes"]) if usage else 0
             new_charged_logical = max(0, int(usage.fields["logical_bytes"]) - amount.logical_bytes) if usage else 0
@@ -1226,6 +1240,14 @@ class StorageAccountingRepository:
             measured_inodes = 0
         allocated_logical = int(allocation.fields["logical_bytes"]) if allocation else 0
         allocated_inodes = int(allocation.fields["inodes"]) if allocation else 0
+        released_bytes = released_inodes = 0
+        if allocation and identity.metered_volume and measurement.accounting_complete and (allocated_logical or allocated_inodes):
+            transaction.repository("StorageAllocation").update(
+                allocation.key, UpdateRecord({"logical_bytes": 0, "inodes": 0}),
+                expected_version=allocation.version, select=_ALLOCATION_SELECT,
+            )
+            released_bytes, released_inodes = allocated_logical, allocated_inodes
+            allocated_logical = allocated_inodes = 0
         charged_logical = max(0, measurement.logical_bytes - allocated_logical)
         charged_inodes = max(0, measured_inodes - allocated_inodes)
         old_charged_logical = int(current.fields["charged_logical_bytes"]) if current else 0
@@ -1240,6 +1262,8 @@ class StorageAccountingRepository:
         old_incomplete = 0 if current is None or bool(current.fields["accounting_complete"]) else 1
         new_incomplete = 0 if measurement.accounting_complete else 1
         deltas = {
+            "allocated_logical_bytes": -released_bytes,
+            "allocated_inodes": -released_inodes,
             "unallocated_logical_bytes": charged_logical - old_charged_logical,
             "unallocated_inodes": charged_inodes - old_charged_inodes,
             "physical_bytes": new_physical - old_physical,
@@ -1305,6 +1329,83 @@ class StorageAccountingRepository:
             "quota_state": updated_user.quota_state,
             "replayed": False,
         }
+
+    def migrate_workspace_allocations(self, payload: object) -> dict[str, int]:
+        if type(payload) is not dict or payload:
+            raise ValidationError("工作区存储核算任务不接受参数")
+        page = self.__data.repository("StorageAllocation").list(DataQuery(
+            filters=(
+                DataFilter("owner_plugin_id", "eq", "training-workspace"),
+                DataFilter("resource_kind", "eq", "workspace_volume"),
+                DataFilter("state", "eq", "active"),
+                DataFilter("logical_bytes", "gt", 0),
+            ),
+            ordering=(DataSort("id"),), page_size=25, select=_ALLOCATION_SELECT,
+        ))
+        migrated = 0
+        first_conflict = None
+        for row in page.records:
+            try:
+                migrated += self._retry(lambda key=row.key: self._meter_legacy_volume(key))
+            except Conflict as error:
+                if first_conflict is None:
+                    first_conflict = error
+        if first_conflict is not None:
+            raise first_conflict
+        return {"migrated": migrated}
+
+    def _meter_legacy_volume(self, key: RecordKey) -> int:
+        with self.__data.transaction() as transaction:
+            allocations = transaction.repository("StorageAllocation")
+            row = allocations.get(key=key, select=_ALLOCATION_SELECT)
+            if row is None or row.fields["state"] != "active" or not row.fields["logical_bytes"]:
+                return 0
+            fields = row.fields
+            identity = StorageIdentity(
+                owner_plugin_id=fields["owner_plugin_id"], project_id=fields["project_id"],
+                user_id=fields["user_id"], workspace_id=fields["workspace_id"],
+                resource_kind=fields["resource_kind"],
+            )
+            if not identity.metered_volume:
+                raise Conflict("工作区存储分配归属不匹配")
+            usage = self._current_usage(transaction, identity)
+            # An absent/incomplete report is not evidence that a retained legacy
+            # volume is empty. Keep its old accounting until a complete measurement
+            # arrives (or its verified deletion releases the volume).
+            if usage is None or usage.fields["accounting_complete"] is not True:
+                return 0
+            logical = inodes = 0
+            deltas = {
+                "allocated_logical_bytes": -int(fields["logical_bytes"]),
+                "allocated_inodes": -int(fields["inodes"]),
+            }
+            if usage is not None:
+                if not _same_identity(usage.fields, identity) or str(usage.fields["allocation_id"]) != str(key.id):
+                    raise Conflict("工作区用量与分配不匹配")
+                logical = int(usage.fields["logical_bytes"])
+                inodes = int(usage.fields["inodes"] or 0)
+                deltas.update(
+                    unallocated_logical_bytes=logical - int(usage.fields["charged_logical_bytes"]),
+                    unallocated_inodes=inodes - int(usage.fields["charged_inodes"]),
+                )
+                transaction.repository("StorageUsageCurrent").update(
+                    usage.key, UpdateRecord({"charged_logical_bytes": logical, "charged_inodes": inodes}),
+                    expected_version=usage.version, select=_USAGE_SELECT,
+                )
+            for kind, value in (("user", identity.user_id), ("project", identity.project_id)):
+                scope = self._find_scope(transaction, self._scope_key(kind, value))
+                if scope is None:
+                    raise Conflict("工作区存储额度不存在")
+                self._update_scope(transaction, scope, self._scope_values(scope, **deltas))
+            allocations.update(key, UpdateRecord({"logical_bytes": 0, "inodes": 0}),
+                               expected_version=row.version, select=_ALLOCATION_SELECT)
+            self._write_ledgers(
+                transaction, identity=identity, operation_key=f"meter-workspace:{key.id}",
+                event_type="metered", occurred_at=self.__now(), allocation_id=str(key.id),
+                reservation_id=str(fields["reservation_id"]), logical_bytes=logical,
+                inodes=inodes, **deltas,
+            )
+            return 1
 
     def _summary_snapshot(self, transaction, identity: StorageIdentity) -> tuple:
         project = self._project_snapshot(transaction, identity)

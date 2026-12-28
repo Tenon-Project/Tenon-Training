@@ -242,6 +242,43 @@ def test_v3_recovery_cleanup_failure_is_retried_and_then_committed() -> None:
     assert newest["cleanup_attempts"] == 0
 
 
+def test_expired_delete_recovers_lost_dispatch_and_skips_future_deadline():
+    from backend.repositories import WorkspaceLifecycleRepository, WorkspaceMaintenanceRepository
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.services.maintenance import WorkspaceMaintenanceService
+
+    host = _host()
+    now = datetime.now(timezone.utc)
+    data = host.context().data
+    rows = host.gateway.declared_v3_models["Workspace"].rows
+    due, future = str(uuid4()), str(uuid4())
+    for key, deadline in ((due, now - timedelta(days=1)), (future, now + timedelta(days=1))):
+        rows.append({
+            "id": key, "project_id": str(uuid4()), "owner_user_id": 7, "name": key,
+            "state": "expired", "desired_state": "stopped", "version": 1,
+            "stopped_at": now - timedelta(days=40), "expires_at": deadline,
+            "runtime_pool_id": str(uuid4()), "runtime_template_version_id": str(uuid4()),
+            "deleted_at": None,
+        })
+    tasks = []
+
+    def unavailable(task):
+        tasks.append(task)
+        raise RuntimeError("dispatch unavailable")
+
+    service = WorkspaceMaintenanceService(
+        WorkspaceMaintenanceRepository(data),
+        lifecycle=WorkspaceLifecycleService(WorkspaceLifecycleRepository(data), unavailable, clock=lambda: now),
+        dispatch_operation=tasks.append,
+    )
+    with pytest.raises(RuntimeError, match="dispatch unavailable"):
+        service.run(now=now)
+    service.run(now=now + timedelta(minutes=2))
+    assert len(tasks) == 2 and tasks[0] == tasks[1]
+    assert tasks[0]["workspace_id"] == due and tasks[0]["kind"] == "delete"
+    assert next(row for row in rows if row["id"] == future)["state"] == "expired"
+
+
 def test_v3_maintenance_requests_overdue_stop_and_progresses_retention_states() -> None:
     from backend.repositories import WorkspaceLifecycleRepository, WorkspaceMaintenanceRepository
     from backend.services.lifecycle import WorkspaceLifecycleService
@@ -273,7 +310,7 @@ def test_v3_maintenance_requests_overdue_stop_and_progresses_retention_states() 
     lifecycle = WorkspaceLifecycleService(
         WorkspaceLifecycleRepository(host.context().data),
         dispatched.append,
-        clock=lambda: now,
+        clock=lambda: now + timedelta(minutes=1),
     )
     service = WorkspaceMaintenanceService(
         WorkspaceMaintenanceRepository(host.context().data),
@@ -287,7 +324,11 @@ def test_v3_maintenance_requests_overdue_stop_and_progresses_retention_states() 
     assert first["dormant_marked"] == 1
     assert second["expired_marked"] == 1
     assert next(row for row in rows if row["id"] == running_id)["state"] == "stopping"
-    assert next(row for row in rows if row["id"] == stopped_id)["state"] == "expired"
+    assert next(row for row in rows if row["id"] == stopped_id)["state"] == "deleting"
+    assert dispatched[1]["kind"] == "delete"
+    assert dispatched[1]["workspace_id"] == stopped_id
+    service.run(now=now + timedelta(minutes=2))
+    assert len([task for task in dispatched if task["kind"] == "delete"]) == 1
     assert dispatched[0]["kind"] == "stop"
     operation = host.gateway.declared_v3_models["WorkspaceOperation"].rows[0]
     assert operation["actor_user_id"] == 0

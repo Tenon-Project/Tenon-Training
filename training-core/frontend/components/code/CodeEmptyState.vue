@@ -1,8 +1,6 @@
 <template>
   <section class="code-empty-state">
-    <span class="code-empty-state__icon" aria-hidden="true">
-      <v-icon :icon="icon" size="26" />
-    </span>
+    <StateIllustration :name="illustration" :width="164" />
     <div class="code-empty-state__body" role="status">
       <h3>{{ title }}</h3>
       <p v-if="description">{{ description }}</p>
@@ -14,8 +12,9 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 withDefaults(defineProps<{
-  icon: string
+  illustration: string
   title: string
   description?: string
 }>(), { description: '' })
@@ -34,17 +33,6 @@ withDefaults(defineProps<{
   background: rgb(var(--v-theme-surface));
   color: rgba(var(--v-theme-on-surface), 0.7);
   text-align: center;
-}
-
-.code-empty-state__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 48px;
-  height: 48px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-primary), 0.1);
-  color: rgb(var(--v-theme-primary));
 }
 
 .code-empty-state__body {

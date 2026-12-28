@@ -14,14 +14,19 @@ pytestmark=pytest.mark.django_db(transaction=True)
 
 @pytest.mark.parametrize("revoke_kind", ["membership", "permission"])
 def test_live_telemetry_ticket_member_revoke_blocks_next_batch(monkeypatch, revoke_kind):
+    # The real ASGI server owns one event loop; AsyncToSync in successive tests
+    # creates distinct loops. Each test needs its own real Redis listener.
+    from django_eventstream import views as eventstream_views
+    manager = eventstream_views.ListenerManager()
+    monkeypatch.setattr(eventstream_views, "listener_manager", manager)
     owner,_=bootstrap_plain_user("telemetry-live-owner")
     member,token=bootstrap_plain_user("telemetry-live-member")
     outsider,outsider_token=bootstrap_plain_user("telemetry-live-outsider")
     denied,denied_token=bootstrap_plain_user("telemetry-live-no-permission")
     for u in (owner,member,outsider):
         grant_permissions(u,("plugin.training-core.job.read",))
-    project,_,job=_facts("running")
-    F.get_model("Project").objects.filter(pk=project.id).update(owner_user_id=owner.id)
+    project,_,job=_facts("running", owner_user_id=owner.id)
+    assert len({owner.id, member.id, outsider.id, denied.id}) == 4
     F.get_model("ProjectMember").objects.create(project_id=project.id,user_id=member.id,role="viewer")
     F.get_model("ProjectMember").objects.create(project_id=project.id,user_id=denied.id,role="viewer")
     jid=str(job.id); url=f"/api/plugins/training-core/jobs/{jid}/telemetry-stream-ticket"
@@ -62,14 +67,14 @@ def test_live_telemetry_ticket_member_revoke_blocks_next_batch(monkeypatch, revo
                 if item.strip() and not item.startswith(b":"):
                     return item
         receiving=asyncio.create_task(read_event())
-        from django_eventstream.views import get_listener_manager
-        manager=get_listener_manager()
         # The host stream starts its true Redis listener asynchronously. Wait for
         # subscription readiness and for the initial replay loop to settle.
         for _ in range(100):
             if await manager.redis_listener.redis_client.pubsub_numsub("events_channel") == [(b"events_channel",1)]:
                 break
             await asyncio.sleep(.02)
+        else:
+            pytest.fail("real Redis SSE subscription did not become ready")
         await asyncio.sleep(.15)
         await sync_to_async(push,thread_sensitive=True)(1700000000001)
         delivered=await asyncio.wait_for(receiving,timeout=15)
@@ -88,7 +93,19 @@ def test_live_telemetry_ticket_member_revoke_blocks_next_batch(monkeypatch, revo
         await sync_to_async(push,thread_sensitive=True)(1700000000002)
         with pytest.raises(StopAsyncIteration):
             await asyncio.wait_for(read_event(),timeout=15)
+    async def consume_and_close():
+        previous = set(asyncio.all_tasks())
+        try:
+            await consume()
+        finally:
+            pending = set(asyncio.all_tasks()) - previous
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await manager.redis_listener.pubsub.aclose()
+            await manager.redis_listener.redis_client.aclose()
+
     try:
-        async_to_sync(consume)()
+        async_to_sync(consume_and_close)()
     finally:
         response.close()

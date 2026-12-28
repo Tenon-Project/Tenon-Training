@@ -13,7 +13,9 @@ from backend.services.resource_samples_worker import (
     ResourceSamplePayloadError,
     write_resource_samples,
 )
-from backend.services.scheduler_hooks import _enqueue_resource_sample, on_runner_heartbeat
+from backend.services.scheduler_hooks import (
+    _RECONCILED_RUNNING_HANDLES, _enqueue_resource_sample, on_runner_heartbeat,
+)
 
 
 JOB_ID = "33333333-3333-3333-3333-333333333333"
@@ -65,10 +67,10 @@ def _heartbeat(**overrides):
 
 @pytest.fixture(autouse=True)
 def _clear_reconciled_running_cache():
-    from backend.services import scheduler_hooks
-    scheduler_hooks._RECONCILED_RUNNING_HANDLES.clear()
+    # Clear the cache from the same module generation as the collected handler.
+    _RECONCILED_RUNNING_HANDLES.clear()
     yield
-    scheduler_hooks._RECONCILED_RUNNING_HANDLES.clear()
+    _RECONCILED_RUNNING_HANDLES.clear()
 
 
 def test_heartbeat_without_resource_does_not_enqueue(monkeypatch) -> None:

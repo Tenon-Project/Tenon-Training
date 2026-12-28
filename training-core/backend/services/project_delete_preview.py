@@ -1,6 +1,7 @@
 """Read-only project deletion inventory and short-lived, requester-bound review snapshot."""
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import hashlib
 import json
 import re
@@ -177,12 +178,12 @@ def preview(actor, project, repository):
             workspace_scope, workspace_display = inspect_workspace_scope_details(project_id)
         except (Conflict, PluginError) as error:
             workspace_unknown = True
-            blockers.append(getattr(error, "message", str(error))[:500])
+            blockers.append(read_optional_member(error, lambda member: member.message, str(error))[:500])
         try:
             repository_scope = inspect_repository_scope(project_id)
         except (Conflict, PluginError) as error:
             repo_unknown = True
-            blockers.append(getattr(error, "message", str(error))[:500])
+            blockers.append(read_optional_member(error, lambda member: member.message, str(error))[:500])
     if not blockers:
         try:
             from .project_deletion_saga import _actor_authorized
@@ -190,7 +191,7 @@ def preview(actor, project, repository):
             repository.assert_project_delete_ready(project_id, approved_workspace_scope=workspace_scope)
             _cross_dataset_blocker(data, project_id, set(names.get("dataset_versions", {})))
         except (Conflict, IDORError, PluginError) as error:
-            blockers.append(getattr(error, "message", str(error))[:500])
+            blockers.append(read_optional_member(error, lambda member: member.message, str(error))[:500])
     workspaces = [{"id": d["id"], "name": d["name"]} for d in workspace_display]
     points = [{"id": point["id"], "name": _name(next((d["name"] for d in workspace_display if d["id"] == item["id"]), ""),item["id"][:8]) + " · " + point["id"][:8]}
               for item in workspace_scope for point in item["recovery_points"]]

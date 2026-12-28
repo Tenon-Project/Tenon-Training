@@ -191,7 +191,7 @@
 
         <v-window-item value="logs" :transition="false" :reverse-transition="false">
           <LogTail v-if="activeTab === 'logs' && activeJobId" :job-id="activeJobId" :finished="activeJobFinished" />
-          <div v-else class="training-pipeline-run-detail__empty training-pipeline-run-detail__empty--large"><v-icon size="40">mdi-console-line</v-icon><strong>{{ t('training_core.pipelines.runPage.noLogs', '暂无实时日志') }}</strong><span>{{ t('training_core.pipelines.runPage.noJobForLogs', '步骤尚未创建训练任务') }}</span></div>
+          <div v-else class="training-pipeline-run-detail__empty training-pipeline-run-detail__empty--large"><StateIllustration name="no-logs" :width="144" /><strong>{{ t('training_core.pipelines.runPage.noLogs', '暂无实时日志') }}</strong><span>{{ t('training_core.pipelines.runPage.noJobForLogs', '步骤尚未创建训练任务') }}</span></div>
         </v-window-item>
 
         <v-window-item value="events" :transition="false" :reverse-transition="false">
@@ -199,7 +199,7 @@
         </v-window-item>
 
         <v-window-item value="artifacts" :transition="false" :reverse-transition="false">
-          <v-card variant="outlined" class="training-pipeline-run-detail__surface-card"><v-card-title class="training-pipeline-run-detail__section-title"><v-icon class="me-2" size="20">mdi-package-variant-closed</v-icon>{{ t('training_core.pipelines.runPage.artifacts', '运行产物') }}<span class="text-caption text-medium-emphasis ms-2">{{ lineage?.artifacts.length || 0 }}</span></v-card-title><v-divider /><v-card-text><div v-if="lineage?.artifacts.length" class="training-pipeline-run-detail__artifact-list"><div v-for="artifact in lineage.artifacts" :key="artifact.artifact_id" class="training-pipeline-run-detail__artifact"><v-icon color="success" size="22">mdi-file-check-outline</v-icon><div class="min-width-0"><div class="text-body-2 font-weight-medium training-pipeline-run-detail__artifact-name" :title="artifact.name">{{ artifact.name }}</div><div class="text-caption text-medium-emphasis text-truncate">{{ artifactTypeLabel(artifact.artifact_type) }} · {{ formatArtifactSize(artifact.size_bytes) }} · {{ stepLabel(artifact.step_id) }}</div></div></div></div><div v-else class="training-pipeline-run-detail__empty training-pipeline-run-detail__empty--large"><v-icon size="40">mdi-package-variant-remove</v-icon><strong>{{ t('training_core.pipelines.runPage.noArtifacts', '暂无运行产物') }}</strong><span>{{ t('training_core.pipelines.runPage.artifactsHint', '任务完成并产生可持久化输出后，产物会显示在这里。') }}</span></div></v-card-text></v-card>
+          <v-card variant="outlined" class="training-pipeline-run-detail__surface-card"><v-card-title class="training-pipeline-run-detail__section-title"><v-icon class="me-2" size="20">mdi-package-variant-closed</v-icon>{{ t('training_core.pipelines.runPage.artifacts', '运行产物') }}<span class="text-caption text-medium-emphasis ms-2">{{ lineage?.artifacts.length || 0 }}</span></v-card-title><v-divider /><v-card-text><div v-if="lineage?.artifacts.length" class="training-pipeline-run-detail__artifact-list"><div v-for="artifact in lineage.artifacts" :key="artifact.artifact_id" class="training-pipeline-run-detail__artifact"><v-icon color="success" size="22">mdi-file-check-outline</v-icon><div class="min-width-0"><div class="text-body-2 font-weight-medium training-pipeline-run-detail__artifact-name" :title="artifact.name">{{ artifact.name }}</div><div class="text-caption text-medium-emphasis text-truncate">{{ artifactTypeLabel(artifact.artifact_type) }} · {{ formatArtifactSize(artifact.size_bytes) }} · {{ stepLabel(artifact.step_id) }}</div></div></div></div><div v-else class="training-pipeline-run-detail__empty training-pipeline-run-detail__empty--large"><StateIllustration name="no-artifacts" :width="144" /><strong>{{ t('training_core.pipelines.runPage.noArtifacts', '暂无运行产物') }}</strong><span>{{ t('training_core.pipelines.runPage.artifactsHint', '任务完成并产生可持久化输出后，产物会显示在这里。') }}</span></div></v-card-text></v-card>
         </v-window-item>
       </v-window>
     </template>
@@ -217,6 +217,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import LogTail from './components/LogTail.vue'

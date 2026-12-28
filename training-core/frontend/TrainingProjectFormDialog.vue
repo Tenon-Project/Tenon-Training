@@ -95,7 +95,9 @@
             class="training-project-form__section training-project-form__surface-block"
             :aria-label="t('training_core.projectForm.sections.quota', '资源配额')"
           >
-            <div class="training-project-form__field">
+            <p v-if="personalRemaining !== null" class="text-body-2 mb-2" data-test="project-create-personal-quota">{{ t('training_core.projectPool.personalRemaining', '个人本周期剩余额度（GPU·小时）') }}：{{ personalRemaining }}</p>
+            <v-alert v-if="!canConfigureQuota" type="info" variant="tonal" density="compact" role="status" data-test="project-create-quota-admin-only">{{ quotaLoading ? t('training_core.common.loading') : t('training_core.projectForm.quotaAdminOnly', '项目初始额度为 0，由系统管理员分配后才能提交训练任务。') }}</v-alert>
+            <div v-else class="training-project-form__field">
               <div class="training-project-form__label-row">
                 <label for="training-project-quota">
                   {{ t('training_core.projectForm.fields.quota', 'GPU 配额') }} <span aria-hidden="true">*</span>
@@ -381,6 +383,9 @@ const props = defineProps<{
   modelValue: boolean
   submitting: boolean
   form: TrainingProjectFormModel
+  canConfigureQuota?: boolean
+  quotaLoading?: boolean
+  personalQuota?: { configured: boolean; unlimited: boolean; remaining_this_cycle: string | null } | null
 }>()
 
 const emit = defineEmits<{
@@ -418,7 +423,9 @@ const nameError = computed(() => {
   }
   return ''
 })
+const personalRemaining = computed(() => { const quota = props.personalQuota; if (!quota) return null; if (!quota.configured) return t('training_core.projectPool.quotaUnconfigured', '未配置'); if (quota.unlimited) return t('training_core.projectPool.quotaUnlimited', '无限制'); return quota.remaining_this_cycle ?? '—' })
 const quotaError = computed(() => {
+  if (!props.canConfigureQuota) return ''
   const raw = (form.value.pool_total_gpu_hours || '').trim()
   if (raw === '') return t('training_core.projectForm.validation.quotaRequired', 'GPU 配额必填')
   if (NEGATIVE_NUMBER_PATTERN.test(raw) || raw.startsWith('-')) {
@@ -441,7 +448,7 @@ const thresholdError = computed(() => {
   return ''
 })
 const isValid = computed(() => {
-  return !nameError.value && !quotaError.value && !thresholdError.value
+  return !props.quotaLoading && !nameError.value && !quotaError.value && !thresholdError.value
 })
 const isZeroQuota = computed(() => {
   const raw = (form.value.pool_total_gpu_hours || '').trim()
@@ -626,7 +633,7 @@ function onSubmitButtonClick(event?: Event): void {
 
 /** 校验表单并通知父组件执行真实创建 API。 */
 function submit(): void {
-  if (!isValid.value || props.submitting) {
+  if (!isValid.value || props.submitting || props.quotaLoading) {
     touched.value.name = true
     touched.value.pool_total_gpu_hours = true
     touched.value.agent_auto_approve_threshold_gpu_hours = true
@@ -809,8 +816,7 @@ function submit(): void {
 
 @media (prefers-reduced-motion: no-preference) {
   .training-project-form__advanced::details-content {
-    transition: block-size 0.22s ease, content-visibility 0.22s ease;
-    transition-behavior: allow-discrete;
+    transition: none;
   }
 }
 

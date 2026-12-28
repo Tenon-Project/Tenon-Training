@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onMounted, ref, watch } from 'vue'
 import { schedulerEndpoints } from './composables/schedulerEndpoints.ts'
 import { useSchedulerApi } from './composables/useSchedulerApi.ts'
@@ -1014,7 +1015,7 @@ onMounted(() => { void load() })
 
         <div v-else-if="!pools.length && !loadingPage" class="scheduler-gpu-pools__pools-empty">
           <div class="scheduler-gpu-pools__pools-empty-copy">
-            <v-icon icon="mdi-layers-outline" size="20" color="primary" aria-hidden="true" />
+            <StateIllustration name="no-resource-pools" :width="88" />
             <div>
               <div class="font-weight-medium text-body-2">{{ t('training_scheduler.gpuPools.empty', '尚未配置 GPU 资源池') }}</div>
               <div class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.emptyDescription', '按整机节点或指定 GPU 划分逻辑资源池，用于隔离调度与容量统计。') }}</div>
@@ -1258,7 +1259,7 @@ onMounted(() => { void load() })
           </template>
           <template #no-data>
             <div class="scheduler-gpu-pools__empty pa-8">
-              <v-icon icon="mdi-chip" size="36" class="mb-3" />
+              <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-nodes'" :width="124" />
               <div class="text-subtitle-1 font-weight-medium">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchTitle', '没有匹配的节点') : t('training_scheduler.gpuPools.inventory.empty.title', '暂无 GPU 节点库存') }}</div>
               <div class="text-body-2 text-medium-emphasis mt-2">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchDescription', '请调整搜索词或状态筛选。') : t('training_scheduler.gpuPools.inventory.empty.description', '节点上线并上报 GPU 后显示') }}</div>
               <v-btn v-if="hasActiveFilters" variant="text" color="primary" rounded="lg" class="mt-3" @click="clearFilters">{{ t('training_scheduler.gpuPools.inventory.actions.clearFilters', '清除筛选') }}</v-btn>
@@ -1269,7 +1270,7 @@ onMounted(() => { void load() })
         <div class="scheduler-gpu-pools__mobile-list">
           <v-alert v-if="loadingPage" type="info" variant="tonal" density="compact">{{ t('training_scheduler.gpuPools.inventory.loading', '正在读取 GPU 节点库存…') }}</v-alert>
           <div v-else-if="!filteredNodes.length" class="scheduler-gpu-pools__empty pa-6">
-            <v-icon icon="mdi-chip" size="34" class="mb-3" />
+            <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-nodes'" :width="124" />
             <div class="text-subtitle-1 font-weight-medium">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchTitle', '没有匹配的节点') : t('training_scheduler.gpuPools.inventory.empty.title', '暂无 GPU 节点库存') }}</div>
             <div class="text-body-2 text-medium-emphasis mt-2">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchDescription', '请调整搜索词或状态筛选。') : t('training_scheduler.gpuPools.inventory.empty.description', '节点上线并上报 GPU 后显示') }}</div>
             <v-btn v-if="hasActiveFilters" variant="text" color="primary" rounded="lg" class="mt-2" @click="clearFilters">{{ t('training_scheduler.gpuPools.inventory.actions.clearFilters', '清除筛选') }}</v-btn>

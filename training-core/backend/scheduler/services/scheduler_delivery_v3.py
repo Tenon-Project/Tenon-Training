@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import traceback
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -167,7 +168,7 @@ def _compensated_dispatch_type(exc: BaseException) -> str:
         seen.add(id(current))
         if type(current).__name__ in compensated_types:
             return type(current).__name__
-        error_type = getattr(current, "error_type", None)
+        error_type = read_optional_member(current, lambda member: member.error_type, None)
         if isinstance(error_type, str) and error_type in compensated_types:
             return error_type
         current = current.__cause__ or current.__context__
@@ -1252,7 +1253,7 @@ def deliver_prepared_single_entries(
             # 包装成 PluginExecutionError，原始类型名只留在 error_type 里。
             # 不按 error_type 还原，RunnerDispatchCompensatedError 的「可安全
             # 重试」语义就丢了，任务会按 uncertain 永久锁死。
-            if getattr(exc, "error_type", None) == "RunnerDispatchInProgressError":
+            if read_optional_member(exc, lambda member: member.error_type, None) == "RunnerDispatchInProgressError":
                 # Claimed dispatch is still preparing; poll the same dispatch identity.
                 status = "in_progress"
             elif _compensated_dispatch_type(exc):

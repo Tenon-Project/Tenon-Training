@@ -20,13 +20,13 @@ def test_repeated_create_with_same_key_and_payload_returns_original_project():
 
     F.make_user_pool(user_id=410, total=None)
     first = create_project(
-        F.actor(410),
+        F.actor(410, is_superuser=True),
         name='intent-replay-project',
         pool_total_gpu_hours=Decimal('5'),
         idempotency_key='project-intent-replay-1',
     )
     second = create_project(
-        F.actor(410),
+        F.actor(410, is_superuser=True),
         name='intent-replay-project',
         pool_total_gpu_hours=Decimal('5'),
         idempotency_key='project-intent-replay-1',
@@ -55,7 +55,7 @@ def test_same_key_with_different_payload_is_rejected_as_conflict():
 
     F.make_user_pool(user_id=411, total=None)
     create_project(
-        F.actor(411),
+        F.actor(411, is_superuser=True),
         name='intent-original-name',
         pool_total_gpu_hours=Decimal('5'),
         idempotency_key='project-intent-conflict-1',
@@ -63,7 +63,7 @@ def test_same_key_with_different_payload_is_rejected_as_conflict():
 
     with pytest.raises(Conflict):
         create_project(
-            F.actor(411),
+            F.actor(411, is_superuser=True),
             name='intent-changed-name',
             pool_total_gpu_hours=Decimal('5'),
             idempotency_key='project-intent-conflict-1',
@@ -136,12 +136,12 @@ def test_project_without_intent_row_is_not_replayable():
 @pytest.mark.django_db(transaction=True)
 def test_quota_rejection_leaves_no_intent_or_project():
     """配额拒绝时项目与意图都不得残留。"""
-    from backend.exceptions import InsufficientUserQuota
+    from backend.exceptions import Forbidden
     from backend.services.project import create_project
 
     F.make_user_pool(user_id=415, total='1')
 
-    with pytest.raises(InsufficientUserQuota):
+    with pytest.raises(Forbidden):
         create_project(
             F.actor(415),
             name='intent-over-quota',
@@ -162,13 +162,13 @@ def test_fingerprint_ignores_decimal_text_representation():
 
     F.make_user_pool(user_id=416, total=None)
     first = create_project(
-        F.actor(416),
+        F.actor(416, is_superuser=True),
         name='intent-decimal-project',
         pool_total_gpu_hours=Decimal('5'),
         idempotency_key='project-intent-decimal',
     )
     replay = create_project(
-        F.actor(416),
+        F.actor(416, is_superuser=True),
         name='intent-decimal-project',
         pool_total_gpu_hours=Decimal('5.000'),
         idempotency_key='project-intent-decimal',
@@ -196,7 +196,7 @@ def test_concurrent_same_key_creation_yields_exactly_one_project():
     from backend.services.project import create_project
 
     F.make_user_pool(user_id=417, total=None)
-    actor = F.actor(417)
+    actor = F.actor(417, is_superuser=True)
     outcomes: list[object] = []
     barrier = threading.Barrier(2, timeout=10)
 

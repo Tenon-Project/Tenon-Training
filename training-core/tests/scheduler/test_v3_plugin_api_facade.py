@@ -340,12 +340,12 @@ def test_v3_queue_snapshot_includes_job_display_name() -> None:
     from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
 
     repository = SchedulerDataRepository(_host().context().data)
-    repository.enqueue_queue_entry(job_id="job-named", priority=10)
+    repository.enqueue_queue_entry(job_id="66a00000-1111-4111-8111-111111111111", priority=10)
 
     def call_training_core(name: str, **kwargs: object) -> dict[str, object]:
         assert name == "training.job.get"
-        assert kwargs.get("job_id") == "job-named"
-        return {"name": "行人车辆目标检测训练任务", "entrypoint": "python train.py"}
+        assert kwargs.get("job_id") == "66a00000-1111-4111-8111-111111111111"
+        return {"id": "66a00000-1111-4111-8111-111111111111", "name": "行人车辆目标检测训练任务", "entrypoint": "python train.py"}
 
     api = SchedulerPluginApiV3(
         repository,
@@ -353,7 +353,7 @@ def test_v3_queue_snapshot_includes_job_display_name() -> None:
         filter_visible_job_ids=lambda _actor, job_ids: job_ids,
     )
 
-    snapshot = api.list_queue(_reader())
+    snapshot = api.list_queue({**_reader(), "permissions": (*_reader()["permissions"], "plugin.training-core.job.read")})
 
     assert snapshot["items"][0]["job_name"] == "行人车辆目标检测训练任务"
     assert snapshot["items"][0]["entrypoint"] == "python train.py"
@@ -400,7 +400,7 @@ def test_v3_api_includes_non_sensitive_job_context_from_training_core() -> None:
     from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
 
     repository = SchedulerDataRepository(_host().context().data)
-    repository.enqueue_queue_entry(job_id="job-visible", priority=10)
+    repository.enqueue_queue_entry(job_id="66a00000-2222-4222-8222-222222222222", priority=10)
 
     calls: list[tuple[str, dict[str, object]]] = []
 
@@ -408,27 +408,28 @@ def test_v3_api_includes_non_sensitive_job_context_from_training_core() -> None:
         calls.append((name, dict(kwargs)))
         if name == "training.job.get":
             return {
+                "id": "66a00000-2222-4222-8222-222222222222",
                 "entrypoint": "  train.py  ",
                 "project_id": "project-visible",
                 "project_name": "图像分类平台",
                 "experiment_id": "experiment-visible",
                 "experiment_name": "baseline-v2",
-                "gpu_request_json": {"count": 2, "vendor": "nvidia", "min_memory_gb": 40, "secret": "drop"},
+                "gpu_request_json": {"count": 2, "vendor": "nvidia", "model": "Tesla V100", "min_memory_gb": 40, "secret": "drop"},
             }
         return None
 
     api = SchedulerPluginApiV3(
         repository,
         call_training_core=call_training_core,
-        filter_visible_job_ids=lambda _actor, _job_ids: ("job-visible",),
+        filter_visible_job_ids=lambda _actor, _job_ids: ("66a00000-2222-4222-8222-222222222222",),
     )
 
-    snapshot = api.list_queue(_reader())
+    snapshot = api.list_queue({**_reader(), "permissions": (*_reader()["permissions"], "plugin.training-core.job.read")})
 
     assert snapshot["items"][0]["entrypoint"] == "train.py"
     assert snapshot["items"][0]["project_name"] == "图像分类平台"
     assert snapshot["items"][0]["experiment_name"] == "baseline-v2"
-    assert snapshot["items"][0]["gpu_request"] == {"count": 2, "vendor": "nvidia", "min_memory_gb": 40}
+    assert snapshot["items"][0]["gpu_request"] == {"count": 2, "vendor": "nvidia", "model": "Tesla V100", "min_memory_gb": 40}
     assert [name for name, _kwargs in calls] == ["training.job.get"]
     # 身份载荷在下游边界上被收敛为纯身份字段（不含本地 permissions）。
     assert all(
@@ -1700,3 +1701,71 @@ def test_v3_api_upsert_resource_pool_rejects_cross_pool_overlap_without_leaking_
         )
     assert "Top Secret Pool" not in str(node_exc.value)
     assert "secret-pool" not in str(node_exc.value)
+
+
+@pytest.mark.parametrize('released', [True, False, None, "true"])
+def test_queue_preserves_reliable_exit_finalizing_without_rewriting_protocol_state(released) -> None:
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+
+    repository = SchedulerDataRepository(_host().context().data)
+    completed_compute = repository.enqueue_queue_entry(job_id="cifar-process-exited", priority=10)
+    repository.claim_queue_entry(completed_compute.id)
+    repository.mark_queue_entry_dispatched(completed_compute.id)
+    next_job = repository.enqueue_queue_entry(job_id="banking-next", priority=9)
+    repository.claim_queue_entry(next_job.id)
+
+    def current_job(_name, **kwargs):
+        if kwargs['job_id'] == 'cifar-process-exited':
+            return {'execution_phase': 'finalizing', 'compute_released': released,
+                    'gpu_request_json': {'kind': 'gpu', 'count': 1, 'vendor': 'nvidia', 'model': 'Tesla P4', 'min_memory_gb': 0},
+                    'artifact_internal': 'not exposed'}
+        return {'execution_phase': 'initializing'}
+
+    api = SchedulerPluginApiV3(repository, call_training_core=current_job,
+        filter_visible_job_ids=lambda _actor, job_ids: job_ids)
+    snapshot = api.list_queue(_reader())
+    first = next(item for item in snapshot['items'] if item['job_id'] == 'cifar-process-exited')
+    second = next(item for item in snapshot['items'] if item['job_id'] == 'banking-next')
+    assert first['state'] == 'dispatched' and first['execution_phase'] == 'finalizing'
+    assert first['gpu_request']['model'] == 'Tesla P4'
+    assert '初始化' not in first['unscheduled_reason']
+    assert ('计算资源已释放' in first['unscheduled_reason']) is (released is True)
+    if type(released) is bool:
+        assert first['compute_released'] is released
+    else:
+        assert 'compute_released' not in first
+    assert 'artifact_internal' not in first
+    assert second['state'] == 'allocating' and second['execution_phase'] == 'initializing'
+    assert snapshot['counts_by_state']['dispatched'] == 1
+    assert repository.get_queue_entry_by_job('cifar-process-exited').state == 'dispatched'
+
+
+@pytest.mark.parametrize('role,member,returned_id,expected', [
+    ('superuser', True, 'same', True), ('member', True, 'same', True),
+    ('scheduler_admin_only', True, 'same', False), ('member', True, 'different', False),
+    ('member', True, 'missing', False), ('member', False, 'same', False),
+])
+def test_queue_job_detail_capability_requires_matching_authorized_job(role, member, returned_id, expected):
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+    from uuid import uuid4
+    job_id = str(uuid4())
+    repository = SchedulerDataRepository(_host().context().data)
+    repository.enqueue_queue_entry(job_id=job_id, priority=10)
+    actor = _admin() if role == 'scheduler_admin_only' else _reader()
+    if role == 'superuser':
+        actor['is_superuser'] = True
+    elif role == 'member':
+        actor['permissions'] = (*actor['permissions'], 'plugin.training-core.job.read')
+    calls = []
+    def core_read(name, **kwargs):
+        calls.append(kwargs['job_id'])
+        return None if returned_id == 'missing' else {'id': job_id if returned_id == 'same' else str(uuid4()), 'name': 'job'}
+    api = SchedulerPluginApiV3(repository, call_training_core=core_read,
+        filter_visible_job_ids=lambda _actor, ids: ids if member else ())
+    snapshot = api.list_queue(actor)
+    if not member:
+        assert snapshot['items'] == [] and calls == []
+    else:
+        assert snapshot['items'][0]['can_open_job_detail'] is expected

@@ -24,7 +24,7 @@ from .test_control_tunnel import (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_capability", (False, True))
-@pytest.mark.parametrize("save_blocked", (False, True))
+@pytest.mark.parametrize("save_blocked", (False, True, "after_reconnect"))
 async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(
     tmp_path, with_capability, save_blocked
 ):
@@ -354,6 +354,12 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(
                 route_id="123e4567-e89b-12d3-a456-426614174094",
                 endpoint_ref=f"runtime-endpoint://{HOST_ID}/{other_workspace_id}",
             )
+            if save_blocked == "after_reconnect":
+                # The authenticated reconnect restored the control channel, but
+                # no subsequent lease renewal has cleared the old route flag.
+                await watchdog.control_disconnected()
+                await watchdog.control_restored()
+                assert watchdog.get(WORKSPACE_ID).route_revoked
             with pytest.raises(GatewayStopSaveBlocked, match="unsaved documents"):
                 await resolver.stop_runtime(
                     host_id=HOST_ID,
@@ -362,7 +368,7 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(
                 )
             assert len(rejected_stops) == 1
             assert bindings.route(WORKSPACE_ID) is not None
-            assert not watchdog.get(WORKSPACE_ID).route_revoked
+            assert watchdog.get(WORKSPACE_ID).route_revoked == (save_blocked == "after_reconnect")
             assert control.authenticated_connections == 1
             assert not disconnects and not agent_task.done()
             upstream = await resolver.resolve(route)
@@ -514,6 +520,11 @@ async def test_real_mtls_current_stale_session_reauth_preserves_node_local_lease
         assert fresh.session_id!=old.session_id and fresh.capability['challenge']!=old.capability['challenge'] and fresh.capability['reported_at']==now[0]
         await main._deliver_host_heartbeats(control,panel,clock=lambda:now[0]);assert panel.accepted==fresh.capability
         assert len(reconnect_bindings)==2 and reconnect_bindings[0]==reconnect_bindings[1] and len(reconnect_bindings[0])==1
+        # Gateway registration can precede receipt of the accepted control message.
+        for _ in range(200):
+            if watchdog.get(WORKSPACE_ID).lost_deadline is None:
+                break
+            await asyncio.sleep(.01)
         assert watchdog.get(WORKSPACE_ID).lost_deadline is None and watchdog.get(WORKSPACE_ID).expires_at==1752355380 and len(revoked)==1 and not fenced
         assert not await control.request_reauthentication(old)
         panel.forced_error='binding_stale';await main._deliver_host_heartbeats(control,panel,clock=lambda:now[0]);assert control.authenticated_sessions==(fresh,) and not task2.done()

@@ -50,9 +50,9 @@
         </v-btn>
       </div>
     </v-alert>
-    <div v-else-if="nodes.length === 0" class="text-center pa-8">
-      <v-icon icon="mdi-graph-outline" size="64" class="mb-4 text-medium-emphasis" />
-      <p class="text-h6 text-medium-emphasis">{{ t('training_core.datasetGovernance.lineage.empty.title', '无血缘') }}</p>
+    <div v-else-if="nodes.length === 0" class="sm-panel lineage-empty text-center pa-8">
+      <StateIllustration name="no-data-lineage" />
+      <p class="text-h6">{{ t('training_core.datasetGovernance.lineage.empty.title', '无血缘') }}</p>
       <p class="text-body-2 text-medium-emphasis">{{ t('training_core.datasetGovernance.lineage.empty.text', '血缘将在 Tracking 数据写入后自动物化') }}</p>
     </div>
     <template v-else>
@@ -105,6 +105,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
@@ -271,6 +272,15 @@ onMounted(() => void loadGraph())
 </script>
 
 <style scoped>
+.lineage-empty {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  min-height: 320px;
+}
+
 .lineage-graph {
   display: flex;
   flex-wrap: wrap;

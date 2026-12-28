@@ -5,9 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_v3_scheduler_delivery import _core_result, _receipt_payload
+from test_v3_scheduler_delivery import _receipt_payload
 from test_v3_scheduler_host_adapter import _job_payload
-from test_v3_scheduler_tick import _waiting_dispatch_fixture
 
 
 pytestmark = pytest.mark.unit
@@ -16,23 +15,59 @@ pytestmark = pytest.mark.unit
 def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
     from backend.scheduler.services.scheduler_live_v3 import run_scheduler_tick_v3
 
-    host, repository, _candidate = _waiting_dispatch_fixture()
+    from backend.repositories.dispatch_ledger import EVENT
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.services.v3_scheduler_job_api import _request, _response
+    from backend.services.v3_scheduler_job_state import SchedulerJobStateV3Service
+    from src.plugin_sdk.data import DataFilter, DataQuery, RecordKey, UpdateRecord
+    from test_v3_terminal_reconciliation import _device, _host_with_allocation_relation
+    from test_v3_training_job_state_repository import _create_job, _job_host
+
+    host = _host_with_allocation_relation()
+    # Both the scheduler and Core state machine use the same transactional test store.
+    models = host.gateway.declared_v3_models
+    core_models = _job_host().gateway.declared_v3_models
+    models["TrainingJob"] = core_models["TrainingJob"]
+    models["TrainingJob"].operations.add("get")
+    models["TrainingJobAttempt"] = core_models["TrainingJobAttempt"]
+    outbox = models["JobOutboxEvent"]
+    core_outbox = core_models["JobOutboxEvent"]
+    outbox.fields.update(core_outbox.fields)
+    outbox.readable_fields.update(core_outbox.readable_fields)
+    outbox.writable_fields.update(core_outbox.writable_fields)
+    timeline_fields = {
+        "job_id": "str", "project_id": "str", "experiment_id": "str",
+        "phase": "str", "label": "str", "status": "str", "started_at": "datetime",
+        "ended_at": "datetime", "duration_seconds": "int", "actor": "str",
+        "error_code": "str", "error_summary": "str", "audit_event_id": "str",
+        "event_type": "str", "source": "str", "source_key": "str", "version": "int",
+    }
+    host.declare_model("TrainingJobTimelineEvent",
+        fields={"id": "uuid", **timeline_fields},
+        operations=("list", "create", "update"),
+        readable_fields=tuple(timeline_fields),
+        writable_fields=tuple(k for k in timeline_fields if k not in ("version", "source_key")),
+        filters={"source_key": ("eq",)}, idempotency_field="source_key",
+    )
+    job = _create_job(host)
+    job_id = str(job.key.id)
+    data = host.context().data
+    repository = SchedulerDataRepository(data)
+    repository.enqueue_queue_entry(job_id=job_id, priority=10)
+    repository.save_gpu_device({**_device(), "accelerator_id": "gpu-0"})
+    core = SchedulerJobStateV3Service(data, caller_plugin_id="training-scheduler")
     plugin_calls: list[tuple[str, str]] = []
     core_calls: list[str] = []
 
     def call_plugin_api(plugin_id: str, api_name: str, payload: dict[str, object]):
         plugin_calls.append((plugin_id, api_name))
-        if plugin_id == "training-core":
-            return _core_result(
-                payload,
-                phase="prepared" if api_name.endswith("ensure.v3") else "committed",
-            )
+        assert (plugin_id, api_name) == ("training-runner-docker", "training.runner.dispatch.v3")
         return _receipt_payload(payload)
 
     plugin = SimpleNamespace(
         ctx=host.context(),
         get_inventory_nodes=lambda: (
-            SimpleNamespace(node_id="node-a", status="online"),
+            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
         ),
         host_resolve_runner=lambda kind: (
             "training-runner-docker" if kind == "docker" else None
@@ -48,18 +83,29 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
 
     def call_training_core(api_name: str, payload=None, **kwargs):
         if api_name == "training.job.get":
-            return _job_payload()
+            persisted = data.repository("TrainingJob").get(key=RecordKey(job_id))
+            return {
+                **_job_payload(), "id": job_id,
+                "submitted_by_user_id": persisted.fields["submitted_by_user_id"],
+                "state": persisted.fields["state"], "version": persisted.version,
+            }
         if api_name == "training.env.resolve":
             return {"kind": "docker", "spec_json": {"docker_image": "python:3.13"}}
         if api_name == "training.job.dispatch.ensure.v3":
             core_calls.append(api_name)
-            return _core_result(payload, phase="prepared")
+            return _response(core.ensure_dispatch(_request(payload)), delegation_reference="delegation-ref")
         if api_name == "training.job.dispatch.commit.v3":
             core_calls.append(api_name)
-            return _core_result(payload, phase="committed")
+            return _response(core.commit_dispatch(_request(payload)))
         if api_name == "training.job.update_state":
             core_calls.append(api_name)
             update_calls.append(dict(kwargs))
+            persisted = data.repository("TrainingJob").get(key=RecordKey(job_id))
+            assert persisted.fields["state"] == "dispatching"
+            data.repository("TrainingJob").update(
+                RecordKey(job_id), UpdateRecord({"state": kwargs["new_state"]}),
+                expected_version=persisted.version,
+            )
             return {"id": kwargs["job_id"], "state": kwargs["new_state"]}
         raise AssertionError(api_name)
 
@@ -89,12 +135,32 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
         "training.job.update_state",
     ]
     assert len(update_calls) == 1
-    assert update_calls[0]["job_id"] == "job-a"
+    assert update_calls[0]["job_id"] == job_id
     assert update_calls[0]["new_state"] == "running"
     assert update_calls[0]["runner_kind"] == "docker"
     assert str(update_calls[0]["runner_exec_handle"]).startswith("dispatch-")
-    entry = repository.get_queue_entry_by_job("job-a")
+    entry = repository.get_queue_entry_by_job(job_id)
     assert entry is not None and entry.state == "dispatched"
+    persisted = data.repository("TrainingJob").get(key=RecordKey(job_id))
+    assert persisted.fields["state"] == "running"
+    events = data.repository("JobOutboxEvent").list(DataQuery(
+        filters=(DataFilter("event_type", "eq", EVENT),), page_size=2,
+    ))
+    assert events.total == 1
+    ledger = events.records[0].fields["payload_json"]
+    assert ledger["phase"] == "done"
+    assert ledger["request"]["job_id"] == job_id
+    assert ledger["request"]["exec_handle_id"] == persisted.fields["runner_exec_handle"]
+    assert ledger["actor_user_id"] == persisted.fields["submitted_by_user_id"]
+    milestones = data.repository("TrainingJobTimelineEvent").list(DataQuery(page_size=4))
+    assert milestones.total == 3
+    assert {item.fields["phase"] for item in milestones.records} == {"queued", "scheduling", "initializing"}
+    assert all(item.fields["job_id"] == job_id for item in milestones.records)
+    committed = data.repository("JobOutboxEvent").list(DataQuery(
+        filters=(DataFilter("event_type", "eq", "training.job.dispatch_committed.v3"),), page_size=2,
+    ))
+    assert committed.total == 1
+    assert committed.records[0].fields["aggregate_id"] == job_id
 
 
 def test_v3_live_tick_rejects_unknown_payload_before_host_or_data_access() -> None:

@@ -188,7 +188,7 @@ def test_trial_respects_model_and_maximum_matching_memory(monkeypatch, memory):
     monkeypatch.setattr(plugin_apis_v3, "api_project_pool_gpu_specs", _api(repo).project_pool_gpu_specs)
     monkeypatch.setattr(hpo_controller, "_get_plugin", lambda: SimpleNamespace(ctx=SimpleNamespace(data=None)))
     monkeypatch.setattr(hpo_controller, "ProjectManagementRepository", lambda data: SimpleNamespace(
-        project=lambda key: SimpleNamespace(default_resource_pool_slug=""),
+        project=lambda key: SimpleNamespace(default_resource_pool_slug="", resource_pool_slugs=()),
     ))
     study = SimpleNamespace(created_by_user_id=9, project_id="project")
 
@@ -236,3 +236,21 @@ def test_missing_capacity_permission_rejected() -> None:
     )
     with pytest.raises(PluginPermissionError):
         _api(repo).project_pool_gpu_specs(_actor(("plugin.training-core.hpo.write",)))
+
+
+def test_multi_pool_union_is_exact_and_never_falls_back(monkeypatch):
+    repo=_SpecRepo(devices=(_device("node-a","NVIDIA","P4",8),_device("node-a","NVIDIA","V100",16),_device("node-a","NVIDIA","A10",24),_device("node-b","NVIDIA","H100",80)),
+        pools={"p4":SimpleNamespace(id="a",enabled=True),"v100":SimpleNamespace(id="b",enabled=True),"disabled":SimpleNamespace(id="c",enabled=False)},pool_nodes={})
+    monkeypatch.setattr(repo,"list_resource_pool_devices",lambda pool_id: {"a":(("node-a","P4",""),), "b":(("node-a","V100",""),), "c":(("node-b","H100",""),)}[pool_id])
+    monkeypatch.setattr(repo,"list_online_gpu_capacity_slots",lambda: tuple(SimpleNamespace(**vars(d),busy=d.model=="P4") for d in repo.list_online_gpu_devices()))
+    monkeypatch.setattr(repo,"node_compute_usage",lambda:{})
+    api=SchedulerPluginApiV3(repo,call_training_core=lambda _name,**_kwargs:None,filter_visible_job_ids=lambda _actor,ids:ids,list_visible_nodes=lambda:(SimpleNamespace(node_id="node-a",name="A",status="online",cpu_model="CPU",cpu_count=4,memory_bytes=1024),SimpleNamespace(node_id="node-b",name="B",status="online",cpu_model="CPU",cpu_count=4,memory_bytes=1024)))
+    actor=_actor(("training.scheduler.capacity.read",))
+    specs=api.project_pool_gpu_specs(actor,pool_slugs=["p4","v100","disabled"])
+    assert {x.model for x in specs}=={"P4","V100"}
+    capacity=api.cluster_capacity(actor,project_pool_slugs=["p4","v100","disabled"])
+    assert capacity.total_gpus_by_vendor=={"NVIDIA":2}
+    assert capacity.free_gpus_by_vendor=={"NVIDIA":1}
+    assert capacity.cpu_nodes==1
+    assert api.project_pool_gpu_specs(actor,pool_slugs=["disabled","missing"])==()
+    assert api.cluster_capacity(actor,project_pool_slugs=["disabled","missing"]).by_node==()

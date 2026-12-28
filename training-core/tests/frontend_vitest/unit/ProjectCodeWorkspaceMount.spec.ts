@@ -441,6 +441,20 @@ describe('项目代码页真实挂载', () => {
     wrapper.unmount()
   })
 
+  it('自动开通缺少实时事件时，窗口重新聚焦也会从等待态加载文件', async () => {
+    apiResults.set('/capabilities', { available: true })
+    apiResults.set('/code-repositories?', { list: [] })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    expect(wrapper.text()).toContain('training_core.codeWorkspace.empty.autoProvisionTitle')
+    seedCatalog()
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('training_core.codeWorkspace.empty.autoProvisionTitle')
+    expect(wrapper.text()).toContain('train.py')
+    wrapper.unmount()
+  })
+
   it('没有仓库记录时仍显示开通失败状态', async () => {
     apiResults.set('/capabilities', { available: true })
     apiResults.set('/code-repositories?', { list: [], provisioning_failed: true })

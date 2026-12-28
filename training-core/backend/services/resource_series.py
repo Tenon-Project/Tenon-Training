@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 import math
 import re
 import uuid as uuid_mod
@@ -181,7 +182,7 @@ def resource_series(
 
 
 def _task_cpu_capacity(job, data, precision: str) -> int | None:
-    if ((precision, getattr(job, 'runner_kind', None))
+    if ((precision, read_optional_member(job, lambda member: member.runner_kind, None))
             not in ((PRECISION_CONTAINER, 'docker'), (PRECISION_CGROUP, 'venv'))):
         return None
     from ..repositories.dispatch_ledger import assigned_cpu_capacity
@@ -326,10 +327,10 @@ def _assigned_devices(job, assigned_nodes: list[str], client) -> dict[tuple[str,
     """Resolve only current task allocation identities; never infer all devices on a node."""
     from ..scheduler.repositories import SchedulerDataRepository
 
-    request = getattr(job, 'gpu_request_json', {}) or {}
+    request = read_optional_member(job, lambda member: member.gpu_request_json, {}) or {}
     if request.get('kind') == 'cpu' or request.get('vendor') == 'cpu':
         return {}
-    ids = set(getattr(job, 'assigned_gpu_alloc_ids', ()) or ())
+    ids = set(read_optional_member(job, lambda member: member.assigned_gpu_alloc_ids, ()) or ())
     if not ids:
         return {}
     repository = SchedulerDataRepository(client)

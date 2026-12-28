@@ -64,6 +64,7 @@ interface FakeHttpClient {
 
 function mountHarness(options: {
   submitting?: boolean
+  canConfigureQuota?: boolean
   submit?: ReturnType<typeof vi.fn>
   httpClient?: FakeHttpClient
   initialForm?: Partial<ReturnType<typeof defaultForm>>
@@ -75,13 +76,14 @@ function mountHarness(options: {
       const open = ref(true)
       const form = ref({ ...defaultForm(), ...(options.initialForm || {}) })
       const submitting = ref(Boolean(options.submitting))
-      return { open, form, submitting, submit }
+      return { open, form, submitting, submit, canConfigureQuota: options.canConfigureQuota !== false }
     },
     template: `
       <TrainingProjectFormDialog
         v-model="open"
         v-model:form="form"
         :submitting="submitting"
+        :can-configure-quota="canConfigureQuota"
         @submit="submit"
       />
     `,
@@ -342,4 +344,14 @@ describe('TrainingProjectFormDialog', () => {
     expect(refreshBtn.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
+})
+
+it('ordinary project creator cannot set any initial quota',async()=>{
+  const {wrapper,submit}=mountHarness({canConfigureQuota:false,initialForm:{name:'普通项目',pool_total_gpu_hours:'999'}})
+  await flushPromises()
+  expect(wrapper.find('[data-test="training-project-quota"]').exists()).toBe(false)
+  expect(wrapper.get('[data-test="project-create-quota-admin-only"]').text()).toContain('系统管理员')
+  await wrapper.get('form').trigger('submit')
+  expect(submit).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
 })

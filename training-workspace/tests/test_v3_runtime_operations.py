@@ -329,8 +329,9 @@ def test_v3_runtime_stop_recovers_after_reconcile_released_the_binding(risk) -> 
     assert capabilities.revoked == [(workspace_id, "workspace_stopped")]
 
 
+@pytest.mark.parametrize("automatic", [False, True])
 def test_v3_runtime_start_retry_stop_and_delete_run_external_calls_between_cas_stages(
-    monkeypatch,
+    monkeypatch, automatic,
 ) -> None:
     from backend.exceptions import WorkspaceConflictError
     from backend.repositories import (
@@ -619,6 +620,10 @@ def test_v3_runtime_start_retry_stop_and_delete_run_external_calls_between_cas_s
             "secret_ref": "plugin-secret://training-workspace/panel/ca",
             "mount_path": "/run/secrets/panel-public-ca.pem", "mode": 0o400,
         },
+        {
+            "secret_ref": f"resource-secret://package-proxy/{operation_id}",
+            "mount_path": "/run/secrets/workspace-pip-netrc", "mode": 0o400,
+        },
     ]
     runtime_spec = prepare_calls[-1]["spec"]
     assert runtime_spec["environment"] == {
@@ -626,6 +631,7 @@ def test_v3_runtime_start_retry_stop_and_delete_run_external_calls_between_cas_s
         "SM_RUNTIME_IDLE_TIMEOUT_SECONDS": "1800",
     }
     assert runtime_spec["plugin_environment"] == {
+        "SM_WORKSPACE_PUBLIC_WEB_EGRESS": "1",
         "SM_WORKSPACE_PROJECT_ID": stopped["workspace"]["project_id"],
         "SM_WORKSPACE_GIT_REPOSITORY_ID": git["code_repository_id"],
         "SM_WORKSPACE_GIT_DEFAULT_BRANCH": "main",
@@ -668,15 +674,34 @@ def test_v3_runtime_start_retry_stop_and_delete_run_external_calls_between_cas_s
         "operation_id": stopping["operation"]["id"], "workspace_id": workspace_id,
         "kind": "stop", "workspace_version": stopping["workspace"]["version"],
     })
-    deleting = lifecycle.request_delete(
-        workspace_id=workspace_id, project_id=stopped["workspace"]["project_id"],
-        actor_user_id=7, expected_version=stopped_result["workspace"]["version"], operation_id=str(uuid4()),
-        idempotency_key="workspace-delete:runtime",
-    )
-    deleted_result = service.process({
-        "operation_id": deleting["operation"]["id"], "workspace_id": workspace_id,
-        "kind": "delete", "workspace_version": deleting["workspace"]["version"],
-    })
+    if automatic:
+        from backend.repositories import WorkspaceMaintenanceRepository
+        from backend.services.maintenance import WorkspaceMaintenanceService
+
+        tasks = []
+        now += timedelta(days=31)
+        maintenance = WorkspaceMaintenanceService(
+            WorkspaceMaintenanceRepository(host.context().data),
+            lifecycle=WorkspaceLifecycleService(
+                WorkspaceLifecycleRepository(host.context().data), tasks.append, clock=lambda: now,
+            ),
+        )
+        maintenance.run(now=now)
+        maintenance.run(now=now)
+        assert len(tasks) == 1 and tasks[0]["kind"] == "delete"
+        delete_task = tasks[0]
+    else:
+        deleting = lifecycle.request_delete(
+            workspace_id=workspace_id, project_id=stopped["workspace"]["project_id"],
+            actor_user_id=7, expected_version=stopped_result["workspace"]["version"], operation_id=str(uuid4()),
+            idempotency_key="workspace-delete:runtime",
+        )
+        delete_task = {
+            "operation_id": deleting["operation"]["id"], "workspace_id": workspace_id,
+            "kind": "delete", "workspace_version": deleting["workspace"]["version"],
+        }
+    deleted_result = service.process(delete_task)
+    assert service.process(delete_task)["workspace"]["state"] == "deleted"
 
     assert stopped_result["workspace"]["state"] == "stopped"
     assert deleted_result["workspace"]["state"] == "deleted"
@@ -861,6 +886,7 @@ def _delete_fixture() -> tuple[object, object, dict[str, object], dict[str, obje
     service._delete_secret = lambda namespace, key: (
         events.append(f"secret:{namespace}/{key}"), True
     )[1]
+    service._reclaim_private_points = lambda _workspace: events.append("recovery")
     service._delete_volume = lambda request: (
         events.append("volume"),
         {
@@ -897,6 +923,7 @@ def test_v3_delete_revokes_git_credentials_before_deleting_volume() -> None:
         f"secret:workspace-git/{workspace['id']}-interactive",
         f"secret:workspace-git/{workspace['id']}-snapshot",
         f"secret:workspace-git/{workspace['id']}-known-hosts",
+        "recovery",
         "volume",
         "complete",
     ]
@@ -1361,3 +1388,15 @@ def test_v3_runtime_assert_absent_confirmed_passes_and_invalid_shape_stays_proto
     service._resolve_absence = lambda candidate: {"workspace_id": str(uuid4()), "absent": False}
     with pytest.raises(WorkspaceProtocolError, match="absence response is invalid"):
         service._assert_runtime_absent(workspace_id)
+
+
+def test_normal_workspace_public_web_grant_does_not_expand_signed_network_matrix():
+    service, workspace, pool, _ = _spec_service_with_git(
+        allowed_hosts=("panel.example.test",), allowed_ports=(18443,)
+    )
+    defaults = service._repository.runtime_spec_facts(workspace)["template"]["runtime_defaults_json"]
+    defaults["panel_public_url"] = "https://panel.example.test:18443"
+    spec = service._runtime_spec(workspace, pool, operation_id=str(uuid4()))
+    assert spec["plugin_environment"]["SM_WORKSPACE_PUBLIC_WEB_EGRESS"] == "1"
+    assert set(spec["network"]["allowed_hosts"]) == {"panel.example.test", "git.example.test"}
+    assert set(spec["network"]["allowed_ports"]) == {18443, 2222}

@@ -30,9 +30,7 @@
         <span>{{ t('training_core.common.loading', '加载中…') }}</span>
       </div>
       <div v-else-if="!configs.length" class="configs-panel__empty">
-        <span class="configs-panel__empty-icon" aria-hidden="true">
-          <v-icon size="22" color="primary">mdi-tune-variant</v-icon>
-        </span>
+        <StateIllustration name="no-data-profile" :width="130" />
         <p>{{ t('training_core.datasetDetail.configs.empty', '还没有配置。配置用于把同一数据集拆成 train / validation / test 等切分，训练时按配置选择。') }}</p>
       </div>
 
@@ -183,6 +181,7 @@
 </template>
 
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
@@ -499,22 +498,9 @@ defineExpose({ load })
   justify-content: center;
   gap: 10px;
   padding: 40px 20px;
-  border: 1px dashed rgba(var(--v-border-color), 0.22);
-  border-radius: 8px;
-  background: rgba(var(--v-theme-surface-variant), 0.1);
   text-align: center;
   color: rgba(var(--v-theme-on-surface), 0.66);
   font-size: 13px;
-}
-
-.configs-panel__empty-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  background: rgba(var(--v-theme-primary), 0.1);
 }
 
 .configs-panel__empty p {

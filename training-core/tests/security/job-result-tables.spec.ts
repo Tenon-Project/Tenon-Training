@@ -17,7 +17,7 @@ const checkpoint = { id: 'checkpoint-1', step: 123456789, metric_name: 'accuracy
 
 describe('任务结果表权限与展示边界', () => {
   it('只读产出物不显示删除，名称按文本转义，真实零值不丢失', async () => {
-    const wrapper = mount(JobArtifactsTable, { props: { items: [artifact], canDelete: false, busy: false, downloadingId: '', deletingId: '' }, global: globalOptions() })
+    const wrapper = mount(JobArtifactsTable, { props: { items: [artifact], busy: false, downloadingId: '' }, global: globalOptions() })
     try {
       expect(wrapper.text()).toContain(artifact.name)
       expect(wrapper.find('img').exists()).toBe(false)
@@ -27,18 +27,18 @@ describe('任务结果表权限与展示边界', () => {
       expect(wrapper.get('[role="region"]').attributes('tabindex')).toBe('0')
       await wrapper.get('[aria-label="下载"]').trigger('click')
       expect(wrapper.emitted('download')).toEqual([[artifact.id]])
-      await wrapper.setProps({ canDelete: true })
-      await wrapper.get('[aria-label="删除"]').trigger('click')
-      expect(wrapper.emitted('delete')).toEqual([[artifact.id]])
+      // Task-owned outputs cannot be individually deleted, even by a writer.
+      expect(wrapper.find('[aria-label="删除"]').exists()).toBe(false)
+      expect(wrapper.emitted('delete')).toBeUndefined()
       await wrapper.setProps({ busy: true })
       expect(wrapper.findAll('button').every(button => button.attributes('disabled') !== undefined)).toBe(true)
-      await wrapper.get('[aria-label="删除"]').trigger('click')
-      expect(wrapper.emitted('delete')).toHaveLength(1)
+      await wrapper.get('[aria-label="下载"]').trigger('click')
+      expect(wrapper.emitted('download')).toHaveLength(1)
     } finally { wrapper.unmount() }
   })
 
   it.each([null, ' ', 'invalid', -1])('未知大小不伪造零，未知类型与来源使用产品词典 %s', size => {
-    const wrapper = mount(JobArtifactsTable, { props: { items: [{ ...artifact, size_bytes: size, artifact_type: 'future', source: 'internal-raw-source' }], canDelete: false, busy: false, downloadingId: '', deletingId: '' }, global: globalOptions() })
+    const wrapper = mount(JobArtifactsTable, { props: { items: [{ ...artifact, size_bytes: size, artifact_type: 'future', source: 'internal-raw-source' }], busy: false, downloadingId: '' }, global: globalOptions() })
     try {
       expect(wrapper.text()).not.toContain('0 B')
       expect(wrapper.text()).not.toContain('internal-raw-source')
@@ -68,7 +68,7 @@ describe('任务结果表权限与展示边界', () => {
   })
 
   it('未报告的来源和保留策略不猜测为Runner或保留', () => {
-    const artifacts = mount(JobArtifactsTable, { props: { items: [{ ...artifact, source: null }], canDelete: false, busy: false, downloadingId: '', deletingId: '' }, global: globalOptions() })
+    const artifacts = mount(JobArtifactsTable, { props: { items: [{ ...artifact, source: null }], busy: false, downloadingId: '' }, global: globalOptions() })
     const checkpoints = mount(JobCheckpointsTable, { props: { items: [{ ...checkpoint, retention_policy: null }], canWrite: false, busy: false, downloadingId: '', markingId: '' }, global: globalOptions() })
     try {
       expect(artifacts.text()).toContain(zhCN.training_core.jobDetail.artifacts.sources.unknown)

@@ -245,7 +245,22 @@ def _ensure_training_core_plugin_row(request):
     # 改用例后的确定性命名空间清理（见 _unregister_training_core_agent_tools）。
     request.getfixturevalue('_training_core_db_provisioning')
     manifest = _manifest()
+    # Django transaction=True flush removes independently reviewed host grants.
+    # Install exact isolated fixture policy through the actual host import entry point.
+    from src.apps.plugin.tests.host_grant_policy_support import install_test_policy
+    from src.apps.plugin.models import PluginRouteExecutionGrant, PluginSourceMutationGrant
+    if not PluginSourceMutationGrant.objects.exists():
+        install_test_policy(source=[{"owner_plugin_id": "training-core", "operation": op} for op in ("edit_text", "add_files")])
+    if not PluginRouteExecutionGrant.objects.exists():
+        install_test_policy(route=[{"owner_plugin_id": "training-core", "route_path": "jobs/<uuid:job_id>/logs/export", "permission": "plugin.training-core.job.read"}])
     _seed_plugin_row(manifest)
+    from src.apps.plugin.core.manager import plugin_manager as host_manager
+    current_routes = host_manager.registry.get_all_api_routes().get("training-core", [])
+    if current_routes and any(route.get("path") == "jobs/<uuid:job_id>/logs/export"
+                              and not route.get("_execution_grant") for route in current_routes):
+        # This only repairs the cached registration of a previous test
+        # loaded after a flush; real loader determines the allocation.
+        host_manager._unload_runtime_plugin("training-core")
     _ensure_training_core_runtime(manifest)
     from src.apps.plugin.core.manager import plugin_manager as _pm
     from src.apps.plugin.permissions import get_manifest_approval_ids
@@ -315,13 +330,14 @@ def _delete_training_core_rows():
         'TrackingArtifactRef', 'TrackingMetricAgg', 'TrackingMetricSample', 'TrackingTag',
         'TrackingParam', 'TrackingRun', 'TrainingJobAttempt',
         'TrainingFailureDiagnosis', 'TrainingJobTimelineEvent',
-        'TrainingJobMetric', 'TrainingJobLogChunk', 'ExperimentArchive',
+        'TrainingJobMetric', 'TrainingJobLogChunk', 'TrainingReliableOutputReceipt',
+        'TrainingReliableOutputCursor', 'ExperimentArchive',
         'TrainingJob', 'DatasetFile', 'DatasetConsumptionProfile', 'DatasetExternalImportLease',
         'DatasetBlobReference', 'DatasetVersion', 'EnvWheelhouseBuild', 'EnvPresetVersion',
         'HpoControllerTick', 'HpoSearcherSnapshot', 'HpoTrial', 'HpoStudy',
         'HpoProjectAdmissionGate',
         'Dataset', 'EnvPreset', 'Experiment',
-        'ProjectCreationIntent', 'ProjectMember', 'Project', 'UserPoolResetRecord', 'UserResourcePool', 'JobOutboxEvent',
+        'ProjectCreationIntent', 'ProjectDeletionIntent', 'ProjectMember', 'Project', 'UserPoolResetRecord', 'UserResourcePool', 'JobOutboxEvent',
         'PipelineStepRun', 'PipelineRun', 'PipelineConditional', 'PipelineEdge', 'PipelineStepContract', 'PipelineStep', 'PipelineCacheEntry', 'Pipeline',
         'TensorBoardProxyGrant', 'TensorBoardSession',
         # 以下模型在迁移中注册但此前未进清理列表：残留数据会跨测试累积，

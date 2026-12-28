@@ -90,7 +90,7 @@ function mountConfig(options: {
   })
 
   const wrapper = mount(TrainingProjectPoolConfig, {
-    props: { project },
+    props: { project, canConfigureQuota: true },
     global: {
       provide: {
         httpClient: { post },

@@ -354,6 +354,35 @@ def test_http_private_editor_open_accepts_empty_body_and_idempotent_service_boun
     assert len(calls) == 1
 
 
+def test_private_editor_recovery_resume_requires_exact_pair_and_never_calls_open(monkeypatch):
+    from backend.api import _helpers as H
+    from backend.api.workspaces import ensure_private_editor
+
+    project_id, repository_id, workspace_id = (str(uuid.uuid4()) for _ in range(3))
+    calls = []
+    class Access:
+        @staticmethod
+        def open_private_editor(*args, **kwargs):
+            raise AssertionError("guarded resume may not call normal create/open")
+        @staticmethod
+        def resume_recovered_private_editor(actor, **kwargs):
+            calls.append((actor.user_id, kwargs))
+            return {"workspace": {"id": workspace_id, "state": "queued"}, "created": False}
+
+    monkeypatch.setattr(H, "access_service", lambda: Access())
+    pair = {"resume_workspace_id": workspace_id, "expected_version": 4}
+    for body in ({"resume_workspace_id": workspace_id}, {"expected_version": 4},
+                 {"resume_workspace_id": "invalid", "expected_version": 4},
+                 {**pair, "expected_version": True}, {**pair, "expected_version": 0},
+                 {**pair, "stop_workspace_id": workspace_id}, {**pair, "owner_user_id": 101}):
+        assert ensure_private_editor(_request("POST", body, user_id=101), project_id).status_code == 400
+    assert not calls
+    response = ensure_private_editor(_request("POST", {**pair, "repository_id": repository_id}, user_id=101), project_id)
+    assert response.status_code == 201
+    assert calls == [(101, {"project_id": project_id, "workspace_id": workspace_id,
+                            "expected_version": 4, "repository_id": repository_id})]
+
+
 def test_private_editor_selection_is_identical_for_read_prepare_and_ticket(monkeypatch):
     from backend.api import _helpers as H
     from backend.api import workspaces

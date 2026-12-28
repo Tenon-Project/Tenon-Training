@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { StateIllustration } from '@tenon/plugin-ui'
 import { computed } from 'vue'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 
@@ -50,7 +51,8 @@ const resolvedRetryLabel = computed(() => (
     ]"
     :role="tone === 'forbidden' ? 'status' : 'alert'"
   >
-    <span class="training-load-state__icon" aria-hidden="true">
+    <StateIllustration v-if="!compact && !icon && tone !== 'warning'" :name="tone === 'forbidden' ? 'no-permission' : 'error'" :width="148" />
+    <span v-else class="training-load-state__icon" aria-hidden="true">
       <v-icon :icon="resolvedIcon" :size="compact ? 22 : 26" />
     </span>
     <p class="training-load-state__title">{{ title }}</p>

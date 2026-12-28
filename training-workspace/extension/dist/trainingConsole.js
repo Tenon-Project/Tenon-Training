@@ -40,7 +40,7 @@ const vscode = __importStar(require("vscode"));
 const crypto_1 = require("crypto");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const listKinds = new Set(['experiments', 'environments', 'versions', 'datasets', 'revisions', 'jobs', 'project_jobs']);
-const parentKinds = new Set(['versions', 'revisions', 'stdout', 'stderr', 'job_detail']);
+const parentKinds = new Set(['versions', 'revisions', 'stdout', 'stderr', 'job_detail', 'log_history']);
 const terminal = new Set(['completed', 'failed', 'cancelled', 'canceled', 'stopped', 'succeeded', 'preempted']);
 function object(value) { return typeof value === 'object' && value !== null && !Array.isArray(value); }
 function text(value, max) { return typeof value === 'string' && value.length <= max; }
@@ -126,12 +126,17 @@ function validateQuery(input) {
     const p = input.payload;
     switch (input.action) {
         case 'read': {
-            if (!text(p.kind, 24) || (!listKinds.has(p.kind) && !['capacity', 'stdout', 'stderr', 'job_detail'].includes(p.kind)) ||
-                !integer(p.page, 1, 10000) || !shape(p, parentKinds.has(p.kind) ? ['kind', 'page', 'id'] : ['kind', 'page']) ||
-                (parentKinds.has(p.kind) && !uuid(p.id)))
+            if (!text(p.kind, 24) || (!listKinds.has(p.kind) && !['capacity', 'stdout', 'stderr', 'job_detail', 'log_history'].includes(p.kind)) ||
+                !integer(p.page, 1, 10000) || !shape(p, p.kind === 'log_history' ? ['kind', 'page', 'id', 'after_seq', 'offset'] : parentKinds.has(p.kind) ? ['kind', 'page', 'id'] : ['kind', 'page']) ||
+                (parentKinds.has(p.kind) && !uuid(p.id)) || (p.kind === 'log_history' && (!integer(p.after_seq, -2, 2147483647) || !integer(p.offset, 0, 2097152))))
                 invalid();
             break;
         }
+        case 'subscribe':
+        case 'unsubscribe':
+            if (!(p.kind === 'project' && shape(p, ['kind']) || p.kind === 'logs' && shape(p, ['kind', 'id']) && uuid(p.id)))
+                invalid();
+            break;
         case 'submit':
             validateSubmission(p);
             break;
@@ -140,6 +145,7 @@ function validateQuery(input) {
                 invalid();
             break;
         case 'openJob':
+        case 'copyCommand':
             if (!shape(p, ['id']) || !uuid(p.id))
                 invalid();
             break;
@@ -181,12 +187,28 @@ function safeRead(kind, raw) {
     if (listKinds.has(kind)) {
         if (!Array.isArray(raw.items) || raw.items.length > 25 || typeof raw.more !== 'boolean')
             invalid();
+        const project = raw.project;
+        const jobList = kind === 'jobs' || kind === 'project_jobs';
+        // Older panels can omit the display-only project label. Never accept an
+        // arbitrary shape or let it alter the authoritative read scope.
+        if (jobList && project !== undefined &&
+            (!object(project) || !shape(project, ['id', 'name']) || !uuid(project.id) || !text(project.name, 200)))
+            invalid();
         return { items: raw.items.map(item => {
                 if (!object(item) || !uuid(item.id) || !text(item.label, 400) || !text(item.state, 64))
                     invalid();
                 return { id: item.id, label: item.label, state: item.state,
                     ...(kind === 'versions' && text(item.environment_kind, 64) ? { environment_kind: item.environment_kind } : {}) };
-            }), more: raw.more };
+            }), more: raw.more, ...(jobList && object(project) ? { project: { id: project.id, name: project.name } } : {}) };
+    }
+    if (kind === 'log_history') {
+        if (!text(raw.state, 64) || typeof raw.more !== 'boolean' ||
+            (raw.chunk !== null && (!object(raw.chunk) || !integer(raw.chunk.seq, 0, 2147483647) ||
+                !integer(raw.chunk.offset, 0, 2097152) || !integer(raw.chunk.next_offset, 0, 2097152) || !text(raw.chunk.text, 32000) ||
+                !['stdout', 'stderr'].includes(String(raw.chunk.stream)) || typeof raw.chunk.done !== 'boolean')))
+            invalid();
+        const chunk = raw.chunk;
+        return { state: raw.state, more: raw.more, chunk: object(chunk) ? { seq: chunk.seq, offset: chunk.offset, next_offset: chunk.next_offset, text: chunk.text, done: chunk.done } : null };
     }
     if (kind === 'stdout' || kind === 'stderr') {
         if (!text(raw.text, 32000) || !text(raw.state, 64))
@@ -198,6 +220,9 @@ function safeRead(kind, raw) {
     // Explicit safe display projection. Never expose credentials, env vars, args, internal runtime ids or arbitrary raw objects.
     return { id: raw.id, name: raw.name, state: raw.state, entrypoint: text(raw.entrypoint, 1024) ? raw.entrypoint : '',
         priority: integer(raw.priority, -1000, 1000) ? raw.priority : null, gpu_count: integer(raw.gpu_count, 0, 4096) ? raw.gpu_count : null,
+        priority_key: ['normal', 'high', 'urgent'].includes(String(raw.priority_key)) ? raw.priority_key : null,
+        gpu_models: Array.isArray(raw.gpu_models) ? raw.gpu_models.slice(0, 4096).filter(d => object(d) && text(d.model, 256) && integer(d.count, 1, 4096)).map(d => ({ model: d.model, count: d.count })) : [],
+        gpu_request_model: text(raw.gpu_request_model, 256) ? raw.gpu_request_model : '',
         compute: text(raw.compute, 20) ? raw.compute : '', submitted_at: text(raw.submitted_at, 64) ? raw.submitted_at : null,
         started_at: text(raw.started_at, 64) ? raw.started_at : null, finished_at: text(raw.finished_at, 64) ? raw.finished_at : null,
         exit_code: integer(raw.exit_code, -255, 65535) ? raw.exit_code : null };
@@ -214,15 +239,15 @@ class TrainingConsole {
     readQueue = [];
     reading = 0;
     readWaiters = 0;
-    read(kind, page, id) {
+    read(kind, page, id, afterSeq, offset) {
         if (this.disposed || this.readWaiters >= 32)
             return Promise.reject(new Error('busy'));
-        const key = JSON.stringify([kind, page, id || null]);
+        const key = JSON.stringify([kind, page, id || null, afterSeq, offset]);
         let request = this.readRequests.get(key);
         if (!request) {
             if (this.readQueue.length >= 8)
                 return Promise.reject(new Error('busy'));
-            const work = { key, kind, page, id, resolve: () => { }, reject: () => { } };
+            const work = { key, kind, page, id, afterSeq, offset, resolve: () => { }, reject: () => { } };
             request = new Promise((resolve, reject) => { work.resolve = resolve; work.reject = reject; });
             this.readRequests.set(key, request);
             work.timer = setTimeout(() => {
@@ -244,7 +269,7 @@ class TrainingConsole {
             const work = this.readQueue.shift();
             clearTimeout(work.timer);
             this.reading++;
-            void Promise.resolve().then(() => this.host.read(work.kind, work.page, work.id))
+            void Promise.resolve().then(() => this.host.read(work.kind, work.page, work.id, work.afterSeq, work.offset))
                 .then(data => safeRead(work.kind, data)).then(work.resolve, work.reject)
                 .finally(() => { this.readRequests.delete(work.key); this.reading--; this.drainReads(); });
         }
@@ -256,6 +281,7 @@ class TrainingConsole {
     resolveWebviewView(view) {
         this.configure(view.webview, 'sidebar', 'jobs');
         const binding = this.bind(view.webview, true);
+        this.subscriptions.push(binding);
         view.onDidDispose(() => binding.dispose(), undefined, this.subscriptions);
         this.subscriptions.push(binding);
     }
@@ -269,10 +295,11 @@ class TrainingConsole {
             void this.panel.webview.postMessage({ type: 'navigate', view, ...(jobId ? { jobId } : {}) });
             return;
         }
-        const panel = vscode.window.createWebviewPanel('tenonTrainingConsole', vscode.env.language.startsWith('zh') ? 'Tenon 训练控制台' : 'Tenon Training Console', vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: false, localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media')] });
+        const panel = vscode.window.createWebviewPanel('tenonTrainingConsole', vscode.env.language.startsWith('zh') ? '训练控制台' : 'Training Console', vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: false, localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media')] });
         this.panel = panel;
         this.configure(panel.webview, 'console', view, jobId);
         const binding = this.bind(panel.webview, false);
+        this.subscriptions.push(binding);
         panel.onDidDispose(() => { binding.dispose(); if (this.panel === panel)
             this.panel = undefined; }, undefined, this.subscriptions);
     }
@@ -281,19 +308,23 @@ class TrainingConsole {
         webview.options = { enableScripts: true, localResourceRoots: [media], enableCommandUris: false };
         const style = webview.asWebviewUri(vscode.Uri.joinPath(media, 'training-console.css'));
         const script = webview.asWebviewUri(vscode.Uri.joinPath(media, 'training-console.js'));
+        const asset = (...parts) => webview.asWebviewUri(vscode.Uri.joinPath(media, ...parts));
+        const xtermStyle = asset('vendor', 'xterm-5.5.0.css'), terminalStyle = asset('training-log-terminal.css');
+        const xtermScript = asset('vendor', 'xterm-5.5.0.js'), fitScript = asset('vendor', 'xterm-addon-fit-0.10.0.js'), terminalScript = asset('training-log-terminal.js');
         const nonce = (0, crypto_1.randomBytes)(24).toString('base64url');
         const lang = vscode.env.language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
         webview.html = `<!doctype html><html lang="${lang}"><head><meta charset="UTF-8">
-      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}'; img-src ${webview.cspSource}; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
-      <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="${style}">
-      <title>Tenon Training Console</title></head><body data-mode="${mode}" data-view="${view}" data-job="${jobId || ''}">
-      <main id="app" aria-live="off"></main><script nonce="${nonce}" src="${script}"></script></body></html>`;
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource}; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+      <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="${style}"><link rel="stylesheet" href="${xtermStyle}"><link rel="stylesheet" href="${terminalStyle}">
+      <title>${lang === 'zh-CN' ? '训练控制台' : 'Training Console'}</title></head><body data-mode="${mode}" data-view="${view}" data-job="${jobId || ''}">
+      <main id="app" aria-live="off"></main><script nonce="${nonce}" src="${xtermScript}"></script><script nonce="${nonce}" src="${fitScript}"></script><script nonce="${nonce}" src="${terminalScript}"></script><script nonce="${nonce}" src="${script}"></script></body></html>`;
     }
     bind(webview, sidebar) {
         let active = 0, closed = false;
+        const streams = new Map();
         const statusOps = new Set();
         const allowedJobIds = new Set();
-        const allowed = new Set(sidebar ? ['read', 'openConsole', 'openProject'] : ['read', 'submit', 'resumeSubmission', 'status', 'currentSubmission', 'openConsole', 'openJob', 'openProject']);
+        const allowed = new Set(sidebar ? ['subscribe', 'unsubscribe', 'read', 'openConsole', 'openProject'] : ['read', 'submit', 'resumeSubmission', 'status', 'currentSubmission', 'openConsole', 'openJob', 'copyCommand', 'openProject', 'subscribe', 'unsubscribe']);
         const listener = webview.onDidReceiveMessage(async (raw) => {
             let q;
             try {
@@ -307,12 +338,32 @@ class TrainingConsole {
             const send = (payload) => { if (!closed)
                 void webview.postMessage({ type: 'response', id: q.id, ...payload }); };
             const p = q.payload;
+            if (q.action === 'subscribe' || q.action === 'unsubscribe') {
+                const kind = p.kind;
+                if (sidebar && kind !== 'project') {
+                    send({ ok: false, error: 'invalid_request' });
+                    return;
+                }
+                streams.get(kind)?.abort();
+                streams.delete(kind);
+                if (q.action === 'subscribe') {
+                    const controller = new AbortController();
+                    streams.set(kind, controller);
+                    void Promise.resolve().then(() => this.host.stream(kind, p.id, controller.signal, message => {
+                        if (!closed && !controller.signal.aborted && streams.get(kind) === controller)
+                            void webview.postMessage({ type: 'trainingStream', kind, jobId: p.id, message });
+                    })).catch(() => { if (!closed && !controller.signal.aborted)
+                        void webview.postMessage({ type: 'trainingStream', kind, jobId: p.id, message: { status: 'denied' } }); });
+                }
+                send({ ok: true, result: true });
+                return;
+            }
             if (q.action === 'read') {
                 try {
                     const kind = String(p.kind);
                     if (sidebar && kind !== 'project_jobs')
                         invalid();
-                    const data = await this.read(kind, Number(p.page), p.id);
+                    const data = await this.read(kind, Number(p.page), p.id, p.after_seq, p.offset);
                     if ((kind === 'jobs' || kind === 'project_jobs') && Array.isArray(data.items)) {
                         for (const item of data.items)
                             if (object(item) && uuid(item.id) && allowedJobIds.size < 5000)
@@ -383,6 +434,15 @@ class TrainingConsole {
                         result = await this.host.openJob(String(p.id));
                         break;
                     }
+                    case 'copyCommand': {
+                        const data = await this.read('job_detail', 1, String(p.id));
+                        if (data.id !== p.id || !text(data.entrypoint, 1024) || !data.entrypoint)
+                            invalid();
+                        if (!closed)
+                            await vscode.env.clipboard.writeText(String(data.entrypoint));
+                        result = true;
+                        break;
+                    }
                     case 'openProject':
                         result = await this.host.openProject();
                         break;
@@ -399,7 +459,7 @@ class TrainingConsole {
                     this.posting = false;
             }
         });
-        return { dispose: () => { closed = true; listener.dispose(); } };
+        return { dispose: () => { closed = true; streams.forEach(controller => controller.abort()); streams.clear(); listener.dispose(); } };
     }
     dispose() {
         this.disposed = true;

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import has_optional_member, read_optional_member
+
 import time
 import uuid
 from collections.abc import Iterable, Mapping
@@ -104,9 +106,9 @@ def _projects_list_stream_id(user_id: int) -> str:
 
 
 def _subscriber_cache(plugin: object):
-    ctx = getattr(plugin, "ctx", None)
-    cache = getattr(ctx, "cache", None)
-    if cache is None or not hasattr(cache, "namespace"):
+    ctx = read_optional_member(plugin, lambda member: member.ctx, None)
+    cache = read_optional_member(ctx, lambda member: member.cache, None)
+    if cache is None or not has_optional_member(cache, lambda member: member.namespace):
         return None
     try:
         return cache.namespace(_SUBSCRIBER_CACHE_NAMESPACE)
@@ -534,6 +536,12 @@ def publish_outbox_view_updates(
     """将已提交的 Outbox 领域事件映射为实验详情、项目详情与项目列表 SSE 轻量通知。"""
     if event_type in TECHNICAL_EVENT_TYPES and failure_count == 0 and not dead_lettered:
         return
+
+    try:
+        from .queue_realtime_stream import publish_queue_outbox_update
+        publish_queue_outbox_update(event_type, payload, project_id=project_id, aggregate_id=aggregate_id)
+    except Exception as exc:
+        Log.debug(f"[training-core/queue-sse] outbox invalidation skipped: {type(exc).__name__}")
 
     raw_project_id = _canonical_uuid(payload.get("project_id") or project_id)
     raw_experiment_id = _canonical_uuid(payload.get("experiment_id"))

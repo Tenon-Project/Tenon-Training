@@ -13,6 +13,7 @@ from src.plugin_sdk.data import (
     CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, DataTransaction, RecordKey, UpdateRecord,
 )
 
+from ..resource_pool_bindings import stored_pool_bindings
 from ..dtos import BudgetSnapshotDTO, ProjectDTO, TrainingJobDTO, UserPoolDTO
 from ..exceptions import NotFound, OptimisticLockConflict
 from ..repro_bundle import public_repro_bundle
@@ -39,7 +40,7 @@ _PROJECT_FIELDS = (
     "name", "slug", "description", "owner_user_id", "group_id",
     "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
     "pool_reserved_gpu_hours", "agent_auto_approve_threshold_gpu_hours",
-    "archived", "over_committed", "default_image", "created_by_id",
+    "archived", "over_committed", "default_image", "default_resource_pool_slug", "default_resource_pool_name", "default_resource_pools_json", "created_by_id",
     "created_at", "updated_at",
 )
 
@@ -196,6 +197,7 @@ def project_dto(value) -> ProjectDTO:
         default_image=str(fields.get("default_image") or ""),
         default_resource_pool_slug=str(fields.get("default_resource_pool_slug") or ""),
         default_resource_pool_name=str(fields.get("default_resource_pool_name") or ""),
+        default_resource_pools=stored_pool_bindings(fields.get("default_resource_pools_json"), str(fields.get("default_resource_pool_slug") or ""), str(fields.get("default_resource_pool_name") or "")),
         created_by_id=int(fields["created_by_id"]),
         created_at=created_at, updated_at=updated_at,
     )

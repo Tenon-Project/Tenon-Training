@@ -4,10 +4,11 @@ import pytest
 
 from src.plugin_sdk.data import CreateRecord
 from src.plugin_sdk.testing import FakeHost
+from training_core_manifest_utils import declare_fake_guard
 
 
 def _host() -> FakeHost:
-    return FakeHost(plugin_id="training-core").declare_model(
+    return declare_fake_guard(FakeHost(plugin_id="training-core"), "ProjectDeletionIntent").declare_model(
         "Project",
         fields={"id": "uuid", "owner_user_id": "int", "name": "str", "membership_version":"int"},
         operations=("list", "create", "get", "update"),

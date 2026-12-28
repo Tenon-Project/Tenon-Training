@@ -7,6 +7,7 @@ import pytest
 
 from src.plugin_sdk.data import CreateRecord
 from src.plugin_sdk.testing import FakeHost
+from training_core_manifest_utils import declare_fake_guard
 from src.plugin_sdk.testing.fake_host import FakeHostGateway
 
 
@@ -24,7 +25,7 @@ class _FailingOutboxGateway(FakeHostGateway):
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
-    return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
+    return declare_fake_guard(FakeHost(plugin_id="training-core", gateway=gateway), "JobAllocationGuard").declare_model(
         "TrainingJob",
         fields={
             "id": "uuid", "project_id": "uuid", "submitted_by_user_id": "int",
@@ -80,11 +81,13 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         fields={
             "id": "uuid", "aggregate_id": "uuid", "project_id": "uuid",
             "event_type": "str", "payload_json": "json", "published": "bool",
-            "version": "int", "idempotency_key": "str",
+            "version": "int", "idempotency_key": "str", "publish_claimed_at": "datetime",
+            "publish_claim_token": "str", "failure_count": "int",
         },
-        operations=("create",), readable_fields=("event_type",),
+        operations=("list", "create"), readable_fields=("id", "aggregate_id", "project_id", "event_type", "payload_json", "published", "idempotency_key", "publish_claimed_at", "publish_claim_token", "failure_count"),
         writable_fields=("aggregate_id", "project_id", "event_type", "payload_json", "published"),
-        filters={}, version_field="version", idempotency_field="idempotency_key",
+        filters={"aggregate_id": ("eq",), "event_type": ("eq",)}, version_field="version", idempotency_field="idempotency_key",
+        defaults={"publish_claimed_at": None, "publish_claim_token": "", "failure_count": 0},
     )
 
 

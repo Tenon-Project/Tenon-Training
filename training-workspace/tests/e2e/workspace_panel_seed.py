@@ -107,7 +107,7 @@ def main() -> None:
         RuntimePool,
         RuntimePoolHostMembership,
     )
-    from src.apps.permission_manager.models import Role, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionGroup, UserGroupMembership
     from src.apps.plugin.core.database import PluginModelRegistry
     from src.apps.user_manager.models import User
     from src.util.passwordUtils import encrypt_password
@@ -149,7 +149,7 @@ def main() -> None:
                 "maxLoginDevices": 3,
             },
         )
-        role, _ = Role.objects.get_or_create(
+        role, _ = PermissionGroup.objects.get_or_create(
             key="super_admin",
             defaults={
                 "name": "超级管理员(super_admin)",
@@ -158,7 +158,7 @@ def main() -> None:
                 "builtin": True,
             },
         )
-        UserRoleAssignment.objects.get_or_create(user=user, role=role)
+        UserGroupMembership.objects.get_or_create(user=user, group=role)
 
         pool = RuntimePool.objects.create(
             id=pool_id,

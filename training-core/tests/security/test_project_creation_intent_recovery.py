@@ -80,7 +80,7 @@ def test_original_creation_replay_after_metadata_update_preserves_current_state(
     from backend.services.project import create_project, update_project_meta
 
     F.make_user_pool(user_id=481, total=None)
-    actor = F.actor(481)
+    actor = F.actor(481, is_superuser=True)
     first = create_project(actor, name='original', description='initial',
         pool_total_gpu_hours=Decimal('5'), idempotency_key='intent-update-replay')
     update_project_meta(actor, str(first.id), name='updated', description='current')

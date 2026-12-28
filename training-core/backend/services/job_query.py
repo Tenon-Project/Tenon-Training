@@ -73,6 +73,28 @@ def _canonical_uuid_text(value: object) -> str:
     return canonical_uuid_text(str(value).strip())
 
 
+def job_gpu_allocation_summaries(dto, *, data=None) -> list[dict[str, object]]:
+    """Job-scoped GPU display metadata; caller must authorize the job first."""
+    from ..scheduler.repositories import SchedulerDataRepository
+
+    repository = SchedulerDataRepository(_data(data))
+    assigned = set(dto.assigned_gpu_alloc_ids)
+    gpu_allocations = []
+    if assigned or dto.state in {'allocating', 'dispatching', 'running'}:
+        for allocation in repository.list_job_gpu_allocations(str(dto.id)):
+            if allocation.id not in assigned and allocation.state not in {'active', 'reserved'}:
+                continue
+            device = repository.get_gpu_device(allocation.gpu_device_id)
+            if device is None:
+                continue
+            gpu_allocations.append({
+                'vendor': device.vendor, 'model': device.model,
+                'memory_bytes': device.total_memory_bytes, 'state': allocation.state,
+                'mig_profile': device.mig_profile or '',
+            })
+    return gpu_allocations
+
+
 def _data(value=None):
     if value is not None:
         return value
@@ -565,6 +587,7 @@ def api_job_get(actor, job_id, *, include_dataset_refs=True):
         if project is None:
             raise NotFound('项目不存在')
         payload['default_resource_pool_slug'] = project.default_resource_pool_slug
+        payload['default_resource_pool_slugs'] = list(project.resource_pool_slugs)
         pool = project_repository.user_pool(project.budget_source_user_id)
         payload['compute_pool_limits'] = None if pool is None else {
             'cpu_cores_limit': pool.cpu_cores_limit,

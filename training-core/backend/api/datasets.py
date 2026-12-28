@@ -553,17 +553,18 @@ def complete_directory_upload(request: HttpRequest, project_id, dataset_id) -> J
         actor = H.require_actor(request)
         body = H.parse_request_body(
             request,
-            allowed={'version', 'session_id', 'files', 'branch_id'},
+            allowed={'version', 'session_id', 'files', 'branch_id', 'transport'},
             required={'version', 'session_id', 'files'},
         )
         version = parse_str(body['version'], 'version', max_length=100)
         session_id = parse_str(body['session_id'], 'session_id', max_length=64)
         files = _parse_directory_files(body.get('files'))
         branch_id = parse_optional_str(body, 'branch_id', max_length=64)
-        if len(files) > 16 or sum(item.size_bytes for item in files) > 32 * 1024 * 1024:
+        transport = parse_optional_str(body, 'transport', max_length=32) or ''
+        if transport or len(files) > 16 or sum(item.size_bytes for item in files) > 32 * 1024 * 1024:
             from ..services.dataset_upload_operations import request as request_operation
             return H.json_response(request_operation(actor, phase='complete', project_id=str(project_id),
-                dataset_id=str(dataset_id), version=version, files=files, session_id=session_id, branch_id=branch_id), status=202)
+                dataset_id=str(dataset_id), version=version, files=files, session_id=session_id, branch_id=branch_id, transport=transport), status=202)
         result = dataset_service.complete_directory_upload(
             actor,
             project_id=str(project_id),
@@ -581,7 +582,17 @@ def complete_directory_upload(request: HttpRequest, project_id, dataset_id) -> J
 def prepare_directory_files(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)
-        body = H.parse_request_body(request, allowed={'version', 'session_id', 'files'}, required={'version', 'session_id', 'files'})
+        body = H.parse_request_body(request, allowed={'version', 'session_id', 'files', 'pack_id'}, required={'version', 'session_id'})
+        if 'pack_id' in body:
+            if 'files' in body:
+                raise ValidationError('上传文件包参数无效')
+            from ..services.dataset_upload_operations import prepare_pack
+            return H.json_response(prepare_pack(actor, project_id=str(project_id), dataset_id=str(dataset_id),
+                version=parse_str(body['version'], 'version', max_length=100),
+                session_id=parse_str(body['session_id'], 'session_id', max_length=64),
+                pack_id=parse_str(body['pack_id'], 'pack_id', max_length=64)))
+        if 'files' not in body:
+            raise ValidationError('files 不能为空')
         result = dataset_service.prepare_directory_files_upload(actor, project_id=str(project_id), dataset_id=str(dataset_id),
             version=parse_str(body['version'], 'version', max_length=100),
             session_id=parse_str(body['session_id'], 'session_id', max_length=64), files=_parse_directory_files(body['files']))

@@ -1,6 +1,6 @@
 import { flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import { groupUploadFiles, runDatasetUploadPipeline } from '@plugin/composables/datasetUploadPipeline'
+import { groupUploadFiles, runDatasetUploadPipeline, resolveDirectoryPacks } from '@plugin/composables/datasetUploadPipeline'
 
 describe('dataset upload pipeline', () => {
   it('按文件数和总分块数限制凭证批次', () => {
@@ -11,6 +11,22 @@ describe('dataset upload pipeline', () => {
     expect(groupUploadFiles([], 8)).toEqual([])
     expect(() => groupUploadFiles([{ file: { size: 129 * 8 } }], 8)).toThrow()
     expect(() => groupUploadFiles(files, 0)).toThrow()
+  })
+  it('uses the advertised batch limit without exceeding per-file or chunk caps', () => {
+    const files = Array.from({ length: 12005 }, (_, index) => ({ file: { size: 512 }, index }))
+    const legacy = groupUploadFiles(files, 8 * 1024 * 1024)
+    const groups = groupUploadFiles(files, 8 * 1024 * 1024, 64)
+    expect(legacy).toHaveLength(751)
+    expect(groups).toHaveLength(188)
+    expect(groups.flat().map(entry => entry.index)).toEqual(files.map(entry => entry.index))
+    expect(Math.max(...groups.map(group => group.length))).toBe(64)
+    const mixed = [{ file: { size: 1024 ** 3 } }, ...files]
+    const mixedGroups = groupUploadFiles(mixed, 8 * 1024 * 1024, 64)
+    expect(mixedGroups[0]).toHaveLength(1)
+    for (const group of mixedGroups) {
+      expect(group.reduce((sum, item) => sum + Math.max(1, Math.ceil(item.file.size / (8 * 1024 * 1024))), 0)).toBeLessThanOrEqual(128)
+    }
+    expect(groupUploadFiles(files, 8 * 1024 * 1024, 1000)).toHaveLength(legacy.length)
   })
   it('uploads the first ready file before the remaining credentials are prepared', async () => {
     let release!: () => void
@@ -71,5 +87,27 @@ describe('dataset upload pipeline', () => {
     const prepare = vi.fn(async () => [])
     await expect(runDatasetUploadPipeline([1], { prepareConcurrency: 2, uploadConcurrency: 2, signal: controller.signal, prepare, upload: vi.fn() })).rejects.toMatchObject({ name: 'AbortError' })
     expect(prepare).not.toHaveBeenCalled()
+  })
+})
+
+describe('packed directory upload', () => {
+  it('preserves server order and limits 12005 small files to 24 transfers', () => {
+    const entries = Array.from({ length: 12005 }, (_, i) => ({ path: `images/${i}.png`, file: { size: 512 } }))
+    const packs = Array.from({ length: 24 }, (_, i) => {
+      const parts = entries.slice(i * 512, (i + 1) * 512)
+      return { id: i.toString(16).padStart(64, '0'), paths: parts.map(item => item.path), size_bytes: parts.length * 512, upload_required: true }
+    })
+    const result = resolveDirectoryPacks(packs, entries.slice().reverse())
+    expect(result.groups).toHaveLength(24)
+    expect(result.groups.flatMap(group => group.parts)).toEqual(entries)
+    expect(result.packedPaths.size).toBe(12005)
+  })
+  it('rejects duplicate paths, missing entries, size mismatch, and false cache hints', () => {
+    const entries = [{ path: 'a', file: { size: 1 } }, { path: 'big', file: { size: 1024 ** 2 } }]
+    const pack = { id: 'a'.repeat(64), paths: ['a'], size_bytes: 1, upload_required: true }
+    for (const bad of [{ ...pack, paths: ['a','a'], size_bytes: 2 }, { ...pack, paths: ['missing'] }, { ...pack, size_bytes: 2 }, { ...pack, upload_required: false }, { ...pack, paths: ['big'], size_bytes: 1024 ** 2 }]) {
+      expect(() => resolveDirectoryPacks([bad], entries)).toThrow()
+    }
+    expect(resolveDirectoryPacks([pack], entries).packedPaths.has('big')).toBe(false)
   })
 })

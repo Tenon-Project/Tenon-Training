@@ -1,6 +1,7 @@
 """Read-only execution milestone times; absent evidence remains null."""
 from __future__ import annotations
 
+from src.plugin_sdk.optional_member import read_optional_member
 from datetime import datetime
 from src.plugin_sdk.data import DataFilter, DataQuery, DataSort, RecordKey
 from ..repositories.job_observability import JobObservabilityRepository
@@ -24,7 +25,7 @@ def _within(value, lower=None, upper=None):
 
 
 def _selected_attempt(job, data):
-    handle = str(getattr(job, "runner_exec_handle", "") or "")
+    handle = str(read_optional_member(job, lambda member: member.runner_exec_handle, '') or "")
     if not handle:
         return None
     page = data.repository("TrainingJobAttempt").list(DataQuery(
@@ -66,10 +67,10 @@ def lifecycle_timestamps(job, *, data, phase=None):
     is the first durable initialization milestone, not an invented reservation.
     """
     result = dict.fromkeys(_KEYS)
-    submitted = _time(getattr(job, "submitted_at", None))
+    submitted = _time(read_optional_member(job, lambda member: member.submitted_at, None))
     state = str(job.state)
     terminal = state in TERMINAL
-    finished = _within(getattr(job, "finished_at", None), submitted) if terminal else None
+    finished = _within(read_optional_member(job, lambda member: member.finished_at, None), submitted) if terminal else None
     result["completed"] = finished
     attempt = None
     try:
@@ -92,7 +93,7 @@ def lifecycle_timestamps(job, *, data, phase=None):
                 if str(identity.get("job_id")) == str(job.id) and str(identity.get("project_id")) == str(job.project_id):
                     attempt_no = identity.get("attempt_no")
                     latest_handle = str(identity.get("runner_exec_handle") or "")
-                    older_binding = bool(latest_handle and latest_handle != str(getattr(job, "runner_exec_handle", "") or ""))
+                    older_binding = bool(latest_handle and latest_handle != str(read_optional_member(job, lambda member: member.runner_exec_handle, '') or ""))
         except Exception:
             pass
     transitions = []
@@ -145,9 +146,9 @@ def lifecycle_timestamps(job, *, data, phase=None):
             and queue_entry is not None and queue_entry.state == "allocating"):
         result["scheduling"] = _within(queue_entry.state_changed_at, current_queue)
     lower = result["scheduling"] or current_queue
-    handle = str(getattr(job, "runner_exec_handle", "") or "")
+    handle = str(read_optional_member(job, lambda member: member.runner_exec_handle, '') or "")
     # Exact selected IDs only; no scan of every job allocation or node-wide facts.
-    assigned = set(map(str, getattr(job, "assigned_gpu_alloc_ids", ()) or ()))
+    assigned = set(map(str, read_optional_member(job, lambda member: member.assigned_gpu_alloc_ids, ()) or ()))
     attempt_ids = set(map(str, fields.get("assigned_gpu_alloc_ids_json") or ()))
     ids = assigned or attempt_ids
     binding_mismatch = bool(assigned and attempt_ids and assigned != attempt_ids)
@@ -203,7 +204,7 @@ def lifecycle_timestamps(job, *, data, phase=None):
     if attempt:
         running = _within(fields.get("started_at"), lower or submitted, finished)
         if running is None and state == "running" and current_queue is not None:
-            running = _within(getattr(job, "started_at", None), lower or submitted, finished)
+            running = _within(read_optional_member(job, lambda member: member.started_at, None), lower or submitted, finished)
         # Legacy exact attempts can have synthetic start == finish or no start.
         if running and finished and running == finished and state != "completed":
             running = None

@@ -18,7 +18,7 @@ from src.plugin_sdk.data import CreateRecord, DataClient, RecordKey, _RecordOper
 from src.plugin_sdk.errors import PluginConflictError
 
 
-pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
+pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True), pytest.mark.postgresql]
 
 
 def _plugin_model_grants():

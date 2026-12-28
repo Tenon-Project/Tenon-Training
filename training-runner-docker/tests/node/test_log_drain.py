@@ -60,13 +60,46 @@ class Plugin(_StubPlugin):
 def prepare(plugin, secret):
     from backend import event_handlers
     from backend.services import state_cache
-    handle = 'drain-execution'
+    handle = 'dispatch-' + 'a' * 64
     event_handlers._persist_secret_redactions(plugin, handle, (secret,))
+    # The byte pagination lane is supported only for exact gang members. The
+    # signed singleton path has its own durable capture/ACK tests.
+    plugin.gang_members = [{
+        'job_id': 'job-1', 'project_id': 'project-1', 'exec_handle_id': handle,
+        'node_uuid': 'node-1', 'resource_id': 'container-1', 'gang_id': 'gang-1',
+        'runner_kind': 'docker', 'runner_plugin_id': plugin.plugin_id,
+        'actor_context': {'user_id': 99}, 'started_at_ms': 1000,
+    }]
     state_cache.save_exec_state(handle, {'handle_id': handle, 'job_id': 'job-1', 'node_uuid': 'node-1',
+        'project_id': 'project-1', 'gang_id': 'gang-1',
         'container_id': 'container-1', 'actor_context': {'user_id': 99}, 'started_at_ms': 1000,
         'last_known_state': 'running'})
     state_cache.add_active_exec(handle)
     return handle
+
+
+def test_legacy_singleton_never_uses_gang_byte_pagination(in_memory_cache, monkeypatch):
+    from backend import event_handlers
+    from backend.services import state_cache
+    plugin = Plugin(node_service(monkeypatch), stdout=b'private-canary', terminal=True)
+    handle = "legacy-singleton"
+    plugin.gang_members = []
+    state_cache.save_exec_state(handle, {"handle_id": handle, "job_id": "job-1",
+        "node_uuid": "node-1", "container_id": "container-1", "actor_context": {"user_id": 99},
+        "last_known_state": "running"})
+    state_cache.add_active_exec(handle)
+    original = plugin.call_plugin_api
+
+    def recovery_unavailable(target, name, *args, **kwargs):
+        if name == "training.runner.execution.list_active":
+            raise ConnectionError("isolated Core outage")
+        return original(target, name, *args, **kwargs)
+
+    plugin.call_plugin_api = recovery_unavailable
+    stats = event_handlers.monitor_tick_handler(plugin, {})
+    assert stats["errors"] == 1 and stats["terminated"] == 0
+    assert plugin.operations == {} and plugin.stored == {"stdout": [], "stderr": []}
+    assert handle in state_cache.list_active_execs()
 
 
 def test_terminal_waits_for_both_streams_and_all_binary_pages(in_memory_cache, monkeypatch):
@@ -155,11 +188,8 @@ def test_partial_redis_loss_during_core_outage_preserves_durable_context(in_memo
         if name == 'training.runner.execution.list_active':
             if unavailable[0]:
                 raise ConnectionError('isolated Core outage')
-            return {'total': 1, 'next_page': None, 'items': [{
-                'job_id': 'job-1', 'project_id': 'project-1', 'exec_handle_id': handle,
-                'resource_id': 'container-1', 'node_uuid': 'node-1', 'runner_kind': 'docker',
-                'runner_plugin_id': plugin.plugin_id, 'started_at_ms': 1000,
-                'actor_context': {'user_id': 99}}]}
+            rows = list(plugin.gang_members) if kwargs.get('gang') else []
+            return {'total': len(rows), 'next_page': None, 'items': rows}
         return original(target, name, *args, **kwargs)
 
     plugin.call_plugin_api = core
