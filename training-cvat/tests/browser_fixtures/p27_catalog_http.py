@@ -1,3 +1,9 @@
+"""P27 目录页验收的浏览器夹具 HTTP 驱动脚本。
+
+以标准输入逐条接收动作指令，完成项目铺设、批量导入终态、角色授权、
+越权与契约校验，并在结束时恢复角色与成员关系。
+"""
+
 from __future__ import annotations
 
 import json
@@ -16,6 +22,21 @@ ROOT_PASSWORD = os.environ["TRAINING_UIUX_TEST_PASSWORD"]
 
 def request(path: str, *, token: str = "", method: str = "GET", body: dict[str, object] | None = None,
             key: str = "") -> tuple[int, dict[str, object]]:
+    """发起一次带可选令牌与幂等键的 HTTP 请求。
+
+    Args:
+        path: 相对 BASE 的请求路径。
+        token: 访问令牌，为空则不带 Authorization 头。
+        method: HTTP 方法。
+        body: JSON 请求体，None 表示不发送请求体。
+        key: Idempotency-Key 头值，为空则不带该头。
+
+    Returns:
+        HTTP 状态码与解析后的响应信封字典。
+
+    Raises:
+        ValueError: 响应体不是字典信封。
+    """
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -34,6 +55,18 @@ def request(path: str, *, token: str = "", method: str = "GET", body: dict[str, 
 
 
 def data(path: str, **options) -> dict[str, object]:
+    """请求并拆出 data 字段，非成功信封直接报错。
+
+    Args:
+        path: 相对 BASE 的请求路径。
+        **options: 透传给 request 的关键字参数。
+
+    Returns:
+        响应信封中的 data 字典。
+
+    Raises:
+        ValueError: 状态码 >= 400、信封 status 非 1 或 data 不是字典。
+    """
     status, envelope = request(path, **options)
     value = envelope.get("data")
     if status >= 400 or envelope.get("status") != 1 or not isinstance(value, dict):
@@ -42,6 +75,18 @@ def data(path: str, **options) -> dict[str, object]:
 
 
 def login(name: str, password: str) -> tuple[str, dict[str, object]]:
+    """以指定账号登录并返回访问令牌与用户信息。
+
+    Args:
+        name: 用户名。
+        password: 密码。
+
+    Returns:
+        访问令牌与用户字典组成的二元组。
+
+    Raises:
+        ValueError: 登录契约缺少 access 或 user 字段。
+    """
     result = data("/api/auth/login", method="POST", body={"username": name, "password": password,
                   "device_name": "Training UI 验收"})
     token, user = result.get("access"), result.get("user")
@@ -51,6 +96,17 @@ def login(name: str, password: str) -> tuple[str, dict[str, object]]:
 
 
 def prepare(token: str) -> dict[str, object]:
+    """创建验收项目并确认其导入列表初始为空。
+
+    Args:
+        token: 管理员访问令牌。
+
+    Returns:
+        含项目标识与初始计数的字典。
+
+    Raises:
+        ValueError: 夹具项目初始不为空。
+    """
     result = data("/api/plugins/training-core/projects/create", token=token, method="POST",
                   body={"name": "UI验收-CVAT-道路巡检", "slug": PROJECT_SLUG, "pool_total_gpu_hours": "0"},
                   key=PROJECT_SLUG)
@@ -62,6 +118,18 @@ def prepare(token: str) -> dict[str, object]:
 
 
 def seed(token: str, project: str) -> dict[str, object]:
+    """在项目下建连接并批量创建 35 条终态导入记录。
+
+    Args:
+        token: 管理员访问令牌。
+        project: 目标项目标识。
+
+    Returns:
+        含项目、连接、运行标识与状态列表的字典。
+
+    Raises:
+        ValueError: 某条导入未停在终态或产出了数据集版本。
+    """
     connection = data(f"/api/plugins/training-cvat/projects/{project}/connections", token=token, method="POST", body={
         "name": "UI验收-离线CVAT数据源", "base_url": "https://cvat.example.invalid", "token": "uiux-" + str(uuid.uuid4()),
         "enabled": True, "organization_slug": ""})
@@ -84,6 +152,18 @@ def seed(token: str, project: str) -> dict[str, object]:
 
 
 def roles(token: str, project: str) -> dict[str, object]:
+    """为成员角色临时授予 CVAT 只读权限并核对四类身份的可见性。
+
+    Args:
+        token: 管理员访问令牌。
+        project: 目标项目标识。
+
+    Returns:
+        含角色、成员标识与前后权限集合及各身份请求结果的字典。
+
+    Raises:
+        ValueError: 角色权限契约缺失、更新失败或某身份结果与预期不符。
+    """
     member_token, member = login("codex_uiux_p13_member_1005", ROOT_PASSWORD)
     noperm_token, noperm = login("codex_uiux_p13_noperm_1005", ROOT_PASSWORD)
     role_id = member["roleId"]
@@ -114,6 +194,17 @@ def roles(token: str, project: str) -> dict[str, object]:
 
 
 def restore(token: str) -> dict[str, object]:
+    """把角色权限与项目成员关系恢复到夹具执行前的状态。
+
+    Args:
+        token: 管理员访问令牌。
+
+    Returns:
+        含恢复结论与权限列表的字典。
+
+    Raises:
+        ValueError: 角色被夹具之外改动、恢复请求失败或恢复后权限不一致。
+    """
     state = json.loads(Path(__file__).with_name("p27_catalog_state.json").read_text())
     role_id = state["role"]
     role = data(f"/api/permissions/roles/{role_id}", token=token)
@@ -134,6 +225,18 @@ def restore(token: str) -> dict[str, object]:
 
 
 def verify(token: str, project: str) -> dict[str, object]:
+    """核对非法请求、越权与跨项目访问的拒绝结果，并确认记录未被改动。
+
+    Args:
+        token: 管理员访问令牌。
+        project: 目标项目标识。
+
+    Returns:
+        含各校验用例结果、记录总数与未改动标记的字典。
+
+    Raises:
+        ValueError: 某用例状态码与预期不符、跨项目详情未返回 404，或记录被改动。
+    """
     member_token, _ = login("codex_uiux_p13_member_1005", ROOT_PASSWORD)
     listing = data(f"/api/plugins/training-cvat/projects/{project}/cvat-imports", token=token)
     items = listing["items"]
@@ -170,6 +273,18 @@ def verify(token: str, project: str) -> dict[str, object]:
 
 
 def query_checks(token: str, project: str) -> dict[str, object]:
+    """核对各端点拒绝非法查询参数与非正整数 source_id，且不改动记录。
+
+    Args:
+        token: 管理员访问令牌。
+        project: 目标项目标识。
+
+    Returns:
+        含查询校验结果、记录总数与未改动标记的字典。
+
+    Raises:
+        ValueError: 某端点未返回校验错误、错误码不符、回显了参数值，或记录被改动。
+    """
     path = f"/api/plugins/training-cvat/projects/{project}/cvat-imports"
     before = data(path, token=token)
     first = before["items"][0]
@@ -194,6 +309,7 @@ def query_checks(token: str, project: str) -> dict[str, object]:
 
 
 def main() -> None:
+    """登录后逐行读取动作指令并回写 JSON 结果，异常以 error 字段回传。"""
     token, user = login(ROOT_NAME, ROOT_PASSWORD)
     print(json.dumps({"authenticated": True, "user_id": user.get("id")}), flush=True)
     for line in sys.stdin:

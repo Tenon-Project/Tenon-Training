@@ -1,3 +1,9 @@
+"""作业结算服务 V3 的行为测试。
+
+覆盖 GPU 时长的双预算核销、幂等重放、精度归整、多尝试记录的选择、取消意图保留，
+以及 outbox 写入失败时的全量回滚。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -15,15 +21,19 @@ NOW = datetime(2026, 7, 17, 13, 0, tzinfo=timezone.utc)
 
 
 class _FailingOutboxGateway(FakeHostGateway):
+    """在指定开关打开时让 JobOutboxEvent 写入失败的网关替身。"""
+
     fail_outbox = False
 
     def call_data(self, repository: str, operation: str, request: object):
+        """仅拦截结算 outbox 创建操作并注入失败，其余调用透传父类实现。"""
         if self.fail_outbox and repository == "JobOutboxEvent" and operation == "create":
             raise RuntimeError("injected settlement outbox failure")
         return super().call_data(repository, operation, request)
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
+    """声明结算流程涉及的全部门禁模型并返回宿主实例。"""
     return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
         "JobAllocationGuard",
         fields={
@@ -132,6 +142,7 @@ def _facts(
     host: FakeHost, *, state: str = "running", project_reserved: str = "2",
     project_total: str = "100", over_committed: bool = False,
 ) -> tuple[str, str]:
+    """铺设项目、用户资源池、作业与尝试记录，返回项目与作业标识。"""
     data = host.context().data
     project = data.repository("Project").create(CreateRecord({
         "budget_source_user_id": 7, "pool_total_gpu_hours": project_total,
@@ -154,12 +165,14 @@ def _facts(
 
 
 def _service(host: FakeHost, published: list[str]):
+    """构造结算服务，并把事件发布回调收集到给定列表。"""
     from backend.services.settlement_v3 import SettlementV3Service
 
     return SettlementV3Service(host.context().data, published.append)
 
 
 def _settle(service, job_id: str, *, actual: object = "1.5", outcome: str = "completed"):
+    """以固定调度器身份与时间戳发起一次结算调用。"""
     from backend.dtos import ActorContext
 
     return service.settle(
@@ -170,6 +183,7 @@ def _settle(service, job_id: str, *, actual: object = "1.5", outcome: str = "com
 
 
 def test_v3_settlement_updates_two_budgets_attempt_and_outbox_once() -> None:
+    """验证结算同时核销项目池与用户池、收口最新尝试，且重放不重复发布事件。"""
     host = _host()
     _project_id, job_id = _facts(host)
     published: list[str] = []
@@ -192,6 +206,7 @@ def test_v3_settlement_updates_two_budgets_attempt_and_outbox_once() -> None:
 
 
 def test_v3_settlement_quantizes_runtime_fraction_to_declared_six_decimals() -> None:
+    """验证运行时长分数按声明的六位小数归整后落库。"""
     host = _host()
     _project_id, job_id = _facts(host)
 
@@ -208,6 +223,7 @@ def test_v3_settlement_quantizes_runtime_fraction_to_declared_six_decimals() -> 
 
 
 def test_v3_settlement_updates_only_latest_attempt_when_history_has_multiple_rows() -> None:
+    """验证存在多次尝试时只收口最后一次，历史尝试保持原状态。"""
     host = _host()
     _project_id, job_id = _facts(host)
     host.context().data.repository("TrainingJobAttempt").create(CreateRecord({
@@ -233,6 +249,7 @@ def test_v3_settlement_updates_only_latest_attempt_when_history_has_multiple_row
 
 
 def test_v3_settlement_preserves_cancel_intent_and_clears_over_commit() -> None:
+    """验证结算保留既有取消意图，并在超额承诺时发出清除事件。"""
     host = _host()
     project_id, job_id = _facts(
         host, state="failed", project_reserved="2", project_total="1", over_committed=True,
@@ -261,6 +278,7 @@ def test_v3_settlement_preserves_cancel_intent_and_clears_over_commit() -> None:
 
 
 def test_v3_settlement_rejects_wrong_caller_and_invalid_amount_without_writes() -> None:
+    """验证非授权调用方与非法时长被拒绝且不产生任何写入。"""
     from backend.dtos import ActorContext
     from backend.exceptions import CrossPluginAuthzError, ValidationError
 
@@ -278,6 +296,7 @@ def test_v3_settlement_rejects_wrong_caller_and_invalid_amount_without_writes() 
 
 
 def test_v3_settlement_outbox_failure_rolls_back_every_record() -> None:
+    """验证 outbox 写入失败时结算涉及的所有记录整体回滚。"""
     gateway = _FailingOutboxGateway(plugin_id="training-core")
     host = _host(gateway)
     _project_id, job_id = _facts(host)

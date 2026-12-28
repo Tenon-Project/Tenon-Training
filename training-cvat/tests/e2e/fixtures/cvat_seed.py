@@ -1,3 +1,9 @@
+"""CVAT 端到端种子数据客户端。
+
+登录 CVAT、创建带标签的项目与任务、上传最小检测图像并写入矩形标注，
+供 training-cvat 导入链路的真实端到端测试使用。
+"""
+
 from __future__ import annotations
 
 import time
@@ -11,6 +17,8 @@ from e2e.fixtures.ultralytics_minimal import minimal_detection_image, rectangle_
 
 @dataclass(frozen=True)
 class SeededCvatTask:
+    """种子完成后可被导入流程消费的 CVAT 任务标识与凭据。"""
+
     project_id: int
     task_id: int
     task_name: str
@@ -18,7 +26,20 @@ class SeededCvatTask:
 
 
 class CvatSeedClient:
+    """通过 CVAT REST API 铺设端到端测试数据的客户端。"""
+
     def __init__(self, base_url: str, username: str, password: str):
+        """登录 CVAT 并把返回的 API token 装入会话请求头。
+
+        Args:
+            base_url: CVAT 服务基址，结尾斜杠会被去除。
+            username: 登录用户名。
+            password: 登录密码。
+
+        Raises:
+            RuntimeError: 登录响应未携带 API token。
+            requests.HTTPError: 登录请求返回错误状态码。
+        """
         self.base_url = base_url.rstrip('/')
         self.session = requests.Session()
         response = self.session.post(
@@ -38,6 +59,18 @@ class CvatSeedClient:
         self.session.headers.update({'Authorization': f'Token {token}'})
 
     def _project_labels(self, project_id: int, raw_labels: object) -> list[dict[str, object]]:
+        """归一项目标签响应，必要时回查 /api/labels。
+
+        Args:
+            project_id: 项目标识，用于回查标签接口。
+            raw_labels: 项目响应中的原始标签字段，可能是列表或分页对象。
+
+        Returns:
+            标签字典组成的列表。
+
+        Raises:
+            RuntimeError: 标签响应既不是列表也不是分页对象。
+        """
         if isinstance(raw_labels, list):
             return [dict(item) for item in raw_labels if isinstance(item, dict)]
         if isinstance(raw_labels, dict) and isinstance(raw_labels.get('results'), list):
@@ -55,6 +88,15 @@ class CvatSeedClient:
         return [dict(item) for item in results if isinstance(item, dict)]
 
     def create_detection_task(self) -> SeededCvatTask:
+        """创建项目、任务，上传图片并写入矩形标注。
+
+        Returns:
+            含项目、任务标识与 API token 的种子结果。
+
+        Raises:
+            RuntimeError: 项目未返回标签、上传响应缺少 rq_id。
+            TimeoutError: 上传或任务就绪超出等待上限。
+        """
         suffix = uuid.uuid4().hex[:10]
         project_response = self.session.post(
             f'{self.base_url}/api/projects',
@@ -108,6 +150,16 @@ class CvatSeedClient:
         return SeededCvatTask(project_id=project_id, task_id=task_id, task_name=task_name, token=self.token)
 
     def _wait_upload_finished(self, request_id: str, timeout_seconds: int = 180) -> None:
+        """轮询上传请求直至完成。
+
+        Args:
+            request_id: CVAT 异步请求标识。
+            timeout_seconds: 等待上限秒数。
+
+        Raises:
+            RuntimeError: 上传失败或返回未知状态。
+            TimeoutError: 超出等待上限仍未完成。
+        """
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             response = self.session.get(f'{self.base_url}/api/requests/{request_id}', timeout=30)
@@ -125,6 +177,15 @@ class CvatSeedClient:
         raise TimeoutError(f'CVAT 数据上传请求 {request_id} 未在 {timeout_seconds}s 内完成')
 
     def _wait_task_ready(self, task_id: int, timeout_seconds: int = 180) -> None:
+        """轮询任务直至进入可标注状态且帧数大于零。
+
+        Args:
+            task_id: CVAT 任务标识。
+            timeout_seconds: 等待上限秒数。
+
+        Raises:
+            TimeoutError: 超出等待上限任务仍未就绪。
+        """
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             response = self.session.get(f'{self.base_url}/api/tasks/{task_id}', timeout=30)

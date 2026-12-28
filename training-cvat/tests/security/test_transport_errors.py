@@ -1,3 +1,9 @@
+"""CVAT 客户端传输层错误映射的测试。
+
+覆盖底层连接异常收敛为类型化的上游不可达、插件类型化错误原样透出，
+以及出口策略拒绝保持原语义。
+"""
+
 from __future__ import annotations
 
 import pytest

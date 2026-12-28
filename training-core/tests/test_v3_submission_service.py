@@ -1,3 +1,9 @@
+"""作业提交服务 V3 的校验与配额测试。
+
+覆盖代码/环境/数据集绑定、venv 环境变量允许列表、命令与算力约束校验、
+幂等重放、成员鉴权、并发冲突下的原子预留与配额不泄漏。
+"""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -14,6 +20,7 @@ pytestmark = pytest.mark.unit
 
 @pytest.mark.parametrize("status", ["pending", "running", "failed"])
 def test_unavailable_project_code_does_not_start_a_job_without_code(status: str) -> None:
+    """验证项目代码快照未就绪时提交被拒绝且不创建作业。"""
     from uuid import uuid4
     from backend.dtos import ActorContext
     from backend.exceptions import ValidationError
@@ -29,6 +36,7 @@ def test_unavailable_project_code_does_not_start_a_job_without_code(status: str)
 
 
 def test_project_code_is_bound_internally_and_replay_keeps_original_copy() -> None:
+    """验证代码快照在内部绑定首个可用副本，幂等重放沿用同一副本。"""
     from uuid import uuid4
     from backend.dtos import ActorContext
 
@@ -40,6 +48,7 @@ def test_project_code_is_bound_internally_and_replay_keeps_original_copy() -> No
     copies = host.context().data.repository("CodeSnapshot")
 
     def add_copy(project_id, source, digest):
+        """追加一条 ready 状态的代码快照副本。"""
         return copies.create(CreateRecord({
             "project_id": project_id, "source_kind": source, "status": "ready",
             "commit_sha": digest * 40, "content_hash": digest * 64,
@@ -67,6 +76,7 @@ def _declare_simple(
     filters: dict[str, tuple[str, ...]],
     auto_now_add_fields: tuple[str, ...] = (),
 ) -> FakeHost:
+    """按给定字段表声明一个只读/可写规则简化的辅助模型。"""
     writable = tuple(field for field in fields if field not in {"id", *auto_now_add_fields})
     readable = tuple(field for field in fields if field != "id")
     return host.declare_model(
@@ -83,6 +93,7 @@ def _declare_simple(
 
 
 def _host() -> FakeHost:
+    """按提交服务实际依赖声明全部门禁模型并返回宿主。"""
     host = FakeHost(plugin_id="training-core")
     from backend.model_definitions import DATABASE_MODELS_BY_NAME
     model = DATABASE_MODELS_BY_NAME["ProjectDeletionIntent"]
@@ -238,6 +249,7 @@ def _host() -> FakeHost:
 
 
 def _facts(host: FakeHost, *, env_spec=None, runner_kind_limit="docker") -> tuple[str, str, str, str]:
+    """铺设项目、资源池、环境预设、实验与数据集版本，返回各标识。"""
     data = host.context().data
     project = data.repository("Project").create(CreateRecord({
         "owner_user_id": 7, "budget_source_user_id": 7,
@@ -269,6 +281,7 @@ def _facts(host: FakeHost, *, env_spec=None, runner_kind_limit="docker") -> tupl
 
 
 def _spec(project_id: str, env_id: str, experiment_id: str, dataset_id: str):
+    """构造一份字段完整的作业提交规格。"""
     from backend.services.submission_contracts import JobSpec
 
     return JobSpec(
@@ -283,6 +296,7 @@ def _spec(project_id: str, env_id: str, experiment_id: str, dataset_id: str):
 
 
 def _service(host: FakeHost, published: list[dict[str, object]]):
+    """用放行的密钥校验与事件收集回调构造提交服务。"""
     from backend.services.submission_v3 import SubmissionDependencies, SubmissionV3Service
 
     return SubmissionV3Service(host.context().data, SubmissionDependencies(
@@ -294,6 +308,7 @@ def _service(host: FakeHost, published: list[dict[str, object]]):
 
 
 def test_venv_unlisted_variable_rejected_before_reservation() -> None:
+    """验证 venv 预设下未列入允许列表的环境变量被拒，且错误信息不泄露变量值。"""
     from backend.dtos import ActorContext
     from backend.exceptions import ValidationError
 
@@ -309,6 +324,7 @@ def test_venv_unlisted_variable_rejected_before_reservation() -> None:
 
 @pytest.mark.parametrize("entrypoint", ["python\ntrain.py", "python\x7ftrain.py", " train.py", "x" * 501])
 def test_invalid_command_rejected_before_job_creation(entrypoint: str) -> None:
+    """验证含控制字符、前导空格或超长的 entrypoint 在创建作业前被拒绝。"""
     from backend.dtos import ActorContext
     from backend.exceptions import ValidationError
 
@@ -320,6 +336,7 @@ def test_invalid_command_rejected_before_job_creation(entrypoint: str) -> None:
 
 
 def test_v3_submission_service_composes_declared_reads_and_atomic_write() -> None:
+    """验证提交组合声明式读取与原子写入，重放返回同一作业且只预留一次配额。"""
     from backend.dtos import ActorContext
 
     host = _host()
@@ -346,6 +363,7 @@ def test_v3_submission_service_composes_declared_reads_and_atomic_write() -> Non
 
 @pytest.mark.parametrize("kind", ["docker", "venv"])
 def test_model_only_compute_constraints_preserve_automatic_limits_and_validate_user_pool(kind) -> None:
+    """验证仅声明处理器型号的约束保留自动限额，并与用户池限额不一致时拒绝。"""
     from backend.dtos import ActorContext
     from backend.exceptions import ValidationError
 
@@ -364,6 +382,7 @@ def test_model_only_compute_constraints_preserve_automatic_limits_and_validate_u
 
 
 def test_cpu_architecture_and_model_are_distinct_constraint_fields():
+    """验证 CPU 架构与处理器型号是彼此独立的约束字段且互不混淆。"""
     from backend.serializers import parse_compute_request
     from backend.cpu_identity import cpu_pool_constraints_match
 
@@ -381,6 +400,7 @@ def test_cpu_architecture_and_model_are_distinct_constraint_fields():
 
 @pytest.mark.parametrize("compute", [{}, {"cpu_cores": 4}, {"memory_gib": 8}, {"cpu_cores": 0, "memory_gib": 8}, {"cpu_model": ""}, {"cpu_model": "x86", "memory_gib": None}])
 def test_compute_constraints_do_not_accept_incomplete_or_invalid_numeric_pairs(compute) -> None:
+    """验证算力约束拒绝空对象、零值、空串与 None 等不完整或非法组合。"""
     from backend.exceptions import ValidationError
     from backend.serializers import parse_compute_request
 
@@ -389,6 +409,7 @@ def test_compute_constraints_do_not_accept_incomplete_or_invalid_numeric_pairs(c
 
 
 def test_v3_submission_service_fails_closed_for_membership_and_missing_key() -> None:
+    """验证非项目成员与缺失幂等键都被 fail-closed 拒绝且不产生作业。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError, ValidationError
 
@@ -406,6 +427,7 @@ def test_v3_submission_service_fails_closed_for_membership_and_missing_key() -> 
 
 @pytest.mark.parametrize("status", ["pending", "ready"])
 def test_default_branch_pins_current_project_commit(monkeypatch, status):
+    """验证默认分支解析固定当前提交，快照未就绪时提示正在准备。"""
     from backend.dtos import ActorContext
     from backend.exceptions import ValidationError
     from backend.services import code_delivery, code_refs
@@ -416,11 +438,13 @@ def test_default_branch_pins_current_project_commit(monkeypatch, status):
     ])
 
     def commits(user, **values):
+        """断言以默认分支为 ref 查询单条提交，并回传固定 sha。"""
         assert user is actor
         assert values == dict(project_id="project", repository_id="repo", ref="main", page=1, limit=1)
         return {"list": [{"sha": "b" * 40}]}
 
     def snapshot(user, **values):
+        """断言按仓库与分支物化快照，并回传给定状态。"""
         assert user is actor
         assert values == dict(repository_id="repo", branch_name="main", commit_sha="b" * 40)
         return {"status": status, "id": "current"}
@@ -435,6 +459,7 @@ def test_default_branch_pins_current_project_commit(monkeypatch, status):
 
 
 def test_selected_git_commit_verified_and_materialized_internally(monkeypatch):
+    """验证选定 commit 经校验后内部物化，跨项目、未就绪与 sha 漂移均被拒绝。"""
     from types import SimpleNamespace
     from backend.dtos import ActorContext
     from backend.exceptions import NotFound, ValidationError
@@ -449,12 +474,14 @@ def test_selected_git_commit_verified_and_materialized_internally(monkeypatch):
     monkeypatch.setattr(code_delivery, "_require_snapshot_membership", lambda a, p: None)
 
     def commits(user, **values):
+        """断言以指定 commit sha 为 ref 查询单条提交。"""
         assert user is actor
         assert values == dict(project_id="project", repository_id="repo", ref=sha, page=1, limit=1)
         return {"list": [{"sha": sha}]}
 
     status = "ready"
     def snapshot(user, **values):
+        """断言按仓库与 commit sha 物化快照，并回传可变状态。"""
         assert user is actor
         assert values == dict(repository_id="repo", commit_sha=sha)
         return {"status": status, "id": "current"}
@@ -477,12 +504,14 @@ def test_selected_git_commit_verified_and_materialized_internally(monkeypatch):
 
 
 def test_unready_venv_rejects_submission_before_writes(monkeypatch) -> None:
+    """验证 venv 依赖缓存未就绪时提交被拒绝且不产生任何写入。"""
     from backend.dtos import ActorContext
     from backend.exceptions import ValidationError
     from backend.services import wheelhouse
     from src.plugin_sdk.errors import PluginValidationError
 
     def unavailable(*args):
+        """始终抛出依赖缓存未就绪的校验错误。"""
         raise PluginValidationError("venv 依赖缓存尚未就绪")
 
     monkeypatch.setattr(wheelhouse, "require_ready_dependencies", unavailable)
@@ -501,9 +530,12 @@ def test_hpo_params_bypass_venv_allowlist_check(monkeypatch) -> None:
     from backend.services import wheelhouse
 
     class DependenciesReached(Exception):
+        """用于标记已越过依赖校验阶段的哨兵异常。"""
+
         pass
 
     def reach_dependencies(*_args: object, **_kwargs: object) -> None:
+        """模拟依赖校验通过，直接抛哨兵以观察后续流程。"""
         raise DependenciesReached
 
     monkeypatch.setattr(wheelhouse, "require_ready_dependencies", reach_dependencies)
@@ -546,7 +578,7 @@ def test_reserved_env_prefix_is_rejected_on_first_submission_only() -> None:
 
 
 def test_distinct_submission_retries_atomic_reservation_after_version_conflict(monkeypatch) -> None:
-    """The second concurrent intent must reserve once, not fail or leak quota."""
+    """第二个并发意图必须只预留一次配额，既不失败也不泄漏。"""
     from backend.dtos import ActorContext
     from src.plugin_sdk.errors import PluginConflictError
 
@@ -561,8 +593,8 @@ def test_distinct_submission_retries_atomic_reservation_after_version_conflict(m
 
     def contend(repository, operation, request):
         nonlocal conflicts
-        # A concurrent user-pool update can fail after the project reservation
-        # was written. The Host rolls back that entire transaction.
+        # 并发的用户池更新可能在项目预留已写入之后失败，
+        # 宿主会回滚该事务的全部内容。
         if repository == "UserResourcePool" and operation == "update" and conflicts == 0:
             conflicts += 1
             raise PluginConflictError("记录版本已变化")
@@ -582,6 +614,7 @@ def test_distinct_submission_retries_atomic_reservation_after_version_conflict(m
 
 
 def test_persistent_submission_conflict_is_bounded_and_does_not_leak_quota(monkeypatch) -> None:
+    """验证持续冲突在有限次重试后报错，且配额、作业与事件均无残留。"""
     from backend.dtos import ActorContext
     from backend.exceptions import Conflict
     from src.plugin_sdk.errors import PluginConflictError
@@ -594,6 +627,7 @@ def test_persistent_submission_conflict_is_bounded_and_does_not_leak_quota(monke
     attempts = 0
 
     def contend(repository, operation, request):
+        """对用户池更新始终注入版本冲突，用于验证重试上限。"""
         nonlocal attempts
         if repository == 'UserResourcePool' and operation == 'update':
             attempts += 1

@@ -1,3 +1,9 @@
+"""加载 training-cvat 插件清单与 hooks 的测试辅助工具。
+
+插件目录名含连字符，无法作为合法包路径导入，因此按文件路径加载 hooks 模块，
+再与 plugin.yaml 合并出有效清单供测试断言。
+"""
+
 from __future__ import annotations
 
 import copy
@@ -52,6 +58,7 @@ def _load_hooks_module():
 
 @lru_cache(maxsize=1)
 def _cached_effective_manifest() -> dict:
+    """合并 hooks 声明与 plugin.yaml，结果缓存复用。"""
     from src.plugin_sdk.hook_registry import HookRegistry
 
     hooks = _load_hooks_module()
@@ -60,4 +67,5 @@ def _cached_effective_manifest() -> dict:
 
 
 def effective_manifest() -> dict:
+    """返回有效清单的深拷贝，避免调用方改动缓存对象。"""
     return copy.deepcopy(_cached_effective_manifest())

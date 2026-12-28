@@ -1,3 +1,8 @@
+"""导入运行 worker 载荷与失败信息的脱敏测试。
+
+覆盖 worker 载荷拒绝未知/敏感字段，以及失败摘要剔除令牌与查询串。
+"""
+
 from __future__ import annotations
 
 import pytest
@@ -8,6 +13,7 @@ from test_import_runs import _command, _connection
 
 
 def test_worker_payload_rejects_unknown_or_secret_fields():
+    """验证 worker 载荷含未知或敏感字段时被拒绝。"""
     from backend.exceptions import CvatValidationError
     from backend.services.import_workers import export_worker_handler
 
@@ -20,6 +26,7 @@ def test_worker_payload_rejects_unknown_or_secret_fields():
 
 
 def test_failed_run_sanitizes_result_urls_tokens_and_query_strings():
+    """验证失败摘要剔除令牌、结果地址与查询串后再落库。"""
     from backend.repositories import CvatDataRepository
     from backend.services.import_runs import create_import_run, fail_import_run, get_import_run
 

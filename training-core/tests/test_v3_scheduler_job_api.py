@@ -1,3 +1,9 @@
+"""调度器派发 Plugin API（ensure/commit）的契约测试。
+
+覆盖真实 ensure→commit 两阶段的版本号推进、非规范载荷与不可信调用方的前置拒绝，
+以及 plugin_api Hook 的固定命名声明。
+"""
+
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -15,6 +21,7 @@ from test_v3_training_job_state_repository import (
 
 
 def _payload(job_id: str, version: int, *, transitioned_at=None) -> dict[str, object]:
+    """组装一份字段完整的派发请求载荷，transitioned_at 缺省使用固定时间戳。"""
     timestamp = transitioned_at or _TRANSITIONED_AT
     return {
         "project_id": "project-a",
@@ -31,6 +38,7 @@ def _payload(job_id: str, version: int, *, transitioned_at=None) -> dict[str, ob
 
 
 def _bound_scheduler_call(host):
+    """绑定宿主上下文与 core 进程内调度器的调用上下文，返回退出时还原的栈。"""
     from src.apps.plugin.core.invocation import (
         InvocationContextManager,
         create_invocation_context,
@@ -58,6 +66,7 @@ def _bound_scheduler_call(host):
 
 
 def test_scheduler_dispatch_api_runs_real_ensure_then_commit_with_original_version():
+    """验证 ensure 与 commit 两阶段按原始版本号推进作业状态至 dispatching。"""
     from backend.services.v3_scheduler_job_api import (
         commit_dispatch_from_plugin_api,
         ensure_dispatch_from_plugin_api,
@@ -112,6 +121,7 @@ def test_scheduler_dispatch_api_runs_real_ensure_then_commit_with_original_versi
 def test_scheduler_dispatch_api_rejects_noncanonical_payloads_before_data_access(
     mutation: dict[str, object],
 ):
+    """验证多余字段、类型错误与非单调时间戳在触达数据层之前即被拒绝。"""
     from backend.services.v3_scheduler_job_api import ensure_dispatch_from_plugin_api
 
     host = _job_host()
@@ -127,6 +137,7 @@ def test_scheduler_dispatch_api_rejects_noncanonical_payloads_before_data_access
 
 
 def test_scheduler_dispatch_api_rejects_untrusted_caller_before_data_access():
+    """验证非 core 进程内的调用方（如 runner 插件）被拒绝且不进入事务。"""
     from src.apps.plugin.core.invocation import (
         InvocationContextManager,
         create_invocation_context,
@@ -157,6 +168,7 @@ def test_scheduler_dispatch_api_rejects_untrusted_caller_before_data_access():
 
 
 def test_scheduler_dispatch_plugin_api_hooks_are_declared_with_fixed_names():
+    """验证派发 ensure/commit 两个 plugin_api Hook 以固定名称完成声明。"""
     import backend.hooks  # noqa: F401
     from src.plugin_sdk.hooks import declared_hooks_for_module
 

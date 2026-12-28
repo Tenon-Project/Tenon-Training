@@ -1,3 +1,8 @@
+"""端到端夹具的自校验测试。
+
+覆盖最小检测图像的 JPEG 尺寸与标注框边界，以及训练日志探针的双流读取。
+"""
+
 from __future__ import annotations
 
 import struct
@@ -26,6 +31,7 @@ def _jpeg_dimensions(payload: bytes) -> tuple[int, int]:
 
 
 def test_ultralytics_e2e_fixture_is_large_enough_for_real_training() -> None:
+    """验证夹具图像尺寸足够训练，且标注框落在图像边界内。"""
     _filename, payload, _content_type = minimal_detection_image()
     width, height = _jpeg_dimensions(payload)
     points = rectangle_annotation()["shapes"][0]["points"]
@@ -36,10 +42,14 @@ def test_ultralytics_e2e_fixture_is_large_enough_for_real_training() -> None:
 
 
 def test_real_training_log_probe_reads_stdout_and_stderr() -> None:
+    """验证日志探针分别按 stdout 与 stderr 拉取两路日志。"""
     calls: list[str] = []
 
     class _Stack:
+        """记录 GET 路径并返回固定日志分片的栈替身。"""
+
         def panel(self, method: str, path: str):
+            """校验方法为 GET，记录路径并返回含该路径的分片。"""
             assert method == "GET"
             calls.append(path)
             return {"chunks": [{"text": path}]}

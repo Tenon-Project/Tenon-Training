@@ -1,3 +1,9 @@
+"""CVAT 数据集导入的真实端到端测试。
+
+覆盖导入到首批训练的完整链路、取消不产出数据集版本、worker 中断后重放，
+以及 S3 故障中止与重试恢复，全程校验对象存储无原始归档泄漏。
+"""
+
 from __future__ import annotations
 
 import json
@@ -30,6 +36,8 @@ _CONTAINER_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 
 @dataclass(frozen=True)
 class LiveStack:
+    """一轮真实验收栈的访问入口：Panel、CVAT、S3 与作业载荷。"""
+
     panel_url: str
     panel_token: str = field(repr=False)
     panel_project_id: str
@@ -43,6 +51,7 @@ class LiveStack:
     s3_bucket: str
 
     def panel(self, method: str, path: str, **kwargs) -> dict[str, object]:
+        """携带令牌调用 Panel API，非成功状态直接断言失败。"""
         __tracebackhide__ = True
         response = requests.request(
             method,
@@ -62,6 +71,7 @@ class LiveStack:
 
 
 def _required_env(name: str) -> str:
+    """读取必需的 E2E 环境变量，缺失时给出搭建指引并让测试失败。"""
     value = os.getenv(name, '').strip()
     if not value:
         pytest.fail(
@@ -76,6 +86,7 @@ def _required_env(name: str) -> str:
 
 
 def _docker_container(action: str, env_name: str) -> str:
+    """校验容器归属本轮验收栈后执行 start/stop 故障注入。"""
     __tracebackhide__ = True
     if action not in {'start', 'stop'}:
         raise AssertionError(f'不支持的容器操作: {action}')
@@ -103,6 +114,7 @@ def _docker_container(action: str, env_name: str) -> str:
 
 
 def _wait_s3(stack: LiveStack, timeout_seconds: int = 120) -> None:
+    """轮询等待 S3 bucket 恢复可用。"""
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         try:
@@ -114,11 +126,13 @@ def _wait_s3(stack: LiveStack, timeout_seconds: int = 120) -> None:
 
 
 def _assert_no_raw_archives(object_names: set[str]) -> None:
+    """断言对象集合中不含原始归档文件。"""
     assert not any(name.lower().endswith(('.zip', '.tar', '.tar.gz')) for name in object_names)
 
 
 @pytest.fixture(scope='session')
 def live_stack() -> LiveStack:
+    """从环境变量装配本轮真实验收栈，缺失变量时显式失败。"""
     s3_endpoint = _required_env('CVAT_E2E_S3_ENDPOINT')
     secure = os.getenv('CVAT_E2E_S3_SECURE', 'false').lower() == 'true'
     try:
@@ -148,6 +162,7 @@ def live_stack() -> LiveStack:
 
 
 def _wait_import(stack: LiveStack, run_id: str, timeout_seconds: int = 900) -> dict[str, object]:
+    """轮询导入运行直至进入终态。"""
     deadline = time.monotonic() + timeout_seconds
     path = f'/api/plugins/training-cvat/projects/{stack.panel_project_id}/cvat-imports/{run_id}'
     while time.monotonic() < deadline:
@@ -159,6 +174,7 @@ def _wait_import(stack: LiveStack, run_id: str, timeout_seconds: int = 900) -> d
 
 
 def _create_connection(stack: LiveStack, cvat_token: str) -> dict[str, object]:
+    """在项目下创建指向本轮 CVAT 实例的连接。"""
     __tracebackhide__ = True
     return stack.panel(
         'POST',
@@ -174,6 +190,7 @@ def _create_connection(stack: LiveStack, cvat_token: str) -> dict[str, object]:
 
 
 def _has_first_batch_evidence(logs: object) -> bool:
+    """判断日志中是否出现首批训练证据（first batch 或首个 step 的 box_loss）。"""
     text = json.dumps(logs, ensure_ascii=False).lower()
     if 'first batch' in text:
         return True
@@ -190,6 +207,7 @@ def _job_logs(stack: LiveStack, job_id: str) -> dict[str, object]:
 
 
 def test_cvat_yolo_snapshot_reaches_first_training_batch(live_stack: LiveStack):
+    """验证 CVAT 导入的数据集快照可被真实训练消费并跑到首批。"""
     seeded = CvatSeedClient(
         live_stack.cvat_url,
         live_stack.cvat_username,
@@ -279,6 +297,7 @@ def test_cvat_yolo_snapshot_reaches_first_training_batch(live_stack: LiveStack):
 
 
 def test_cancelled_import_has_no_dataset_version(live_stack: LiveStack):
+    """验证导入被取消后不产出数据集版本。"""
     seeded = CvatSeedClient(
         live_stack.cvat_url,
         live_stack.cvat_username,
@@ -311,6 +330,7 @@ def test_cancelled_import_has_no_dataset_version(live_stack: LiveStack):
 
 
 def test_worker_outage_replays_queued_import_without_archive_leak(live_stack: LiveStack):
+    """验证 worker 中断期间排队的导入可被重放完成，且不遗留原始归档。"""
     seeded = CvatSeedClient(
         live_stack.cvat_url,
         live_stack.cvat_username,
@@ -349,6 +369,7 @@ def test_worker_outage_replays_queued_import_without_archive_leak(live_stack: Li
 
 
 def test_s3_failure_aborts_and_retry_recovers(live_stack: LiveStack):
+    """验证 S3 故障时导入中止，恢复后重试可完成且不遗留原始归档。"""
     seeded = CvatSeedClient(
         live_stack.cvat_url,
         live_stack.cvat_username,

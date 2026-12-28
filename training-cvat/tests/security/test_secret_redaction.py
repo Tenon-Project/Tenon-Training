@@ -1,3 +1,5 @@
+"""导入审计事件的敏感信息脱敏测试。"""
+
 from __future__ import annotations
 
 import json
@@ -8,6 +10,7 @@ from test_import_runs import _command, _connection
 
 
 def test_import_failure_audit_never_contains_token_or_result_url_query():
+    """验证失败审计载荷与审计记录都不含令牌与结果地址查询参数。"""
     from backend.repositories import CvatDataRepository
     from backend.services.audit_events import emit_import_audit
     from backend.services.import_runs import create_import_run, fail_import_run

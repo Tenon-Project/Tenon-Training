@@ -1,3 +1,9 @@
+"""CVAT HTTP 客户端的请求构造与响应解析测试。
+
+覆盖导出请求参数、Bearer 认证与组织头、格式与分页解析、结果地址重绑到配置源站，
+以及协议错误与危险地址的拒绝。
+"""
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -8,6 +14,7 @@ from fakes import FakeAuthenticatedHttpPort
 
 
 def make_connection(**overrides):
+    """构造带默认字段的连接配置，可按需覆盖个别字段。"""
     values = {
         'id': '00000000-0000-0000-0000-000000000101',
         'project_id': '00000000-0000-0000-0000-000000000201',
@@ -20,6 +27,7 @@ def make_connection(**overrides):
 
 
 def test_start_export_uses_returned_runtime_format_name():
+    """验证启动导出按运行时格式名传参并返回请求标识。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -36,6 +44,7 @@ def test_start_export_uses_returned_runtime_format_name():
 
 
 def test_client_uses_bearer_auth_and_organization_header_without_secret_value():
+    """验证请求使用 Bearer 认证与组织头，且不泄露 Secret 值。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -52,6 +61,7 @@ def test_client_uses_bearer_auth_and_organization_header_without_secret_value():
 
 
 def test_list_formats_parses_only_strict_domain_fields():
+    """验证格式解析只保留严格领域字段，未知字段被丢弃。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -86,6 +96,7 @@ def test_list_formats_parses_only_strict_domain_fields():
 
 
 def test_list_projects_sends_bounded_pagination_and_parses_results():
+    """验证项目列表按受限分页参数请求并正确解析结果。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -104,6 +115,7 @@ def test_list_projects_sends_bounded_pagination_and_parses_results():
 
 
 def test_get_request_keeps_result_url_only_in_transient_dto():
+    """验证结果地址只存在于瞬时 DTO，进度归一为百分数。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -126,6 +138,7 @@ def test_get_request_keeps_result_url_only_in_transient_dto():
 
 
 def test_get_request_rebinds_cross_origin_result_url_to_configured_cvat_origin():
+    """验证跨源结果地址被重绑到配置的 CVAT 源站，防 SSRF 跳转。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -146,6 +159,7 @@ def test_get_request_rebinds_cross_origin_result_url_to_configured_cvat_origin()
 
 
 def test_cancel_request_uses_official_cancel_action():
+    """验证取消请求走官方 cancel 动作端点。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -167,6 +181,7 @@ def test_cancel_request_uses_official_cancel_action():
     ],
 )
 def test_start_export_rejects_missing_or_invalid_request_id(payload):
+    """验证响应缺失或 rq_id 类型非法时抛出协议错误。"""
     from backend.exceptions import CvatProtocolError
     from backend.services.cvat_client import CvatClient
 
@@ -179,6 +194,7 @@ def test_start_export_rejects_missing_or_invalid_request_id(payload):
 
 
 def test_start_export_rejects_non_202_response_without_leaking_body():
+    """验证非 202 响应抛协议错误且错误信息不含响应体内容。"""
     from backend.exceptions import CvatProtocolError
     from backend.services.cvat_client import CvatClient
 
@@ -192,6 +208,7 @@ def test_start_export_rejects_non_202_response_without_leaking_body():
 
 
 def test_start_export_accepts_cvat_in_progress_conflict_with_request_id():
+    """验证 409 冲突响应中已有的请求标识被当作有效结果接受。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -225,6 +242,7 @@ def test_client_rejects_unsafe_base_url_without_touching_the_network(base_url):
 
 @pytest.mark.parametrize('base_url', ['http://127.0.0.1:8080', 'http://localhost:8080'])
 def test_local_service_requests_still_go_through_the_host_port(base_url):
+    """验证本机地址请求仍经宿主端口发出，由宿主出口策略裁决。"""
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()

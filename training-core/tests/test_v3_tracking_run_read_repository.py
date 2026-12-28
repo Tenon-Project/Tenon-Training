@@ -1,3 +1,8 @@
+"""TrackingRun 读取仓储的项目边界测试。
+
+覆盖跨项目 run 标识的拒绝、UUID 书写变体的归一匹配，以及列表与详情查询的项目隔离。
+"""
+
 from __future__ import annotations
 
 import pytest
@@ -7,6 +12,7 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _tracking_run_host() -> FakeHost:
+    """构造声明了 TrackingRun 模型的门禁宿主。"""
     return FakeHost(plugin_id="training-core").declare_model(
         "TrackingRun",
         fields={
@@ -55,6 +61,7 @@ def _tracking_run_host() -> FakeHost:
 
 
 def test_v3_tracking_run_read_repository_rejects_cross_project_run_ids():
+    """验证按项目取 run 时，外项目的标识被拒绝而本项目标识可正常读出。"""
     from backend.repositories import TrackingRunReadRepository
 
     host = _tracking_run_host()
@@ -145,6 +152,7 @@ def test_v3_tracking_run_read_repository_accepts_uuid_format_variants():
 
 
 def test_v3_tracking_run_read_repository_scopes_list_and_detail_to_project():
+    """验证列表与详情查询都限定在当前项目内，跨项目标识返回空。"""
     from backend.repositories.tracking_run_reads import TrackingRunReadRepository
 
     host = _tracking_run_host()

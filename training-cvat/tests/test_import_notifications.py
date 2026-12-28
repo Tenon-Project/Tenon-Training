@@ -1,3 +1,9 @@
+"""导入终态通知的调度、失败重排与真实消息投递测试。
+
+覆盖终态后只通知发起人、重复投递不重复入队、入队失败不改终态但可重排，
+以及重试成为新发起人后通知对象随之转移。
+"""
+
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +16,7 @@ from test_import_runs import _command, _connection
 
 
 def test_notification_scheduling_after_terminal_and_replay():
+    """验证通知只在终态后调度，重复投递复用同一通知载荷。"""
     from backend.services.import_notifications import dispatch_import_work
     from backend.services.import_runs import create_import_run
     from backend.services.import_workers import export_worker_handler, poll_worker_handler
@@ -32,12 +39,16 @@ def test_notification_scheduling_after_terminal_and_replay():
 
 
 def test_failed_notification_enqueue_does_not_change_terminal_and_replay_reschedules():
+    """验证通知入队失败不改变终态，重投递会重新调度通知。"""
     from backend.services.import_notifications import dispatch_import_work
     from backend.services.import_runs import create_import_run, get_import_run
     from backend.services.import_workers import export_worker_handler
 
     class EnqueueFailure(FakeImportPlugin):
+        """首次通知入队抛错、其后放行的插件替身。"""
+
         def host_enqueue_task(self, queue, task_type, payload, **kwargs):
+            """对首次通知入队注入临时队列错误。"""
             if task_type == 'training_cvat.notify' and not getattr(self, 'retried', False):
                 self.retried = True
                 raise RuntimeError('temporary notification queue error')
@@ -50,6 +61,7 @@ def test_failed_notification_enqueue_does_not_change_terminal_and_replay_resched
     payload = {'import_run_id': run.id}
 
     def broken_client(_):
+        """始终抛出临时导出错误，用于驱动失败路径。"""
         raise RuntimeError('temporary export error')
 
     with pytest.raises(RuntimeError, match='temporary notification queue error'):
@@ -61,6 +73,7 @@ def test_failed_notification_enqueue_does_not_change_terminal_and_replay_resched
 
 @pytest.mark.django_db(transaction=True)
 def test_real_host_messages_only_initiator_and_retry_is_independent(monkeypatch):
+    """验证通知只发给发起人且内容脱敏，重试后新发起人独立收到通知。"""
     from backend.services.import_notifications import notify_import_terminal
     from backend.services.import_runs import create_import_run, fail_import_run, retry_import_run
     from backend.services.import_workers import _complete_import_run, _update_run, export_worker_handler, poll_worker_handler
@@ -78,7 +91,10 @@ def test_real_host_messages_only_initiator_and_retry_is_independent(monkeypatch)
     })
 
     class RealMessages(FakeImportPlugin):
+        """把通知转发到真实宿主通知适配器的插件替身。"""
+
         def host_send_notification(self, user_ids, **kwargs):
+            """经真实 NotificationPortAdapter 发送站内通知。"""
             return NotificationPortAdapter().send(NotificationSendRequest(
                 plugin_id='training-cvat', user_ids=user_ids, **kwargs))
 
@@ -87,7 +103,7 @@ def test_real_host_messages_only_initiator_and_retry_is_independent(monkeypatch)
     connection = _connection(plugin, initiator.id, project_id)
     original = create_import_run(F.actor(initiator.id), _command(project_id, connection.id), plugin_service=plugin)
     fail_import_run(original.id, code='template_validation_failed', summary='Token abc https://example.invalid/export?sig=private-secret')
-    # Immutable terminal facts ensure retry cannot replace the original notification's payload.
+    # 终态事实不可变，确保重试不会替换原通知的载荷。
     fail_import_run(original.id, code='other_error', summary='another secret')
     for _ in range(2):
         notify_import_terminal({'import_run_id': original.id}, plugin_service=plugin)
@@ -100,7 +116,7 @@ def test_real_host_messages_only_initiator_and_retry_is_independent(monkeypatch)
     assert not UserMessage.objects.filter(user=other, message__source='plugin:training-cvat').exists()
     assert PluginNotificationDelivery.objects.filter(plugin__name='training-cvat').count() == 1
 
-    # If a second member retries, they, not the original creator, become the new run initiator.
+    # 其他成员重试时，该成员而非原创建者成为新运行的发起人。
     retried = retry_import_run(F.actor(other.id), project_id=project_id, import_run_id=original.id, plugin_service=plugin)
     client = FakeCvatClient()
     export_worker_handler({'import_run_id': retried.id}, plugin_service=plugin, client_factory=lambda _: client)

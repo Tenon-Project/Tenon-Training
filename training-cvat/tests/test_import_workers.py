@@ -1,3 +1,9 @@
+"""导入 worker 各阶段的流程与恢复测试。
+
+覆盖租约中止、单次导入与画像注册、大小写归一、等待与超时判定、
+取消后不收尾、以及更新导入绑定精确目标。
+"""
+
 from __future__ import annotations
 
 import base64
@@ -8,6 +14,7 @@ from test_import_runs import _command, _connection
 
 
 def test_abort_keeps_verified_receipt_when_template_is_unavailable(monkeypatch):
+    """验证模板不可用导致中止时仍保留已核验的回执与条目摘要。"""
     from types import SimpleNamespace
     from backend.services import import_workers
     calls = []
@@ -23,6 +30,7 @@ def test_abort_keeps_verified_receipt_when_template_is_unavailable(monkeypatch):
 
 
 def test_finished_cvat_request_imports_once_and_finalizes_core_profile():
+    """验证导出完成后只导入一次并完成画像注册，重投递不重复调用。"""
     from backend.services.import_runs import create_import_run, get_import_run
     from backend.services.import_workers import export_worker_handler, poll_worker_handler
 
@@ -99,7 +107,10 @@ def test_capitalized_cvat_task_export_normalizes_train_file_and_yaml():
     from backend.services.import_workers import export_worker_handler, poll_worker_handler
 
     class CapitalizedPlugin(FakeImportPlugin):
+        """返回大写目录与文件名的归档导入替身。"""
+
         def host_import_external_archive(self, **kwargs):
+            """构造含 Train.txt 与 images/Train 路径的归档清单。"""
             digest_a, digest_b, digest_c, digest_d = 'a' * 64, 'b' * 64, 'c' * 64, 'd' * 64
             entries = (
                 SimpleNamespace(path='data.yaml', sha256=digest_a, size_bytes=20, object_key=f'plugin/training-core/cas/{digest_a[:2]}/{digest_a}'),
@@ -154,15 +165,20 @@ def test_capitalized_cvat_task_export_normalizes_train_file_and_yaml():
 
 
 def test_profile_registration_failure_resumes_without_refinalizing_dataset():
+    """验证画像注册临时失败后从校验态续跑，不重复 finalize 数据集。"""
     from backend.services.import_runs import create_import_run, get_import_run
     from backend.services.import_workers import export_worker_handler, import_worker_handler, poll_worker_handler
 
     class FlakyProfilePlugin(FakeImportPlugin):
+        """首次画像注册抛错、其后放行的插件替身。"""
+
         def __init__(self, **kwargs):
+            """初始化父类状态并增加画像注册尝试计数。"""
             super().__init__(**kwargs)
             self.profile_attempts = 0
 
         def call_plugin_api(self, target_plugin_id, api_name, *args):
+            """对画像注册 API 按尝试次数注入一次失败。"""
             if api_name == 'training.dataset.consumption.register':
                 self.core_calls.append(api_name)
                 self.profile_attempts += 1
@@ -219,6 +235,7 @@ def test_profile_registration_failure_resumes_without_refinalizing_dataset():
 
 
 def test_waiting_request_requeues_with_uuid_only_payload():
+    """验证请求未完成时以仅含运行标识的载荷延迟重排队。"""
     from backend.services.import_runs import create_import_run
     from backend.services.import_workers import export_worker_handler, poll_worker_handler
 
@@ -261,6 +278,7 @@ def test_waiting_progress_passes_through_cvat_request_progress():
 
 
 def test_cancelled_run_cannot_finalize_after_worker_redelivery():
+    """验证已取消的运行被重投递时不再调用宿主 API 或导入归档。"""
     from backend.services.import_runs import cancel_import_run, create_import_run
     from backend.services.import_workers import import_worker_handler
 
@@ -311,6 +329,7 @@ def test_confirmed_stalled_progress_fails_run_even_with_low_poll_count():
 
 
 def test_hard_poll_timeout_confirms_upstream_is_unfinished_before_failing():
+    """验证轮询达硬上限时先回查上游确认未完成再判失败。"""
     from backend.repositories import CvatDataRepository
     from backend.services.import_runs import create_import_run, get_import_run
     from backend.services.import_workers import export_worker_handler, poll_worker_handler
@@ -350,6 +369,7 @@ def test_hard_poll_timeout_confirms_upstream_is_unfinished_before_failing():
 def test_delayed_poll_checks_real_upstream_state_before_timeout(
     hard_expired, upstream_finished, expected_status, expected_code, archive_count,
 ):
+    """验证延迟轮询按上游真实状态决定继续等待、完成或判超时失败。"""
     from datetime import datetime, timedelta, timezone
     from unittest.mock import patch
 
@@ -401,7 +421,10 @@ def test_profile_registration_timeout_fails_run_instead_of_rescheduling_forever(
     from backend.services.import_workers import export_worker_handler, import_worker_handler, poll_worker_handler
 
     class BrokenProfilePlugin(FakeImportPlugin):
+        """画像注册始终抛错的插件替身。"""
+
         def call_plugin_api(self, target_plugin_id, api_name, *args):
+            """对画像注册 API 始终注入永久性失败。"""
             if api_name == 'training.dataset.consumption.register':
                 self.core_calls.append(api_name)
                 raise RuntimeError('permanent profile registry failure')
@@ -436,12 +459,16 @@ def test_profile_registration_timeout_fails_run_instead_of_rescheduling_forever(
 
 
 def test_template_validation_failure_aborts_core_lease():
+    """验证模板校验失败时中止宿主租约，不调用 finalize。"""
     from types import SimpleNamespace
     from backend.services.import_runs import create_import_run
     from backend.services.import_workers import export_worker_handler, poll_worker_handler
 
     class InvalidArchivePlugin(FakeImportPlugin):
+        """返回不含 data.yaml 的非法归档清单的插件替身。"""
+
         def host_import_external_archive(self, *, lease_token, download_url, **kwargs):
+            """构造仅含单张图片的归档条目以触发校验失败。"""
             digest = 'a' * 64
             return SimpleNamespace(
                 lease_id='lease-1',
@@ -476,6 +503,7 @@ def test_template_validation_failure_aborts_core_lease():
 
 @pytest.mark.parametrize("branchless", [False, True])
 def test_update_worker_starts_a_fresh_export_and_binds_exact_target(branchless):
+    """验证更新导入重新发起导出并绑定精确的数据集与分支目标。"""
     from backend.repositories import CvatDataRepository
     from backend.services import import_runs, import_workers
 
@@ -486,7 +514,10 @@ def test_update_worker_starts_a_fresh_export_and_binds_exact_target(branchless):
            if branchless else '00000000-0000-0000-0000-000000008013')
 
     class UpdatePlugin(FakeImportPlugin):
+        """补齐来源查询响应并把 finalize 结果绑到指定数据集的插件替身。"""
+
         def call_plugin_api(self, target, api, *args):
+            """拦截来源查询与 finalize，其余调用透传父类实现。"""
             if api == 'training.dataset.external_tree_import.source':
                 return {'dataset_name': 'road-signs', 'dataset_id': did, 'version_id': vid,
                         'version': 'v1', 'archived': False, 'content_hash': 'a' * 64}
@@ -496,7 +527,10 @@ def test_update_worker_starts_a_fresh_export_and_binds_exact_target(branchless):
             return response
 
     class FreshClient(FakeCvatClient):
+        """强制要求新导出并复现父类启动流程的客户端替身。"""
+
         def start_export(self, *args, require_new=False):
+            """断言必须请求新导出，避免复用旧请求标识。"""
             assert require_new is True
             return super().start_export(*args)
 

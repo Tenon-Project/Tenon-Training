@@ -1,10 +1,8 @@
-"""Shared helpers for training-core security tests.
+"""training-core 安全测试的共享辅助工具。
 
-Both `test_drf_pipeline.py` and `test_security_boundaries.py` import these
-to drive HTTP requests through the real Django+DRF+plugin-router pipeline
-(rather than calling view functions directly with `RequestFactory`, which
-bypasses middleware and consumed-stream semantics — see RawPostDataException
-regression history).
+`test_drf_pipeline.py` 与 `test_security_boundaries.py` 都引入这些工具，让 HTTP
+请求走真实的 Django + DRF + 插件路由管线，而不是用 `RequestFactory` 直接调用视图
+函数——后者会绕过中间件与请求流已被消费的语义（参见 RawPostDataException 的回归历史）。
 """
 from __future__ import annotations
 
@@ -66,9 +64,8 @@ def grant_permissions(
 
 
 def _create_user(username: str) -> User:
-    # User.passwordSalt has a UNIQUE constraint and no default; tests that
-    # bootstrap multiple users in the same DB transaction must give each a
-    # distinct salt or the second create raises IntegrityError.
+    # User.passwordSalt 有唯一约束且无默认值；在同一数据库事务中引导多个用户的
+    # 测试必须为每个用户分配不同的 salt，否则第二次创建会抛 IntegrityError。
     user, _ = User.objects.get_or_create(
         userName=username,
         defaults={'password': 'x', 'passwordSalt': secrets.token_hex(16)},
@@ -147,12 +144,14 @@ def _ensure_unlimited_training_pool(user_id: int) -> None:
 
 
 def bootstrap_plain_user(username: str):
+    """创建无附加权限的普通用户并返回其访问令牌。"""
     user = _create_user(username)
     token = generate_access_token(user.id, user.userName)
     return user, token
 
 
 def post_json(client: Client, path: str, payload: dict, *, token=None):
+    """以 JSON 请求体发起 POST，可选携带 Bearer 令牌。"""
     headers = {}
     if token is not None:
         headers['HTTP_AUTHORIZATION'] = f'Bearer {token}'
@@ -165,6 +164,7 @@ def post_json(client: Client, path: str, payload: dict, *, token=None):
 
 
 def get_with_token(client: Client, path: str, *, token=None):
+    """发起 GET 请求，可选携带 Bearer 令牌。"""
     headers = {}
     if token is not None:
         headers['HTTP_AUTHORIZATION'] = f'Bearer {token}'

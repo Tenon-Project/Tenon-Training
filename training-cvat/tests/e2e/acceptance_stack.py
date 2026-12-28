@@ -44,6 +44,17 @@ class CvatStack:
             raise ValueError('CVAT 验收源码存在未提交或未跟踪文件')
 
     def resources(self, kind: str) -> list[str]:
+        """列出归属本轮 project 标识的 Docker 资源标识。
+
+        Args:
+            kind: 资源类型，`container` 走 docker ps，其余走对应的 docker 子命令。
+
+        Returns:
+            资源标识列表。
+
+        Raises:
+            ValueError: 资源标识不符合本轮验收命名格式。
+        """
         if re.fullmatch(r'training-cvat-audit-[0-9a-f]{12}', self.project) is None:
             raise ValueError('验收资源标识非法')
         command = ['docker', 'ps', '-aq'] if kind == 'container' else ['docker', kind, 'ls', '-q']
@@ -52,6 +63,7 @@ class CvatStack:
         return result.stdout.split()
 
     def cleanup(self) -> None:
+        """按容器、网络、卷顺序清理本轮标识下的全部资源。"""
         for kind in ('container', 'network', 'volume'):
             identities = self.resources(kind)
             if identities:
@@ -77,6 +89,15 @@ class CvatStack:
                 'database_password': self.database_password, 'clickhouse_password': self.clickhouse_password}, output)
 
     def create_account(self, path: Path) -> None:
+        """在容器内创建或校验验收账号，并以私有回执文件保证重试幂等。
+
+        Args:
+            path: 本轮私有状态文件路径，账号回执写在其同级目录。
+
+        Raises:
+            RuntimeError: 账号已建立、目录或回执非私有、容器不属于本轮，
+                或创建结果未确认。
+        """
         self.validate()
         account_path = path.parent / 'account.json'
         pending = path.parent / 'account.new'

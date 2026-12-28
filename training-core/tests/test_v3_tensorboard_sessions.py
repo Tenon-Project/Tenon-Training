@@ -1,3 +1,9 @@
+"""TensorBoard 会话服务 V3 的生命周期测试。
+
+覆盖会话创建幂等与跨项目 IDOR 拒绝、代理票据签发与停止时的授权撤销回滚、
+prepare 认领与超时接管、sweep 的重放/过期/归档回收，以及 UUID 书写变体的绑定归一。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -13,16 +19,22 @@ NOW = datetime(2026, 7, 17, 21, 0, tzinfo=timezone.utc)
 
 
 class _FailingSessionGateway(FakeHostGateway):
+    """在开关打开时让 TensorBoardSession 更新失败的网关替身。"""
+
     fail_session_update = False
 
     def call_data(self, repository: str, operation: str, request: object):
+        """仅拦截会话更新操作并注入失败，其余调用透传父类实现。"""
         if self.fail_session_update and repository == "TensorBoardSession" and operation == "update":
             raise RuntimeError("injected session update failure")
         return super().call_data(repository, operation, request)
 
 
 class _Ports:
+    """会话服务所需的运行时端口替身，记录入队、停止与审计调用。"""
+
     def __init__(self) -> None:
+        """初始化调用记录容器、运行状态开关与入队异常注入位。"""
         self.enqueued: list[tuple[str, int]] = []
         self.stopped: list[str] = []
         self.audits: list[str] = []
@@ -30,19 +42,25 @@ class _Ports:
         self.enqueue_error: Exception | None = None
 
     def enqueue(self, session_id: str, attempt: int) -> None:
+        """记录一次 prepare 入队，或在注入异常时直接抛出。"""
         if self.enqueue_error is not None:
             raise self.enqueue_error
         self.enqueued.append((session_id, attempt))
 
     def stop(self, session_id: str) -> None:
+        """记录被停止的会话标识。"""
         self.stopped.append(session_id)
 
     def audit(self, action: str, _actor: object, _session_id: str) -> None:
+        """记录审计动作名称。"""
         self.audits.append(action)
 
 
 class _PreparePorts:
+    """prepare 阶段的存储与本地服务端口替身。"""
+
     def __init__(self, objects: dict[str, bytes]) -> None:
+        """绑定对象存储内容并初始化文件、启停记录容器。"""
         self.objects = objects
         self.files: dict[str, bytes] = {}
         self.started: list[str] = []
@@ -50,26 +68,33 @@ class _PreparePorts:
         self.running = True
 
     def storage_list(self, prefix: str):
+        """按前缀子串匹配返回对象键列表。"""
         return [key for key in self.objects if prefix in key]
 
     def storage_read(self, key: str, _limit: int) -> bytes:
+        """返回指定对象键的完整内容。"""
         return self.objects[key]
 
     def ensure_data_dir(self, path: str) -> str:
+        """把逻辑路径映射为宿主数据目录路径。"""
         return f"/data/{path}"
 
     def write_file(self, path: str, content: bytes) -> None:
+        """把内容记录到本地文件映射。"""
         self.files[path] = content
 
     def start(self, service_id: str, _logdir: str, _proxy_path: str) -> bool:
+        """记录服务启动并按 running 开关返回是否进入运行态。"""
         self.started.append(service_id)
         return self.running
 
     def stop(self, service_id: str) -> None:
+        """记录被停止的服务标识。"""
         self.stopped.append(service_id)
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
+    """声明 TensorBoard 会话及其关联模型的门禁宿主。"""
     session_fields = {
         "id": "uuid", "version": "int", "idempotency_key": "str",
         "project_id": "uuid", "run_id": "uuid", "job_id": "uuid",
@@ -172,6 +197,7 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
 
 
 def _fixture(gateway: FakeHostGateway | None = None):
+    """铺设项目、作业与运行记录，返回宿主与各标识。"""
     host = _host(gateway)
     data = host.context().data
     project = data.repository("Project").create(
@@ -188,6 +214,7 @@ def _fixture(gateway: FakeHostGateway | None = None):
 
 
 def _service(host: FakeHost, ports: _Ports):
+    """用固定时钟与给定端口替身构造会话服务。"""
     from backend.services.tensorboard_session_v3 import (
         TensorBoardSessionDependencies, TensorBoardSessionV3Service,
     )
@@ -199,6 +226,7 @@ def _service(host: FakeHost, ports: _Ports):
 
 
 def _create(service, project_id: str, job_id: str, run_id: str | None = None):
+    """以固定幂等键发起一次会话创建。"""
     from backend.dtos import ActorContext
 
     return service.create(
@@ -208,6 +236,7 @@ def _create(service, project_id: str, job_id: str, run_id: str | None = None):
 
 
 def _activate(host: FakeHost, session_id: str) -> None:
+    """按当前版本号乐观地把会话状态推进到 active。"""
     repository = host.context().data.repository("TensorBoardSession")
     current = repository.get(key=RecordKey(session_id), select=("version",))
     repository.update(
@@ -217,6 +246,7 @@ def _activate(host: FakeHost, session_id: str) -> None:
 
 
 def test_session_list_displays_authorized_owner_summary(monkeypatch) -> None:
+    """验证会话列表返回经身份服务解析的归属人展示名。"""
     from backend.dtos import ActorContext
 
     host, project_id, job_id, run_id = _fixture()
@@ -230,6 +260,7 @@ def test_session_list_displays_authorized_owner_summary(monkeypatch) -> None:
 
 
 def test_v3_tensorboard_session_create_replay_binding_and_idor() -> None:
+    """验证创建幂等重放返回同一会话，且跨项目列表与创建均被 IDOR 拒绝。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError
 
@@ -257,6 +288,7 @@ def test_v3_tensorboard_session_create_replay_binding_and_idor() -> None:
 
 
 def test_v3_tensorboard_ticket_stop_revokes_grant_and_is_idempotent() -> None:
+    """验证票据签发、代理授权、事件摘要与停止撤销授权，且停止可重复调用。"""
     from backend.dtos import ActorContext
 
     host, project_id, job_id, _run_id = _fixture()
@@ -320,6 +352,7 @@ def test_v3_tensorboard_ticket_rejects_inactive_grant_owner() -> None:
 
 
 def test_v3_tensorboard_stop_rolls_back_grant_revocation_on_session_failure() -> None:
+    """验证会话更新失败时停止操作整体回滚，授权未被撤销、运行时未被停止。"""
     from backend.dtos import ActorContext
 
     gateway = _FailingSessionGateway(plugin_id="training-core")
@@ -339,6 +372,7 @@ def test_v3_tensorboard_stop_rolls_back_grant_revocation_on_session_failure() ->
 
 
 def test_v3_tensorboard_enqueue_failure_is_durable_and_extend_requeues() -> None:
+    """验证入队失败被持久化为 failed，续期操作可重新入队并递增尝试次数。"""
     from backend.dtos import ActorContext
 
     host, project_id, job_id, _run_id = _fixture()
@@ -358,6 +392,7 @@ def test_v3_tensorboard_enqueue_failure_is_durable_and_extend_requeues() -> None
 
 
 def test_v3_tensorboard_prepare_claims_external_work_and_completes() -> None:
+    """验证 prepare 认领外部任务、落地事件文件并在完成后清空认领信息。"""
     from backend.services.tensorboard_prepare_v3 import (
         TensorBoardPrepareDependencies, TensorBoardPrepareV3Service,
     )
@@ -384,6 +419,7 @@ def test_v3_tensorboard_prepare_claims_external_work_and_completes() -> None:
 
 
 def test_v3_tensorboard_prepare_respects_fresh_claim_and_recovers_stale_claim() -> None:
+    """验证新鲜认领返回 busy，认领超时后可被后续 worker 接管完成。"""
     from backend.repositories.tensorboard_sessions import TensorBoardSessionRepository
     from backend.services.tensorboard_prepare_v3 import (
         PREPARE_CLAIM_TIMEOUT, TensorBoardPrepareDependencies, TensorBoardPrepareV3Service,
@@ -411,6 +447,7 @@ def test_v3_tensorboard_prepare_respects_fresh_claim_and_recovers_stale_claim() 
 
 
 def test_v3_tensorboard_sweep_requeues_missing_runtime() -> None:
+    """验证 sweep 发现运行时缺失时重放 prepare 并递增尝试次数。"""
     from backend.dtos import ActorContext
 
     host, project_id, job_id, _run_id = _fixture()
@@ -478,6 +515,7 @@ def test_v3_tensorboard_sweep_leaves_fresh_claim_untouched() -> None:
 
 
 def test_v3_tensorboard_sweep_expires_revokes_archives_and_deletes_grants() -> None:
+    """验证 sweep 依次完成空闲过期停服、长期未更新归档与过期授权删除。"""
     from backend.dtos import ActorContext
 
     host, project_id, job_id, _run_id = _fixture()
@@ -510,6 +548,7 @@ def test_v3_tensorboard_sweep_expires_revokes_archives_and_deletes_grants() -> N
 
 
 def test_v3_tensorboard_session_repository_binding_accepts_uuid_format_variants() -> None:
+    """验证绑定校验接受 UUID 变体但不放宽项目边界与 job/run 一致性检查。"""
     from backend.exceptions import Conflict, IDORError
     from backend.repositories.tensorboard_sessions import TensorBoardSessionRepository
 

@@ -1,3 +1,8 @@
+"""CVAT 连接的资源边界与令牌脱敏测试。
+
+覆盖跨项目连接标识不泄露、DTO 与错误信息不回显令牌，以及 HTTP 层的未知字段拒绝。
+"""
+
 from __future__ import annotations
 
 import json
@@ -9,6 +14,7 @@ import training_cvat_test_factories as F
 
 
 def test_cross_project_connection_id_is_not_disclosed():
+    """验证用他项目身份读取连接时返回未找到，不泄露该连接存在。"""
     from backend.exceptions import CvatNotFound
     from backend.services.connections import create_connection, get_connection
 
@@ -26,6 +32,7 @@ def test_cross_project_connection_id_is_not_disclosed():
 
 
 def test_connection_dto_and_errors_never_echo_token():
+    """验证连接 DTO 的表示与校验错误信息都不回显令牌明文。"""
     from backend.exceptions import CvatValidationError
     from backend.services.connections import create_connection
 
@@ -51,6 +58,7 @@ def test_connection_dto_and_errors_never_echo_token():
 
 @pytest.mark.django_db
 def test_connection_http_rejects_unknown_fields_before_secret_write(monkeypatch):
+    """验证 HTTP 层含未知字段时先拒绝，令牌不落库也不回显。"""
     from django.test import RequestFactory
     from backend.api import _helpers as H
     from backend.api.connections import create_connection
@@ -83,6 +91,7 @@ def test_connection_http_rejects_unknown_fields_before_secret_write(monkeypatch)
 
 @pytest.mark.django_db
 def test_connection_http_response_and_audit_are_token_free(monkeypatch):
+    """验证连接创建成功时响应与审计记录都不含令牌明文。"""
     from django.test import RequestFactory
     from backend.api import _helpers as H
     from backend.api.connections import create_connection

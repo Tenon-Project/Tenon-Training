@@ -1,3 +1,8 @@
+"""导入事件与审计的字段白名单及脱敏测试。
+
+覆盖事件字段严格受限、契约 schema 禁止敏感字段，以及关闭/忽略保留底层失败信息。
+"""
+
 from __future__ import annotations
 
 import json
@@ -9,6 +14,7 @@ from test_import_runs import _command, _connection
 
 
 def test_import_event_and_audit_use_whitelisted_summary_only():
+    """验证导入事件与审计只携带白名单字段，不含令牌与结果地址。"""
     from backend.repositories import CvatDataRepository
     from backend.services.audit_events import emit_import_audit, emit_import_event
     from backend.services.import_runs import create_import_run, fail_import_run
@@ -37,6 +43,7 @@ def test_import_event_and_audit_use_whitelisted_summary_only():
 
 
 def test_event_contract_forbids_sensitive_fields():
+    """验证事件契约 schema 关闭额外属性且不声明敏感字段。"""
     contract = json.loads(
         (Path(F.__file__).resolve().parents[1] / 'contracts/events/training-cvat.schema.json').read_text(encoding='utf-8')
     )
@@ -47,6 +54,7 @@ def test_event_contract_forbids_sensitive_fields():
 
 
 def test_close_and_dismiss_audits_preserve_underlying_failure():
+    """验证关闭与忽略操作的审计仍保留原始失败状态与原因。"""
     from backend.repositories import CvatDataRepository
     from backend.services.audit_events import emit_import_audit
     from backend.services.import_runs import cancel_import_run, create_import_run, dismiss_import_run, fail_import_run

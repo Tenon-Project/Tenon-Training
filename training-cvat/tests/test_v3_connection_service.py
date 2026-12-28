@@ -1,3 +1,9 @@
+"""连接服务在 V3 声明式数据宿主上的生命周期测试。
+
+覆盖创建/轮换/删除的 Secret 清理、进行中导入的删除拒绝，
+以及测试结果的乐观版本门禁（过期结果不得覆盖轮换后的状态）。
+"""
+
 from __future__ import annotations
 
 from src.plugin_sdk.runtime import bind_context
@@ -10,6 +16,7 @@ from v3_fixtures import declared_data_host
 
 
 def test_connection_lifecycle_uses_declared_data_and_deletes_secret_after_commit():
+    """验证连接全生命周期走声明式数据，删除提交后清理两个 Secret。"""
     from backend.services.connections import (
         create_connection,
         delete_connection,
@@ -58,6 +65,7 @@ def test_connection_lifecycle_uses_declared_data_and_deletes_secret_after_commit
 
 
 def test_connection_delete_uses_declared_reverse_relation_to_reject_active_imports():
+    """验证存在进行中导入时经反向关联拒绝删除连接。"""
     from backend.exceptions import CvatConflict
     from backend.services.connections import create_connection, delete_connection
     from backend.services.import_runs import create_import_run
@@ -85,6 +93,7 @@ def test_connection_delete_uses_declared_reverse_relation_to_reject_active_impor
 
 
 def test_connection_test_result_is_persistent_and_stale_results_cannot_overwrite_rotation():
+    """验证测试结果按版本落库，轮换后的过期结果不得覆盖新状态。"""
     from backend.services.connections import (
         create_connection,
         record_connection_test,

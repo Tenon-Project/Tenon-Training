@@ -1,3 +1,8 @@
+"""连接测试接口的成功与失败落库测试。
+
+覆盖测试成功后写入版本与模板数、失败后写入脱敏错误码与审计，且响应不含令牌。
+"""
+
 from __future__ import annotations
 
 import json
@@ -11,29 +16,38 @@ from v3_fixtures import declared_data_host
 
 
 class _SuccessfulClient:
+    """返回健康连接信息的客户端替身。"""
+
     def test_connection(self):
+        """返回连接正常的健康状态与版本号。"""
         from backend.dtos import CvatConnectionHealth
 
         return CvatConnectionHealth(ok=True, name='CVAT', version='2.15')
 
     def list_formats(self):
+        """返回空格式列表，使模板计数为零。"""
         return ()
 
 
 class _FailedClient:
+    """抛出协议错误的客户端替身。"""
+
     def test_connection(self):
+        """抛出带错误码的 CVAT 协议异常。"""
         from backend.exceptions import CvatProtocolError
 
         raise CvatProtocolError('CVAT 返回非预期状态', code='training_cvat.upstream_status')
 
 
 def _request(user_id: int):
+    """构造带指定 JWT 身份的 POST 请求对象。"""
     request = RequestFactory().post('/connections/test', data='{}', content_type='application/json')
     request.jwt_payload = SimpleNamespace(user_id=user_id, username=f'user{user_id}', is_superuser=False)
     return request
 
 
 def test_connection_test_api_returns_and_persists_success(monkeypatch):
+    """验证连接测试成功后返回 200 并落库状态、版本与模板数。"""
     from backend.api import _helpers as helpers
     from backend.api.connections import test_connection
     from backend.services import connections as connection_service
@@ -58,6 +72,7 @@ def test_connection_test_api_returns_and_persists_success(monkeypatch):
 
 
 def test_connection_test_api_persists_sanitized_failure_and_audits_it(monkeypatch):
+    """验证连接测试失败后落库脱敏错误码并写审计，且记录不含令牌。"""
     from backend.api import _helpers as helpers
     from backend.api.connections import test_connection
     from backend.services import connections as connection_service

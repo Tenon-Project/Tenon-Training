@@ -1,3 +1,8 @@
+"""训练调度器观测服务的 V3 行为测试。
+
+覆盖观测入口的幂等投递、聚合标识缺失时的跳过策略，以及超大载荷的拒绝行为。
+"""
+
 from __future__ import annotations
 
 import pytest
@@ -11,6 +16,7 @@ PROJECT_ID = "22222222-2222-2222-2222-222222222222"
 
 
 def _host() -> FakeHost:
+    """构造声明了 JobOutboxEvent 模型的门禁宿主，供观测服务写入事件。"""
     return FakeHost(plugin_id="training-core").declare_model(
         "JobOutboxEvent",
         fields={
@@ -25,6 +31,7 @@ def _host() -> FakeHost:
 
 
 def test_v3_scheduler_observation_is_idempotent_and_enqueues_once() -> None:
+    """验证同一载荷重复投递时返回同一事件且不重复入队作业。"""
     from backend.services.scheduler_observations_v3 import SchedulerObservationV3Service
 
     host = _host()
@@ -45,6 +52,7 @@ def test_v3_scheduler_observation_is_idempotent_and_enqueues_once() -> None:
 
 @pytest.mark.parametrize("payload", ({"project_id": PROJECT_ID}, {"job_id": "not-a-uuid"}))
 def test_v3_scheduler_observation_skips_untraceable_payload(payload) -> None:
+    """验证缺少或非法聚合标识的载荷被跳过且不落任何事件。"""
     from backend.services.scheduler_observations_v3 import SchedulerObservationV3Service
 
     host = _host()
@@ -56,6 +64,7 @@ def test_v3_scheduler_observation_skips_untraceable_payload(payload) -> None:
 
 
 def test_v3_scheduler_observation_rejects_oversized_payload() -> None:
+    """验证超过 64KiB 的载荷被拒绝并抛出 ValueError。"""
     from backend.services.scheduler_observations_v3 import SchedulerObservationV3Service
 
     with pytest.raises(ValueError, match="64KiB"):

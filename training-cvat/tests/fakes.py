@@ -1,3 +1,5 @@
+"""CVAT 认证 HTTP 端口的测试替身。"""
+
 from __future__ import annotations
 
 import json
@@ -6,16 +8,21 @@ from src.apps.plugin.ports.network import HttpResponse
 
 
 class FakeAuthenticatedHttpPort:
+    """按队列返回响应或抛出异常的认证 HTTP 端口替身。"""
+
     def __init__(self):
+        """初始化请求、响应与异常三个队列。"""
         self.requests = []
         self.responses = []
         self.failures = []
 
     @property
     def last_request(self):
+        """返回最近一次记录的请求对象。"""
         return self.requests[-1]
 
     def queue_json(self, status_code: int, payload: object, *, headers: dict | None = None) -> None:
+        """排队一个 JSON 响应，可按需覆盖响应头。"""
         encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         self.responses.append(HttpResponse(
             status_code=status_code,
@@ -29,6 +36,7 @@ class FakeAuthenticatedHttpPort:
         self.failures.append(error)
 
     def request(self, request):
+        """记录请求并按队列依次抛出异常或返回响应；无排队响应时报错。"""
         self.requests.append(request)
         if self.failures:
             raise self.failures.pop(0)

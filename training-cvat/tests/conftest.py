@@ -1,3 +1,5 @@
+"""training-cvat 测试的共享夹具与导入路径配置。"""
+
 from __future__ import annotations
 from src.tests.plugin_modules import REPOSITORY_ROOT
 

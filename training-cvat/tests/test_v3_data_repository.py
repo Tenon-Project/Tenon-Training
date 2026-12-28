@@ -1,3 +1,5 @@
+"""声明式数据仓储的作用域、幂等与时间戳解析测试。"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -9,6 +11,7 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _data_host():
+    """构造声明了连接、导入运行及其反向关系的门禁宿主。"""
     return (
         FakeHost(plugin_id="training-cvat")
         .with_user(71, "operator")
@@ -79,6 +82,7 @@ def _data_host():
 
 
 def test_declared_repository_scopes_connections_and_uses_optimistic_updates():
+    """验证连接按项目作用域查询、幂等重放不重复创建、更新走乐观版本。"""
     from backend.repositories import CvatDataRepository
 
     repository = CvatDataRepository(_data_host().context().data)
@@ -118,6 +122,7 @@ def test_declared_repository_scopes_connections_and_uses_optimistic_updates():
 
 
 def test_repository_interprets_legacy_naive_record_timestamps_in_system_timezone():
+    """验证无时区的历史时间戳按系统时区解释，带偏移的保持原样。"""
     from backend.repositories import CvatConnectionRecord
 
     record = RecordDTO(

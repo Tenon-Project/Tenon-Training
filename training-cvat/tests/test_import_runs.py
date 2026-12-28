@@ -1,3 +1,9 @@
+"""导入运行的创建、取消、修改与数据集来源追溯测试。
+
+覆盖非终态幂等键复用、重试新建运行、跨项目取消不泄露、租约中止脱敏、
+乐观冲突重试、关闭/忽略幂等，以及数据集来源与更新目标的保持。
+"""
+
 from __future__ import annotations
 
 import pytest
@@ -7,6 +13,7 @@ from import_fakes import FakeImportPlugin
 
 
 def _command(project_id: str, connection_id: str, **changes):
+    """构造导入命令，可按需覆盖个别字段。"""
     from backend.dtos import CreateCvatImportCommand
 
     values = {
@@ -24,6 +31,7 @@ def _command(project_id: str, connection_id: str, **changes):
 
 
 def _connection(plugin, actor_id: int, project_id: str):
+    """以指定身份在指定项目下创建一条 CVAT 连接。"""
     from backend.services.connections import create_connection
 
     return create_connection(
@@ -35,6 +43,7 @@ def _connection(plugin, actor_id: int, project_id: str):
 
 
 def test_create_import_run_reuses_non_terminal_idempotency_key():
+    """验证非终态运行复用同一幂等键，只入队一次导出任务。"""
     from backend.services.import_runs import create_import_run
 
     plugin = FakeImportPlugin(member_user_ids=(71,))
@@ -52,6 +61,7 @@ def test_create_import_run_reuses_non_terminal_idempotency_key():
 
 
 def test_retry_creates_new_run_and_clears_runtime_request_state():
+    """验证重试新建运行、清空 CVAT 请求标识且错误码不含令牌字样。"""
     from backend.services.import_runs import create_import_run, fail_import_run, retry_import_run
 
     plugin = FakeImportPlugin(member_user_ids=(72,))
@@ -74,6 +84,7 @@ def test_retry_creates_new_run_and_clears_runtime_request_state():
 
 
 def test_cross_project_cancel_is_not_disclosed():
+    """验证跨项目取消返回未找到，不泄露该运行存在。"""
     from backend.exceptions import CvatNotFound
     from backend.services.import_runs import cancel_import_run, create_import_run
 
@@ -93,6 +104,7 @@ def test_cross_project_cancel_is_not_disclosed():
 
 
 def test_cancel_aborts_persisted_core_lease_without_exposing_token():
+    """验证取消中止已落库的宿主租约，且调用记录不含租约令牌。"""
     from backend.repositories import CvatDataRepository
     from backend.services.import_runs import cancel_import_run, create_import_run
 
@@ -121,6 +133,7 @@ def test_cancel_aborts_persisted_core_lease_without_exposing_token():
 
 
 def test_cancel_retries_after_worker_optimistic_update_conflict(monkeypatch):
+    """验证 worker 乐观更新冲突后取消会重试并最终成功。"""
     from src.plugin_sdk.errors import PluginConflictError
 
     from backend.repositories import CvatDataRepository
@@ -136,6 +149,7 @@ def test_cancel_retries_after_worker_optimistic_update_conflict(monkeypatch):
     calls = 0
 
     def conflict_once(self, import_run, changes):
+        """首次更新注入版本冲突，其后透传原实现。"""
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -156,6 +170,7 @@ def test_cancel_retries_after_worker_optimistic_update_conflict(monkeypatch):
 
 
 def test_cancel_before_dismiss_and_modified_run_is_idempotent():
+    """验证关闭前禁止忽略、替换前禁止改名，且取消与忽略保持幂等。"""
     from backend.exceptions import CvatConflict, CvatNotFound
     from backend.services.import_runs import cancel_import_run, create_import_run, dismiss_import_run, fail_import_run, get_import_run
     plugin = FakeImportPlugin(member_user_ids=(77,))
@@ -185,6 +200,7 @@ def test_cancel_before_dismiss_and_modified_run_is_idempotent():
 
 
 def test_modify_uses_original_workflow_and_records_supersession():
+    """验证修改沿用原工作流并记录被替代关系。"""
     from backend.exceptions import CvatConflict
     from backend.services.import_runs import create_import_run, cancel_import_run, modify_import_run, get_import_run
     plugin = FakeImportPlugin(member_user_ids=(79,))
@@ -205,12 +221,16 @@ def test_modify_uses_original_workflow_and_records_supersession():
 
 
 def test_verified_dataset_source_and_update_preserve_explicit_target():
+    """验证数据集来源可追溯，且更新保持显式目标并在重试后不变。"""
     from backend import repositories
     from backend.services import import_runs
     from backend.exceptions import CvatConflict
 
     class ProvenancePlugin(FakeImportPlugin):
+        """为来源查询 API 返回固定数据集溯源信息的插件替身。"""
+
         def call_plugin_api(self, target, api, *args):
+            """拦截来源查询 API，其余调用透传父类实现。"""
             if api == "training.dataset.external_tree_import.source":
                 p = args[-1]
                 return {"dataset_name": "road-signs", "dataset_id": p["dataset_id"],
@@ -255,12 +275,16 @@ def test_verified_dataset_source_and_update_preserve_explicit_target():
 
 
 def test_branchless_update_reserves_main_id_and_retries_bootstrap():
+    """验证无分支更新预留 main 标识并标记引导，重试后保持一致。"""
     from backend import repositories
     from backend.services import import_runs
     from backend.exceptions import CvatConflict
 
     class ProvenancePlugin(FakeImportPlugin):
+        """为来源查询 API 返回固定数据集溯源信息的插件替身。"""
+
         def call_plugin_api(self, target, api, *args):
+            """拦截来源查询 API，其余调用透传父类实现。"""
             if api == "training.dataset.external_tree_import.source":
                 p = args[-1]
                 return {"dataset_name": "road-signs", "dataset_id": p["dataset_id"],

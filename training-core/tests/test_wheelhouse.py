@@ -1,3 +1,9 @@
+"""venv 依赖 wheelhouse 缓存的构建、复用与日志推送测试。
+
+覆盖架构与允许列表校验、requirements 摘要的服务端计算、构建入队与强制重建的
+幂等键世代、打包落盘与实时日志流，以及日志截断、快照降级与票据签发边界。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -15,6 +21,7 @@ import training_core_test_factories as F
 
 
 def test_venv_cache_selection_and_isolation(monkeypatch):
+    """验证 venv 预设按架构选缓存，且缺失架构、非法变量名时被拒绝。"""
     from backend.services import wheelhouse as W
     from backend.services.envpreset import _validate_spec_json
     from backend.exceptions import ValidationError
@@ -57,7 +64,10 @@ def test_preset_env_allowlist_rejects_platform_namespace():
 
 
 class _StoragePlugin:
+    """存储、任务队列与实时流端口替身，用于观察 wheelhouse 的全部副作用。"""
+
     def __init__(self):
+        """初始化对象存储、入队记录、构建记录与实时流状态容器。"""
         self.objects: dict[str, bytes] = {}
         self.enqueued = []
         self.wheelhouse_builds = []
@@ -68,19 +78,23 @@ class _StoragePlugin:
         self.realtime_ticket_calls: list[tuple[str, dict]] = []
 
     def host_storage_write(self, key, data, *, content_type):
+        """写入对象并返回键、大小与内容类型元数据。"""
         self.objects[str(key)] = bytes(data)
         return SimpleNamespace(key=str(key), size_bytes=len(data), content_type=content_type)
 
     def host_storage_read(self, key, *, max_bytes=None):
+        """读取对象内容，超过 max_bytes 时抛出过大错误。"""
         data = self.objects[str(key)]
         if max_bytes is not None and len(data) > max_bytes:
             raise ValueError('too large')
         return data
 
     def host_storage_presigned_get(self, key, *, expires_seconds, absolute=False):
+        """返回带过期参数的固定测试预签名地址。"""
         return f'https://s3.test/{key}?exp={expires_seconds}'
 
     def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None):
+        """记录入队任务并返回递增的任务标识。"""
         task_id = f'task-{len(self.enqueued) + 1}'
         self.enqueued.append((queue, task_type, dict(payload), idempotency_key))
         return task_id
@@ -88,6 +102,7 @@ class _StoragePlugin:
     def host_open_realtime_stream(
         self, stream_id, owner_actor_context, transport='ws', metadata=None, shared=False,
     ):
+        """打开实时流并登记归属者、传输方式与元数据；重复打开报错。"""
         if stream_id in self.realtime_streams:
             raise ValueError(f'流已存在: {stream_id}')
         self.realtime_streams[stream_id] = {
@@ -99,16 +114,19 @@ class _StoragePlugin:
         return SimpleNamespace(stream_id=stream_id, opened_at=1)
 
     def host_push_realtime_event(self, stream_id, event_type, data, seq=0, ts_ms=None):
+        """向已打开的流推送事件；流不存在时报错。"""
         if stream_id not in self.realtime_streams:
             raise ValueError(f'流不存在: {stream_id}')
         self.realtime_events.append((stream_id, event_type, dict(data), int(seq)))
         return None
 
     def host_close_realtime_stream(self, stream_id):
+        """关闭并移除实时流，同时记录已关闭的流标识。"""
         self.realtime_streams.pop(stream_id, None)
         self.closed_streams.append(stream_id)
 
     def host_issue_stream_subscription_ticket(self, stream_id, requester):
+        """记录票据请求者并返回 SSE 订阅地址。"""
         self.realtime_ticket_calls.append((stream_id, dict(requester)))
         return SimpleNamespace(url=f'/api/plugins/training-core/streams/{stream_id}/sse', expires_at=2 ** 31)
 
@@ -116,6 +134,7 @@ class _StoragePlugin:
         self, *, requirements_path, wheel_dir, python_version, timeout_seconds,
         on_output=None, target_platform='', target_architecture='',
     ):
+        """记录构建参数并委派给可注入的构建钩子，未注入时返回失败结果。"""
         payload = {
             'requirements_path': requirements_path,
             'wheel_dir': wheel_dir,
@@ -131,6 +150,7 @@ class _StoragePlugin:
 
 
 def _declared_storage_plugin(monkeypatch):
+    """绑定 SDK 与声明式数据上下文，并把全局取插件入口指向该替身。"""
     import backend
 
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
@@ -140,6 +160,7 @@ def _declared_storage_plugin(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_create_venv_env_preset_writes_requirements_and_enqueues_wheelhouse(monkeypatch):
+    """验证创建 venv 预设时落盘 requirements 并按任务类型入队构建。"""
     from backend.services import wheelhouse as W
     from backend.services.envpreset import create_env_preset
 
@@ -173,6 +194,7 @@ def test_create_venv_env_preset_writes_requirements_and_enqueues_wheelhouse(monk
 
 @pytest.mark.django_db(transaction=True)
 def test_force_rebuild_uses_a_new_worker_idempotency_generation(monkeypatch):
+    """验证强制重建产生新的入队记录且幂等键世代不同。"""
     from backend.services import wheelhouse as W
     from backend.services.envpreset import create_env_preset
 
@@ -255,6 +277,7 @@ def test_second_ready_on_same_build_uses_versioned_outbox_key(monkeypatch):
     )
 
     def fake_build(payload, on_output=None):
+        """在 wheel 目录内产出一个假 wheel 文件并返回成功结果。"""
         wheel_dir = Path(payload['wheel_dir'])
         wheel_dir.mkdir(parents=True, exist_ok=True)
         (wheel_dir / 'numpy-1.26.4-py3-none-any.whl').write_bytes(b'wheel')
@@ -290,6 +313,7 @@ def test_second_ready_on_same_build_uses_versioned_outbox_key(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_requirements_text_hash_is_computed_server_side(monkeypatch):
+    """验证 requirements 摘要由服务端计算，客户端传入的摘要被忽略。"""
     from backend.services import wheelhouse as W
     from backend.services.envpreset import create_env_preset
 
@@ -321,6 +345,7 @@ def test_requirements_text_hash_is_computed_server_side(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_requirements_url_is_not_auto_enqueued_for_wheelhouse_cache(monkeypatch):
+    """验证仅提供 requirements_url 时不自动入队构建，显式请求则报错。"""
     from backend.exceptions import ValidationError
     from backend.services import wheelhouse as W
     from backend.services.envpreset import create_env_preset
@@ -348,6 +373,7 @@ def test_requirements_url_is_not_auto_enqueued_for_wheelhouse_cache(monkeypatch)
 
 @pytest.mark.django_db(transaction=True)
 def test_run_wheelhouse_build_packs_wheels_and_marks_ready(tmp_path, monkeypatch):
+    """验证构建执行后打包 wheel、置为 ready，并推送增量日志与终态事件。"""
     from backend.services import wheelhouse as W
 
     plugin = _declared_storage_plugin(monkeypatch)
@@ -386,6 +412,7 @@ def test_run_wheelhouse_build_packs_wheels_and_marks_ready(tmp_path, monkeypatch
     )
 
     def fake_build(payload, on_output=None):
+        """回传两行构建输出并在 wheel 目录内产出假 wheel 文件。"""
         if on_output is not None:
             on_output('stdout', 'Collecting numpy==1.26.4\n')
             on_output('stdout', 'Saved numpy-1.26.4-py3-none-any.whl\n')
@@ -428,6 +455,7 @@ def test_run_wheelhouse_build_packs_wheels_and_marks_ready(tmp_path, monkeypatch
 
 @pytest.mark.django_db(transaction=True)
 def test_run_wheelhouse_build_does_not_reclaim_active_worker(monkeypatch):
+    """验证处于 building 状态的构建不被再次抢占，也不发出 ready 事件。"""
     from backend.services import wheelhouse as W
 
     plugin = _declared_storage_plugin(monkeypatch)
@@ -458,6 +486,7 @@ def test_run_wheelhouse_build_does_not_reclaim_active_worker(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_enrich_spec_for_runner_presigns_requirements_when_wheelhouse_failed(monkeypatch):
+    """验证 wheelhouse 构建失败时改为预签名 requirements 且不带 wheelhouse 地址。"""
     from backend.services import wheelhouse as W
 
     plugin = _declared_storage_plugin(monkeypatch)

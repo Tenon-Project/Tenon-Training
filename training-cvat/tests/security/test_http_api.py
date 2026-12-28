@@ -1,3 +1,8 @@
+"""CVAT HTTP 接口层的输入契约与权限绑定测试。
+
+覆盖未知字段前置拒绝、匿名访问拒绝、分页参数命名约束，以及清单中敏感操作的权限绑定。
+"""
+
 from __future__ import annotations
 
 import json
@@ -10,6 +15,7 @@ from import_fakes import FakeImportPlugin
 
 
 def _request(method: str, data=None, *, user_id: int = 0):
+    """构造带可选 JWT 身份的 Django 请求对象。"""
     from django.test import RequestFactory
 
     factory = RequestFactory()
@@ -28,6 +34,7 @@ def _request(method: str, data=None, *, user_id: int = 0):
 
 @pytest.mark.django_db
 def test_import_http_rejects_unknown_fields_before_enqueue(monkeypatch):
+    """验证导入接口含未知字段时先拒绝，不入队且响应不含令牌。"""
     from backend.api import _helpers as H
     from backend.api.import_runs import create_import
 
@@ -53,6 +60,7 @@ def test_import_http_rejects_unknown_fields_before_enqueue(monkeypatch):
 
 @pytest.mark.django_db
 def test_import_http_rejects_anonymous_user(monkeypatch):
+    """验证无身份请求访问导入列表被拒绝为 403。"""
     from backend.api import _helpers as H
     from backend.api.import_runs import list_imports
 
@@ -66,6 +74,7 @@ def test_import_http_rejects_anonymous_user(monkeypatch):
 
 
 def test_catalog_pagination_accepts_page_size_camel_case_and_rejects_legacy_query_name():
+    """验证分页只接受驼峰 pageSize，旧下划线命名作为未知参数被拒。"""
     from backend.api import _helpers as H
     from backend.exceptions import CvatValidationError
 
@@ -75,6 +84,7 @@ def test_catalog_pagination_accepts_page_size_camel_case_and_rejects_legacy_quer
 
 
 def test_manifest_routes_bind_sensitive_operations_to_narrow_permissions():
+    """验证清单把令牌轮换、删除、导入与取消绑定到各自的最小权限。"""
     from training_cvat_manifest_utils import effective_manifest
 
     routes = {

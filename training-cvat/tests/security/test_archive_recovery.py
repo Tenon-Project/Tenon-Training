@@ -1,3 +1,8 @@
+"""归档导入失败与重复投递的恢复语义测试。
+
+覆盖外部归档写入失败时的租约中止与终态保持，以及重复投递不重复导入归档。
+"""
+
 from __future__ import annotations
 
 import training_cvat_test_factories as F
@@ -6,11 +11,15 @@ from test_import_runs import _command, _connection
 
 
 def test_archive_failure_aborts_lease_and_worker_redelivery_stays_terminal():
+    """验证归档失败时中止租约、错误摘要脱敏，且重投递保持终态。"""
     from backend.services.import_runs import create_import_run, get_import_run
     from backend.services.import_workers import export_worker_handler, import_worker_handler, poll_worker_handler
 
     class FailingArchivePlugin(FakeImportPlugin):
+        """在宿主归档导入入口注入带签名的失败信息。"""
+
         def host_import_external_archive(self, *, lease_token, download_url, **kwargs):
+            """抛出含私有签名的异常，用于验证脱敏与租约中止。"""
             raise RuntimeError('s3_write_failed https://object-store/file.zip?signature=private')
 
     plugin = FailingArchivePlugin(member_user_ids=(121,))
@@ -36,6 +45,7 @@ def test_archive_failure_aborts_lease_and_worker_redelivery_stays_terminal():
 
 
 def test_duplicate_completed_delivery_never_reimports_archive():
+    """验证已完成的导入被重复投递时不再次导入归档。"""
     from backend.services.import_runs import create_import_run
     from backend.services.import_workers import export_worker_handler, import_worker_handler, poll_worker_handler
 

@@ -1,3 +1,9 @@
+"""CVAT 连接管理的服务层测试。
+
+覆盖地址归一与危险地址拒绝、令牌仅存宿主 Secret、写库失败与轮换时的 Secret 清理，
+以及项目成员边界。
+"""
+
 from __future__ import annotations
 
 import pytest
@@ -8,11 +14,13 @@ import training_cvat_test_factories as F
 @pytest.mark.parametrize('base_url', ['http://localhost:8080', 'http://127.0.0.1:8080',
     'http://[::1]:8080', 'http://cvat.localhost:8080', 'http://localhost.localdomain:8080'])
 def test_canonical_local_service_url_is_left_to_host_egress_authorization(base_url):
+    """验证规范本机地址原样放行，交由宿主出口策略判定。"""
     from backend.services.connection_url import normalize_base_url
     assert normalize_base_url(base_url) == base_url
 
 
 def test_create_connection_stores_token_only_in_host_secret():
+    """验证令牌只落宿主 Secret，DTO 只暴露引用且不含明文。"""
     from backend.repositories import CvatDataRepository
     from backend.services.connections import create_connection
 
@@ -122,6 +130,7 @@ def test_create_connection_stores_token_only_in_host_secret():
     ],
 )
 def test_create_connection_rejects_unsafe_base_url_before_storing_secret(base_url):
+    """验证危险或歧义地址在写入 Secret 之前即被拒绝。"""
     from backend.exceptions import CvatValidationError
     from backend.services.connections import create_connection
 
@@ -137,6 +146,7 @@ def test_create_connection_rejects_unsafe_base_url_before_storing_secret(base_ur
 
 
 def test_create_connection_deletes_new_secret_when_database_write_fails(monkeypatch):
+    """验证数据库写入失败时清理新写入的 Secret，不留孤儿凭据。"""
     from backend.exceptions import CvatConflict
     from backend.repositories import CvatDataRepository
     from backend.services.connections import create_connection
@@ -161,6 +171,7 @@ def test_create_connection_deletes_new_secret_when_database_write_fails(monkeypa
 
 
 def test_rotate_token_commits_new_ref_then_deletes_old_secret():
+    """验证令牌轮换先落新引用再删旧 Secret，且旧凭据不残留。"""
     from backend.repositories import CvatDataRepository
     from backend.services.connections import create_connection, rotate_connection_token
 
@@ -191,6 +202,7 @@ def test_rotate_token_commits_new_ref_then_deletes_old_secret():
 
 
 def test_list_connections_requires_project_membership():
+    """验证非项目成员列举连接时被拒绝。"""
     from backend.exceptions import CvatForbidden
     from backend.services.connections import create_connection, list_connections
 
@@ -208,6 +220,7 @@ def test_list_connections_requires_project_membership():
 
 
 def test_get_connection_filters_by_project_id():
+    """验证按项目过滤读取连接，跨项目标识返回未找到。"""
     from backend.exceptions import CvatNotFound
     from backend.services.connections import create_connection, get_connection
 
