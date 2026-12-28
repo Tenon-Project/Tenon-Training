@@ -1,3 +1,9 @@
+"""数据集内容寻址（CAS）blob 的项目级授权与去重边界校验。
+
+覆盖他项目 blob 哈希不构成上传凭据、同项目内复用去重、大批量历史引用下先按项目
+过滤再分组，以及客户端清单不得引入未授权 blob 的契约。
+"""
+
 import hashlib
 import json
 import time
@@ -15,6 +21,11 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 @pytest.fixture
 def blobs(monkeypatch):
+    """准备两个项目、目标数据集与跨项目受害者 blob 及其对象存储桩。
+
+    Returns:
+        含插件、操作者、项目 ID、数据集 ID 与文件规格的命名空间对象。
+    """
     plugin = F.bind_declared_worker_plugin(monkeypatch)
     actor = ActorContext(user_id=1001)
     own = F.make_project(owner_user_id=actor.user_id, pool_total='100')
@@ -32,6 +43,7 @@ def blobs(monkeypatch):
 
 
 def test_foreign_hash_is_not_an_upload_credential(blobs):
+    """他项目 blob 哈希不触发跳过上传，完成阶段因缺少分块而拒绝。"""
     prepared = ds.prepare_directory_upload(blobs.actor, project_id=blobs.project_id,
         dataset_id=blobs.dataset_id, version='v1', files=[blobs.item])
     assert prepared['files'][0]['skip_upload'] is False
@@ -42,6 +54,7 @@ def test_foreign_hash_is_not_an_upload_credential(blobs):
 
 
 def test_same_project_reuses_existing_file(blobs):
+    """同项目已有相同哈希的文件时直接复用，跳过上传。"""
     source = ds.create_dataset(blobs.actor, project_id=blobs.project_id,
         name='source', version='v1', content_hash='f' * 64)
     ds._batch_upsert_files(source.id, [{'path': blobs.item.path, 'blob_hash': blobs.item.sha256, 'size_bytes': 13}])
@@ -51,6 +64,7 @@ def test_same_project_reuses_existing_file(blobs):
 
 
 def test_legacy_reuse_filters_project_before_grouping_more_than_500_references(blobs):
+    """超过 500 条历史引用时先按项目过滤再分组，且不越界授权也不放大查询数。"""
     victim = F.get_model('DatasetFile').objects.get(blob_hash=blobs.item.sha256)
     F.get_model('DatasetFile').objects.bulk_create([
         F.get_model('DatasetFile')(version_id=victim.version_id, path=f'private/{index}.png',
@@ -69,6 +83,7 @@ def test_legacy_reuse_filters_project_before_grouping_more_than_500_references(b
 
 
 def test_client_manifest_cannot_introduce_foreign_blob(blobs):
+    """客户端清单引入未授权 blob 哈希时被拒绝，且不落任何文件记录。"""
     target = ds.create_dataset_version(blobs.actor, dataset_id=blobs.dataset_id,
         version='v1', content_hash='a' * 64)
     manifest = {'format': ds._DATASET_MANIFEST_FORMAT, 'project_id': blobs.project_id,
@@ -80,10 +95,12 @@ def test_client_manifest_cannot_introduce_foreign_blob(blobs):
 
 
 def test_verified_upload_recovers_before_version_commit_without_source_chunks(blobs, monkeypatch):
+    """校验通过后、版本提交前的崩溃可恢复：源分块已合并且 blob 授权幂等。"""
     payload = b'private-image'
     source = ds._directory_chunk_key('prefix', blobs.item.path, 0)
     objects = {source: payload}
     def compose(destination, sources, **_):
+        """按来源顺序拼接分块，在假对象存储中生成目标对象。"""
         objects[destination] = b''.join(objects[item['key']] for item in sources)
     storage = SimpleNamespace(head=lambda key: SimpleNamespace(size_bytes=len(objects[key])) if key in objects else None,
         compose=compose, sha256=lambda key: hashlib.sha256(objects[key]).hexdigest(),

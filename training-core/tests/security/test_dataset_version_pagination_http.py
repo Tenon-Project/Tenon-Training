@@ -1,3 +1,5 @@
+"""数据集版本列表 HTTP 分页契约、项目作用域与页内摘要查询数校验。"""
+
 import uuid
 import pytest
 from django.test import Client
@@ -8,6 +10,7 @@ from training_core_test_security import bootstrap_plain_user,get_with_token,gran
 
 @pytest.mark.django_db(transaction=True)
 def test_version_pages_scope_validation_and_page_local_summaries(monkeypatch):
+    """版本分页不越界、文件摘要查询受页内约束，非法分页与跨项目 ID 一律 400。"""
     F.bind_declared_worker_plugin(monkeypatch)
     owner,token=bootstrap_plain_user('version-pages-owner')
     outsider,outsider_token=bootstrap_plain_user('version-pages-outsider')

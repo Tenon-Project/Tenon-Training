@@ -1,3 +1,5 @@
+"""项目 Secret 查询与凭据接口的类型校验、作用域隔离与脱敏测试。"""
+
 from __future__ import annotations
 
 import json
@@ -12,10 +14,12 @@ pytestmark = [pytest.mark.security, pytest.mark.django_db(transaction=True)]
 
 @pytest.fixture(autouse=True)
 def declared_plugin(monkeypatch):
+    """把插件绑定为声明式数据的工作队列适配器形态。"""
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 def test_secret_list_typed_query_rejects_unknown_repeated_invalid_values():
+    """列表查询的未知字段、重复参数与非布尔取值 400，合法宽松取值返回空列表。"""
     owner, token = bootstrap_super_admin('secret-query-owner')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     base = f'/api/plugins/training-core/projects/{project.id}/secrets'
@@ -30,6 +34,7 @@ def test_secret_list_typed_query_rejects_unknown_repeated_invalid_values():
 
 
 def test_secret_list_scope_is_checked_for_admin_member_foreign_and_denied():
+    """Secret 列表按项目作用域校验，外部用户与无权限用户 403。"""
     owner, root = bootstrap_super_admin('secret-query-scope-owner')
     member, reader = bootstrap_plain_user('secret-query-scope-reader')
     outsider, foreign = bootstrap_plain_user('secret-query-scope-foreign')
@@ -49,11 +54,13 @@ def test_secret_list_scope_is_checked_for_admin_member_foreign_and_denied():
 
 
 def test_secret_create_claim_token_and_idempotency_do_not_expose_value():
+    """创建/轮换/删除全程不回显明文，重复创建幂等且删除可安全重放。"""
     owner, token = bootstrap_super_admin('secret-real-claim-owner')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     client = Client(); base = f'/api/plugins/training-core/projects/{project.id}/secrets'
     payload = {'name': 'ARTIFACT_TOKEN', 'value': 'non-production-secret-test-value', 'description': 'Artifact credential'}
     def post(suffix, body):
+        """以管理员令牌向指定 Secret 子路径发送 JSON POST。"""
         return client.post(base + suffix, data=json.dumps(body), content_type='application/json', HTTP_AUTHORIZATION='Bearer ' + token)
     created = post('/create', payload)
     assert created.status_code == 201, created.content
@@ -75,6 +82,7 @@ def test_secret_create_claim_token_and_idempotency_do_not_expose_value():
 
 
 def test_secret_invalid_utf8_and_byte_limit_fail_before_claim():
+    """超长与非法 UTF-8 的取值在签发宿主凭据前即被拒绝。"""
     owner, token = bootstrap_super_admin('secret-invalid-byte-owner')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     client = Client(); base = f'/api/plugins/training-core/projects/{project.id}/secrets/create'

@@ -1,3 +1,9 @@
+"""调度器终态对账的候选筛选、限流排序与逐任务错误隔离校验。
+
+覆盖仅扫描持有活跃 GPU 分配的任务、稳定去重后应用 limit、终态身份 DTO 的严格
+冻结契约，以及解析与恢复结果异常时按任务计数错误并继续处理后续任务。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -13,6 +19,11 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明了守卫、GPU 设备、分配、队列条目四张表的沙箱宿主。
+
+    Returns:
+        已注册全部调度器模型与具名查询的沙箱宿主实例。
+    """
     host = compute_test_host()
     host.declare_model(
         "JobAllocationGuard",
@@ -114,6 +125,11 @@ def _host() -> FakeHost:
 
 
 def _device() -> dict[str, object]:
+    """构造一张在线的 H100 加速器设备快照。
+
+    Returns:
+        可直接写入 GpuDevice 的字段字典。
+    """
     return {
         "node_uuid": "node-a",
         "accelerator_id": "gpu-0",
@@ -134,6 +150,11 @@ def _device() -> dict[str, object]:
 
 
 def _host_with_allocation_relation() -> FakeHost:
+    """在基础宿主上补充 GPU 设备到分配的反向关系声明。
+
+    Returns:
+        附带 allocations 关系的沙箱宿主实例。
+    """
     return _host().declare_relation(
         "GpuDevice",
         name="allocations",
@@ -147,6 +168,11 @@ def _host_with_allocation_relation() -> FakeHost:
 
 
 def _host_with_gang_allocation_relation() -> FakeHost:
+    """在分配关系宿主上补充 Gang 集合与成员派发计划两张表。
+
+    Returns:
+        附带 Gang 模型声明的沙箱宿主实例。
+    """
     host = _host_with_allocation_relation().declare_model(
         "GangSet",
         fields={
@@ -203,6 +229,7 @@ def _host_with_gang_allocation_relation() -> FakeHost:
 
 
 def test_v3_reconciliation_recovers_terminal_queue_and_gpu_allocation() -> None:
+    """对账识别终态任务，完成队列条目并释放其全部 GPU 分配。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState, reconcile_terminal_jobs
 
@@ -229,6 +256,7 @@ def test_v3_reconciliation_recovers_terminal_queue_and_gpu_allocation() -> None:
 
 
 def test_v3_reconciliation_does_not_scan_a_waiting_queue_without_an_active_allocation() -> None:
+    """无活跃分配的等待条目不进入扫描范围，也不触发状态解析。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import reconcile_terminal_jobs
 
@@ -248,6 +276,7 @@ def test_v3_reconciliation_does_not_scan_a_waiting_queue_without_an_active_alloc
 
 
 def test_v3_reconciliation_recovers_a_missing_job_only_when_an_active_allocation_exists() -> None:
+    """任务状态无法解析时，仅在存在活跃分配的前提下按 missing_job 恢复。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import reconcile_terminal_jobs
 
@@ -269,6 +298,7 @@ def test_v3_reconciliation_recovers_a_missing_job_only_when_an_active_allocation
 
 
 def test_v3_reconciliation_excludes_released_allocations_from_candidates() -> None:
+    """分配已全部释放的任务不再作为对账候选。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import reconcile_terminal_jobs
 
@@ -295,6 +325,7 @@ def test_v3_reconciliation_excludes_released_allocations_from_candidates() -> No
 
 
 def test_v3_reconciliation_deduplicates_jobs_before_applying_stable_limit() -> None:
+    """同一任务的多张分配先去重再应用 limit，恢复意图按任务聚合。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState, reconcile_terminal_jobs
 
@@ -325,6 +356,7 @@ def test_v3_reconciliation_deduplicates_jobs_before_applying_stable_limit() -> N
 
 
 def test_v3_reconciliation_applies_limit_after_stable_distinct_job_ordering() -> None:
+    """limit 在稳定去重排序之后生效，选取的是排序首位任务。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState, reconcile_terminal_jobs
 
@@ -360,6 +392,7 @@ def test_v3_reconciliation_applies_limit_after_stable_distinct_job_ordering() ->
     ),
 )
 def test_v3_terminal_job_state_is_a_strict_frozen_identity_dto(job_id: str, state: str) -> None:
+    """终态身份 DTO 拒绝空白、非法字符与非枚举状态值。"""
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState
 
     with pytest.raises(ValueError):
@@ -367,6 +400,7 @@ def test_v3_terminal_job_state_is_a_strict_frozen_identity_dto(job_id: str, stat
 
 
 def test_v3_terminal_job_state_cannot_be_mutated() -> None:
+    """终态身份 DTO 构造后不可被改写。"""
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState
 
     resolved = TerminalJobState("job-a", "completed")
@@ -376,6 +410,7 @@ def test_v3_terminal_job_state_cannot_be_mutated() -> None:
 
 
 def test_v3_reconciliation_counts_invalid_resolver_results_per_job_and_continues() -> None:
+    """解析器返回非 DTO、身份不符或抛错时按任务计数错误并继续处理。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState, reconcile_terminal_jobs
 
@@ -385,6 +420,7 @@ def test_v3_reconciliation_counts_invalid_resolver_results_per_job_and_continues
         repository.reserve_gpu_allocation(job_id=job_id, gpu_device_id=device.id, mig_slice_id="")
 
     def resolve(job_id: str):
+        """按 job id 返回预设的终态、错身份或畸形解析结果。"""
         if job_id == "job-a":
             return "completed"
         if job_id == "job-b":
@@ -403,15 +439,20 @@ def test_v3_reconciliation_counts_invalid_resolver_results_per_job_and_continues
 
 
 def test_v3_reconciliation_rejects_non_dto_and_wrong_identity_recovery_results_per_job() -> None:
+    """恢复结果非 DTO 或身份不符时按任务计错，仅合法结果计入恢复数。"""
     from backend.scheduler.repositories import AllocationLeakRecoveryResult
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState, reconcile_terminal_jobs
 
     class Repository:
+        """按固定候选与逐个恢复结果响应的假调度仓储。"""
+
         def list_active_gpu_allocation_job_ids(self, *, limit: int):
+            """断言候选批次带上限，并返回四个活跃分配任务。"""
             assert limit == 4
             return ("job-a", "job-b", "job-c", "job-d")
 
         def recover_terminal_job_allocation_leak(self, *, job_id: str):
+            """按 job 返回泄漏恢复结果，含错身份与畸形响应场景。"""
             if job_id == "job-a":
                 return {"job_id": job_id, "released_allocations": 1}
             if job_id == "job-b":
@@ -459,13 +500,18 @@ def test_v3_reconciliation_rejects_malformed_candidate_batches_before_resolving(
     candidates: object,
     limit: int,
 ) -> None:
+    """畸形候选批次（非元组、重复、乱序、非法 ID）在解析前整体拒绝。"""
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState, reconcile_terminal_jobs
 
     class Repository:
+        """直接吐出畸形候选批次的假调度仓储。"""
+
         def list_active_gpu_allocation_job_ids(self, *, limit: int):
+            """返回待校验的畸形候选批次。"""
             return candidates
 
         def recover_terminal_job_allocation_leak(self, *, job_id: str):
+            """一旦被调用即失败，证明畸形候选在解析阶段就被拒绝。"""
             raise AssertionError("不得恢复畸形候选")
 
     resolved: list[str] = []
@@ -494,6 +540,7 @@ def test_v3_reconciliation_rejects_malformed_candidate_batches_before_resolving(
     ),
 )
 def test_v3_allocation_recovery_result_has_strict_bounded_invariants(kwargs: dict[str, object]) -> None:
+    """分配恢复结果的释放数必须为有界非零整数。"""
     from backend.scheduler.repositories import AllocationLeakRecoveryResult
 
     with pytest.raises(ValueError):
@@ -501,6 +548,7 @@ def test_v3_allocation_recovery_result_has_strict_bounded_invariants(kwargs: dic
 
 
 def test_v3_allocation_recovery_result_rejects_mismatched_queue_identity() -> None:
+    """恢复结果的 job_id 与其携带队列条目的 job_id 不一致时拒绝。"""
     from backend.scheduler.repositories import AllocationLeakRecoveryResult, SchedulerDataRepository
 
     repository = SchedulerDataRepository(_host().context().data)
@@ -542,6 +590,7 @@ def test_v3_allocation_recovery_rejects_malformed_update_response_and_rolls_back
     malformation: str,
     monkeypatch,
 ) -> None:
+    """队列条目更新响应畸形（字段类型、时间形态、版本）时整体回滚。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from src.plugin_sdk import time as sdk_time
 
@@ -562,6 +611,7 @@ def test_v3_allocation_recovery_rejects_malformed_update_response_and_rolls_back
     original_call_data = host.gateway.call_data
 
     def malformed_update_call_data(repository_name, operation, request):
+        """在 QueueEntry 更新响应上注入指定的畸形字段。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "QueueEntry" or operation != "update":
             return result
@@ -653,6 +703,7 @@ def test_v3_allocation_recovery_rejects_malformed_allocation_update_and_rolls_ba
     malformation: str,
     monkeypatch,
 ) -> None:
+    """GPU 分配释放响应与预期不符时整体回滚，预占保持原状。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host()
@@ -680,6 +731,7 @@ def test_v3_allocation_recovery_rejects_malformed_allocation_update_and_rolls_ba
     update_count = 0
 
     def malformed_update_call_data(repository_name, operation, request):
+        """在第二次 GpuAllocation 更新响应上注入指定的畸形字段。"""
         nonlocal update_count
         result = original_call_data(repository_name, operation, request)
         if repository_name != "GpuAllocation" or operation != "update":
@@ -731,6 +783,7 @@ def test_v3_allocation_recovery_rejects_malformed_allocation_update_and_rolls_ba
 
 
 def test_v3_gpu_allocation_record_strictly_parses_aware_released_at() -> None:
+    """分配记录的释放时间按带偏移 ISO 串精确换算为 UTC。"""
     from backend.scheduler.repositories import GpuAllocationRecord
 
     record = GpuAllocationRecord.from_dto(RecordDTO(
@@ -764,6 +817,7 @@ def test_v3_gpu_allocation_record_rejects_coercive_or_naive_fields(
     field: str,
     value: object,
 ) -> None:
+    """分配记录拒绝非精确类型与无时区时间。"""
     from backend.scheduler.repositories import GpuAllocationRecord
 
     fields: dict[str, object] = {
@@ -791,6 +845,7 @@ def test_v3_gpu_allocation_record_rejects_coercive_or_naive_fields(
 
 
 def test_v3_recovery_intent_rejects_non_string_reason_explicitly() -> None:
+    """恢复意图的原因字段必须是字符串，显式拒绝非字符串类型。"""
     from backend.scheduler.services.reconciliation_v3 import TerminalJobRecoveryIntent
 
     with pytest.raises(ValueError, match="原因"):
@@ -803,6 +858,7 @@ def test_v3_recovery_intent_rejects_non_string_reason_explicitly() -> None:
 
 
 def test_v3_reconciliation_result_rejects_recovered_plus_errors_over_scanned() -> None:
+    """对账结果的恢复数加错误数不得超过扫描数。"""
     from backend.scheduler.services.reconciliation_v3 import (
         TerminalJobReconciliationResult,
         TerminalJobRecoveryIntent,
@@ -824,6 +880,7 @@ def test_v3_reconciliation_result_rejects_recovered_plus_errors_over_scanned() -
 
 
 def test_v3_completion_releases_allocations_and_returns_budget_settlement_intent() -> None:
+    """任务完成时释放分配并请求提交后结算预算。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.completion_v3 import (
         TerminalJobCompletion,
@@ -852,6 +909,7 @@ def test_v3_completion_releases_allocations_and_returns_budget_settlement_intent
 
 
 def test_v3_completion_replay_does_not_request_duplicate_budget_settlement() -> None:
+    """完成流程重放标记为已完成，不再请求重复的预算结算。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.completion_v3 import (
         TerminalJobCompletion,
@@ -871,6 +929,7 @@ def test_v3_completion_replay_does_not_request_duplicate_budget_settlement() -> 
 
 
 def test_v3_cancellation_releases_undispatched_allocations_and_returns_settlement_intent() -> None:
+    """未派发任务的取消直接释放分配并返回结算意图，无需请求 Runner 取消。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.cancellation_v3 import (
         JobCancellationRequest,
@@ -899,6 +958,7 @@ def test_v3_cancellation_releases_undispatched_allocations_and_returns_settlemen
 
 
 def test_v3_cancellation_of_dispatched_job_defers_runner_cancellation_idempotently() -> None:
+    """已派发任务的取消延后到提交后请求 Runner 取消，重放保持同一意图。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.cancellation_v3 import (
         JobCancellationRequest,
@@ -933,6 +993,7 @@ def test_v3_cancellation_of_dispatched_job_defers_runner_cancellation_idempotent
 
 
 def test_v3_single_node_allocation_selects_the_first_eligible_online_node() -> None:
+    """单节点分配在首个满足容量与在线约束的节点上占满所需卡数。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         SingleNodeGpuAllocationRequest,
@@ -961,6 +1022,7 @@ def test_v3_single_node_allocation_selects_the_first_eligible_online_node() -> N
 
 
 def test_v3_single_node_allocation_rejects_ineligible_or_busy_capacity() -> None:
+    """显存不足或卡已被占用时拒绝分配，并给出可行动原因。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         GpuCapacityUnavailable,
@@ -991,6 +1053,7 @@ def test_v3_single_node_allocation_rejects_ineligible_or_busy_capacity() -> None
 
 
 def test_v3_queue_claim_and_gpu_reservation_are_atomic_and_idempotent() -> None:
+    """队列领取与 GPU 预占在同一操作内原子完成，重放不重复计数。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         SingleNodeGpuAllocationRequest,
@@ -1028,6 +1091,7 @@ def test_v3_queue_claim_and_gpu_reservation_are_atomic_and_idempotent() -> None:
 
 
 def test_v3_queue_claim_reactivates_released_idempotent_gpu_allocation() -> None:
+    """失败重试时重新激活同一幂等键的已释放分配，而非新建分配。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         SingleNodeGpuAllocationRequest,
@@ -1075,6 +1139,7 @@ def test_v3_queue_claim_reactivates_released_idempotent_gpu_allocation() -> None
 def test_v3_single_node_replay_rechecks_in_transaction_after_recovery(
     monkeypatch,
 ) -> None:
+    """重放路径在事务内复查，对账已恢复的任务导致容量不足而非重复分配。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         GpuCapacityUnavailable,
@@ -1101,6 +1166,7 @@ def test_v3_single_node_replay_rechecks_in_transaction_after_recovery(
     interleaved = False
 
     def recover_before_replay_claim(current_repository, **kwargs):
+        """在重放认领前插入一次泄漏恢复，制造交错竞争。"""
         nonlocal interleaved
         assert current_repository is repository
         interleaved = True
@@ -1135,6 +1201,7 @@ def test_v3_single_node_replay_rechecks_in_transaction_after_recovery(
 
 
 def test_v3_queue_claim_rolls_back_when_a_selected_device_version_changes() -> None:
+    """所选设备版本已变化时整体回滚，队列与分配均保持原状。"""
     from backend.scheduler.repositories import (
         GpuAllocationSelection,
         SchedulerDataRepository,
@@ -1162,6 +1229,7 @@ def test_v3_queue_claim_rolls_back_when_a_selected_device_version_changes() -> N
 
 
 def test_v3_gang_allocation_reserves_all_selected_nodes_in_one_operation() -> None:
+    """Gang 分配在单个操作内为全部选定节点预占，重放复用同一批分配。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         GpuCapacityUnavailable,
@@ -1202,6 +1270,7 @@ def test_v3_gang_allocation_reserves_all_selected_nodes_in_one_operation() -> No
 
 
 def test_v3_gang_allocation_rejects_partial_cluster_capacity_without_reservation() -> None:
+    """集群容量不足以支撑全部成员时拒绝，且不留下任何预占。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         GangGpuAllocationRequest,
@@ -1230,6 +1299,7 @@ def test_v3_gang_allocation_rejects_partial_cluster_capacity_without_reservation
 
 
 def test_v3_gang_dispatch_preparation_is_atomic_and_idempotent() -> None:
+    """Gang 派发准备原子落库且幂等，成员计划与 Runner 类型变更时拒绝。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         GpuCapacityUnavailable,
@@ -1294,6 +1364,7 @@ def test_v3_gang_dispatch_preparation_is_atomic_and_idempotent() -> None:
 
 
 def test_v3_gang_dispatch_replay_uses_persisted_multi_gpu_member_order() -> None:
+    """多卡成员重放沿用已持久化的成员分配顺序。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         GangGpuAllocationRequest,
@@ -1355,6 +1426,7 @@ def test_v3_gang_dispatch_replay_uses_persisted_multi_gpu_member_order() -> None
 
 
 def test_v3_gang_dispatch_preparation_rolls_back_queue_and_gang_on_stale_device() -> None:
+    """设备版本过期时回滚队列与 Gang，不留下半成品派发。"""
     from backend.scheduler.repositories import (
         GangMemberPlanSpec,
         GpuAllocationSelection,
@@ -1403,6 +1475,7 @@ def test_v3_gang_dispatch_preparation_rolls_back_queue_and_gang_on_stale_device(
 
 
 def test_v3_reconciliation_skips_nonterminal_jobs_and_dry_run_keeps_data() -> None:
+    """对账跳过非终态任务，dry_run 只统计不改动任何数据。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import TerminalJobState, reconcile_terminal_jobs
 
@@ -1434,6 +1507,7 @@ def test_v3_reconciliation_skips_nonterminal_jobs_and_dry_run_keeps_data() -> No
 
 @pytest.mark.parametrize("limit", (0, 501, True, 1.0, "1"))
 def test_v3_reconciliation_requires_a_bounded_limit(limit: object) -> None:
+    """对账 limit 必须是 1–500 的整数，拒绝 0、超限与不精确类型。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.reconciliation_v3 import reconcile_terminal_jobs
 
@@ -1446,6 +1520,7 @@ def test_v3_reconciliation_requires_a_bounded_limit(limit: object) -> None:
 
 
 def test_capacity_shortage_reason_names_the_pool_problem() -> None:
+    """容量不足异常的原因文案要指明具体的池问题。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         GpuCapacityUnavailable,

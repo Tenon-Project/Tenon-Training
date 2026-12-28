@@ -1,17 +1,17 @@
 """训练插件跨插件安全矩阵。
 
 跨插件安全边界，单插件测试无法覆盖。
-Every test asserts ONE specific security property.
+每个测试只断言一条具体的安全属性。
 
-Categories:
-  IDOR across plugins
-  Approval gating
-  Caller-plugin-id enforcement on cross-plugin APIs
-  Container-label injection (literal value, no shell escape)
-  Sandbox boundary (runner must not import training-core models)
-  Resource pool overflow defense
-  Outbox tamper defense
-  Disable matrix (agent-optimizer optional, docker-runner gating)
+覆盖类别：
+  跨插件 IDOR
+  审批门控
+  跨插件 API 的调用方插件 id 强制校验
+  容器标签注入（按字面值存放，不做 shell 转义）
+  沙箱边界（runner 不得导入 training-core 模型）
+  资源池超额防御
+  Outbox 篡改防御
+  插件禁用矩阵（agent-optimizer 可选，docker-runner 门控）
 """
 from __future__ import annotations
 
@@ -33,43 +33,60 @@ from src.tests.plugin_modules import load_plugin_module as _load_plugin_module
 
 @pytest.fixture
 def stack_ready():
-    """Return the live manager restored by the training-core DB fixture."""
+    """返回由 training-core 数据库夹具恢复好的活跃插件管理器。"""
     from src.apps.plugin.core.manager import plugin_manager
 
     return plugin_manager
 
 
-# Helpers (defer importlib calls until inside a test where the module-scoped
-# sys.path / sys.modules setup is stable).
+# 辅助函数：把 importlib 调用延迟到测试内部，此时模块级 sys.path / sys.modules
+# 的准备工作已稳定。
 def _settlement():
+    """导入并返回结算服务模块。"""
     return importlib.import_module('plugins.training-core.backend.services.settlement')
 
 
 def _dtos():
+    """导入并返回 DTO 模块。"""
     return importlib.import_module('plugins.training-core.backend.dtos')
 
 
 def _submission():
+    """导入并返回任务提交服务模块。"""
     return importlib.import_module('plugins.training-core.backend.services.submission')
 
 
 def _job_query():
+    """导入并返回任务查询服务模块。"""
     return importlib.import_module('plugins.training-core.backend.services.job_query')
 
 
 def _project_svc():
+    """导入并返回项目服务模块。"""
     return importlib.import_module('plugins.training-core.backend.services.project')
 
 
 def _approval_gate():
+    """导入并返回审批门控模块。"""
     return importlib.import_module('plugins.training-core.backend.services.approval_gate')
 
 
 def _exceptions():
+    """导入并返回插件异常模块。"""
     return importlib.import_module('plugins.training-core.backend.exceptions')
 
 
 def _factories(*, user_id: int, pool_total='100', over_committed=False):
+    """构造用户额度、项目、实验与环境预设版本三件套。
+
+    Args:
+        user_id: 归属用户 id。
+        pool_total: 项目池 GPU 小时总量。
+        over_committed: 项目是否处于超额状态。
+
+    Returns:
+        (项目, 实验, 环境预设版本) 三元组。
+    """
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(
         owner_user_id=user_id, pool_total=pool_total, over_committed=over_committed,
@@ -83,6 +100,21 @@ def _factories(*, user_id: int, pool_total='100', over_committed=False):
 
 def _submit(*, user_id, project, experiment, env_version, gpu_count=1, runtime_seconds=3600,
             submitted_via='human', agent_session_id=None):
+    """以合法 sdk_call_context 提交一个最小任务，返回提交结果。
+
+    Args:
+        user_id: 提交者用户 id。
+        project: 所属项目。
+        experiment: 所属实验。
+        env_version: 环境预设版本。
+        gpu_count: 申请的 GPU 数量。
+        runtime_seconds: 最长运行时长（秒）。
+        submitted_via: 提交来源（human 或 agent）。
+        agent_session_id: Agent 会话 id，Agent 提交时必填。
+
+    Returns:
+        提交服务返回的任务提交结果对象。
+    """
     submission_module = _submission()
     spec = submission_module.JobSpec(
         project_id=str(project.id),
@@ -124,10 +156,10 @@ def _submit(*, user_id, project, experiment, env_version, gpu_count=1, runtime_s
 
 @pytest.mark.django_db(transaction=True)
 class TestIDORAcrossPlugins:
+    """跨插件 IDOR：结算、状态推进与任务读取都受调用方身份与项目成员关系约束。"""
 
     def test_cross_user_cannot_settle_others_job(self, stack_ready):
-        """User B cannot settle User A's job: settle requires caller_plugin_id
-        ='training-scheduler'. A direct call from any other plugin is rejected."""
+        """用户 B 不能结算用户 A 的任务：结算要求调用方为 training-scheduler。"""
         user_a = 8001
         project, exp, env = _factories(user_id=user_a)
         submission = _submit(
@@ -145,8 +177,7 @@ class TestIDORAcrossPlugins:
             )
 
     def test_cross_project_cannot_dispatch_via_job_update(self, stack_ready):
-        """Only training-scheduler/training-runner-* can advance job state.
-        A direct caller from agent-optimizer is rejected by job_query.update_state."""
+        """只有 training-scheduler/training-runner-* 能推进任务状态，其它插件被拒。"""
         user = 8010
         project, exp, env = _factories(user_id=user)
         submission = _submit(
@@ -193,13 +224,14 @@ class TestIDORAcrossPlugins:
 
 @pytest.mark.django_db(transaction=True)
 class TestApprovalGating:
+    """审批门控：危险操作在审批未通过或服务不可用时都不得真正落地。"""
 
     def test_delete_project_without_approval_blocked(self, stack_ready, monkeypatch):
-        """When the approval service returns 'pending', delete_project returns 202
-        with state='pending_approval' — project NOT deleted."""
+        """审批返回 pending 时删除项目返回 pending_approval 状态，项目未被删除。"""
         approval_gate = _approval_gate()
 
         def fake_request_approval(**kwargs):
+            """桩化审批请求，始终返回待审批决策。"""
             return approval_gate.DecisionResult(
                 status=approval_gate.STATUS_PENDING, approval_id='ap-1',
             )
@@ -210,8 +242,8 @@ class TestApprovalGating:
         project, _exp, _env = _factories(user_id=user)
         actor = _dtos().ActorContext(user_id=user, username='', is_superuser=False)
 
-        # Use the project service's delete_project (which calls approval_gate).
-        # We must monkeypatch the project module's local import alias too.
+        # 走项目服务的 delete_project（内部调用 approval_gate）。
+        # 项目模块内的局部导入别名也必须一并 monkeypatch。
         project_svc = _project_svc()
         monkeypatch.setattr(
             project_svc, 'request_approval' if hasattr(project_svc, 'request_approval')
@@ -219,8 +251,8 @@ class TestApprovalGating:
             fake_request_approval,
             raising=False,
         )
-        # Service does `from .approval_gate import request_approval` inside the function,
-        # so patching the source module is sufficient.
+        # 服务在函数体内做 `from .approval_gate import request_approval`，
+        # 因此只需给源模块打补丁即可生效。
 
         result = project_svc.delete_project(actor, str(project.id))
         assert result['deleted'] is False
@@ -232,12 +264,12 @@ class TestApprovalGating:
         assert Project.objects.filter(id=project.id).exists()
 
     def test_delete_project_approval_circuit_breaker(self, stack_ready, monkeypatch):
-        """When the approval service raises/timeouts, gate returns 'unavailable';
-        delete returns 'pending_approval_unavailable' — NOT 500, NOT deleted."""
+        """审批服务异常或超时时门控返回 unavailable，删除落到 pending_approval_unavailable。"""
         approval_gate = _approval_gate()
         project_svc = _project_svc()
 
         def fake_request_approval(**kwargs):
+            """桩化审批请求，模拟审批服务超时不可用。"""
             return approval_gate.DecisionResult(
                 status=approval_gate.STATUS_UNAVAILABLE, approval_id='',
                 reason='approval service timeout',
@@ -259,7 +291,7 @@ class TestApprovalGating:
         assert Project.objects.filter(id=project.id).exists()
 
     def test_agent_delete_project_uses_domain_approval(self, stack_ready, monkeypatch):
-        """Agent project deletion is routed through training-core approval."""
+        """Agent 删除项目走 training-core 领域审批，不会直接删除。"""
         from unittest.mock import MagicMock
         import importlib
 
@@ -289,7 +321,7 @@ class TestApprovalGating:
         assert captured and captured[0][0] == 'training.project.delete'
 
     def test_agent_write_operation_routes_to_approval_adapter(self, stack_ready):
-        """Registered writes reach the approval-gated adapter."""
+        """已注册的 Agent 写操作会路由到带审批门控的适配器。"""
         hooks = _load_plugin_module('training-core', 'agent_optimizer/hooks')
         result = hooks.invoke_operation({
             'operation_id': 'training.submit_job',
@@ -304,9 +336,10 @@ class TestApprovalGating:
 
 @pytest.mark.django_db(transaction=True)
 class TestCallerPluginIdEnforcement:
+    """跨插件 API 的调用方插件 id 白名单强制校验。"""
 
     def test_caller_plugin_id_enforcement_on_settle(self, stack_ready):
-        """Only training-scheduler may call settle."""
+        """只有 training-scheduler 可以调用结算接口。"""
         exceptions = _exceptions()
         for bad_caller in ('', 'agent-core', 'training-runner-docker', 'random-plugin'):
             with pytest.raises(exceptions.CrossPluginAuthzError):
@@ -319,7 +352,7 @@ class TestCallerPluginIdEnforcement:
                 )
 
     def test_caller_plugin_id_enforcement_on_update_state(self, stack_ready):
-        """update_state requires caller in {scheduler, runner-*}; agent / empty rejected."""
+        """状态更新要求调用方属于 {scheduler, runner-*}，agent 与空值被拒。"""
         exceptions = _exceptions()
         for bad_caller in ('', 'agent-core', 'training-agent-optimizer'):
             with pytest.raises(exceptions.CrossPluginAuthzError):
@@ -332,10 +365,10 @@ class TestCallerPluginIdEnforcement:
 
 @pytest.mark.django_db(transaction=True)
 class TestContainerLabelInjection:
+    """容器标签与环境变量按字面值存放，不产生命令替换或 shell 求值。"""
 
     def test_job_id_hint_uses_literal_value_no_shell_escape(self, stack_ready):
-        """labels and env_vars store job_id as a literal value; no command
-        substitution, no shell evaluation. Tested via docker_spec direct call."""
+        """labels 与 env_vars 以字面值保存 job_id，不做命令替换与 shell 求值。"""
         docker_spec = _load_plugin_module('training-runner-docker', 'services/docker_spec')
         plugin_ports = importlib.import_module('src.apps.plugin.ports.workload_runner')
 
@@ -381,10 +414,10 @@ class TestContainerLabelInjection:
 
 
 class TestSandboxBoundary:
+    """沙箱边界：runner 插件不得触碰 training-core 的模型内部实现。"""
 
     def test_runner_cannot_modify_training_core_models_directly(self):
-        """Static check: runner-docker backend code must not import
-        training-core models or call PluginModelRegistry.get('training-core', ...)."""
+        """静态检查：runner-docker 后端代码不得导入 training-core 模型或读取其注册表。"""
         runner_dir = Path('plugins/training-runner-docker/backend')
         offending = []
         for py in runner_dir.rglob('*.py'):
@@ -402,10 +435,10 @@ class TestSandboxBoundary:
 
 @pytest.mark.django_db(transaction=True)
 class TestResourcePoolOverflowDefense:
+    """资源池超额防御：用户额度不限制时项目池上限仍然生效。"""
 
     def test_user_pool_unlimited_does_not_skip_project_pool_check(self, stack_ready):
-        """User pool unlimited (None) but project pool is 10 GPU-hours total;
-        a 100 GPU-hour job must be rejected with InsufficientProjectQuota."""
+        """用户额度为不限量（None）但项目池仅 10 GPU 小时时，100 GPU 小时的申请被拒。"""
         user = 8050
         project, exp, env = _factories(user_id=user, pool_total='10')
 
@@ -417,8 +450,7 @@ class TestResourcePoolOverflowDefense:
             )
 
     def test_over_committed_blocks_new_submission(self, stack_ready):
-        """When over_committed=True, new submissions are refused with
-        OverCommittedError."""
+        """项目处于超额状态时拒绝新的任务提交。"""
         user = 8051
         project, exp, env = _factories(user_id=user, over_committed=True)
         exceptions = _exceptions()
@@ -430,18 +462,17 @@ class TestResourcePoolOverflowDefense:
 
 
 class TestOutboxTamperDefense:
+    """Outbox 篡改防御：发布标记只能由发布器写入。"""
 
     def test_outbox_events_only_marked_published_via_publisher(self):
-        """Static check: only outbox.publish_outbox_events_handler marks
-        published=True. No other code path in training-core service modules
-        does so."""
+        """静态检查：只有 outbox 发布器会把事件标记为 published=True。"""
         services_dir = Path('plugins/training-core/backend/services')
         offending = []
         for py in services_dir.rglob('*.py'):
             if py.name == 'outbox.py':
                 continue
             text = py.read_text(encoding='utf-8')
-            # Detect `published=True` assignments / updates on JobOutboxEvent.
+            # 检测对 JobOutboxEvent 的 `published=True` 赋值 / 更新。
             if re.search(r'JobOutboxEvent[^\n]*\bpublished\s*=\s*True', text):
                 offending.append(str(py))
             if re.search(r'\.update\([^)]*published\s*=\s*True', text):
@@ -453,10 +484,10 @@ class TestOutboxTamperDefense:
 
 @pytest.mark.django_db(transaction=True)
 class TestDisableMatrix:
+    """插件禁用矩阵：可选插件被禁用后核心训练链路仍可用。"""
 
     def test_disabling_agent_optimizer_does_not_break_training_e2e(self, stack_ready):
-        """training-agent-optimizer is optional. Disabling it leaves the core
-        4-plugin pipeline functional (submit + settle still work)."""
+        """training-agent-optimizer 为可选插件，禁用后提交与结算仍正常工作。"""
         manager = stack_ready
         from src.apps.plugin.models import Plugin as PluginModel
 
@@ -488,7 +519,7 @@ class TestDisableMatrix:
                 )
             assert result.settled is True
         finally:
-            # Restore for subsequent tests in this module.
+            # 恢复该插件，避免影响本模块后续测试。
             try:
                 manager.enable_plugin(
                     'training-agent-optimizer',
@@ -501,10 +532,10 @@ class TestDisableMatrix:
 
 @pytest.mark.django_db(transaction=True)
 class TestPluginApiIDOR:
+    """插件 API 的 actor 身份校验：匿名与非项目成员都读不到任务。"""
 
     def test_anonymous_actor_rejected_on_job_get(self, stack_ready):
-        """training.job.get with an empty actor_context is rejected with IDORError —
-        scheduler must provide a real actor or a service principal."""
+        """空 actor_context 调用任务查询接口以 IDORError 拒绝，调度器必须给出真实 actor。"""
         user = 8070
         project, exp, env = _factories(user_id=user)
         submission = _submit(
@@ -518,7 +549,7 @@ class TestPluginApiIDOR:
             )
 
     def test_non_member_cannot_get_job(self, stack_ready):
-        """Another user (not a project member) cannot read the job DTO."""
+        """非项目成员的其他用户读不到任务 DTO。"""
         owner = 8071
         outsider = 8072
         project, exp, env = _factories(user_id=owner)

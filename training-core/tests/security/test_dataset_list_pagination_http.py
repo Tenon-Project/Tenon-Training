@@ -1,3 +1,5 @@
+"""数据集列表 HTTP 分页契约与项目可见性校验。"""
+
 import uuid
 import pytest
 from django.test import Client
@@ -7,6 +9,7 @@ from training_core_test_security import bootstrap_plain_user, get_with_token, gr
 
 @pytest.mark.django_db(transaction=True)
 def test_dataset_list_pages_validate_query_and_project_visibility(monkeypatch):
+    """分页页数与排序稳定，非成员与无权限用户 403，非法分页查询 400。"""
     F.bind_declared_worker_plugin(monkeypatch)
     owner, token = bootstrap_plain_user('dataset-list-page-owner')
     outsider, outsider_token = bootstrap_plain_user('dataset-list-page-outsider')

@@ -1,3 +1,5 @@
+"""实验报告 HTTP 接口的校验、幂等、项目隔离与目录投影校验。"""
+
 import uuid
 import json
 
@@ -10,6 +12,18 @@ from training_core_test_security import bootstrap_plain_user, bootstrap_super_ad
 
 
 def post_report(client, path, payload, *, token, headers=None):
+    """携带 Bearer 令牌与幂等键发送报告相关 POST 请求。
+
+    Args:
+        client: Django 测试客户端。
+        path: 请求路径。
+        payload: JSON 请求体。
+        token: 访问令牌。
+        headers: 可选请求头，取其中的 Idempotency-Key。
+
+    Returns:
+        HTTP 响应对象。
+    """
     return client.post(
         path, data=json.dumps(payload), content_type='application/json',
         HTTP_AUTHORIZATION=f'Bearer {token}',
@@ -19,6 +33,7 @@ def post_report(client, path, payload, *, token, headers=None):
 
 @pytest.mark.django_db(transaction=True)
 def test_report_http_validation_idempotency_and_project_isolation():
+    """报告生成校验严格、幂等键命中同一条目，读写权限与项目边界逐级隔离。"""
     owner, owner_token = bootstrap_plain_user('report-http-owner')
     reader, reader_token = bootstrap_plain_user('report-http-reader')
     outsider, outsider_token = bootstrap_plain_user('report-http-outsider')
@@ -100,6 +115,7 @@ def test_report_http_validation_idempotency_and_project_isolation():
 
 @pytest.mark.django_db(transaction=True)
 def test_report_catalog_pages_use_metadata_projection_and_keep_project_scope():
+    """目录视图分页只返回元数据投影，不泄漏快照正文与对象键，并保持项目隔离。"""
     owner, token = bootstrap_plain_user('report-catalog-owner')
     outsider, outsider_token = bootstrap_plain_user('report-catalog-outsider')
     grant_permissions(owner, ('plugin.training-core.report.read',))

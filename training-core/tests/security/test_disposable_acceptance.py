@@ -16,6 +16,14 @@ from e2e.acceptance_network import EXAMPLE_CONFIG
 
 
 def state_file(directory: Path) -> Path:
+    """在临时目录写入验收环境的状态、网络与遥测凭据回执。
+
+    Args:
+        directory: 验收状态根目录，会被收敛为 0700 私有权限。
+
+    Returns:
+        状态文件 state.json 的路径。
+    """
     directory.chmod(0o700)
     state = {'owner': 'training-platform-123456abcdef', 'address': '10.7.7.3',
         'images': {key: 'sha256:' + 'a' * 64 for key in IMAGES},
@@ -30,6 +38,7 @@ def state_file(directory: Path) -> Path:
 
 
 def test_plugin_approval_refuses_live_instances_before_manifest_sync(tmp_path, monkeypatch):
+    """清单同步前启用插件被拒；静止校验要求独立环境标记与容器归属一致。"""
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'e2e'))
     from e2e import disposable_seed
 
@@ -52,6 +61,7 @@ def test_plugin_approval_refuses_live_instances_before_manifest_sync(tmp_path, m
 
 
 def test_acceptance_rejects_public_state_and_symbolic_links(tmp_path):
+    """状态文件权限过宽、经符号链接读取或所在目录过宽均拒绝。"""
     path = state_file(tmp_path)
     assert read_state(path)['owner'] == 'training-platform-123456abcdef'
     path.chmod(0o644)
@@ -69,6 +79,7 @@ def test_acceptance_rejects_public_state_and_symbolic_links(tmp_path):
 
 @pytest.mark.parametrize('replacement', ({'owner': 'other-project'}, {'images': {'postgres': 'postgres:latest'}}))
 def test_acceptance_rejects_foreign_owner_and_floating_images(tmp_path, replacement):
+    """状态被改成异主或浮动镜像标签时拒绝读取。"""
     path = state_file(tmp_path)
     state = json.loads(path.read_text())
     state.update(replacement)
@@ -78,6 +89,7 @@ def test_acceptance_rejects_foreign_owner_and_floating_images(tmp_path, replacem
 
 
 def test_acceptance_uses_distinct_ca_node_and_publisher_keys(tmp_path):
+    """验收证书体系互不复用：CA/节点/服务端密钥分离、用途受限、有效期收敛且文件私有。"""
     fingerprint = certificates(tmp_path, '10.7.7.3')
     ca = x509.load_pem_x509_certificate((tmp_path / 'ca.pem').read_bytes())
     node = x509.load_pem_x509_certificate((tmp_path / 'node.pem').read_bytes())
@@ -111,6 +123,7 @@ def test_acceptance_uses_distinct_ca_node_and_publisher_keys(tmp_path):
 
 
 def test_acceptance_environment_overrides_inherited_live_targets(tmp_path, monkeypatch):
+    """验收环境整体覆盖继承来的生产库、对象存储与时序库目标，并强制 mTLS。"""
     path = state_file(tmp_path)
     monkeypatch.setenv('DATABASE_URL', 'postgresql://production.invalid/main')
     monkeypatch.setenv('TENON_FORCE_SQLITE', 'True')
@@ -139,6 +152,7 @@ def test_acceptance_environment_overrides_inherited_live_targets(tmp_path, monke
 
 
 def test_ingress_mounts_separate_client_ca_without_node_or_publisher_keys(tmp_path):
+    """入口容器只挂载独立的客户端 CA，不挂载任何私钥，且 CA 文件名做白名单校验。"""
     path = state_file(tmp_path)
     tls = tmp_path / 'tls'
     tls.mkdir(mode=0o700)
@@ -159,6 +173,7 @@ def test_ingress_mounts_separate_client_ca_without_node_or_publisher_keys(tmp_pa
 
 
 def test_client_ca_merge_preserves_live_mount_inode_and_server_trust(tmp_path):
+    """客户端 CA 合并保持已挂载 inode 不变、幂等追加，且不改动服务端信任锚。"""
     root = tmp_path / 'root'
     tls = root / 'tls'
     tls.mkdir(parents=True)
@@ -188,6 +203,7 @@ def test_client_ca_merge_preserves_live_mount_inode_and_server_trust(tmp_path):
 
 @pytest.mark.parametrize('address', ['8.8.8.8', '0.0.0.0', '::1', 'bad/host', True])
 def test_ingress_rejects_untrusted_or_untyped_docker_gateway(tmp_path, address):
+    """Docker 网关地址非可信私网或类型非法时拒绝生成入口配置。"""
     state = read_state(state_file(tmp_path))
     with pytest.raises(ValueError):
         ingress_configuration({**state, 'docker_host_ipv4': address})
@@ -195,6 +211,7 @@ def test_ingress_rejects_untrusted_or_untyped_docker_gateway(tmp_path, address):
 
 @pytest.mark.parametrize('kind', ['public', 'symlink', 'directory'])
 def test_ingress_rejects_unsafe_client_ca(tmp_path, kind):
+    """客户端 CA 是公开权限文件、符号链接或目录时拒绝生成容器选项。"""
     path = state_file(tmp_path)
     tls = tmp_path / 'tls'
     tls.mkdir(mode=0o700)
@@ -211,6 +228,7 @@ def test_ingress_rejects_unsafe_client_ca(tmp_path, kind):
 
 
 def test_acceptance_settings_reject_force_sqlite_before_loading_host(tmp_path):
+    """验收 settings 在加载宿主配置前拒绝 SQLite 强制开关，不泄漏宿主模块路径。"""
     path = state_file(tmp_path)
     environment = environment_for(path, read_state(path))
     environment['TENON_FORCE_SQLITE'] = 'True'
@@ -224,6 +242,7 @@ def test_acceptance_settings_reject_force_sqlite_before_loading_host(tmp_path):
 
 @pytest.mark.parametrize('address', ['10.7.7.3', '10.7.7.5'])
 def test_effective_settings_keep_database_and_telemetry_inside_stack(tmp_path, address):
+    """生效的 settings 把数据库与时序库固定在栈内地址，并把验收地址加入允许主机。"""
     path = state_file(tmp_path)
     state = read_state(path)
     state['address'] = address
@@ -242,8 +261,10 @@ def test_effective_settings_keep_database_and_telemetry_inside_stack(tmp_path, a
 
 @pytest.mark.parametrize('failure', ('exit', 'timeout'))
 def test_docker_failures_do_not_echo_credential_arguments(monkeypatch, failure):
+    """docker 命令失败或超时时，异常信息不回显命令行里的凭据。"""
     secret = 'temporary-storage-password'
     def run(command, **kwargs):
+        """按参数化场景抛出带凭据的子进程失败异常。"""
         if failure == 'exit':
             raise subprocess.CalledProcessError(1, command, stderr=secret)
         raise subprocess.TimeoutExpired(command, 120, stderr=secret)
@@ -256,6 +277,7 @@ def test_docker_failures_do_not_echo_credential_arguments(monkeypatch, failure):
 
 @pytest.mark.parametrize('failure', ['startup', 'rotation_response'])
 def test_telemetry_pending_credentials_survive_start_and_rotation_response_loss(tmp_path, monkeypatch, failure):
+    """遥测容器启动失败或改密后响应丢失时，待落盘凭据不丢，重跑后正常收敛为正式回执。"""
     from e2e import disposable_stack as stack
     from types import SimpleNamespace
     import requests
@@ -265,6 +287,7 @@ def test_telemetry_pending_credentials_survive_start_and_rotation_response_loss(
     image = 'sha256:' + 'a' * 64
     running, rotated, interrupted = [False], [False], [False]
     def container(*args):
+        """按子命令返回桩化的镜像、容器与归属信息，并可注入启动失败。"""
         if args[:2] == ('image', 'inspect'):
             return image
         if args[0] == 'ps':
@@ -279,8 +302,11 @@ def test_telemetry_pending_credentials_survive_start_and_rotation_response_loss(
             return 'owned-container'
         raise AssertionError(args)
     class Session:
+        """桩化 HTTP 会话：只在改密语句上模拟响应丢失，其余返回受控状态码。"""
+
         trust_env = True
         def post(self, url, *, auth, data, timeout):
+            """桩化时序库 SQL 接口：改密后按场景模拟响应丢失或成功。"""
             assert url == 'http://127.0.0.1:18333/rest/sql'
             if data.startswith('ALTER USER'):
                 rotated[0] = True
@@ -290,6 +316,7 @@ def test_telemetry_pending_credentials_survive_start_and_rotation_response_loss(
             success = rotated[0]
             return SimpleNamespace(status_code=200 if success else 401, json=lambda: {'code': 0 if success else 1})
         def close(self):
+            """空实现，满足会话关闭协议。"""
             pass
     monkeypatch.setattr(stack, 'docker', container)
     monkeypatch.setattr(stack, 'sleep', lambda _seconds: None)
@@ -309,6 +336,7 @@ def test_telemetry_pending_credentials_survive_start_and_rotation_response_loss(
 
 
 def test_worker_container_environment_does_not_inherit_unrelated_credentials(tmp_path, monkeypatch):
+    """worker 容器环境不继承无关生产变量，只注入栈内地址与私有凭据。"""
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'e2e'))
     from e2e.disposable_worker import container_environment
     path = state_file(tmp_path)
@@ -334,6 +362,7 @@ def test_worker_container_environment_does_not_inherit_unrelated_credentials(tmp
 
 
 def test_worker_start_refuses_stale_image_sources(tmp_path, monkeypatch):
+    """镜像内源码或插件清单与本地快照不一致时拒绝启动，一致时放行。"""
     import hashlib
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'e2e'))
     from e2e import disposable_worker as worker
@@ -359,6 +388,7 @@ def test_worker_start_refuses_stale_image_sources(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('gateway', ['172.17.0.1', '8.8.8.8', '0.0.0.0'])
 def test_panel_proxy_trust_is_bound_to_private_bridge_gateway(tmp_path, monkeypatch, gateway):
+    """反代可信网段只追加 Docker 私网桥网关，公网或通配地址拒绝。"""
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'e2e'))
     from e2e import disposable_worker as worker
     monkeypatch.setattr(worker, 'docker', lambda *_args: gateway)
@@ -370,6 +400,7 @@ def test_panel_proxy_trust_is_bound_to_private_bridge_gateway(tmp_path, monkeypa
 
 
 def test_http_account_receipt_recovers_after_complete_write(tmp_path, monkeypatch):
+    """完整写入标记存在时把账号回执落为正式文件并清除临时标记。"""
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'e2e'))
     from e2e.disposable_seed import finish_http_accounts
     accounts = {'apiadmin': {'id': 42, 'username': 'owned', 'password': 'private-canary'}}
@@ -381,6 +412,7 @@ def test_http_account_receipt_recovers_after_complete_write(tmp_path, monkeypatc
 
 @pytest.mark.parametrize('change', ['different', 'public'])
 def test_http_account_receipt_rejects_invalid_complete_file(tmp_path, monkeypatch, change):
+    """完成标记内容不一致或权限过宽时拒绝落正式回执，且不留下半成品文件。"""
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'e2e'))
     from e2e.disposable_seed import finish_http_accounts
     path = tmp_path / 'http-accounts.complete'

@@ -31,6 +31,11 @@ from training_core_test_security import (
 
 @pytest.fixture(autouse=True)
 def _bind_declared_data_runtime(monkeypatch: pytest.MonkeyPatch):
+    """把两套后端模块的插件入口替换为暴露声明数据 ctx 的假插件。
+
+    Returns:
+        供视图取用的插件对象，其 ``ctx.data`` 走读取真实数据库的声明数据网关。
+    """
     # 与 test_drf_pipeline.py / test_archive_detail_idor_http.py 同一绑定方式：
     # 向宿主插件运行器暴露声明数据 ctx，使视图内 `get_context().data` 走真实 DB 网关。
     canonical_backend = importlib.import_module('plugins.training-core.backend')
@@ -41,10 +46,13 @@ def _bind_declared_data_runtime(monkeypatch: pytest.MonkeyPatch):
     )
 
     class _DeclaredDataLivePorts:
+        """把声明数据 ctx 与真实插件其余能力组合在一起的适配器。"""
+
         ctx = SimpleNamespace(data=declared.ctx.data)
         context = ctx
 
         def __getattr__(self, name):
+            """未覆写的属性一律转发给真实插件实例。"""
             return getattr(live_plugin, name)
 
     plugin = _DeclaredDataLivePorts()

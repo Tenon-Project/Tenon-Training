@@ -23,7 +23,7 @@ from backend.services import job_telemetry_stream  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _current_backend_modules():
-    """Use the same runtime module namespace after fixture-level backend rebinding."""
+    """夹具级后端重绑定后，把模块引用切换到同一运行时命名空间。"""
     import importlib
     global get_job_telemetry_stream_ticket, ActorContext, IDORError, ValidationError, job_telemetry_stream
     jobs = importlib.import_module("backend.api.jobs")
@@ -36,7 +36,10 @@ def _current_backend_modules():
 
 
 class _FakeRequest:
+    """以固定用户身份与请求体构造的假 DRF 请求对象。"""
+
     def __init__(self, *, user_id=1, is_superuser=False, anonymous=False, body=b"{}", query=None):
+        """按给定身份、请求体与查询串组装假的 principal 与请求数据。"""
         principal = SimpleNamespace(
             user_id=0 if anonymous else user_id,
             username="" if anonymous else f"u{user_id}",
@@ -52,16 +55,21 @@ class _FakeRequest:
 
 
 class _FakePlugin:
+    """记录实时流开启、票据签发与事件推送的假插件端口。"""
+
     def __init__(self):
+        """初始化开启、推送与票据三类调用记录容器。"""
         self.opened: list[tuple[str, dict]] = []
         self.pushed: list[tuple[str, str, dict]] = []
         self.tickets: list[tuple[str, dict]] = []
         self.ctx = SimpleNamespace(data=object())
 
     def host_open_realtime_stream(self, stream_id: str, **kwargs):
+        """记录被开启的实时流标识与选项。"""
         self.opened.append((stream_id, kwargs))
 
     def host_issue_stream_subscription_ticket(self, stream_id: str, actor: dict):
+        """记录签发请求并返回固定的 SSE 订阅票据。"""
         self.tickets.append((stream_id, actor))
         return SimpleNamespace(
             url=f"/api/plugins/training-core/streams/{stream_id}/sse?ws_ticket=tok-1",
@@ -69,6 +77,7 @@ class _FakePlugin:
         )
 
     def host_push_realtime_event(self, stream_id: str, event_type: str, data: dict):
+        """记录推送到实时流的事件。"""
         self.pushed.append((stream_id, event_type, data))
 
 
@@ -79,6 +88,17 @@ def _patch_job_and_member(
     is_member: bool,
     stored_job_id: str = "11111111-1111-4111-8111-111111111111",
 ):
+    """把任务仓储与成员校验打桩为可控形态。
+
+    Args:
+        monkeypatch: pytest 打桩夹具。
+        plugin: 提供给遥测服务的假插件。
+        is_member: 成员校验是否通过。
+        stored_job_id: 仓储中存储的任务 ID（可无连字符）。
+
+    Returns:
+        被桩化的任务对象。
+    """
     job = SimpleNamespace(id=stored_job_id, project_id="proj-1", submitted_by_user_id=7)
     monkeypatch.setattr(job_telemetry_stream, "_plugin", lambda: plugin)
     monkeypatch.setattr(
@@ -88,6 +108,7 @@ def _patch_job_and_member(
     )
 
     def _require_member(self, project_id, *, user_id):
+        """按夹具给定的成员标志放行或抛出权限错误。"""
         if not is_member:
             raise PermissionError("not a member")
 
@@ -96,10 +117,11 @@ def _patch_job_and_member(
 
 
 def test_telemetry_ticket_rejects_anonymous_and_non_member_idor(monkeypatch):
+    """匿名、伪造服务身份与非项目成员均无法取得遥测票据。"""
     plugin = _FakePlugin()
     job = _patch_job_and_member(monkeypatch, plugin=plugin, is_member=False)
 
-    # Anonymous and unverified service actor calls raise IDORError
+    # 匿名与未核验的服务调用方抛出 IDORError
     with pytest.raises(IDORError):
         job_telemetry_stream.issue_job_telemetry_stream_ticket(ActorContext(user_id=0), job.id)
     with pytest.raises(IDORError):
@@ -108,17 +130,18 @@ def test_telemetry_ticket_rejects_anonymous_and_non_member_idor(monkeypatch):
             job.id,
         )
 
-    # Unauthenticated HTTP request returns 401
+    # 未认证的 HTTP 请求返回 401
     unauth_resp = get_job_telemetry_stream_ticket(_FakeRequest(anonymous=True), job.id)
     assert unauth_resp.status_code == 401
 
-    # Non-member HTTP request returns 403
+    # 非成员的 HTTP 请求返回 403
     idor_resp = get_job_telemetry_stream_ticket(_FakeRequest(user_id=99), job.id)
     assert idor_resp.status_code == 403
     assert plugin.tickets == []
 
 
 def test_telemetry_ticket_missing_job_and_superuser_bypass(monkeypatch):
+    """任务不存在返回 404，超管可跳过成员校验取得票据。"""
     plugin = _FakePlugin()
     job = _patch_job_and_member(monkeypatch, plugin=plugin, is_member=False)
 
@@ -134,8 +157,9 @@ def test_telemetry_ticket_missing_job_and_superuser_bypass(monkeypatch):
 
 
 def test_telemetry_ticket_allows_project_member_canonicalizes_uuid_and_rejects_unknown_fields(monkeypatch):
+    """项目成员可取得票据，UUID 规范化为连字符形态，未知字段与未知查询 400。"""
     plugin = _FakePlugin()
-    # SQLite stores 32-char hex without hyphens; stream_id must normalize to hyphenated UUID
+    # SQLite 以 32 位无连字符十六进制存储；stream_id 必须规范化为带连字符的 UUID
     _patch_job_and_member(
         monkeypatch,
         plugin=plugin,
@@ -167,6 +191,7 @@ def test_telemetry_ticket_allows_project_member_canonicalizes_uuid_and_rejects_u
 
 
 def test_publish_job_telemetry_update_canonicalizes_uuid_and_validates_kind(monkeypatch):
+    """遥测更新校验 kind 取值并把任务 ID 规范化后推送到共享流。"""
     plugin = _FakePlugin()
     monkeypatch.setattr(job_telemetry_stream, "_plugin", lambda: plugin)
 
@@ -194,6 +219,7 @@ def test_publish_job_telemetry_update_canonicalizes_uuid_and_validates_kind(monk
 
 
 def test_publish_outbox_job_telemetry_maps_state_timeline_and_artifacts(monkeypatch):
+    """outbox 领域事件按类型映射为 state / timeline / artifact 三类遥测事件。"""
     plugin = _FakePlugin()
     monkeypatch.setattr(job_telemetry_stream, "_plugin", lambda: plugin)
     job_id = "11111111-1111-4111-8111-111111111111"
@@ -233,13 +259,13 @@ def test_publish_outbox_job_telemetry_maps_state_timeline_and_artifacts(monkeypa
         {"job_id": job_id, "evaluation_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"},
         aggregate_id="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
     )
-    # Non-job artifact event without payload.job_id must not use aggregate_id
+    # 载荷无 job_id 的非任务产物事件不得回退使用 aggregate_id
     job_telemetry_stream.publish_outbox_job_telemetry(
         "training.artifact.registered",
         {"artifact_id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd"},
         aggregate_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd",
     )
-    # Unrelated event ignored
+    # 与任务无关的事件被忽略
     job_telemetry_stream.publish_outbox_job_telemetry(
         "training.project.created",
         {"project_id": "proj-1"},
@@ -260,6 +286,7 @@ def test_publish_outbox_job_telemetry_maps_state_timeline_and_artifacts(monkeypa
     ]
 
 def test_ordinary_technical_events_do_not_trigger_main_state_refresh_but_failures_remain(monkeypatch):
+    """普通技术写入意图不触发主状态刷新，但出现失败计数时仍推送。"""
     plugin = _FakePlugin()
     monkeypatch.setattr(job_telemetry_stream,"_plugin",lambda:plugin)
     job_id="11111111-1111-4111-8111-111111111111"

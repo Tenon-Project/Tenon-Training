@@ -34,6 +34,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 @pytest.mark.django_db(transaction=True)
 def test_upload_availability_real_http_roles_scope_and_no_writes():
+    """可用性探测按项目隔离、区分无权限与未认证，且完全不产生写入。"""
     from backend.services import dataset as service
     from backend.dtos import ActorContext
     from backend.models import ProjectRole
@@ -84,6 +85,7 @@ def test_upload_availability_real_http_roles_scope_and_no_writes():
     'name=test&version=v1&version=v2', 'name=test&version=v1&dataset_id=invalid',
 ])
 def test_upload_availability_rejects_invalid_query(query):
+    """可用性探测缺参、未知字段、重复参数与非法 dataset_id 一律 400。"""
     owner, token = _bootstrap_super_admin('dataset-availability-invalid')
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     response = Client().get(f'/api/plugins/training-core/projects/{project.id}/datasets/availability?{query}',
@@ -94,6 +96,7 @@ def test_upload_availability_rejects_invalid_query(query):
 
 @pytest.mark.django_db(transaction=True)
 def test_directory_storage_failure_returns_safe_retryable_http_error(monkeypatch):
+    """预签名签发失败时降级为 Panel 票据代理 URL，响应不泄漏存储内网凭据。"""
     from src.apps.plugin.core.port_adapters import StoragePortAdapter
 
     owner, token = _bootstrap_super_admin('dataset-storage-outage-http')
@@ -105,6 +108,7 @@ def test_directory_storage_failure_returns_safe_retryable_http_error(monkeypatch
     dataset_id = reserved.json()['data']['id']
 
     def unavailable(*_args, **_kwargs):
+        """抛出含内网凭据的异常，验证降级路径不泄漏该信息。"""
         raise RuntimeError('http://private-user:private-password@storage.internal:9000')
 
     monkeypatch.setattr(StoragePortAdapter, 'presigned_put_url', unavailable)
@@ -138,6 +142,7 @@ def test_directory_storage_outage_without_ticket_returns_safe_retryable_http_err
     dataset_id = reserved.json()['data']['id']
 
     def unavailable(*_args, **_kwargs):
+        """抛出含内网凭据的异常，模拟预签名签发彻底不可用。"""
         raise RuntimeError('http://private-user:private-password@storage.internal:9000')
 
     monkeypatch.setattr(StoragePortAdapter, 'presigned_put_url', unavailable)
@@ -158,7 +163,7 @@ def test_directory_storage_outage_without_ticket_returns_safe_retryable_http_err
 
 @pytest.fixture(autouse=True)
 def _load_training_core_plugin(django_db_blocker):
-    """Root security tests do not inherit plugins/training-core/tests fixtures."""
+    """根级安全测试不继承插件目录夹具，需在此自行启用 training-core 插件。"""
     with django_db_blocker.unblock():
         import yaml
         from src.apps.plugin.core.manager import plugin_manager
@@ -180,6 +185,14 @@ def _load_training_core_plugin(django_db_blocker):
 
 
 def _bootstrap_super_admin(username: str):
+    """创建或复用超级管理员用户并签发访问令牌。
+
+    Args:
+        username: 用户名。
+
+    Returns:
+        (User 实例, JWT 访问令牌) 二元组。
+    """
     role, _ = PermissionGroup.objects.get_or_create(
         key='super_admin',
         defaults={'name': 'super_admin', 'builtin': True, 'disable': False},
@@ -207,6 +220,7 @@ def _bootstrap_super_admin(username: str):
 
 
 def _post_json(client: Client, path: str, payload: dict, *, token: str):
+    """以 Bearer 令牌向指定路径发送 JSON POST 请求。"""
     return client.post(
         path,
         data=json.dumps(payload),
@@ -217,6 +231,7 @@ def _post_json(client: Client, path: str, payload: dict, *, token: str):
 
 @pytest.mark.django_db(transaction=True)
 def test_known_foreign_blob_and_manifest_cannot_cross_project_http(monkeypatch):
+    """已知他项目 blob 哈希与跨项目清单对象键均无法在 HTTP 链路越界提交。"""
     import hashlib
     from types import SimpleNamespace
     from src.apps.plugin.core.port_adapters import StoragePortAdapter
@@ -261,7 +276,7 @@ def test_known_foreign_blob_and_manifest_cannot_cross_project_http(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_reserve_dataset_real_pipeline_creates_container_without_version():
-    """POST /datasets/reserve creates a Dataset shell for later upload commit."""
+    """预留接口只创建数据集容器，不产生任何版本记录。"""
     _, token = _bootstrap_super_admin('training-dataset-reserve-sec-1')
     client = Client()
     project_resp = _post_json(
@@ -294,6 +309,7 @@ def test_reserve_dataset_real_pipeline_creates_container_without_version():
 
 @pytest.mark.django_db(transaction=True)
 def test_reserve_dataset_unknown_field_rejected_real_pipeline():
+    """预留接口的未知字段被拒绝，返回 training.unknown_fields。"""
     _, token = _bootstrap_super_admin('training-dataset-reserve-sec-2')
     client = Client()
     project_resp = _post_json(
@@ -319,6 +335,7 @@ def test_reserve_dataset_unknown_field_rejected_real_pipeline():
 
 @pytest.mark.django_db(transaction=True)
 def test_large_directory_upload_is_accepted_and_scoped_real_pipeline(monkeypatch):
+    """大批量目录上传转异步操作，重复请求幂等，且查询与跨项目访问按作用域隔离。"""
     from src.apps.workers.task_queue import TaskQueue
     from uuid import uuid4
     # 权限组成员关系保存会触发 Guard 待办重算入队；bootstrap 必须先完成，
@@ -326,6 +343,7 @@ def test_large_directory_upload_is_accepted_and_scoped_real_pipeline(monkeypatch
     _, token = _bootstrap_super_admin('dataset-operation-http')
     enqueued = []
     def enqueue(*args, **kwargs):
+        """记录入队参数并返回假任务 id，避免真实派发任务。"""
         enqueued.append((args, kwargs))
         return str(uuid4())
     monkeypatch.setattr(TaskQueue, 'enqueue', enqueue)
@@ -385,6 +403,7 @@ def test_large_directory_upload_is_accepted_and_scoped_real_pipeline(monkeypatch
 
 @pytest.mark.django_db(transaction=True)
 def test_batch_chunk_credentials_real_http_scope_types_and_limits(monkeypatch):
+    """批量分块凭据按项目签发，严格校验字段类型与总量上限，配额耗尽返回 409。"""
     from src.apps.plugin.core.port_adapters import StoragePortAdapter
     from src.apps.plugin.ports.storage import PresignedPutResult
     from src.apps.workers.task_queue import TaskQueue
@@ -393,6 +412,7 @@ def test_batch_chunk_credentials_real_http_scope_types_and_limits(monkeypatch):
     monkeypatch.setattr(StoragePortAdapter, 'head_object', lambda *_: None)
     calls = []
     def sign(_self, owner, specs, *, expires_seconds):
+        """按声明的规格批量签发假预签名结果，并记录归属与规格数量。"""
         calls.append((owner, len(specs)))
         return tuple(PresignedPutResult('https://storage.example.test/object', (), (), 1800000000,
             'plugin/' + owner + '/' + spec.key, spec.max_size_bytes, spec.content_type) for spec in specs)
@@ -431,6 +451,7 @@ def test_batch_chunk_credentials_real_http_scope_types_and_limits(monkeypatch):
     assert _post_json(client, endpoint.replace(project, str(other.id)), body, token=outsider_token).status_code == 404
     from src.apps.plugin.ports.storage import StorageQuotaExceededError
     def quota(*_args, **_kwargs):
+        """抛出配额超限异常，验证被映射为 409 冲突。"""
         raise StorageQuotaExceededError('quota')
     monkeypatch.setattr(StoragePortAdapter, 'presigned_put_urls', quota)
     exceeded = _post_json(client, endpoint, body, token=token)

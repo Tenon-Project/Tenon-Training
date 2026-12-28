@@ -44,12 +44,18 @@ _COMPUTE_MODELS = (
 
 
 def _contract_models() -> dict[str, dict[str, object]]:
+    """取得调度器数据库模型的字段契约表。
+
+    Returns:
+        以模型名为键、字段声明字典为值的契约映射。
+    """
     from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS_BY_NAME
 
     return SCHEDULER_DATABASE_MODELS_BY_NAME
 
 
 def test_all_scheduler_models_expose_v3_version_and_idempotency_fields():
+    """校验 13 张既有表与 2 张计算容量表都携带乐观版本号与幂等键字段。"""
     definitions = _contract_models()
 
     assert set(definitions) == set(_MODELS) | set(_COMPUTE_MODELS)
@@ -81,6 +87,7 @@ def test_all_scheduler_models_expose_v3_version_and_idempotency_fields():
 
 
 def test_training_core_0068_is_the_single_migration_materializing_scheduler_tables():
+    """校验 0068 是训练核心链中唯一物化调度器表的迁移，且携带全部模型定义。"""
     from src.apps.plugin.core.database import normalize_database_models
     from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS
 
@@ -142,6 +149,7 @@ def test_gang_secret_invalidation_contract_shape():
 
 
 def test_gang_model_declares_completion_state_and_member_counter():
+    """校验 GangSet 声明完成态与已完成成员计数字段。"""
     fields = _contract_models()["GangSet"]["fields"]
 
     assert ["completed", "completed"] in fields["state"]["choices"]

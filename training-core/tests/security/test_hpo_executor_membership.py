@@ -1,3 +1,5 @@
+"""HPO 启动前置校验：创建者必须先成为项目成员。"""
+
 import uuid
 
 import pytest
@@ -7,6 +9,7 @@ pytestmark = [pytest.mark.security, pytest.mark.django_db(transaction=True)]
 
 
 def test_start_requires_creator_membership_before_approval_and_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """非项目成员启动研究时不触发审批也不产生 trial，成为成员后方可启动。"""
     F.bind_declared_worker_plugin(monkeypatch)
     from backend.services import hpo
     from backend.exceptions import IDORError

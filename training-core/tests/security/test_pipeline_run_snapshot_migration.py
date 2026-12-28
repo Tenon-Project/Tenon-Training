@@ -1,3 +1,5 @@
+"""流水线运行新增定义快照列的迁移兼容性与幂等性校验。"""
+
 from src.tests.plugin_modules import plugin_paths_for
 import ast
 from copy import deepcopy
@@ -12,6 +14,7 @@ pytestmark = [pytest.mark.security, pytest.mark.django_db(transaction=True)]
 
 
 def test_adding_snapshot_column_preserves_old_runs_and_marks_definition_unknown():
+    """新增快照列后旧运行行完整保留，definition_snapshot 为空且不重复建表。"""
     from src.apps.plugin.core.database import _create_dynamic_model, ensure_model_table, normalize_database_models
     from backend.model_definitions import DATABASE_MODELS
 

@@ -1,3 +1,5 @@
+"""流水线校验与创建/更新接口的权限门、载荷校验与零副作用测试。"""
+
 from __future__ import annotations
 
 import uuid
@@ -13,16 +15,20 @@ from training_core_test_security import bootstrap_plain_user, bootstrap_super_ad
 
 @pytest.fixture(autouse=True)
 def _bind_declared_data_runtime(monkeypatch):
+    """把两套后端模块的插件入口替换为暴露声明数据 ctx 的假插件。"""
     canonical = importlib.import_module('plugins.training-core.backend')
     backend = importlib.import_module('backend')
     live = canonical._get_plugin() or backend._get_plugin()
     declared = F.bind_declared_data_context(F.bind_sdk_context(F.DeclaredWorkerPlugin()))
 
     class DeclaredDataPorts:
+        """把声明数据 ctx 与真实插件其余能力组合在一起的适配器。"""
+
         ctx = SimpleNamespace(data=declared.ctx.data)
         context = ctx
 
         def __getattr__(self, name):
+            """未覆写的属性一律转发给真实插件实例。"""
             return getattr(live, name)
 
     plugin = DeclaredDataPorts()
@@ -31,6 +37,11 @@ def _bind_declared_data_runtime(monkeypatch):
 
 
 def _setup():
+    """准备两个项目、对应流水线与三类权限层级的用户。
+
+    Returns:
+        (测试客户端, 管理员令牌, 只读令牌, 无权限令牌, 流水线 ID 列表) 五元组。
+    """
     admin, admin_token = bootstrap_super_admin('pipeline-validation-http-admin')
     reader, reader_token = bootstrap_plain_user('pipeline-validation-http-reader')
     denied, denied_token = bootstrap_plain_user('pipeline-validation-http-denied')
@@ -53,6 +64,11 @@ def _setup():
 
 
 def _snapshot():
+    """采集流水线相关表的当前全量行，用于断言零副作用。
+
+    Returns:
+        以表名为键、行字典列表为值的快照映射。
+    """
     return {
         name: list(F.get_model(name).objects.order_by('id').values())
         for name in ('Pipeline', 'PipelineStep', 'PipelineEdge', 'PipelineConditional', 'JobOutboxEvent', 'TrainingUnifiedTimelineEvent')
@@ -61,6 +77,7 @@ def _snapshot():
 
 @pytest.mark.django_db(transaction=True)
 def test_pipeline_cross_project_denials_use_error_envelope_without_writes():
+    """跨项目访问流水线读写与血缘端点统一返回 IDOR 错误信封且不产生写入。"""
     client, _, _, _, pipelines = _setup()
     attacker, token = bootstrap_plain_user('pipeline-cross-project-envelope')
     grant_permissions(attacker, ('plugin.training-core.pipeline.read', 'plugin.training-core.pipeline.write', 'plugin.training-core.pipeline.run'))
@@ -84,6 +101,7 @@ def test_pipeline_cross_project_denials_use_error_envelope_without_writes():
 
 @pytest.mark.django_db(transaction=True)
 def test_pipeline_validation_roles_scope_and_no_persistence():
+    """校验接口区分管理员与只读权限、拒绝跨项目 ID，且不落库。"""
     client, admin, reader, denied, pipelines = _setup()
     path = f'/api/plugins/training-core/pipelines/{pipelines[0]}/validate'
     before = _snapshot()
@@ -117,6 +135,7 @@ def test_pipeline_validation_roles_scope_and_no_persistence():
 
 @pytest.mark.django_db(transaction=True)
 def test_pipeline_validation_rejects_malformed_drafts_without_writes():
+    """畸形的名称、步骤、边与未知字段一律 400 且不产生写入。"""
     client, admin, _, _, pipelines = _setup()
     path = f'/api/plugins/training-core/pipelines/{pipelines[0]}/validate'
     before = _snapshot()
@@ -138,6 +157,7 @@ def test_pipeline_validation_rejects_malformed_drafts_without_writes():
 
 @pytest.mark.django_db(transaction=True)
 def test_pipeline_artifact_bindings_validate_without_saving_or_dispatching():
+    """产物绑定校验依赖关系与路径安全，全程不落库、不派发任务。"""
     client, admin, reader, denied, pipelines = _setup()
     base = f'/api/plugins/training-core/pipelines/{pipelines[0]}'
     validate = f'{base}/validate'
@@ -152,6 +172,7 @@ def test_pipeline_artifact_bindings_validate_without_saving_or_dispatching():
     binding = {'from_step_key': 'train', 'output_name': 'best-weights', 'path': 'weights/best.pt'}
 
     def draft(*, inputs=(binding,), outputs=(output,), dependency=True):
+        """构造含两个步骤与可选依赖边的流水线草稿。"""
         return {
             'steps': [
                 {'step_key': 'train', 'job_spec_json': {**spec, 'outputs': list(outputs)}},
@@ -213,6 +234,7 @@ def test_pipeline_artifact_bindings_validate_without_saving_or_dispatching():
 
 @pytest.mark.django_db(transaction=True)
 def test_pipeline_create_update_reject_malformed_payloads_without_writes():
+    """流水线创建与更新的畸形载荷一律 400 且不产生写入。"""
     client, admin, _, _, pipelines = _setup()
     project = post_json(client, '/api/plugins/training-core/projects/create',
                         {'name': 'validation-http-create', 'pool_total_gpu_hours': 0}, token=admin)
@@ -241,6 +263,7 @@ def test_pipeline_create_update_reject_malformed_payloads_without_writes():
 
 @pytest.mark.django_db(transaction=True)
 def test_conditional_edge_priority_type_errors_return_400():
+    """条件边的优先级只接受整数，字符串、None 与布尔一律 400。"""
     client, admin, _, _, pipelines = _setup()
     pipeline_id = pipelines[0]
     update = post_json(client, f'/api/plugins/training-core/pipelines/{pipeline_id}/update',

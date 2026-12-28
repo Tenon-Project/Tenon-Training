@@ -1,3 +1,5 @@
+"""Gang 执行成员注册、网络上报与资源绑定的持久化与权限校验。"""
+
 from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
@@ -10,6 +12,7 @@ import training_core_test_factories as F
 @pytest.mark.security
 @pytest.mark.django_db(transaction=True)
 def test_gang_member_registration_is_durable_and_bound_to_the_selected_node(monkeypatch):
+    """成员注册限定调度调用方与已选节点，重复注册幂等且资源绑定唯一。"""
     import backend
     from backend.exceptions import Conflict, Forbidden, ValidationError
     from backend.repositories.job_queries import JobQueryRepository
@@ -38,6 +41,7 @@ def test_gang_member_registration_is_durable_and_bound_to_the_selected_node(monk
     leases = []
 
     def issue(**request):
+        """记录签发请求并返回递增的租约引用。"""
         leases.append(request)
         return SimpleNamespace(reference=f"lease-{len(leases)}")
 

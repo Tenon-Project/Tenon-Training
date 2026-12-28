@@ -1,3 +1,5 @@
+"""数据集 Schema 治理接口的权限门与字段契约校验。"""
+
 import uuid
 import pytest
 from django.test import Client
@@ -6,6 +8,11 @@ from training_core_test_security import bootstrap_plain_user, grant_permissions,
 
 
 def setup_schema_http(monkeypatch):
+    """准备不同权限层级的用户、项目、两个数据集版本与对应请求地址。
+
+    Returns:
+        (Client, 治理读写令牌, 只读令牌, 无权限令牌, 目标 URL, 错误版本 URL) 六元组。
+    """
     F.bind_declared_worker_plugin(monkeypatch)
     owner, token = bootstrap_plain_user('schema-http-owner')
     reader, reader_token = bootstrap_plain_user('schema-http-reader')
@@ -24,6 +31,7 @@ def setup_schema_http(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_schema_http_scope_permissions_and_saved_contract(monkeypatch):
+    """读写权限分层生效、重复写入幂等并落审计，跨版本 ID 一律 404。"""
     client, token, reader, denied, url, wrong = setup_schema_http(monkeypatch)
     assert get_with_token(client,url,token=token).json()['data'] is None
     payload = {'fields_json':[{'name':'image_path','type':'string','nullable':False}]}
@@ -47,6 +55,7 @@ def test_schema_http_scope_permissions_and_saved_contract(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_schema_http_rejects_bad_field_types_and_unknown_fields(monkeypatch):
+    """字段名、类型、可空性与未知字段的非法取值全部 400 且不落库。"""
     client, token, _, _, url, _ = setup_schema_http(monkeypatch)
     for fields in (
         [{'name':3,'type':'string','nullable':False}],

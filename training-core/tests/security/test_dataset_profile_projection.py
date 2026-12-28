@@ -1,3 +1,5 @@
+"""数据集画像列表投影的字段契约与样本数透出校验。"""
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ from training_core_test_security import bootstrap_super_admin, get_with_token
 
 
 def test_selected_profile_id_comes_from_record_key(monkeypatch):
+    """行主键取自 RecordKey 而非字段字典，select 只请求非主键列。"""
     from backend.services import dataset as service
     record = RecordDTO(RecordKey('94802e79-a693-4351-9603-b4a8975eaca1'),
                        {'dataset_version_id': 'version', 'summary_json': {'sample_count': 7}, 'created_at': None})
@@ -26,6 +29,7 @@ def test_selected_profile_id_comes_from_record_key(monkeypatch):
 
 @pytest.mark.parametrize('fields', [{}, {'summary_json': {}, 'unexpected': 'private'}, {'id': 'forged', 'summary_json': {}}])
 def test_selected_projection_still_rejects_missing_or_extra_fields(monkeypatch, fields):
+    """投影字段缺失或含多余字段时拒绝，防止未声明数据混入响应。"""
     from backend.services import dataset as service
     from backend.exceptions import ValidationError
     repository = Mock()
@@ -37,6 +41,7 @@ def test_selected_projection_still_rejects_missing_or_extra_fields(monkeypatch, 
 
 @pytest.mark.django_db(transaction=True)
 def test_version_http_with_completed_profile_returns_true_sample_count(monkeypatch):
+    """已完成画像时版本列表 HTTP 透出真实样本数与数据集 ID。"""
     F.bind_declared_worker_plugin(monkeypatch)
     user, token = bootstrap_super_admin(username='profile-projection-http')
     F.make_user_pool(user_id=user.id, total=None)

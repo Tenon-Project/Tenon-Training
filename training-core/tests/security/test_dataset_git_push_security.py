@@ -100,10 +100,14 @@ def test_git_prepare_returns_no_s3_fields_and_rejects_bad_versions(monkeypatch):
     )
 
     class FakePlugin:
+        """记录签发调用参数并返回固定推送凭据的桩插件。"""
+
         def __init__(self):
+            """初始化签发调用的记录容器。"""
             self.calls = []
 
         def host_git_push_issue(self, **kwargs):
+            """记录一次签发请求的参数并返回短期推送凭据。"""
             self.calls.append(dict(kwargs))
             return {
                 "path": f"/git/datasets/{v1.dataset_id}/v2.git",
@@ -185,7 +189,10 @@ def test_git_status_and_commit_use_receipt_and_enforce_project_scope(monkeypatch
     sha256 = "e" * 64
 
     class FakePlugin:
+        """返回已上传回执并桩化对象元信息与审计写入的插件。"""
+
         def host_git_push_status(self, **kwargs):
+            """返回 uploaded 状态及携带对象 key 与摘要的推送回执。"""
             return {
                 "state": "uploaded",
                 "expires_at": 1760000000,
@@ -201,10 +208,12 @@ def test_git_status_and_commit_use_receipt_and_enforce_project_scope(monkeypatch
             }
 
         def host_storage_head(self, key):
+            """断言只查询回执声明的对象 key，并返回固定大小元信息。"""
             assert key == object_key
             return type("Meta", (), {"size_bytes": 64})()
 
         def write_audit(self, *args, **kwargs):
+            """吞掉审计写入，避免测试依赖真实审计链路。"""
             return None
 
     import backend as training_backend
@@ -295,7 +304,10 @@ def test_git_commit_rejects_missing_or_mismatched_receipt(monkeypatch):
     actor = ActorContext(owner.id, owner.userName, True)
 
     class MissingPlugin:
+        """返回空回执的桩插件，用于模拟尚未收到推送。"""
+
         def host_git_push_status(self, **kwargs):
+            """返回 state=none 且回执为空的状态。"""
             return {"state": "none", "expires_at": 0, "received_bytes": 0, "receipt": None}
 
     import backend as training_backend
@@ -311,7 +323,10 @@ def test_git_commit_rejects_missing_or_mismatched_receipt(monkeypatch):
         )
 
     class MismatchPlugin(MissingPlugin):
+        """回执对象 key 指向别的版本路径的桩插件。"""
+
         def host_git_push_status(self, **kwargs):
+            """返回指向其他 bundle 路径的回执，制造 key 不匹配。"""
             return {
                 "state": "uploaded",
                 "expires_at": 0,
@@ -337,13 +352,17 @@ def test_git_commit_rejects_missing_or_mismatched_receipt(monkeypatch):
         )
 
     class SizeMismatchPlugin(MismatchPlugin):
+        """对象 key 正确但大小与回执不一致的桩插件。"""
+
         def host_git_push_status(self, **kwargs):
+            """把回执对象 key 改回预期值，仅保留大小不一致。"""
             payload = super().host_git_push_status(**kwargs)
             payload["receipt"]["relative_object_key"] = expected_key
             payload["receipt"]["size_bytes"] = 10
             return payload
 
         def host_storage_head(self, key):
+            """返回与回执大小不符的对象元信息。"""
             return type("Meta", (), {"size_bytes": 11})()
 
     monkeypatch.setattr(training_backend, "_get_plugin", lambda: F.bind_sdk_context(SizeMismatchPlugin()))

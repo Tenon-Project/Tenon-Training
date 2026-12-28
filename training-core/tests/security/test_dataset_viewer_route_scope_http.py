@@ -1,3 +1,5 @@
+"""数据集浏览路由的项目-数据集-版本三级绑定校验。"""
+
 import uuid
 import pytest
 from django.test import Client
@@ -7,6 +9,7 @@ from training_core_test_security import bootstrap_plain_user, get_with_token, gr
 
 @pytest.mark.django_db(transaction=True)
 def test_dataset_viewer_routes_bind_project_dataset_and_version(monkeypatch):
+    """三级 ID 任一不匹配即拒绝，权限门与查询参数校验同时生效。"""
     F.bind_declared_worker_plugin(monkeypatch)
     owner, token=bootstrap_plain_user('dataset-viewer-owner')
     outsider, outsider_token=bootstrap_plain_user('dataset-viewer-outsider')

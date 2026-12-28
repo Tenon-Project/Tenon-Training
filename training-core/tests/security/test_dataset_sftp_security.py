@@ -36,6 +36,7 @@ def test_sftp_prepare_rejects_non_member_before_host_call(project_dataset, monke
     calls: list[str] = []
 
     def issue(prefix: str, **_kwargs: object) -> dict[str, object]:
+        """记录被调用的前缀，用于断言宿主能力没有被触发。"""
         calls.append(prefix)
         return {}
 
@@ -54,7 +55,10 @@ def test_sftp_prepare_maps_unavailable_and_permission_errors(project_dataset, mo
     owner, project_id, dataset_id = project_dataset
 
     class UnavailablePlugin:
+        """模拟宿主 SFTP 能力暂不可用的桩插件。"""
+
         def host_sftp_issue_upload(self, prefix, **kwargs):
+            """抛出插件不可用错误，验证被映射为上游不可用。"""
             raise PluginUnavailableError('SFTP 上传暂不可用')
 
     unavailable_plugin = UnavailablePlugin()
@@ -65,7 +69,10 @@ def test_sftp_prepare_maps_unavailable_and_permission_errors(project_dataset, mo
     assert unavailable.value.code == 'training.sftp_unavailable'
 
     class ForbiddenPlugin:
+        """模拟宿主上传能力未授权的桩插件。"""
+
         def host_sftp_issue_upload(self, prefix, **kwargs):
+            """抛出插件权限错误，验证被映射为需审批的拒绝。"""
             raise PluginPermissionError('host.sftp.upload 未授权')
 
     forbidden_plugin = ForbiddenPlugin()
@@ -80,7 +87,10 @@ def test_sftp_status_requires_project_membership(project_dataset, monkeypatch):
     _owner, project_id, _dataset_id = project_dataset
 
     class FakePlugin:
+        """始终报告 SFTP 可用的桩插件。"""
+
         def host_sftp_status(self, *, public_host=''):
+            """返回可用状态，用于验证成员校验先于宿主调用。"""
             return {'available': True}
 
     fake = FakePlugin()

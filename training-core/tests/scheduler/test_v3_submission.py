@@ -1,3 +1,10 @@
+"""校验 v3 提交投影的幂等性、优先级回填与强类型事件校验。
+
+投影入口 ``project_submitted_training_job`` 要求事件对象在构造时即完成类型与
+取值校验（非法值直接抛 ValueError），落库时按 job_id 幂等：首次创建条目、
+重放更新优先级，非 queued 状态的任务则完全忽略且不产生任何写入。
+"""
+
 from __future__ import annotations
 
 import pytest
@@ -9,6 +16,11 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明了分配守卫与队列条目模型的插件沙箱宿主。
+
+    Returns:
+        已注册 QueueEntry 模型声明的沙箱宿主实例。
+    """
     fields = {
         "id": "uuid",
         "job_id": "str",
@@ -57,6 +69,7 @@ def _host() -> FakeHost:
 
 
 def test_v3_submission_projection_is_idempotent_and_backfills_priority() -> None:
+    """校验重复提交同一任务命中同一条目并回填最新优先级，且不产生第二条等待记录。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.submission_v3 import (
         SubmittedTrainingJob,
@@ -83,6 +96,7 @@ def test_v3_submission_projection_is_idempotent_and_backfills_priority() -> None
 
 
 def test_v3_submission_projection_ignores_nonqueued_job_without_writing() -> None:
+    """校验非 queued 状态的任务被忽略，投影不返回条目也不写入队列。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.submission_v3 import (
         SubmittedTrainingJob,
@@ -118,6 +132,7 @@ def test_v3_submission_requires_a_typed_validated_event(
     state: str,
     message: str,
 ) -> None:
+    """校验构造提交事件时对空值、前后空格、错误类型与非法状态值的拒绝。"""
     from backend.scheduler.services.submission_v3 import SubmittedTrainingJob
 
     with pytest.raises(ValueError, match=message):

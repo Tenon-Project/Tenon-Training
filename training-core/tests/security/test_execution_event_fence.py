@@ -7,6 +7,7 @@ import training_core_test_factories as F
 @pytest.mark.parametrize('state', ['running', 'completed', 'failed'])
 @pytest.mark.parametrize('handle,kind', [('old-execution', 'docker'), ('current-execution', 'venv')])
 def test_stale_execution_receipt_has_no_state_or_outbox_side_effect(monkeypatch, state, handle, kind):
+    """执行句柄不匹配的迟到回执被拒绝，且不改动任务状态或产生 outbox 事件。"""
     F.bind_declared_worker_plugin(monkeypatch)
     from backend.services.job_query import api_job_update_state
     from backend.exceptions import ValidationError
@@ -31,6 +32,7 @@ def test_stale_execution_receipt_has_no_state_or_outbox_side_effect(monkeypatch,
 
 @pytest.mark.django_db(transaction=True)
 def test_scheduler_can_clear_previous_execution_only_when_requeueing(monkeypatch):
+    """只有调度器在重新入队时可清空上一次执行句柄，其他调用方与后续失败回执均被拒。"""
     F.bind_declared_worker_plugin(monkeypatch)
     from backend.services.job_query import api_job_update_state
     from backend.exceptions import ValidationError

@@ -1,3 +1,5 @@
+"""任务日志流票据接口的输入校验、权限门与流标识契约测试。"""
+
 from __future__ import annotations
 
 import json

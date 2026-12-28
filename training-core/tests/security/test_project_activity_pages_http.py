@@ -250,6 +250,7 @@ def test_job_experiment_names_drops_missing_or_foreign_project_experiment() -> N
 
 
 def test_project_job_list_dataset_refs_are_exact_and_permission_gated() -> None:
+    """任务列表的数据集引用精确解析且按 dataset.read 门控，跨项目引用降级为空。"""
     owner, root = bootstrap_super_admin('overview-dataset-owner')
     member, token = bootstrap_plain_user('overview-dataset-member')
     limited, limited_token = bootstrap_plain_user('overview-dataset-limited')
@@ -265,7 +266,7 @@ def test_project_job_list_dataset_refs_are_exact_and_permission_gated() -> None:
     env = F.make_env_preset_version(project_id=project.id, created_by_id=owner.id)
     version = F.make_dataset_version(project_id=project.id, created_by_id=owner.id, version='v2')
     foreign_version = F.make_dataset_version(project_id=foreign.id, created_by_id=owner.id, version='v9')
-    # Explicitly seed a stale/cross-project historical ref to ensure it cannot become a link.
+    # 显式植入陈旧/跨项目的历史引用，确保它不会成为可用链接。
     job = F.get_model('TrainingJob').objects.create(
         id=uuid.uuid4(), experiment_id=experiment.id, project_id=project.id,
         submitted_by_user_id=owner.id, env_preset_version_id=env.id, entrypoint='train.py',

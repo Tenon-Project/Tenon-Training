@@ -1,3 +1,10 @@
+"""校验 v3 在线巡检 worker 对空数据的短路行为与载荷严格校验。
+
+四个扫描 handler 在声明数据为空时必须返回全零统计，且不得触发任何插件 API
+调用、事件发布或遥测查询；同时拒绝隐式类型转换（如 ``{"limit": True}``）与
+未知参数，防止调度载荷被宽松解析。
+"""
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -14,6 +21,7 @@ pytestmark = pytest.mark.unit
 
 
 def test_v3_live_workers_skip_external_ports_for_empty_declared_data() -> None:
+    """校验数据为空时四个巡检 handler 返回零统计且不触碰任何外部端口。"""
     from backend.scheduler.services.workers_live_v3 import (
         scan_allocation_leaks_handler_v3,
         scan_low_gpu_utilization_handler_v3,
@@ -23,6 +31,7 @@ def test_v3_live_workers_skip_external_ports_for_empty_declared_data() -> None:
 
     external: list[str] = []
     def plugin(host):
+        """构造只记录外部副作用的假插件，ctx 绑定到给定的宿主夹具。"""
         return SimpleNamespace(
             ctx=host.context(),
             call_plugin_api=lambda *_args, **_kwargs: external.append("api"),
@@ -67,6 +76,7 @@ def test_v3_live_workers_reject_coercive_or_unknown_payloads(
     handler_name: str,
     payload: dict[str, object],
 ) -> None:
+    """校验巡检 handler 拒绝对载荷做隐式类型转换与未知参数。"""
     import backend.scheduler.services.workers_live_v3 as workers
 
     host, _repository_instance = _repository()

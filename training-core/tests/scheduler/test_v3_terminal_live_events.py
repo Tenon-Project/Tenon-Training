@@ -1,3 +1,10 @@
+"""调度器终态与实时执行事件的端到端语义校验。
+
+覆盖 Runner 执行态变化事件与训练任务取消事件在调度侧的处理契约：字段白名单、
+runner_kind 与发布方一致性、幂等重放、延迟重放、GPU 分配释放与预算结算，以及
+Gang 成员事实去重与 rendezvous 端口/Secret 清理。
+"""
+
 from __future__ import annotations
 from src.tests.plugin_modules import plugin_paths_for
 
@@ -17,6 +24,7 @@ pytestmark = pytest.mark.unit
 
 @pytest.mark.parametrize('kind', (None, 'docker', 'venv'))
 def test_running_event_never_clears_persisted_runner_kind(kind):
+    """running 事件不得清空已持久化的 runner_kind（含事件未携带该字段的情况）。"""
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
 
     calls = []
@@ -31,6 +39,7 @@ def test_running_event_never_clears_persisted_runner_kind(kind):
 
 @pytest.mark.parametrize('kind', ('', 'shell', True, {}))
 def test_invalid_runner_kind_is_rejected_before_core_write(kind):
+    """非法 runner_kind 必须在写核心之前被拒绝，不产生任何核心调用。"""
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
 
     calls = []
@@ -41,6 +50,7 @@ def test_invalid_runner_kind_is_rejected_before_core_write(kind):
 
 
 def test_runner_event_kind_must_match_trusted_publisher():
+    """事件声明的 runner_kind 必须与来源插件身份一致，防伪造发布方。"""
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
 
     calls = []
@@ -58,9 +68,11 @@ def test_running_before_dispatch_commit_is_deferred_and_retried() -> None:
     tasks: list[dict[str, object]] = []
 
     def call_plugin_api(plugin_id: str, api_name: str, **kwargs):
+        """任何跨插件 API 调用都视为非法状态迁移并抛错。"""
         raise RuntimeError("非法状态迁移：allocating → running")
 
     def enqueue_task(queue, task_type, payload, **kwargs):
+        """记录入队的队列、任务类型与载荷，返回假任务 id。"""
         tasks.append({"queue": queue, "task_type": task_type, "payload": payload, **kwargs})
         return "task-1"
 
@@ -86,7 +98,18 @@ def test_running_before_dispatch_commit_is_deferred_and_retried() -> None:
 
 
 def _plugin(host, calls, events):
+    """构造记录核心调用与事件发布的假插件对象。
+
+    Args:
+        host: 提供插件上下文的沙箱宿主。
+        calls: 收集 (插件 ID, API 名, 关键字参数) 的列表。
+        events: 收集 (事件名, 载荷) 的列表。
+
+    Returns:
+        仅暴露调度侧所需端口的插件命名空间对象。
+    """
     def call_plugin_api(plugin_id: str, api_name: str, **kwargs):
+        """记录跨插件 API 调用参数并返回成功结果。"""
         calls.append((plugin_id, api_name, kwargs))
         return {"ok": True}
 
@@ -110,6 +133,7 @@ def _core_seam(calls=None, responses=None, failure=None, record_except=()):
     previous = scheduler_package.call_training_core
 
     def call_training_core(api_name, payload=None, **kwargs):
+        """按注入的失败与响应表桩化 training-core 调用。"""
         if failure is not None:
             raise failure
         if responses is not None and api_name in responses:
@@ -128,6 +152,7 @@ def _core_seam(calls=None, responses=None, failure=None, record_except=()):
 
 
 def test_v3_terminal_live_event_settles_from_local_allocations_then_releases() -> None:
+    """终态 completed 事件按本地 GPU 分配结算预算并释放全部分配。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
 
@@ -168,6 +193,7 @@ def test_v3_terminal_live_event_settles_from_local_allocations_then_releases() -
 
 
 def test_v3_waiting_cancel_event_replays_the_same_idempotent_settlement_intent() -> None:
+    """等待态取消事件重放时使用同一幂等令牌，结算意图不会重复。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.terminal_events_v3 import handle_training_job_cancelled_v3
 
@@ -203,6 +229,7 @@ def test_v3_waiting_cancel_event_replays_the_same_idempotent_settlement_intent()
 
 
 def test_v3_cancel_event_rejects_non_cancelled_producer_state() -> None:
+    """取消事件的生产方状态非 cancelled 时必须被拒绝。"""
     from backend.scheduler.services.terminal_events_v3 import handle_training_job_cancelled_v3
 
     plugin = _plugin(_host(), [], [])
@@ -216,6 +243,7 @@ def test_v3_cancel_event_rejects_non_cancelled_producer_state() -> None:
 
 
 def test_v3_terminal_cancel_replay_converges_when_queue_entry_is_absent() -> None:
+    """队列条目已不存在时终态取消重放收敛为 already_absent，不触碰核心与事件。"""
     from backend.scheduler.services.terminal_events_v3 import handle_training_job_cancelled_v3
 
     host = _host()
@@ -244,6 +272,7 @@ def test_v3_terminal_cancel_replay_converges_when_queue_entry_is_absent() -> Non
 
 
 def test_v3_cancel_request_still_rejects_missing_queue_entry() -> None:
+    """运行中任务的取消请求在队列条目缺失时必须报错，不静默丢弃。"""
     from backend.scheduler.services.terminal_events_v3 import handle_training_job_cancelled_v3
 
     with pytest.raises(LookupError, match="队列条目不存在"):
@@ -261,6 +290,7 @@ def test_v3_cancel_request_still_rejects_missing_queue_entry() -> None:
 
 
 def test_v3_terminal_live_event_rejects_unknown_fields_before_data_access() -> None:
+    """终态事件出现未知字段时在触达数据层之前被拒绝。"""
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
 
     host = _host()
@@ -274,6 +304,7 @@ def test_v3_terminal_live_event_rejects_unknown_fields_before_data_access() -> N
 
 
 def test_v3_gang_running_events_are_deduplicated_by_persisted_member_facts() -> None:
+    """Gang 成员的 running 事件按持久化成员事实去重，末位成员就绪后才推进整体状态。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
     from test_v3_device_repository import _gang_member_fact_host
@@ -365,6 +396,7 @@ def test_v3_gang_running_events_are_deduplicated_by_persisted_member_facts() -> 
 
 
 def test_v3_gang_cancel_replays_port_and_secret_cleanup_after_state_commit(monkeypatch) -> None:
+    """Gang 取消在状态提交后重放端口租约与 Secret 清理，注入失败后重放仍收敛。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.terminal_events_v3 import handle_training_job_cancelled_v3
     from test_v3_device_repository import _gang_cleanup_host, _rendezvous_port_lease_host
@@ -394,6 +426,7 @@ def test_v3_gang_cancel_replays_port_and_secret_cleanup_after_state_commit(monke
     secret_releases: list[str] = []
 
     def release_secret(_plugin, _repository, *, gang_id, released_at):
+        """记录密钥释放调用，并在首次调用时注入删除失败。"""
         secret_releases.append(gang_id)
         if len(secret_releases) == 1:
             raise RuntimeError("injected Host Secret deletion failure")

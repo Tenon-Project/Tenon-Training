@@ -1,4 +1,4 @@
-"""HPO real HTTP routing, validation, state, and project-isolation tests."""
+"""HPO 真实 HTTP 路由的参数校验、状态机与项目隔离测试。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,14 @@ from training_core_test_security import bootstrap_plain_user, get_with_token, gr
 
 
 def _bind_runtime(monkeypatch: pytest.MonkeyPatch):
+    """把 HPO 服务与控制器绑定到声明数据上下文的 worker 插件。
+
+    Args:
+        monkeypatch: pytest 打桩夹具。
+
+    Returns:
+        已绑定的 worker 插件实例。
+    """
     plugin = F.bind_declared_data_context(F.bind_sdk_context(F.DeclaredWorkerPlugin()))
     service = importlib.import_module('plugins.training-core.backend.services.hpo')
     controller = importlib.import_module('plugins.training-core.backend.services.hpo_controller')
@@ -24,6 +32,7 @@ def _bind_runtime(monkeypatch: pytest.MonkeyPatch):
 def test_hpo_routes_validate_state_and_enforce_project_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """未知字段与错误类型 400，跨项目访问 403/404，状态迁移按序生效。"""
     owner, owner_token = bootstrap_plain_user('hpo-http-owner')
     outsider, outsider_token = bootstrap_plain_user('hpo-http-outsider')
     no_permission, no_permission_token = bootstrap_plain_user('hpo-http-no-permission')

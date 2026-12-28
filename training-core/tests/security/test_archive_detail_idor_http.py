@@ -21,6 +21,11 @@ from training_core_test_security import bootstrap_plain_user, get_with_token, gr
 
 @pytest.fixture(autouse=True)
 def _bind_declared_data_runtime(monkeypatch: pytest.MonkeyPatch):
+    """把宿主插件运行器替换为暴露声明数据 ctx 的假插件。
+
+    Yields:
+        供视图取用的插件对象，其 ``ctx.data`` 走读取真实数据库的声明数据网关。
+    """
     # 与 test_drf_pipeline.py 同一绑定方式：向宿主插件运行器暴露声明数据 ctx，
     # 使视图内 `get_context().data` 走读取真实 DB 的声明网关。
     canonical_backend = importlib.import_module('plugins.training-core.backend')
@@ -31,10 +36,13 @@ def _bind_declared_data_runtime(monkeypatch: pytest.MonkeyPatch):
     )
 
     class _DeclaredDataLivePorts:
+        """把声明数据 ctx 与真实插件其余能力组合在一起的适配器。"""
+
         ctx = SimpleNamespace(data=declared.ctx.data)
         context = ctx
 
         def __getattr__(self, name):
+            """未覆写的属性一律转发给真实插件实例。"""
             return getattr(live_plugin, name)
 
     plugin = _DeclaredDataLivePorts()
@@ -44,6 +52,16 @@ def _bind_declared_data_runtime(monkeypatch: pytest.MonkeyPatch):
 
 
 def _make_archive(project_id: uuid.UUID, experiment_id: uuid.UUID, job_id: uuid.UUID) -> object:
+    """在指定项目与实验下创建一条实验归档记录。
+
+    Args:
+        project_id: 归档归属的项目 ID。
+        experiment_id: 关联的实验 ID。
+        job_id: 产生该归档的训练任务 ID。
+
+    Returns:
+        新建的 ExperimentArchive 实例。
+    """
     ExperimentArchive = F.get_model('ExperimentArchive')
     return ExperimentArchive.objects.create(
         id=uuid.uuid4(),

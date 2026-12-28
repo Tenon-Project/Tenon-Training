@@ -28,10 +28,23 @@ class _CodeDeliveryStoragePlugin:
     """记录真实 HTTP 路由调用的受控对象存储与队列端口替身。"""
 
     def __init__(self) -> None:
+        """初始化待执行任务记录与内存对象存储。"""
         self.enqueued: list[tuple[str, str, dict[str, object], str]] = []
         self.objects: dict[str, bytes] = {}
 
     def host_storage_read(self, key: str, *, max_bytes: int | None = None) -> bytes:
+        """按对象键读取内存中的对象内容，超过读取上限时报错。
+
+        Args:
+            key: 对象存储键。
+            max_bytes: 允许的最大读取字节数，None 表示不限。
+
+        Returns:
+            对象的字节内容。
+
+        Raises:
+            ValueError: 对象长度超过 ``max_bytes``。
+        """
         value = self.objects[key]
         if max_bytes is not None and len(value) > max_bytes:
             raise ValueError('object exceeds read limit')
@@ -97,6 +110,7 @@ def _runtime_code_delivery_service() -> object:
 
 @pytest.mark.django_db(transaction=True)
 def test_internal_code_copy_has_no_public_routes():
+    """内部代码拷贝能力不对外暴露路由，猜测路径一律 404。"""
     owner, token = bootstrap_plain_user(username='code-internal-only')
     _grant_permissions(owner, ('plugin.training-core.project.read', 'plugin.training-core.job.submit'))
     client = Client()

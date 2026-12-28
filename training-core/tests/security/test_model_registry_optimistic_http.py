@@ -12,6 +12,11 @@ from training_core_test_security import bootstrap_plain_user, get_with_token, gr
 
 @pytest.fixture(autouse=True)
 def _bind_model_registry_declared_data(monkeypatch: pytest.MonkeyPatch):
+    """把模型注册服务绑定到声明数据 worker 插件并接入审批客户端。
+
+    Returns:
+        已绑定的 worker 插件实例。
+    """
     plugin = F.bind_declared_worker_plugin(monkeypatch)
     from training_core_approval_fixtures import bind_review_client
     bind_review_client(plugin.ctx)

@@ -1,9 +1,12 @@
+"""Runner 日志续传偏移必须绑定 runner 类型与当前执行句柄。"""
+
 import pytest
 import training_core_test_factories as F
 
 
 @pytest.mark.django_db(transaction=True)
 def test_log_resume_offsets_are_bound_to_runner_kind_and_execution(monkeypatch):
+    """偏移只按当前执行句柄累计，换执行或跨 runner 类型即拒绝。"""
     F.bind_declared_worker_plugin(monkeypatch)
     from backend.services import log_ingest
     from backend.exceptions import IDORError

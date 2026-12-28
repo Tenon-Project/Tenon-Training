@@ -1,3 +1,9 @@
+"""单条队列条目调度 tick 的契约冻结、伪造拒绝与回滚校验。
+
+覆盖派发候选查询的冻结与上界、权威任务与 Runner 选择的精确类型契约、派发意图
+的构造与重放、ack 的严格复核与幂等，以及宿主返回被篡改时全量写入的回滚行为。
+"""
+
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
@@ -13,34 +19,50 @@ pytestmark = pytest.mark.unit
 
 
 class _PageSubclass(PageDTO):
+    """用于伪造分页类型不精确的 PageDTO 子类。"""
+
     __slots__ = ()
 
 
 class _RecordSubclass(RecordDTO):
+    """用于伪造记录类型不精确的 RecordDTO 子类。"""
+
     __slots__ = ()
 
 
 class _RecordKeySubclass(RecordKey):
+    """用于伪造主键类型不精确的 RecordKey 子类。"""
+
     __slots__ = ()
 
 
 class _TextSubclass(str):
+    """用于伪造字符串字段类型不精确的 str 子类。"""
+
     pass
 
 
 class _IntSubclass(int):
+    """用于伪造整数字段类型不精确的 int 子类。"""
+
     pass
 
 
 class _DatetimeSubclass(datetime):
+    """用于伪造时间字段类型不精确的 datetime 子类。"""
+
     pass
 
 
 class _CoercibleAckTimestamp:
+    """记录被调用次数的可强制转换时间戳攻击桩。"""
+
     def __init__(self) -> None:
+        """初始化调用计数。"""
         self.calls = 0
 
     def replace(self) -> datetime:
+        """被调用时累加计数并返回一个合法 UTC 时间。"""
         self.calls += 1
         return datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
@@ -54,6 +76,19 @@ def _forge_record(
     created: object | None = None,
     record_type: type[RecordDTO] = RecordDTO,
 ) -> RecordDTO:
+    """基于既有记录重建一条可指定字段、主键、版本与类型的伪造记录。
+
+    Args:
+        record: 作为基准的原记录。
+        fields: 覆盖的字段字典，None 表示沿用原字段。
+        key: 覆盖的主键，None 表示沿用原主键。
+        version: 覆盖的记录版本。
+        created: 覆盖的 created 标记。
+        record_type: 构造记录所用的类型。
+
+    Returns:
+        新建的 RecordDTO 实例。
+    """
     return record_type(
         key=record.key if key is None else key,
         fields=dict(record.fields) if fields is None else fields,
@@ -72,6 +107,19 @@ def _forge_page(
     page_size: object | None = None,
     page_type: type[PageDTO] = PageDTO,
 ) -> PageDTO:
+    """基于既有分页重建一份可指定记录、总数、页码与类型的伪造分页。
+
+    Args:
+        page: 作为基准的原分页。
+        records: 覆盖的记录元组。
+        total: 覆盖的总条数。
+        page_number: 覆盖的页码。
+        page_size: 覆盖的每页条数。
+        page_type: 构造分页所用的类型。
+
+    Returns:
+        新建的 PageDTO 实例。
+    """
     return tuple.__new__(page_type, (
         page.records if records is None else records,
         page.total if total is None else total,
@@ -81,6 +129,7 @@ def _forge_page(
 
 
 def test_v3_dispatch_candidate_query_is_frozen_ordered_and_bounded() -> None:
+    """派发候选按优先级降序返回且为冻结实例，不可被改写。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_host_with_allocation_relation().context().data)
@@ -109,6 +158,7 @@ def test_v3_dispatch_candidate_query_is_frozen_ordered_and_bounded() -> None:
 def test_v3_dispatch_candidate_query_rejects_invalid_limit_without_data_calls(
     limit: object,
 ) -> None:
+    """非法 limit 在触达数据层之前被拒绝，不产生任何数据调用。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host_with_allocation_relation()
@@ -150,6 +200,7 @@ def test_v3_dispatch_candidate_query_rejects_forged_page_before_processing(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """Host 返回的分页或记录被伪造时，在处理前拒绝且不发起任何写入。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host_with_allocation_relation()
@@ -159,6 +210,7 @@ def test_v3_dispatch_candidate_query_rejects_forged_page_before_processing(
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在 QueueEntry 列表响应上注入指定的畸形分页或记录形状。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "QueueEntry" or operation != "list":
             return result
@@ -257,6 +309,7 @@ def test_v3_dispatch_candidate_dto_rejects_non_exact_or_unsafe_fields(
     field: str,
     value: object,
 ) -> None:
+    """候选 DTO 拒绝不精确类型、含换行文本与非法定型取值。"""
     from backend.scheduler.repositories import SchedulerDataRepository
 
     repository = SchedulerDataRepository(_host_with_allocation_relation().context().data)
@@ -268,6 +321,15 @@ def test_v3_dispatch_candidate_dto_rejects_non_exact_or_unsafe_fields(
 
 
 def _authoritative_job(job_id: str, **changes: object):
+    """构造一份字段合法的权威单节点任务快照。
+
+    Args:
+        job_id: 任务 ID。
+        **changes: 覆盖默认字段的键值。
+
+    Returns:
+        AuthoritativeSingleNodeJob 实例。
+    """
     from backend.scheduler.services.scheduler_tick_v3 import AuthoritativeSingleNodeJob
 
     values: dict[str, object] = {
@@ -288,6 +350,15 @@ def _authoritative_job(job_id: str, **changes: object):
 
 
 def _runner(job_id: str, **changes: object):
+    """构造一份字段合法的 Runner 选择结果。
+
+    Args:
+        job_id: 任务 ID。
+        **changes: 覆盖默认字段的键值。
+
+    Returns:
+        RunnerSelection 实例。
+    """
     from backend.scheduler.services.scheduler_tick_v3 import RunnerSelection
 
     values: dict[str, object] = {
@@ -300,6 +371,14 @@ def _runner(job_id: str, **changes: object):
 
 
 def _waiting_dispatch_fixture(*, device_count: int = 1):
+    """准备一条等待派发条目与指定数量的 GPU 设备快照。
+
+    Args:
+        device_count: 注册的 GPU 设备数量，0 表示无可用容量。
+
+    Returns:
+        (宿主, 仓储, 候选条目) 三元组。
+    """
     from backend.scheduler.repositories import SchedulerDataRepository
 
     host = _host_with_allocation_relation()
@@ -334,6 +413,7 @@ def test_v3_authoritative_single_node_job_rejects_invalid_exact_contract(
     field: str,
     value: object,
 ) -> None:
+    """权威任务快照拒绝非法状态、GPU 规格、节点集合与不精确类型。"""
     with pytest.raises((TypeError, ValueError), match="job|任务|状态|runner|GPU|节点|MIG|在线|单节点"):
         _authoritative_job("job-a", **{field: value})
 
@@ -361,6 +441,7 @@ def test_v3_authoritative_job_rejects_invalid_project_and_job_version(
     field: str,
     value: object,
 ) -> None:
+    """项目 ID 与任务版本号只接受严格定型的合法取值。"""
     changes: dict[str, object] = {
         "project_id": "project-a",
         "job_version": 41,
@@ -371,6 +452,7 @@ def test_v3_authoritative_job_rejects_invalid_project_and_job_version(
 
 
 def test_v3_authoritative_project_and_job_version_propagate_to_intent() -> None:
+    """权威任务的项目与版本透传到派发意图，且与条目版本相互独立。"""
     from backend.scheduler.services.scheduler_tick_v3 import (
         AuthoritativeSingleNodeJob,
         prepare_single_entry_dispatch,
@@ -384,6 +466,7 @@ def test_v3_authoritative_project_and_job_version_propagate_to_intent() -> None:
     )
 
     def resolve_runner(job):
+        """断言收到的是重新构造的权威任务，再返回选定的 runner。"""
         assert type(job) is AuthoritativeSingleNodeJob
         assert job is not raw_job
         assert (job.project_id, job.job_version) == ("project-a", 41)
@@ -427,6 +510,7 @@ def test_v3_authoritative_project_and_job_version_propagate_to_intent() -> None:
 def test_v3_dispatch_intent_rejects_non_exact_non_utc_transition_time(
     value: object,
 ) -> None:
+    """派发意图的状态迁移时间只接受精确的 UTC datetime。"""
     _host, _repository, intent = _prepared_intent()
 
     with pytest.raises((TypeError, ValueError), match="UTC|transition|时间"):
@@ -434,6 +518,7 @@ def test_v3_dispatch_intent_rejects_non_exact_non_utc_transition_time(
 
 
 def test_v3_ack_revalidates_mutated_transition_time_before_data_calls() -> None:
+    """ack 前重新校验被篡改的迁移时间，不合法时不触达数据层。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     host, repository, intent = _prepared_intent()
@@ -450,6 +535,7 @@ def test_v3_ack_revalidates_mutated_transition_time_before_data_calls() -> None:
 
 
 def test_v3_ack_rejects_coercible_timestamp_without_calling_it() -> None:
+    """可强制转换的时间戳攻击对象在被调用前即被拒绝。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     host, repository, intent = _prepared_intent()
@@ -482,6 +568,7 @@ def test_v3_runner_resolver_cannot_mutate_authoritative_job_before_allocation(
     value: object,
     runner_available: bool,
 ) -> None:
+    """Runner 解析器改写权威任务字段时，分配前即拒绝且不产生任何数据调用。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     host, repository, candidate = _waiting_dispatch_fixture()
@@ -489,6 +576,7 @@ def test_v3_runner_resolver_cannot_mutate_authoritative_job_before_allocation(
     before_allocations = repository.list_job_gpu_allocations("job-a")
 
     def resolve_runner(job):
+        """在解析 runner 前篡改权威任务的指定字段，验证派发前的再校验。"""
         object.__setattr__(job, field, value)
         return _runner(job.job_id) if runner_available else None
 
@@ -510,6 +598,7 @@ def test_v3_runner_resolver_cannot_mutate_authoritative_job_before_allocation(
 def test_v3_authoritative_job_accepts_job_version_boundaries(
     job_version: int,
 ) -> None:
+    """任务版本号的合法边界值（0 与 2^63-1）被原样接受。"""
     job = _authoritative_job(
         "job-a",
         project_id="project-a",
@@ -533,11 +622,13 @@ def test_v3_runner_selection_rejects_unsafe_or_non_exact_fields(
     field: str,
     value: object,
 ) -> None:
+    """Runner 选择结果拒绝不安全的插件 ID 与不精确类型。"""
     with pytest.raises((TypeError, ValueError), match="job|runner|插件"):
         _runner("job-a", **{field: value})
 
 
 def test_v3_waiting_entry_prepares_frozen_post_commit_dispatch_intent() -> None:
+    """等待条目在事务外完成解析，产出冻结的派发意图并占用一次尝试次数。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     host, repository, candidate = _waiting_dispatch_fixture()
@@ -545,6 +636,7 @@ def test_v3_waiting_entry_prepares_frozen_post_commit_dispatch_intent() -> None:
     host.gateway.calls.clear()
 
     def resolve_job(job_id: str):
+        """记录解析顺序，并断言解析发生在事务开启之前。"""
         resolver_order.append("job")
         assert job_id == "job-a"
         assert not [
@@ -554,6 +646,7 @@ def test_v3_waiting_entry_prepares_frozen_post_commit_dispatch_intent() -> None:
         return _authoritative_job(job_id)
 
     def resolve_runner(job):
+        """记录解析顺序，并断言解析发生在事务开启之前。"""
         resolver_order.append("runner")
         assert job.job_id == "job-a"
         assert not [
@@ -587,6 +680,7 @@ def test_v3_waiting_entry_prepares_frozen_post_commit_dispatch_intent() -> None:
 
 
 def test_v3_allocating_replay_returns_same_logical_intent_without_second_allocation() -> None:
+    """allocating 重放返回同一逻辑意图，不重复创建 GPU 分配。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     _host, repository, candidate = _waiting_dispatch_fixture()
@@ -619,6 +713,7 @@ def test_v3_allocating_replay_returns_same_logical_intent_without_second_allocat
 
 
 def test_v3_no_capacity_records_reason_without_spending_attempts() -> None:
+    """无可用容量时记录等待原因但不消耗尝试次数，重复记录不改变条目。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     _host, repository, candidate = _waiting_dispatch_fixture(device_count=0)
@@ -651,6 +746,7 @@ def test_v3_no_capacity_records_reason_without_spending_attempts() -> None:
 
 
 def test_v3_no_runner_blocks_waiting_entry_after_strict_local_commit() -> None:
+    """无可用 Runner 时严格本地提交后终结条目，不产生 GPU 分配。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     _host, repository, candidate = _waiting_dispatch_fixture()
@@ -680,6 +776,7 @@ def test_v3_no_runner_blocks_waiting_entry_after_strict_local_commit() -> None:
 
 
 def test_v3_no_runner_on_allocating_entry_retains_reservation_without_data_calls() -> None:
+    """allocating 条目遇到 Runner 缺失时保留预占，且不产生任何数据调用。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     host, repository, candidate = _waiting_dispatch_fixture()
@@ -711,6 +808,7 @@ def test_v3_no_runner_on_allocating_entry_retains_reservation_without_data_calls
 
 
 def test_v3_only_explicit_retryable_resolver_error_becomes_retryable_outcome() -> None:
+    """只有显式的可重试解析异常转为 retryable，其他异常原样抛出。"""
     from backend.scheduler.services.scheduler_tick_v3 import (
         RetryableDispatchResolutionError,
         prepare_single_entry_dispatch,
@@ -720,6 +818,7 @@ def test_v3_only_explicit_retryable_resolver_error_becomes_retryable_outcome() -
     host.gateway.calls.clear()
 
     def retryable(_job_id: str):
+        """抛出可重试的解析错误，验证结果被标记为可重试且不落库。"""
         raise RetryableDispatchResolutionError("training-core timeout")
 
     outcome = prepare_single_entry_dispatch(
@@ -734,6 +833,7 @@ def test_v3_only_explicit_retryable_resolver_error_becomes_retryable_outcome() -
     assert not [name for name, _args, _kwargs in host.gateway.calls if name.startswith("data:")]
 
     def unexpected(_job_id: str):
+        """抛出非约定异常，验证不会被误判为可重试而吞掉。"""
         raise RuntimeError("resolver bug")
 
     with pytest.raises(RuntimeError, match="resolver bug"):
@@ -763,6 +863,7 @@ def test_v3_only_explicit_retryable_resolver_error_becomes_retryable_outcome() -
 def test_v3_malformed_or_mismatched_resolver_result_fails_without_allocation_writes(
     malformation: str,
 ) -> None:
+    """解析结果缺失、类型不符或身份不匹配时失败，不产生分配写入。"""
     from backend.scheduler.services.scheduler_tick_v3 import (
         AuthoritativeSingleNodeJob,
         prepare_single_entry_dispatch,
@@ -772,6 +873,8 @@ def test_v3_malformed_or_mismatched_resolver_result_fails_without_allocation_wri
     valid_job = _authoritative_job("job-a")
     valid_runner = _runner("job-a")
     class JobSubclass(AuthoritativeSingleNodeJob):
+        """权威任务 DTO 的子类，用于验证严格类型身份校验。"""
+
         pass
 
     subclass_job = JobSubclass(
@@ -793,6 +896,7 @@ def test_v3_malformed_or_mismatched_resolver_result_fails_without_allocation_wri
         object.__setattr__(valid_job, "job_version", True)
 
     def resolve_job(_job_id: str):
+        """按畸形场景返回缺失、非 DTO、子类、错身份或合法任务。"""
         if malformation == "missing_job":
             return None
         if malformation == "job_object":
@@ -804,6 +908,7 @@ def test_v3_malformed_or_mismatched_resolver_result_fails_without_allocation_wri
         return valid_job
 
     def resolve_runner(_job):
+        """按畸形场景返回非 DTO、错 job 或错 runner 形态的解析器结果。"""
         if malformation == "runner_object":
             return object()
         if malformation == "wrong_runner_job":
@@ -829,6 +934,7 @@ def test_v3_dispatch_preparation_rejects_forged_write_and_rolls_back_all_writes(
     tamper_target: str,
     monkeypatch,
 ) -> None:
+    """宿主返回被篡改时拒绝派发并回滚队列与 GPU 的全部写入。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     host, repository, candidate = _waiting_dispatch_fixture(device_count=2)
@@ -836,6 +942,7 @@ def test_v3_dispatch_preparation_rejects_forged_write_and_rolls_back_all_writes(
     allocation_creates = 0
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在指定的仓储写响应上伪造 job_id，制造身份不一致。"""
         nonlocal allocation_creates
         result = original_call_data(repository_name, operation, request)
         if repository_name == "QueueEntry" and operation == "update" and tamper_target == "queue_update":
@@ -874,12 +981,14 @@ def test_v3_dispatch_preparation_rejects_forged_write_and_rolls_back_all_writes(
 def test_v3_no_runner_forged_update_rolls_back_waiting_entry(
     monkeypatch,
 ) -> None:
+    """无 Runner 路径上的伪造更新被拒绝，等待条目完整回滚。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     host, repository, candidate = _waiting_dispatch_fixture()
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在 QueueEntry 更新响应上伪造递增后的 attempts，制造乐观锁冲突。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name == "QueueEntry" and operation == "update":
             fields = dict(result.fields)
@@ -908,6 +1017,11 @@ def test_v3_no_runner_forged_update_rolls_back_waiting_entry(
 
 
 def _prepared_intent():
+    """准备一份已完成的派发意图。
+
+    Returns:
+        (宿主, 仓储, 派发意图) 三元组。
+    """
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     host, repository, candidate = _waiting_dispatch_fixture()
@@ -922,6 +1036,7 @@ def _prepared_intent():
 
 
 def test_v3_dispatch_acknowledgement_is_strict_and_idempotent() -> None:
+    """派发确认严格校验版本并幂等，重放结果仅 replayed 标记不同且实例冻结。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     _host, repository, intent = _prepared_intent()
@@ -955,6 +1070,7 @@ def test_v3_dispatch_acknowledgement_rejects_wrong_intent_identity_without_write
     field: str,
     value: object,
 ) -> None:
+    """意图身份或版本不匹配时 ack 拒绝执行，不发起队列更新。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     host, repository, intent = _prepared_intent()
@@ -985,12 +1101,14 @@ def test_v3_dispatch_acknowledgement_rejects_forged_host_update_and_rolls_back(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """ack 遇到被篡改的宿主更新结果时拒绝并回滚到 allocating 态。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     host, repository, intent = _prepared_intent()
     original_call_data = host.gateway.call_data
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在 QueueEntry 更新响应上篡改版本号或字段，验证 ACK 的严格再校验。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "QueueEntry" or operation != "update":
             return result
@@ -1024,6 +1142,7 @@ def test_v3_dispatch_acknowledgement_rejects_forged_host_update_and_rolls_back(
 
 
 def test_v3_dispatch_intent_and_outcome_reject_impossible_aggregate_combinations() -> None:
+    """派发意图拒绝重复分配，结果对象拒绝非法的状态与预占组合。"""
     from backend.scheduler.services.scheduler_tick_v3 import (
         SingleEntryDispatchOutcome,
     )
@@ -1051,6 +1170,14 @@ def test_v3_dispatch_intent_and_outcome_reject_impossible_aggregate_combinations
 
 
 def _guard_rows(host) -> tuple[dict[str, object], ...]:
+    """读取宿主声明模型中分配守卫表的全部行副本。
+
+    Args:
+        host: 提供声明数据网关的沙箱宿主。
+
+    Returns:
+        以字典形式表示的守卫行元组。
+    """
     return tuple(
         dict(row)
         for row in host.gateway.declared_v3_models["JobAllocationGuard"].rows
@@ -1058,6 +1185,7 @@ def _guard_rows(host) -> tuple[dict[str, object], ...]:
 
 
 def test_v3_stale_waiting_candidate_rejects_before_queue_gpu_writes_and_keeps_intent_ackable() -> None:
+    """陈旧候选在队列与 GPU 写入前被拒并回滚，先前意图仍可正常确认。"""
     from backend.scheduler.services.scheduler_tick_v3 import (
         acknowledge_single_entry_dispatch,
         prepare_single_entry_dispatch,
@@ -1101,6 +1229,7 @@ def test_v3_stale_waiting_candidate_rejects_before_queue_gpu_writes_and_keeps_in
 
 
 def test_v3_allocating_replay_keeps_stable_dispatch_intent_and_remains_ackable() -> None:
+    """allocating 重放保持稳定意图，仅递增守卫版本且仍可确认。"""
     from backend.scheduler.services.scheduler_tick_v3 import (
         acknowledge_single_entry_dispatch,
         prepare_single_entry_dispatch,
@@ -1169,6 +1298,7 @@ def test_v3_reservation_contract_errors_are_not_masked_as_no_capacity(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """预占契约错误不得被误判为无容量，守卫与条目保持原状。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     host, repository, candidate = _waiting_dispatch_fixture()
@@ -1176,6 +1306,7 @@ def test_v3_reservation_contract_errors_are_not_masked_as_no_capacity(
     before_guard = _guard_rows(host)
 
     def forged_call_data(repository_name: str, operation: str, request: object):
+        """在作业分配守卫的读取与写入响应上注入畸形分页或记录。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name == "JobAllocationGuard" and operation == "list":
             assert type(result) is PageDTO and len(result.records) == 1
@@ -1230,6 +1361,7 @@ def test_v3_reservation_contract_errors_are_not_masked_as_no_capacity(
 def test_v3_concurrent_ack_replays_when_inner_current_already_dispatched(
     monkeypatch,
 ) -> None:
+    """事务内已 dispatched 时并发 ack 走重放，不再发起队列更新。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     host, repository, intent = _prepared_intent()
@@ -1242,6 +1374,7 @@ def test_v3_concurrent_ack_replays_when_inner_current_already_dispatched(
     queue_gets = 0
 
     def stale_snapshot_call_data(repository_name: str, operation: str, request: object):
+        """首次读取返回陈旧的 allocating 快照，之后返回真实记录。"""
         nonlocal queue_gets
         result = original_call_data(repository_name, operation, request)
         if repository_name == "QueueEntry" and operation == "get":
@@ -1268,6 +1401,7 @@ def test_v3_queue_write_rejects_changed_idempotency_key_and_rolls_back(
     operation: str,
     monkeypatch,
 ) -> None:
+    """领取、确认与无 Runner 三条路径都拒绝被改写的幂等键并整体回滚。"""
     from backend.scheduler.services.scheduler_tick_v3 import (
         acknowledge_single_entry_dispatch,
         prepare_single_entry_dispatch,
@@ -1289,6 +1423,7 @@ def test_v3_queue_write_rejects_changed_idempotency_key_and_rolls_back(
     original_call_data = host.gateway.call_data
 
     def forged_key_call_data(repository_name: str, operation_name: str, request: object):
+        """在队列更新响应上伪造幂等键，验证键变更被拒绝。"""
         result = original_call_data(repository_name, operation_name, request)
         if repository_name == "QueueEntry" and operation_name == "update":
             fields = dict(result.fields)
@@ -1329,6 +1464,7 @@ def test_v3_ack_deeply_revalidates_tampered_nested_allocation_before_data_calls(
     field: str,
     value: object,
 ) -> None:
+    """ack 深度复核嵌套分配对象，字段被篡改时不触达数据层。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     host, repository, intent = _prepared_intent()
@@ -1345,6 +1481,7 @@ def test_v3_ack_deeply_revalidates_tampered_nested_allocation_before_data_calls(
 def test_v3_ack_rejects_post_construction_non_exact_allocation_shape_without_data_calls(
     malformation: str,
 ) -> None:
+    """构造后被替换为可变容器或非精确类型时，ack 拒绝且不触达数据层。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     host, repository, intent = _prepared_intent()
@@ -1353,6 +1490,8 @@ def test_v3_ack_rejects_post_construction_non_exact_allocation_shape_without_dat
         object.__setattr__(intent, "allocations", [allocation])
     else:
         class AllocationLike:
+            """字段齐全但不是分配 DTO 的鸭子类型替身。"""
+
             allocation_id = allocation.allocation_id
             gpu_device_id = allocation.gpu_device_id
             mig_slice_id = allocation.mig_slice_id
@@ -1368,6 +1507,7 @@ def test_v3_ack_rejects_post_construction_non_exact_allocation_shape_without_dat
 
 
 def test_v3_ack_binds_safe_nested_allocation_identity_before_queue_update() -> None:
+    """嵌套分配 ID 被篡改时在队列更新前即失败，条目保持不变。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     host, repository, intent = _prepared_intent()
@@ -1386,6 +1526,7 @@ def test_v3_ack_binds_safe_nested_allocation_identity_before_queue_update() -> N
 
 
 def test_v3_ack_allows_reserved_intent_when_runner_already_activated_allocation() -> None:
+    """Runner 已激活分配后，reserved 状态的意图仍可正常确认。"""
     from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch
 
     _host, repository, intent = _prepared_intent()
@@ -1400,6 +1541,7 @@ def test_v3_ack_allows_reserved_intent_when_runner_already_activated_allocation(
 
 
 def test_v3_allocating_replay_does_not_replace_a_drifted_reservation() -> None:
+    """预占已漂移（分配释放或设备变化）时重放判为陈旧候选，不替换原预占。"""
     from backend.scheduler.repositories import StaleSingleEntryDispatchCandidate
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
@@ -1437,6 +1579,7 @@ def test_v3_allocating_replay_does_not_replace_a_drifted_reservation() -> None:
 
 
 def test_v3_stale_waiting_candidate_is_not_masked_by_preselection_no_capacity() -> None:
+    """陈旧等待候选不得被预选阶段的无容量分支掩盖，须报陈旧错误。"""
     from backend.scheduler.repositories import StaleSingleEntryDispatchCandidate
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
@@ -1465,6 +1608,7 @@ def test_v3_stale_waiting_candidate_is_not_masked_by_preselection_no_capacity() 
 def test_v3_claim_rejects_wrong_host_entry_key_before_updating_another_row(
     monkeypatch,
 ) -> None:
+    """宿主返回错误条目主键时，领取在更新其他行之前被拒绝。"""
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     host, repository, candidate = _waiting_dispatch_fixture()
@@ -1478,6 +1622,7 @@ def test_v3_claim_rejects_wrong_host_entry_key_before_updating_another_row(
     original_call_data = host.gateway.call_data
 
     def forged_entry_key_call_data(repository_name: str, operation: str, request: object):
+        """把队列读写指向另一条记录的主键，验证条目身份校验。"""
         result = original_call_data(repository_name, operation, request)
         if repository_name != "QueueEntry":
             return result
@@ -1523,6 +1668,7 @@ def test_v3_allocating_replay_binds_pre_read_reservation_inside_job_guard(
     drift: str,
     monkeypatch,
 ) -> None:
+    """守卫获取前发生的预读漂移被判为陈旧候选，不新建分配。"""
     from backend.scheduler.repositories import StaleSingleEntryDispatchCandidate
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
@@ -1541,6 +1687,7 @@ def test_v3_allocating_replay_binds_pre_read_reservation_inside_job_guard(
     interleaved = False
 
     def drift_before_guard(self: object, transaction: object, job_id: str):
+        """在获取守卫前注入一次分配漂移，验证守卫内的再校验。"""
         nonlocal interleaved
         if not interleaved:
             interleaved = True
@@ -1582,6 +1729,7 @@ def test_v3_allocating_replay_binds_pre_read_reservation_inside_job_guard(
 
 
 def test_v3_no_capacity_recheck_classifies_legal_ready_transition_as_stale() -> None:
+    """容量复查发现合法的 ready 迁移时判为陈旧候选，不产生写入。"""
     from backend.scheduler.repositories import StaleSingleEntryDispatchCandidate
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
@@ -1615,6 +1763,7 @@ def test_v3_allocating_replay_rejects_forged_guard_allocation_page_metadata(
     malformation: str,
     monkeypatch,
 ) -> None:
+    """重放路径上被伪造的分配分页元数据触发契约违规，条目与分配保持不变。"""
     from backend.scheduler.repositories import SchedulerDataContractViolation
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
@@ -1633,6 +1782,7 @@ def test_v3_allocating_replay_rejects_forged_guard_allocation_page_metadata(
     allocation_lists = 0
 
     def forged_guard_page(repository_name: str, operation: str, request: object):
+        """在第二次加速器分配列表响应上注入畸形分页元数据。"""
         nonlocal allocation_lists
         result = original_call_data(repository_name, operation, request)
         if repository_name == "GpuAllocation" and operation == "list":

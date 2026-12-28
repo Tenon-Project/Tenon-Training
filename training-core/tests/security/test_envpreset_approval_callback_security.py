@@ -10,6 +10,11 @@ pytestmark = pytest.mark.security
 
 
 def _base_request() -> dict:
+    """构造一份通过基础校验的环境预设删除审批回调请求。
+
+    Returns:
+        含审批 ID、主题类型与待处理上下文的请求字典。
+    """
     return {
         "approval_id": str(uuid.uuid4()),
         "subject_type": "training.delete.envpreset",
@@ -24,6 +29,7 @@ def _base_request() -> dict:
 
 
 def test_callback_rejects_unknown_context_fields_before_data_access():
+    """待处理上下文出现未知字段时在触达数据层之前被拒绝。"""
     from backend.services.approval_callback import _parse_request
 
     request = _base_request()
@@ -34,6 +40,7 @@ def test_callback_rejects_unknown_context_fields_before_data_access():
 
 
 def test_callback_rejects_subject_context_mismatch_before_delete():
+    """审批主题 ID 与上下文中的预设 ID 不一致时拒绝执行删除。"""
     from backend.services.approval_callback import _parse_request
 
     request = _base_request()

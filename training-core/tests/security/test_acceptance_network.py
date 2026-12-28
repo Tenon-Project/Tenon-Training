@@ -1,3 +1,10 @@
+"""一次性验收栈的网络拓扑配置安全校验。
+
+覆盖自定义网络配置如何贯穿宿主环境变量、容器环境变量与入口编排（nginx / TLS
+端口映射），并拒绝未知字段、端口冲突、非整型端口、公网绑定、URL 形式主机与
+过宽的受信代理网段等不安全或有歧义的取值。
+"""
+
 import json
 from pathlib import Path
 
@@ -9,12 +16,14 @@ from .test_disposable_acceptance import state_file
 
 
 def test_remote_control_uses_configured_ssh_host_and_quotes_arguments(monkeypatch):
+    """DOCKER_HOST 为 ssh:// 时改经 ssh 执行且参数按 shell 安全引用，恶意主机名被拒绝。"""
     from types import SimpleNamespace
     from e2e import disposable_stack
     import shlex
 
     calls = []
     def execute(command, **kwargs):
+        """记录被执行的命令行并返回固定的容器名输出。"""
         calls.append(command)
         return SimpleNamespace(stdout='owned-container\n')
     monkeypatch.setattr(disposable_stack.subprocess, 'run', execute)
@@ -29,6 +38,7 @@ def test_remote_control_uses_configured_ssh_host_and_quotes_arguments(monkeypatc
 
 
 def test_custom_network_controls_every_connection_and_port_mapping(tmp_path, monkeypatch):
+    """自定义网络配置必须决定全部连接地址与端口映射，宿主与容器两侧各用对应主机名。"""
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'e2e'))
     from e2e.disposable_worker import container_environment
 
@@ -61,6 +71,7 @@ def test_custom_network_controls_every_connection_and_port_mapping(tmp_path, mon
 
 @pytest.mark.parametrize('invalid', ['unknown', 'duplicate-port', 'boolean-port', 'public-bind', 'url-host', 'public-proxy'])
 def test_network_config_rejects_unsafe_or_ambiguous_values(tmp_path, invalid):
+    """网络配置中的未知字段、端口冲突、非整型端口与公网/歧义取值一律拒绝。"""
     value = json.loads(EXAMPLE_CONFIG.read_text())
     if invalid == 'unknown':
         value['password'] = 'unexpected'

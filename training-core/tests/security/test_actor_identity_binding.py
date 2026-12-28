@@ -147,6 +147,7 @@ def _background_identity(monkeypatch: pytest.MonkeyPatch, *, caller: str,
 
 
 def test_background_caller_cannot_supply_a_user_without_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """后台路径无最终用户时，自报 user_id 不得被当作已认证人类身份。"""
     from backend.exceptions import IDORError
     from backend.services._auth import _coerce_actor
 

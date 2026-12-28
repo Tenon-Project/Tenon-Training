@@ -1,3 +1,5 @@
+"""任务列表能力位与归档接口的角色边界、幂等及状态机校验。"""
+
 from __future__ import annotations
 
 import uuid
@@ -10,9 +12,15 @@ pytestmark = [pytest.mark.security, pytest.mark.django_db(transaction=True)]
 
 @pytest.fixture(autouse=True)
 def declared_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """把插件绑定为声明式数据的工作队列适配器形态。"""
     F.bind_declared_worker_plugin(monkeypatch)
 
 def resources():
+    """构造超管、项目成员、外部用户与无权限用户，并提交一个训练任务。
+
+    Returns:
+        (所有者, 成员, 三个令牌, 项目, 实验, 任务 ID) 九元组。
+    """
     from backend.services.submission import SubmissionService
     owner, admin_token = bootstrap_super_admin('p03-job-owner')
     member, member_token = bootstrap_plain_user('p03-job-member')
@@ -28,6 +36,7 @@ def resources():
     return owner, member, admin_token, member_token, outsider_token, denied_token, project, experiment, result.job_id
 
 def test_list_capability_matches_owner_member_terminal_and_archive() -> None:
+    """列表的归档能力位与诊断摘要按所有者、终态、项目角色逐级判定且不泄漏正文。"""
     from backend.models import JobState
     _, member, admin, token, outsider, denied, project, exp, job_id = resources()
     model = F.get_model('TrainingJob')
@@ -65,6 +74,7 @@ def test_list_capability_matches_owner_member_terminal_and_archive() -> None:
     assert get_with_token(Client(), url, token=denied).status_code == 403
 
 def test_archive_unknown_body_and_three_role_boundaries() -> None:
+    """归档接口拒绝未知请求体与非授权角色，管理员重复归档幂等。"""
     from backend.models import JobState
     _, _, admin, member, outsider, denied, _, _, job_id = resources()
     model = F.get_model('TrainingJob')
@@ -87,6 +97,7 @@ def test_archive_unknown_body_and_three_role_boundaries() -> None:
     assert model.objects.filter(id=job_id).count() == 1
 
 def test_active_archive_rejected_without_mutation() -> None:
+    """任务仍在运行时归档被拒（409），且不留任何字段变更。"""
     _, _, admin, _, _, _, _, _, job_id = resources()
     response = post_json(Client(), f'/api/plugins/training-core/jobs/{job_id}/archive', {}, token=admin)
     assert response.status_code == 409
@@ -94,6 +105,7 @@ def test_active_archive_rejected_without_mutation() -> None:
 
 @pytest.mark.parametrize('query', ['extra=1', 'page=1&page=2', 'page=bad', 'pageSize=201', 'state=future', 'active=maybe', 'include_archived=maybe', 'project_id=bad', 'experiment_id=bad', 'node_uuid=bad'])
 def test_job_list_query_rejects_untyped_values(query: str) -> None:
+    """任务列表查询的未知字段与未定型取值一律 400。"""
     _, token = bootstrap_super_admin('p03-query-owner')
     response = get_with_token(Client(), '/api/plugins/training-core/jobs?' + query, token=token)
     assert response.status_code == 400

@@ -1,25 +1,21 @@
-"""Real-pipeline regression tests for training-core POST endpoints.
+"""training-core POST 接口的真实全链路回归测试。
 
-Existing tests use `RequestFactory` and call view functions directly, which
-bypasses Django middleware and DRF entirely. This file uses `django.test.Client`
-so requests traverse:
+既有测试使用 `RequestFactory` 直接调用视图函数，绕过了 Django 中间件与整个 DRF
+层。本文件改用 `django.test.Client`，让请求真正走完：
 
-    URL routing → middleware chain → DRF SerializerAPIView → plugin sandbox →
-    plugin handler → service → ORM → DB → real JSON response
+    URL 路由 → 中间件链 → DRF SerializerAPIView → 插件沙箱 →
+    插件 handler → service → ORM → 数据库 → 真实 JSON 响应
 
-These tests caught two production bugs the RequestFactory tests missed:
+这些测试抓到两个 RequestFactory 测试漏掉的生产缺陷：
 
-1. `RawPostDataException` ("You cannot access body after reading from request's
-   data stream") — DRF parses `request.data` first, so plugin handlers must not
-   re-read `request.body`.
+1. `RawPostDataException`（"You cannot access body after reading from request's
+   data stream"）—— DRF 先解析 `request.data`，插件 handler 不得再读 `request.body`。
 
-2. SQLite Decimal column declared as `varchar(32)` instead of `decimal` (legacy
-   tables from Django 4.x not migrated to 5.x), causing the read-back converter
-   `create_decimal_from_float('0.000000')` to raise `TypeError: argument must be
-   int or float`.
+2. SQLite 的 Decimal 列被声明成 `varchar(32)` 而非 `decimal`（Django 4.x 遗留表未
+   迁移到 5.x），导致读回转换器 `create_decimal_from_float('0.000000')` 抛出
+   `TypeError: argument must be int or float`。
 
-Add a real-pipeline test alongside every RequestFactory test for any new POST
-endpoint that mutates DB state.
+任何会改动数据库状态的新 POST 接口，都应在 RequestFactory 测试之外补一个真实全链路测试。
 """
 from __future__ import annotations
 
@@ -41,6 +37,11 @@ from training_core_test_security import (
 
 @pytest.fixture(autouse=True)
 def _bind_declared_project_runtime(monkeypatch: pytest.MonkeyPatch):
+    """把两套后端模块的插件入口替换为暴露声明数据 ctx 的假插件。
+
+    Returns:
+        供视图取用的插件对象，其 ``ctx.data`` 走读取真实数据库的声明数据网关。
+    """
     canonical_backend = importlib.import_module('plugins.training-core.backend')
     compatibility_backend = importlib.import_module('backend')
     live_plugin = canonical_backend._get_plugin() or compatibility_backend._get_plugin()
@@ -49,10 +50,13 @@ def _bind_declared_project_runtime(monkeypatch: pytest.MonkeyPatch):
     )
 
     class _DeclaredDataLivePorts:
+        """把声明数据 ctx 与真实插件其余能力组合在一起的适配器。"""
+
         ctx = SimpleNamespace(data=declared.ctx.data)
         context = ctx
 
         def __getattr__(self, name):
+            """未覆写的属性一律转发给真实插件实例。"""
             return getattr(live_plugin, name)
 
     plugin = _DeclaredDataLivePorts()
@@ -63,7 +67,7 @@ def _bind_declared_project_runtime(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_create_project_via_real_drf_pipeline_does_not_raise_raw_post_data():
-    """Regression: DRF reads request.data, then plugin handler must not re-read request.body."""
+    """回归：DRF 已读取 request.data 后，插件 handler 不得再读 request.body。"""
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-1')
 
     client = Client()
@@ -85,11 +89,10 @@ def test_create_project_via_real_drf_pipeline_does_not_raise_raw_post_data():
 
 @pytest.mark.django_db(transaction=True)
 def test_create_project_then_read_back_decimal_columns():
-    """Regression: SQLite decimal column type must be `decimal`, not `varchar(32)`.
+    """回归：SQLite 的 decimal 列必须是 `decimal` 类型，不能是 `varchar(32)`。
 
-    Django 5.2 SQLite Decimal converter uses `create_decimal_from_float` which
-    only accepts int/float. Legacy `varchar(32)` columns return text from
-    `PARSE_DECLTYPES`, breaking the read path.
+    Django 5.2 的 SQLite Decimal 转换器 `create_decimal_from_float` 只接受
+    int/float；遗留的 `varchar(32)` 列经 `PARSE_DECLTYPES` 返回文本，会打断读回路径。
     """
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-2')
     client = Client()
@@ -114,7 +117,7 @@ def test_create_project_then_read_back_decimal_columns():
 
 @pytest.mark.django_db(transaction=True)
 def test_create_project_unknown_field_rejected_via_real_pipeline():
-    """Regression: Unknown-field validation reachable through real DRF pipeline."""
+    """回归：未知字段校验在真实 DRF 全链路下同样生效。"""
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-3')
     client = Client()
     resp = _post_json(
@@ -136,13 +139,11 @@ def test_create_project_unknown_field_rejected_via_real_pipeline():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_project_with_empty_body_via_real_pipeline():
-    """Regression: handlers conditionally reading request.body must also work via DRF.
+    """回归：条件读取 request.body 的 handler 在 DRF 全链路下也不能触发流已读错误。
 
-    Validates `has_request_body()` doesn't raise RawPostDataException on
-    empty-body POSTs going through the DRF pipeline. We don't assert on the
-    final 200/202 (delete_project triggers approval_gate which has its own
-    plugin sandbox import path; out of scope for this regression). We only
-    assert that we did NOT get the body-stream error.
+    验证 `has_request_body()` 处理空体 POST 时不抛 RawPostDataException。这里不断言
+    最终是 200 还是 202（delete_project 会触发 approval_gate，其插件沙箱导入路径不在
+    本回归范围内），只断言没有出现请求体流错误。
     """
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-4')
     client = Client()
@@ -172,7 +173,7 @@ def test_delete_project_with_empty_body_via_real_pipeline():
 
 @pytest.mark.django_db(transaction=True)
 def test_get_project_via_real_drf_pipeline_returns_decimal_strings():
-    """GET /projects/{uuid} returns 200 with all Decimal fields serialized as strings."""
+    """项目详情接口返回 200，且所有 Decimal 字段以字符串形式序列化。"""
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-5')
     client = Client()
     create_resp = _post_json(
@@ -199,7 +200,7 @@ def test_get_project_via_real_drf_pipeline_returns_decimal_strings():
     assert project['created_by']['display_name'] == 'drf-pipeline-tester-5'
     assert project['current_user_role'] == 'superuser'
     assert project['can_manage_project'] is True
-    # Decimal precision quantized to schema's decimal_places (6).
+    # Decimal 精度按 schema 声明的小数位（6 位）量化。
     from decimal import Decimal
     assert Decimal(project['pool_total_gpu_hours']) == Decimal('12.5')
     assert Decimal(project['pool_used_gpu_hours']) == Decimal('0')
@@ -209,12 +210,10 @@ def test_get_project_via_real_drf_pipeline_returns_decimal_strings():
 
 @pytest.mark.django_db(transaction=True)
 def test_incomplete_pipeline_run_is_rejected_before_run_creation_via_real_pipeline():
-    """The public run endpoint must enforce the editor's readiness gate.
+    """对外运行接口必须强制编辑器的就绪校验。
 
-    Low-level service tests intentionally exercise the run state machine with
-    minimal JobSpecs. The HTTP contract is stricter: a user must not be able
-    to create a run from a pipeline that has no environment, code snapshot,
-    entrypoint, or GPU vendor constraint.
+    底层 service 测试故意用最小 JobSpec 演练运行状态机；HTTP 契约更严格：流水线缺
+    环境、代码快照、入口或加速器厂商约束时，不得创建运行。
     """
     _, token = _bootstrap_super_admin(username='drf-pipeline-readiness')
     client = Client()
@@ -518,7 +517,7 @@ def test_container_image_catalog_route_requires_project_write():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_projects_via_real_drf_pipeline_paginates():
-    """GET /projects returns the unified paginated envelope: list + maxPage + currentPage."""
+    """项目列表接口返回统一分页信封：list + maxPage + currentPage。"""
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-6')
     client = Client()
     for i in range(3):
@@ -550,7 +549,7 @@ def test_list_projects_via_real_drf_pipeline_paginates():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_jobs_active_filter_via_real_drf_pipeline():
-    """GET /jobs?active=true returns the unified paginated envelope and honors active filter."""
+    """作业列表接口返回统一分页信封，并正确应用 active 过滤条件。"""
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-7')
     client = Client()
     resp = client.get(
@@ -569,7 +568,7 @@ def test_list_jobs_active_filter_via_real_drf_pipeline():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_project_archives_via_real_drf_pipeline():
-    """GET /projects/{uuid}/archives requires archive.read; returns paginated envelope."""
+    """归档列表接口要求 archive.read 权限，并返回统一分页信封。"""
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-8')
     client = Client()
     create_resp = _post_json(
@@ -596,7 +595,7 @@ def test_list_project_archives_via_real_drf_pipeline():
 
 @pytest.mark.django_db(transaction=True)
 def test_update_user_pool_via_real_drf_pipeline_emits_outbox_event():
-    """POST /pools/users/{user_id}/update sets unlimited(null)/limited and writes outbox."""
+    """用户额度更新接口支持设为不限量（null）与限量，并写出 outbox 事件。"""
     user, token = _bootstrap_super_admin(username='drf-pipeline-tester-9')
     client = Client()
 
@@ -627,7 +626,7 @@ def test_update_user_pool_via_real_drf_pipeline_emits_outbox_event():
 
 @pytest.mark.django_db(transaction=True)
 def test_update_pool_decimal_precision_via_real_drf_pipeline():
-    """POST /projects/{uuid}/pool/update preserves Decimal precision through full pipeline."""
+    """项目额度更新接口在全链路下完整保留 Decimal 精度。"""
     _, token = _bootstrap_super_admin(username='drf-pipeline-tester-10')
     client = Client()
     create_resp = _post_json(
