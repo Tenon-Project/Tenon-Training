@@ -1,3 +1,5 @@
+"""校验工作区策略更新接口在进入服务层前拒绝未知查询参数。"""
+
 from __future__ import annotations
 
 import json
@@ -10,6 +12,7 @@ from django.test import RequestFactory
 
 @pytest.mark.parametrize("query", ["unexpected=1", "expected_version=1", "unexpected=1&unexpected=2"])
 def test_policy_unknown_queries_are_rejected_before_service(monkeypatch, query):
+    """验证单个或重复的未知查询参数在到达策略服务前就返回校验错误。"""
     from backend.api import _helpers as helpers
     from backend.api.workspaces import update_workspace_policy
 

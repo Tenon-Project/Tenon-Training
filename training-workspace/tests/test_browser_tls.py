@@ -1,3 +1,9 @@
+"""校验浏览器 HTTPS 证书链的校验边界：SAN 匹配、回环解析与不可信身份拒绝。
+
+覆盖：外部证书按原样复制且私钥权限收紧、DNS SAN 通配只允许单层标签、浏览器
+主机名只能解析到回环地址，以及域名不覆盖或自签证书被拒。
+"""
+
 from __future__ import annotations
 
 import datetime as dt
@@ -29,6 +35,17 @@ def _write_certificate_set(
     self_signed: bool = False,
     additional_hostnames: tuple[str, ...] = (),
 ):
+    """在临时目录生成一套测试用证书链与私钥文件。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+        hostname: 叶子证书主域名，同时写入 SAN。
+        self_signed: 为真时叶子证书自签，否则由内置测试 CA 签发。
+        additional_hostnames: 追加到叶子证书 SAN 的额外域名。
+
+    Returns:
+        tuple[Path, Path]: (证书链 PEM 路径, 私钥 PEM 路径)，私钥权限为 0600。
+    """
     now = dt.datetime.now(dt.UTC)
     ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "E2E Test CA")])
@@ -79,6 +96,7 @@ def _write_certificate_set(
 
 
 def test_codex_browser_tls_uses_validated_external_certificate(monkeypatch, tmp_path):
+    """验证通过校验的外部证书按字节原样复制，且复制出的私钥不放宽权限。"""
     hostname = "workspace.browser.example.test"
     workspace_host = "ws-00000000000000000000000000000000.workspaces.browser.example.test"
     certificate_path, private_key_path = _write_certificate_set(
@@ -123,10 +141,12 @@ def test_browser_tls_dns_san_matching_is_single_label_only(
     hostname,
     expected,
 ):
+    """验证 SAN 通配只匹配单层标签，多级子域与前缀通配均不匹配。"""
     assert _dns_name_matches(pattern, hostname) is expected
 
 
 def test_codex_browser_host_must_resolve_only_to_loopback(monkeypatch):
+    """验证浏览器主机名解析结果全部为回环地址时放行，出现公网地址即拒绝。"""
     monkeypatch.setattr(
         browser_tls.socket,
         "getaddrinfo",
@@ -160,6 +180,7 @@ def test_codex_browser_tls_rejects_untrusted_or_wrong_identity(
     self_signed,
     message,
 ):
+    """验证 SAN 不覆盖目标域名或证书为自签时拒绝提供浏览器 HTTPS 证书。"""
     certificate_path, private_key_path = _write_certificate_set(
         tmp_path,
         hostname="workspace.browser.example.test",

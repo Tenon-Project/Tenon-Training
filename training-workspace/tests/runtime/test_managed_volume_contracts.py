@@ -1,3 +1,10 @@
+"""校验托管卷契约的类型化约束：路径派生、几何上限、记录往返与身份一致性。
+
+覆盖 ``ManagedVolumeLayout`` 的根目录安全性、``ManagedVolumeGeometry`` 的
+冻结与上限校验、``ManagedVolumeRecord`` 的字段白名单与状态机校验，以及
+helper 请求/结果往返与 ``require_matches`` 的身份、几何与设备一致性核对。
+"""
+
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
@@ -12,12 +19,14 @@ MAINTENANCE_ID = "123e4567-e89b-12d3-a456-426614174002"
 
 
 def _layout(tmp_path: Path):
+    """基于给定临时目录派生一份托管卷目录布局。"""
     from workspace_runtime_agent.managed_volume_contracts import ManagedVolumeLayout
 
     return ManagedVolumeLayout.from_data_root(tmp_path / "runtime")
 
 
 def _record_json() -> dict[str, object]:
+    """返回一条字段完整且合法的托管卷记录 JSON，供各用例按需篡改。"""
     return {
         "schema_version": 2,
         "format_version": "managed-volume.v1",
@@ -38,6 +47,7 @@ def _record_json() -> dict[str, object]:
 
 
 def _request_json(tmp_path: Path, *, action: str = "attach") -> dict[str, object]:
+    """构造一条路径全部落在布局内的 helper 请求 JSON，可指定动作。"""
     layout = _layout(tmp_path)
     return {
         "schema_version": 2,
@@ -58,6 +68,7 @@ def _request_json(tmp_path: Path, *, action: str = "attach") -> dict[str, object
 
 
 def _result_json(tmp_path: Path, *, action: str = "attach") -> dict[str, object]:
+    """构造与同参数请求身份一致的 helper 结果 JSON。"""
     request = _request_json(tmp_path, action=action)
     return {
         "schema_version": 2,
@@ -77,6 +88,7 @@ def _result_json(tmp_path: Path, *, action: str = "attach") -> dict[str, object]
 
 
 def test_layout_derives_every_runtime_path_from_one_root(tmp_path):
+    """验证布局的全部子目录与各类路径派生方法都由单一数据根推导。"""
     layout = _layout(tmp_path)
 
     assert layout.image_root == tmp_path / "runtime" / "volume-images"
@@ -93,6 +105,7 @@ def test_layout_derives_every_runtime_path_from_one_root(tmp_path):
 
 
 def test_layout_rejects_relative_reserved_and_symlink_roots(tmp_path):
+    """验证相对路径、系统保留根目录与符号链接根目录均被拒绝。"""
     from workspace_runtime_agent.managed_volume_contracts import (
         ManagedVolumeContractError,
         ManagedVolumeLayout,
@@ -111,6 +124,7 @@ def test_layout_rejects_relative_reserved_and_symlink_roots(tmp_path):
 
 
 def test_geometry_is_frozen_and_rejects_boolean_or_unbounded_limits():
+    """验证几何对象不可变，且布尔值、零值与超上限的配额均被拒绝。"""
     from workspace_runtime_agent.managed_volume_contracts import (
         ManagedVolumeContractError,
         ManagedVolumeGeometry,
@@ -140,6 +154,7 @@ def test_geometry_is_frozen_and_rejects_boolean_or_unbounded_limits():
 
 
 def test_record_round_trip_is_exact_and_rejects_unknown_fields():
+    """验证记录序列化往返完全一致，且未知字段被拒绝。"""
     from workspace_runtime_agent.managed_volume_contracts import (
         ManagedVolumeContractError,
         ManagedVolumeRecord,
@@ -158,6 +173,7 @@ def test_record_round_trip_is_exact_and_rejects_unknown_fields():
 
 
 def test_record_rejects_the_retired_v1_hard_limit_schema():
+    """验证已废弃的 schema_version 1 记录被拒绝，不再兼容旧硬上限格式。"""
     from workspace_runtime_agent.managed_volume_contracts import (
         ManagedVolumeContractError,
         ManagedVolumeRecord,
@@ -171,6 +187,7 @@ def test_record_rejects_the_retired_v1_hard_limit_schema():
 
 
 def test_ready_record_allows_docker_managed_volume_without_a_loop_device():
+    """验证 ready 状态下 Docker 托管卷允许 loop 设备为空字符串。"""
     from workspace_runtime_agent.managed_volume_contracts import ManagedVolumeRecord
 
     value = _record_json()
@@ -197,6 +214,7 @@ def test_ready_record_allows_docker_managed_volume_without_a_loop_device():
     ),
 )
 def test_record_rejects_invalid_identity_state_and_device(field, value, message):
+    """验证大写 UUID、非 UUID、路径穿越、挂载名不符、负纪元、非 loop 设备与未知状态均被拒绝。"""
     from workspace_runtime_agent.managed_volume_contracts import (
         ManagedVolumeContractError,
         ManagedVolumeRecord,
@@ -209,6 +227,7 @@ def test_record_rejects_invalid_identity_state_and_device(field, value, message)
 
 
 def test_helper_request_round_trip_rejects_path_escape_and_unknown_action(tmp_path):
+    """验证 helper 请求往返一致，且镜像路径逃逸、未知动作与未知字段均被拒绝。"""
     from workspace_runtime_agent.managed_volume_contracts import (
         ManagedVolumeContractError,
         ManagedVolumeHelperRequest,
@@ -232,6 +251,7 @@ def test_helper_request_round_trip_rejects_path_escape_and_unknown_action(tmp_pa
 
 
 def test_helper_result_must_match_request_identity_and_geometry(tmp_path):
+    """验证 helper 结果必须与请求的身份、几何及 loop 设备一致，否则核对失败。"""
     from workspace_runtime_agent.managed_volume_contracts import (
         ManagedVolumeContractError,
         ManagedVolumeHelperRequest,

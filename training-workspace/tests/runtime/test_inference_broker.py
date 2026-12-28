@@ -1,3 +1,10 @@
+"""校验推理代理核心的准入校验、用量归一化与流式结局结算策略。
+
+以注入的解析、转发与结算回调驱动 ``InferenceBroker``，覆盖：仅转发已准入
+的有界请求、超限与过期准入在取凭据前拒绝、流式分块原样透传、客户端断开与
+超时各结算一次，以及出口策略非法时准入即失效。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +16,7 @@ from workspace_inference_broker import BrokerAdmission, BrokerRequest, Inference
 
 
 def _admission(**changes):
+    """构造一条默认极小尺寸上限的准入记录，允许按关键字覆盖任意字段。"""
     values = {
         "run_id": "run-1", "provider_id": "provider-1", "protocol": "openai_chat",
         "base_url": "https://api.example.test/v1", "egress_policy": "llm-egress", "model_id": "model", "credential_ref": "plugin-secret://training-workspace/a/b",
@@ -21,6 +29,7 @@ def _admission(**changes):
 
 @pytest.mark.asyncio
 async def test_broker_forwards_only_admitted_bounded_request_and_settles_usage():
+    """验证已准入的有界请求被转发，并按 completed 结局以原样用量结算一次。"""
     calls = []
     broker = InferenceBroker(
         resolve_admission=lambda run_id: _resolved(_admission(run_id=run_id)),
@@ -35,6 +44,7 @@ async def test_broker_forwards_only_admitted_bounded_request_and_settles_usage()
 
 @pytest.mark.asyncio
 async def test_broker_rejects_oversized_or_expired_admission_without_forwarding_secret():
+    """验证请求超限与准入过期都在解析凭据和访问上游之前被拒绝。"""
     broker = InferenceBroker(
         resolve_admission=lambda run_id: _resolved(_admission(run_id=run_id)),
         resolve_secret=lambda _reference: pytest.fail("secret must not be resolved"),
@@ -56,6 +66,7 @@ async def test_broker_rejects_oversized_or_expired_admission_without_forwarding_
 
 @pytest.mark.asyncio
 async def test_broker_streams_chunks_without_reframing_and_settles_once_on_completion():
+    """验证流式分块原样透传不重新组帧，正常结束时按累计用量结算一次。"""
     calls = []
 
     async def stream(*_args):
@@ -82,6 +93,7 @@ async def test_broker_streams_chunks_without_reframing_and_settles_once_on_compl
 
 @pytest.mark.asyncio
 async def test_broker_stream_client_disconnect_and_timeout_each_settle_once():
+    """验证客户端主动断开与流超时分别以对应结局结算一次，用量记为零。"""
     disconnect_calls = []
     async def pending_stream(*_args):
         yield b"data: first\n\n"
@@ -121,13 +133,16 @@ async def test_broker_stream_client_disconnect_and_timeout_each_settle_once():
 
 
 def test_admission_rejects_an_invalid_egress_policy():
+    """验证出口策略含空格等非法取值时准入记录构造即失败。"""
     with pytest.raises(InferenceBrokerError, match="admission is invalid"):
         _admission(egress_policy="allow all")
 
 
 async def _resolved(value):
+    """把给定值包装成已完成的协程结果，供注入回调使用。"""
     return value
 
 
 async def _settled(calls, run_id, usage, state):
+    """把结算入参（用量拷贝为普通字典）追加到调用记录列表。"""
     calls.append((run_id, dict(usage), state))

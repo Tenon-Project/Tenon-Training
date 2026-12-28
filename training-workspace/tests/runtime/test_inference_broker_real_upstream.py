@@ -1,3 +1,10 @@
+"""用真实 TLS 上游跑通推理代理全链路：HTTP 入口、Agent 准入、上游转发与用量结算。
+
+在临时目录生成自签证书并把测试域名解析到回环地址，启动真实 TLS 上游服务与
+Unix socket 控制面，验证凭据只以 Bearer 头上行、响应体原样返回，且用量按
+completed 结局结算回控制面。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -28,6 +35,14 @@ UPSTREAM_HOST = "inference-upstream.test"
 
 
 def _write_tls_identity(directory: Path) -> tuple[Path, Path]:
+    """为测试上游域名生成自签证书与私钥并落盘。
+
+    Args:
+        directory: 证书与私钥的存放目录。
+
+    Returns:
+        证书路径与私钥路径的二元组；私钥权限收紧为 0600。
+    """
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, UPSTREAM_HOST)])
     now = datetime.now(timezone.utc)
@@ -58,6 +73,7 @@ def _write_tls_identity(directory: Path) -> tuple[Path, Path]:
 
 @pytest.mark.asyncio
 async def test_broker_real_tls_upstream_forward_and_usage_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证经真实 TLS 上游完成一次推理请求，凭据以 Bearer 头上行且用量结算回控制面。"""
     certificate_path, key_path = _write_tls_identity(tmp_path)
     monkeypatch.setenv("SSL_CERT_FILE", str(certificate_path))
     original_getaddrinfo = socket.getaddrinfo

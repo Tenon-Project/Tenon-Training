@@ -1,3 +1,11 @@
+"""校验网关到 Agent 反向隧道的上游解析、控制指令往返与启动结果处理。
+
+覆盖：重连只接受完全匹配的缓存绑定、旧连接不能摘除新连接、冷重启把绑定
+转交持久路由核对、真实 HTTP 经隧道桥到 Agent 运行时、过期路由绑定被拒、
+停止超时覆盖保存与容器宽限期、卷操作与运行时缺席指令的帧往返，以及启动
+结果按缓存推导启动模式、失败只影响对应待处理请求、伪造绑定字段被判协议错误。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -27,6 +35,7 @@ from .test_gateway_proxy import (
 
 @pytest.mark.asyncio
 async def test_gateway_reconnect_accepts_only_exact_cached_runtime_binding():
+    """验证重连上报的绑定只有与缓存完全一致时才被接受，端口不同即拒绝。"""
     from workspace_runtime_gateway.tunnel import RuntimeRouteBinding
     from workspace_runtime_gateway.upstreams import GatewayTunnelUpstreamResolver
 
@@ -71,6 +80,7 @@ async def test_gateway_reconnect_accepts_only_exact_cached_runtime_binding():
 
 @pytest.mark.asyncio
 async def test_gateway_old_connection_cannot_detach_newer_connection():
+    """验证携带旧连接对象的摘除请求不影响更新连接，只有当前连接才能被关闭。"""
     from workspace_runtime_gateway.upstreams import GatewayTunnelUpstreamResolver
 
     class Connection:
@@ -112,6 +122,7 @@ async def test_gateway_old_connection_cannot_detach_newer_connection():
 async def test_gateway_cold_restart_forwards_bindings_to_persistent_route_reconcile(
     tmp_path,
 ):
+    """验证冷重启后候选绑定被转交持久路由核对，已发布的工作区路由重新生效。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
     from workspace_runtime_gateway.tunnel import RuntimeRouteBinding
     from workspace_runtime_gateway.upstreams import GatewayTunnelUpstreamResolver
@@ -164,6 +175,7 @@ async def test_gateway_cold_restart_forwards_bindings_to_persistent_route_reconc
 async def test_gateway_tunnel_upstream_resolver_bridges_real_http_to_agent_runtime(
     tmp_path,
 ):
+    """验证真实 HTTP 请求经隧道桥接到 Agent 运行时，并打通指标、事件与卷用量上报。"""
     from workspace_runtime_agent.control import LeaseLostPolicy, RuntimeLeaseWatchdog
     from workspace_runtime_agent.tunnel import (
         AgentControlMessageRouter,
@@ -549,6 +561,7 @@ async def test_gateway_tunnel_upstream_resolver_bridges_real_http_to_agent_runti
 
 @pytest.mark.asyncio
 async def test_gateway_tunnel_resolver_rejects_stale_route_binding():
+    """验证路由的 fencing epoch 与已注册绑定不一致时拒绝解析，直连传输按自身策略匹配。"""
     from workspace_runtime_gateway.routes import GatewayRoute
     from workspace_runtime_gateway.tunnel import RuntimeRouteBinding
     from workspace_runtime_gateway.upstreams import (
@@ -620,6 +633,7 @@ async def test_gateway_tunnel_resolver_rejects_stale_route_binding():
 def test_gateway_stop_timeout_covers_save_and_container_grace_periods(
     grace_seconds, expected_timeout
 ):
+    """验证停止控制超时按宽限期线性放大，足以覆盖保存与容器优雅停止窗口。"""
     from workspace_runtime_contracts import parse_runtime_stop_command
     from workspace_runtime_gateway.upstreams import _stop_control_timeout_seconds
 
@@ -641,6 +655,7 @@ def test_gateway_stop_timeout_covers_save_and_container_grace_periods(
 
 @pytest.mark.asyncio
 async def test_gateway_retries_signed_stop_after_route_binding_was_already_removed():
+    """验证路由绑定已被移除后，签名停止指令仍能下发并清空待处理记录。"""
     from workspace_runtime_contracts import (
         parse_runtime_stop_command,
     )
@@ -687,7 +702,10 @@ async def test_gateway_retries_signed_stop_after_route_binding_was_already_remov
 
 @pytest.mark.asyncio
 async def test_gateway_stop_notice_round_trips_result_and_rejects_stale_binding():
-    """stop_notice 经隧道发送并解析 Agent 回传的 notified 结果。"""
+    """stop_notice 经隧道发送并解析 Agent 回传的 notified 结果。
+
+    同时验证绑定 epoch 与请求不一致时以 binding differs 拒绝，不会派发指令。
+    """
     from workspace_runtime_contracts import (
         parse_runtime_stop_notice_command,
     )
@@ -781,6 +799,7 @@ async def test_gateway_stop_notice_round_trips_result_and_rejects_stale_binding(
 
 @pytest.mark.asyncio
 async def test_gateway_routes_volume_operation_over_host_control_tunnel():
+    """验证卷操作指令经主机控制隧道下发，并把 Agent 回传结果原样返回。"""
     from workspace_runtime_contracts import (
         parse_runtime_volume_command,
     )
@@ -824,6 +843,7 @@ async def test_gateway_routes_volume_operation_over_host_control_tunnel():
 
 @pytest.mark.asyncio
 async def test_volume_operation_round_trips_gateway_and_agent_control_frames():
+    """验证卷迁移、恢复点删除与卷删除三类操作在网关与 Agent 之间帧往返一致。"""
     from workspace_runtime_contracts import (
         parse_runtime_volume_command,
     )
@@ -977,6 +997,7 @@ async def test_volume_operation_round_trips_gateway_and_agent_control_frames():
 
 @pytest.mark.asyncio
 async def test_runtime_absence_round_trips_gateway_and_agent_control_frames():
+    """验证确保运行时缺席的指令帧往返正确，且两侧绑定都被清理。"""
     from workspace_runtime_contracts import (
         parse_runtime_ensure_absent_command,
     )
@@ -1127,6 +1148,7 @@ async def test_runtime_absence_round_trips_gateway_and_agent_control_frames():
         agent_server.close()
         await agent_server.wait_closed()
 def test_runtime_start_timeout_covers_agent_health_check_window():
+    """验证运行时启动超时上限大于 Agent 健康检查窗口，避免过早放弃。"""
     from workspace_runtime_gateway.upstreams import GatewayHostTunnelConnection
 
     assert GatewayHostTunnelConnection.RUNTIME_START_TIMEOUT_SECONDS > 60
@@ -1134,6 +1156,7 @@ def test_runtime_start_timeout_covers_agent_health_check_window():
 
 @pytest.mark.asyncio
 async def test_gateway_stop_result_fast_path_only_accepts_matching_pending_stop(monkeypatch):
+    """验证控制结果快路径只处理操作与请求号都匹配的待处理停止，其余交回慢路径。"""
     from types import SimpleNamespace
 
     from workspace_runtime_gateway.upstreams import GatewayHostTunnelConnection
@@ -1181,6 +1204,7 @@ async def test_gateway_stop_result_fast_path_only_accepts_matching_pending_stop(
 
 @pytest.mark.asyncio
 async def test_runtime_start_timeout_keeps_late_result_bounded_for_reconciliation():
+    """验证启动超时后保留有界的迟到结果通道，迟到结果仍能被用于路由核对。"""
     from workspace_runtime_contracts import (
         parse_runtime_start_command,
     )
@@ -1194,6 +1218,8 @@ async def test_runtime_start_timeout_keeps_late_result_bounded_for_reconciliatio
     command = parse_runtime_start_command(start_payload())
 
     class Sender:
+        """记录启动下发入参的假控制发送端，断言不透传密钥值。"""
+
         async def send_runtime_start(self, _command, *, secret_values):
             assert secret_values == {}
 
@@ -1268,6 +1294,7 @@ async def test_runtime_start_timeout_keeps_late_result_bounded_for_reconciliatio
 
 @pytest.mark.asyncio
 async def test_gateway_start_result_returns_cache_derived_mode_and_records_phases():
+    """验证启动结果按缓存命中情况推导启动模式，并把各阶段耗时记入指标。"""
     from types import SimpleNamespace
 
     from workspace_runtime_contracts import (
@@ -1511,6 +1538,7 @@ async def test_gateway_start_result_rejects_image_hit_with_pull_bytes():
 
 @pytest.mark.asyncio
 async def test_gateway_start_failure_result_fails_only_its_pending_request():
+    """验证启动失败结果只让对应待处理请求失败，并记录失败阶段与回滚指标。"""
     from types import SimpleNamespace
 
     from workspace_runtime_contracts import (
@@ -1597,6 +1625,7 @@ async def test_gateway_start_failure_result_fails_only_its_pending_request():
     ),
 )
 async def test_gateway_save_blocked_result_rejects_spoofed_binding(field, value):
+    """验证启动结果中伪造的运行时标识、端口、epoch、版本、租约或主机实例均被判协议错误。"""
     from workspace_runtime_contracts import parse_runtime_stop_command
     from workspace_runtime_agent.tunnel import _encode_runtime_result
     from workspace_runtime_gateway.tunnel import RuntimeRouteBinding

@@ -1,4 +1,4 @@
-"""IDE startup does not hydrate large LFS objects or recurse before active lease."""
+"""IDE 启动时不预取大型 LFS 对象，也不在活动租约生效前递归子模块。"""
 import importlib.util
 import os
 import sys
@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 
 def test_only_initial_git_bootstrap_defers_lfs_and_recursion(monkeypatch, tmp_path):
+    """验证仅首次自举注入 LFS 跳过与禁止递归的子级配置，且不污染宿主环境变量。"""
     source = Path(__file__).resolve().parents[2] / "deploy/code-server/git_bootstrap.py"
     spec = importlib.util.spec_from_file_location("git_bootstrap_lfs_test", source)
     module = importlib.util.module_from_spec(spec)

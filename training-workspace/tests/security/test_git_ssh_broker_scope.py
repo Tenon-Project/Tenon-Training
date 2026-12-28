@@ -19,6 +19,7 @@ from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcError
 
 
 def read_request() -> GitSshRequest:
+    """构造一条合法的 git-upload-pack 读请求，供各边界用例复用。"""
     return GitSshRequest.from_argv(["-o", "SendEnv=GIT_PROTOCOL", "-p", "2222", "git@git.example.test",
                                     "git-upload-pack '/team/repo.git'"])
 
@@ -33,11 +34,13 @@ def read_request() -> GitSshRequest:
     ["git@git.example.test", "shell"],
 ])
 def test_git_ssh_argv_injection_rejected(arguments):
+    """验证 ProxyCommand、端口转发、命令拼接、他户身份、路径穿越、多余参数与交互式 shell 均被拒。"""
     with pytest.raises(ValueError):
         GitSshRequest.from_argv(arguments)
 
 
 def test_exact_native_ssh_and_direct_issue_action_rejected():
+    """验证请求解析出规范远端地址，且签发/撤权/校验动作不能经通用 action 通道直达。"""
     request = read_request()
     assert request.remote_url == "ssh://git@git.example.test:2222/team/repo.git"
     assert request.command == "git-upload-pack '/team/repo.git'"
@@ -50,20 +53,27 @@ def test_exact_native_ssh_and_direct_issue_action_rejected():
 
 
 class FakeWriter:
+    """把写入内容累积到内存缓冲的假流写入端。"""
+
     def __init__(self):
         self.data = bytearray()
 
     def write(self, payload):
+        """追加数据到内存缓冲。"""
         self.data.extend(payload)
 
     async def drain(self):
+        """空实现，保持与 ``asyncio.StreamWriter`` 一致的异步背压接口。"""
         return None
 
     def close(self):
+        """空实现，保持与 ``asyncio.StreamWriter`` 一致的关闭接口。"""
         return None
 
 
 class FakeProcess:
+    """假子进程：预置标准输出内容，可控制是否已结束与被杀状态。"""
+
     def __init__(self, *, finish: bool):
         self.stdin = FakeWriter()
         self.stdout = asyncio.StreamReader()
@@ -78,18 +88,21 @@ class FakeProcess:
             self.finished.set()
 
     async def wait(self):
+        """等待进程结束事件，未设返回码时补为 0。"""
         await self.finished.wait()
         if self.returncode is None:
             self.returncode = 0
         return self.returncode
 
     def kill(self):
+        """标记进程已被杀死，置返回码为 -9 并触发结束事件。"""
         self.killed = True
         self.returncode = -9
         self.finished.set()
 
 
 def test_agent_owns_identity_native_operation_and_cleans_up(monkeypatch):
+    """验证代理自持临时身份执行原生操作，按签发-校验-撤权顺序调用，并在结束后清理私钥。"""
     async def scenario():
         calls, commands, paths = [], [], []
 
@@ -133,6 +146,7 @@ def test_agent_owns_identity_native_operation_and_cleans_up(monkeypatch):
 
 
 def test_revoked_inflight_operation_is_killed_and_repaired(monkeypatch):
+    """验证在途操作被撤权后进程被杀死，并以撤权动作收尾修复状态。"""
     async def scenario():
         calls = []
         process = FakeProcess(finish=False)
@@ -169,6 +183,7 @@ def test_revoked_inflight_operation_is_killed_and_repaired(monkeypatch):
 
 
 def test_bootstrap_is_one_bound_read_without_user_key(monkeypatch, tmp_path):
+    """验证自举身份只绑定一条读请求，写操作与其他仓库路径均被拒绝。"""
     async def scenario():
         calls = []
         key, hosts = tmp_path / "identity", tmp_path / "known_hosts"
@@ -205,17 +220,20 @@ def test_bootstrap_is_one_bound_read_without_user_key(monkeypatch, tmp_path):
 
 
 def test_backend_resolves_repository_scope_and_actual_provider_permission(monkeypatch):
+    """验证后端按项目与用户解析仓库作用域并调用真实权限提供方，跨仓库与跨项目均被拒。"""
     project, repository, other = str(uuid4()), str(uuid4()), str(uuid4())
     calls = []
     request = read_request()
 
     def resolve(plugin, project_id, user_id, repository_id):
+        """断言解析入参与上下文一致，并返回带 SSH 克隆地址的仓库对象。"""
         assert project_id == project and user_id == 17 and repository_id == repository
         return SimpleNamespace(url=request.remote_url)
 
     monkeypatch.setattr(git_ssh_auth, "resolve_editor_repository", resolve)
 
     def provider(name, payload):
+        """假 SCM 提供方：列表查询返回目标仓库，其余按仓库 id 校验授权。"""
         calls.append((name, payload))
         if name == "repository.list":
             return [{"project_id": project, "owner_plugin_id": "training-workspace", "state": "active",

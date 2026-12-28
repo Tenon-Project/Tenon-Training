@@ -1,3 +1,10 @@
+"""校验网关隧道桥接回收的安全边界：不阻塞、不误伤、可重入且资源真正释放。
+
+用真实回环连接驱动 ``GatewayHostTunnelConnection``，覆盖：关闭调用者被取消
+后可重试至对端断开、被取消的心跳清理在重入关闭下仍完成多路复用器回收、
+活跃 TCP 客户端与窗口背压都不阻塞关闭，以及单会话回收保留同主机其他工作区。
+"""
+
 from __future__ import annotations
 
 import asyncio

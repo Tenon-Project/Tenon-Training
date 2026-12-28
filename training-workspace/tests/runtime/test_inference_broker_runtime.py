@@ -1,3 +1,10 @@
+"""校验推理代理 sidecar 运行时把 HTTP 入口、Agent 准入、上游转发与结算串成完整链路。
+
+覆盖三条主线：单条请求经真实组合（而非逐层 mock）完成签发、转发与结算；
+结算失败时落盘待重试记录且不含能力令牌；宿主下发 relay 准入时改用票据头
+与中转路径转发。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -22,24 +29,31 @@ CAPABILITY = "c" * 43
 
 
 class _UpstreamWriter:
+    """把上行请求累积到内存缓冲的假上游写入端，用于断言发往上游的报文。"""
+
     def __init__(self) -> None:
         self.written = bytearray()
         self.closed = False
 
     def write(self, data: bytes) -> None:
+        """追加数据到内存缓冲。"""
         self.written.extend(data)
 
     async def drain(self) -> None:
+        """空实现，保持与 ``asyncio.StreamWriter`` 一致的异步背压接口。"""
         return None
 
     def close(self) -> None:
+        """标记连接已关闭，供断言转发结束或失败时释放连接。"""
         self.closed = True
 
     async def wait_closed(self) -> None:
+        """空实现，保持与 ``asyncio.StreamWriter`` 一致的关闭等待接口。"""
         return None
 
 
 def _reader(response: bytes) -> asyncio.StreamReader:
+    """把给定响应字节一次性喂入 ``StreamReader`` 并标记流结束。"""
     reader = asyncio.StreamReader()
     reader.feed_data(response)
     reader.feed_eof()
@@ -49,7 +63,11 @@ def _reader(response: bytes) -> asyncio.StreamReader:
 @pytest.mark.asyncio
 async def test_runtime_broker_connects_http_agent_ipc_forwarding_and_settlement(
 ) -> None:
-    """一条请求必须经过实际 sidecar 组合，而不是只分别 mock 每一层。"""
+    """一条请求必须经过实际 sidecar 组合，而不是只分别 mock 每一层。
+
+    验证签发请求携带能力、协议、模型与请求体摘要，上游只收到 Agent 侧凭据
+    的 Bearer 头，结算按归一化用量回控制面，且凭据不出现在返回给容器的响应里。
+    """
 
     received: list[dict[str, object]] = []
     # macOS 的 AF_UNIX 路径限制远短于 pytest 临时目录；用随机短名并在 finally
@@ -178,6 +196,7 @@ async def test_runtime_broker_connects_http_agent_ipc_forwarding_and_settlement(
 
 @pytest.mark.asyncio
 async def test_runtime_persists_failed_settlement_for_retry(tmp_path: Path) -> None:
+    """验证结算失败时把待重试记录落盘（不含能力令牌），补偿成功后清理在途准入。"""
     class Client:
         def __init__(self) -> None:
             self.calls = 0
@@ -198,8 +217,8 @@ async def test_runtime_persists_failed_settlement_for_retry(tmp_path: Path) -> N
             raise AssertionError("forward_stream must not run")
 
     runtime = _Runtime(client, Forwarder(), WORKSPACE_ID, retry_file)
-    # The runtime only persists a failed settlement for an admission it issued;
-    # seed that private fact here to isolate the retry contract from HTTP setup.
+    # 运行时只为自己签发过的准入持久化失败结算；这里直接注入该私有事实，
+    # 以便把重试契约与 HTTP 装配细节隔离开。
     runtime._admissions[RUN_ID] = (
         type("Admission", (), {"run_id": RUN_ID})(),
         "credential",
@@ -219,7 +238,10 @@ async def test_runtime_persists_failed_settlement_for_retry(tmp_path: Path) -> N
 
 @pytest.mark.asyncio
 async def test_relay_admission_forwards_with_ticket_header(tmp_path) -> None:
-    """端到端：宿主下发 relay admission 时，转发用票据头与中转路径。"""
+    """端到端：宿主下发 relay admission 时，转发用票据头与中转路径。
+
+    验证上行不出现 Bearer 头、路径带中转前缀，且上游响应原样回给容器。
+    """
     import asyncio as _asyncio
     import json as _json
     from datetime import datetime as _datetime

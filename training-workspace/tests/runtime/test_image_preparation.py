@@ -1,3 +1,10 @@
+"""校验 Runtime 镜像准备器的并发去重、失败关闭与拉取重试策略。
+
+以假 Docker runner 替身驱动 ``RuntimeImagePreparer``，覆盖镜像引用白名单、
+架构匹配、在途任务合并、宿主忙时排队、缓存淘汰重拉、拉取超时退避以及
+关闭时的任务取消等边界。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -12,14 +19,18 @@ B='sha256:'+'b'*64
 C='sha256:'+'c'*64
 
 def ref(digest):
+    """返回摘要对应的可信镜像引用；不在白名单内则返回 None 表示拒绝。"""
     return f'registry.internal:5000/tenon/runtime@{digest}' if digest in {A,B} else None
 
 class Runner:
+    """假 Docker 命令执行器：用内存缓存模拟本地镜像，并记录全部调用。"""
+
     def __init__(self):
         self.cache={};self.calls=[];self.pull_entered=asyncio.Event();self.pull_release=asyncio.Event()
         self.pull_error=None;self.inspection_error=None;self.cancelled=False
 
     async def run(self,argv,*,timeout):
+        """按 argv 分派 image inspect 或 pull 伪命令，记录调用与超时参数。"""
         self.calls.append((argv,timeout));image=argv[-1]
         if argv[1:3]==('image','inspect'):
             if self.inspection_error:return self.inspection_error
@@ -38,11 +49,13 @@ class Runner:
 
 
 def preparer(runner,**overrides):
+    """构造一个架构固定为 amd64 的镜像准备器，允许按需覆盖构造参数。"""
     return RuntimeImagePreparer(runtime_executable='/usr/bin/docker',architecture='AMD64'.lower(),reference_for_digest=ref,runner=runner,**overrides)
 
 
 @pytest.mark.asyncio
 async def test_parallel_ready_checks_share_only_inflight_work():
+    """验证并行的就绪检查只在途中共享一次工作，取消首个任务不影响其余任务。"""
     runner = Runner()
     runner.cache[ref(A)] = (A, "amd64", "linux")
     runner.cache[ref(B)] = (B, "amd64", "linux")
@@ -76,6 +89,7 @@ async def test_parallel_ready_checks_share_only_inflight_work():
 
 @pytest.mark.asyncio
 async def test_close_cancels_blocked_inspection_before_returning():
+    """验证关闭会先取消仍在阻塞的镜像检查任务，再清空在途状态标记。"""
     runner = Runner()
     entered = asyncio.Event()
 
@@ -94,6 +108,7 @@ async def test_close_cancels_blocked_inspection_before_returning():
 
 
 async def poll(preparer,digest,expected):
+    """轮询准备结果直到达到期望状态，超时则断言失败。"""
     for _ in range(100):
         result=await preparer.prepare(digest,'x86_64')
         if result.state==expected:return result
@@ -103,6 +118,7 @@ async def poll(preparer,digest,expected):
 
 @pytest.mark.asyncio
 async def test_cache_only_prewarm_dedup_busy_host_and_eviction_retries():
+    """验证缓存未命中时的异步拉取、并发去重、宿主忙时排队以及缓存淘汰后重拉。"""
     runner=Runner();p=preparer(runner)
     try:
         assert (await p.prepare(A,'x86_64')).state=='pulling'
@@ -126,6 +142,7 @@ async def test_cache_only_prewarm_dedup_busy_host_and_eviction_retries():
 
 @pytest.mark.asyncio
 async def test_unknown_digest_wrong_architecture_mutable_reference_and_mismatch_fail_closed():
+    """验证未知摘要、架构不符、非摘要引用与 inspect 结果不一致均失败关闭且不触发拉取。"""
     r=Runner();p=preparer(r)
     try:
         with pytest.raises(RuntimeImagePreparationError,match='reference_denied'):await p.prepare(C,'x86_64')
@@ -147,6 +164,7 @@ async def test_unknown_digest_wrong_architecture_mutable_reference_and_mismatch_
 
 @pytest.mark.asyncio
 async def test_pull_timeout_backoff_recovery_and_shutdown_cleanup():
+    """验证拉取超时后进入退避冷却、冷却结束后重试成功，以及关闭时取消在途拉取。"""
     r=Runner();clock=[10.0];p=preparer(r,monotonic=lambda:clock[0],pull_timeout_seconds=30,retry_cooldown_seconds=10)
     try:
         r.pull_error=asyncio.TimeoutError();r.pull_release.set()
@@ -164,6 +182,7 @@ async def test_pull_timeout_backoff_recovery_and_shutdown_cleanup():
 
 @pytest.mark.asyncio
 async def test_trusted_version_tag_with_exact_digest_is_accepted():
+    """验证可信仓库中带版本标签但摘要精确匹配的引用被接受，且只需 inspect 不需拉取。"""
     runner = Runner()
     tagged = 'registry.internal:5000/platform/runtime:1.2.3@' + A
     runner.cache[tagged] = (A, 'amd64', 'linux')

@@ -1,3 +1,10 @@
+"""校验创建被拒后的部署密钥清理可恢复性，以及维护任务对清理候选的派发边界。
+
+覆盖：最终访问校验拒绝时清理意图持久化、恢复后成对撤权并回收密钥引用、维护
+任务只派发未完成创建的清理而不被正常 active 绑定遮挡、删除窗口内跳过 create
+重跑，以及密钥退役区分物料缺失与非法引用位置。
+"""
+
 from uuid import uuid4
 
 import pytest
@@ -7,6 +14,7 @@ from test_v3_provisioning import _key_store
 
 
 def test_final_access_denial_persists_cleanup_and_resumes_after_operation_failure():
+    """验证最终访问校验拒绝时清理意图先持久化，恢复后成对撤权并回收全部密钥引用。"""
     from backend.exceptions import WorkspaceForbidden
     from backend.services.provisioning import WorkspaceProvisioningService
 
@@ -94,6 +102,7 @@ def test_final_access_denial_persists_cleanup_and_resumes_after_operation_failur
 
 @pytest.mark.parametrize('operation_state', ['running', 'failed', 'cancelled'])
 def test_maintenance_dispatches_durable_key_cleanup_for_unfinished_or_failed_creation(operation_state):
+    """验证维护任务为未完成或失败的创建派发持久化清理，载荷带齐操作与工作区版本。"""
     from backend.repositories.maintenance import WorkspaceMaintenanceRepository
     from test_v3_lifecycle import _host
 
@@ -112,6 +121,7 @@ def test_maintenance_dispatches_durable_key_cleanup_for_unfinished_or_failed_cre
 
 
 def test_normal_active_bindings_do_not_hide_later_cleanup_candidates():
+    """验证排序靠前的正常 active 绑定不会遮挡靠后的清理候选，limit 内只返回待清理任务。"""
     from backend.repositories.maintenance import WorkspaceMaintenanceRepository
     from test_v3_lifecycle import _host
 
@@ -159,6 +169,7 @@ def test_maintenance_skips_create_rerun_for_workspace_being_deleted():
 
 @pytest.mark.parametrize('material_state', ['empty', 'partial', 'invalid'])
 def test_key_retirement_distinguishes_missing_material_from_invalid_locations(material_state):
+    """验证密钥退役区分物料缺失与非法引用：缺失可安全退役，跨插件引用抛协议错误。"""
     from dataclasses import replace
     from backend.exceptions import WorkspaceProtocolError
 

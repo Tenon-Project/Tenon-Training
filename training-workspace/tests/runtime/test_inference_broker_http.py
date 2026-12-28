@@ -1,3 +1,10 @@
+"""校验推理代理 HTTP 服务的鉴权、体积上限、路径映射与 SSE 流式转发行为。
+
+在回环地址上真实启动 HTTP 服务，用原始字节请求验证：工作区级能力令牌
+鉴权失败即拒绝、超限请求体在派发前拦截、上游失败映射为脱敏错误并按零用量
+结算、三条公开路径各自映射到对应协议、旧版无作用域端点与非法模型名被拒。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -10,31 +17,41 @@ from workspace_inference_broker.http import InferenceBrokerHttpService
 
 
 class _Broker:
+    """记录派发请求并返回固定响应的假推理代理。"""
+
     def __init__(self, payload: bytes = b'{"id":"response-1"}') -> None:
         self.payload = payload
         self.requests = []
 
     async def dispatch(self, request):
+        """记录请求并一次性返回预置响应体。"""
         self.requests.append(request)
         return self.payload
 
     async def dispatch_stream(self, request):
+        """记录请求并按 SSE 事件逐块产出固定分块。"""
         self.requests.append(request)
         yield b'data: {"id":"chunk-1"}\n\n'
         yield b"data: [DONE]\n\n"
 
 
 class _Admissions:
+    """记录准入签发入参并返回固定 run_id 的假准入服务。"""
+
     def __init__(self) -> None:
         self.requests = []
 
     async def issue(self, workspace_id, capability, protocol, model_id, request_hash, stream):
+        """记录签发入参六元组并返回固定 run_id。"""
         self.requests.append((workspace_id, capability, protocol, model_id, request_hash, stream))
         return "run-1"
 
 
 class InferenceBrokerHttpServiceTests(unittest.IsolatedAsyncioTestCase):
+    """推理代理 HTTP 服务的行为测试集。"""
+
     async def test_dispatches_authorized_post_to_broker(self) -> None:
+        """验证合法能力令牌的请求被正确签发准入、透传请求体并返回 200 与 JSON 响应头。"""
         broker = _Broker()
         admissions = _Admissions()
         status, headers, body = await _serve_and_request(
@@ -54,6 +71,7 @@ class InferenceBrokerHttpServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(admissions.requests[0][3], "model")
 
     async def test_rejects_invalid_authorization_without_dispatching(self) -> None:
+        """验证空白 Bearer 令牌返回 401 且不触发准入签发与上游派发。"""
         broker = _Broker()
         admissions = _Admissions()
         status, _headers, body = await _serve_and_request(
@@ -67,6 +85,7 @@ class InferenceBrokerHttpServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(admissions.requests, [])
 
     async def test_rejects_body_larger_than_http_limit_without_dispatching(self) -> None:
+        """验证请求体超过 HTTP 上限时返回 413 且在派发前拦截。"""
         broker = _Broker()
         admissions = _Admissions()
         status, _headers, body = await _serve_and_request(
@@ -80,6 +99,7 @@ class InferenceBrokerHttpServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(admissions.requests, [])
 
     async def test_maps_upstream_failure_without_exposing_its_detail(self) -> None:
+        """验证上游异常映射为脱敏的 502 错误，且以零用量按 upstream_error 结算。"""
         settlements = []
 
         async def resolve_admission(run_id: str) -> BrokerAdmission:
@@ -115,6 +135,7 @@ class InferenceBrokerHttpServiceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_preserves_stream_chunks_without_buffering_or_reframing_sse(self) -> None:
+        """验证流式请求以 chunked SSE 原样透传分块，不整体缓冲也不重新组帧。"""
         broker = _Broker()
         service = InferenceBrokerHttpService(broker=broker, admit=_Admissions().issue, maximum_body_bytes=1024)
         server = await service.start("127.0.0.1", 0)
@@ -138,6 +159,7 @@ class InferenceBrokerHttpServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(broker.requests[0].stream)
 
     async def test_maps_the_three_public_provider_paths_to_their_protocols(self) -> None:
+        """验证三条公开路径分别映射到 openai_chat、openai_responses 与 anthropic_messages。"""
         for suffix, protocol in (
             ("chat/completions", "openai_chat"),
             ("responses", "openai_responses"),
@@ -153,6 +175,7 @@ class InferenceBrokerHttpServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(admissions.requests[0][2], protocol)
 
     async def test_rejects_legacy_unscoped_endpoint_and_missing_or_invalid_model(self) -> None:
+        """验证旧版无作用域端点、缺失 model 字段与含空格的 model 名均被拒绝且不派发。"""
         for request in (
             _post(path="/v1/openai_chat"),
             _post(b'{"stream":false}'),
@@ -172,6 +195,7 @@ class InferenceBrokerHttpServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 def _admission(run_id: str) -> BrokerAdmission:
+    """构造一条过期时间对齐固定时钟的准入记录，供结算路径断言使用。"""
     return BrokerAdmission(
         run_id=run_id,
         provider_id="provider-1",
@@ -195,6 +219,7 @@ def _post(
     authorization: bytes = b"Bearer workspace-capability",
     path: str = f"/v1/workspaces/{_WORKSPACE_ID}/chat/completions",
 ) -> bytes:
+    """拼装一条原始 HTTP/1.1 POST 请求报文，可分别指定请求体、鉴权头与路径。"""
     return (
         f"POST {path} HTTP/1.1\r\n".encode("ascii")
         + b"Host: broker.test\r\n"
@@ -206,6 +231,7 @@ def _post(
 
 
 async def _serve_and_request(service: InferenceBrokerHttpService, request: bytes) -> tuple[int, dict[str, str], bytes]:
+    """在随机端口启动服务、发送原始请求并解析出状态码、响应头字典与响应体。"""
     server = await service.start("127.0.0.1", 0)
     try:
         port = server.sockets[0].getsockname()[1]
@@ -229,6 +255,7 @@ async def _serve_and_request(service: InferenceBrokerHttpService, request: bytes
 
 
 async def _read_chunk(reader: asyncio.StreamReader) -> bytes:
+    """按 chunked 编码读取一个分块，遇到结束块返回空字节串。"""
     size = int((await reader.readuntil(b"\r\n"))[:-2], 16)
     if size == 0:
         assert await reader.readexactly(2) == b"\r\n"

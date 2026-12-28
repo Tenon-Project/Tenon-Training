@@ -1,3 +1,12 @@
+"""校验环境预览的权限边界、规格约束、工作循环与真实数据事务契约。
+
+覆盖：预览接口仅管理员与所有者可访问、创建幂等与命名校验、构建产物状态与摘要
+校验、运行规格禁密钥禁出网且架构必须匹配、启动续租过期清理的完整循环、启动结果
+不确定时先回收再删除、placement 架构或磁盘配额不可强制时不派发、票据签发的
+所有者与租约约束及脱敏、调度按类型拆分并分页覆盖全部活跃行，以及在真实
+PluginData 网关下不污染正式工作区相关模型。
+"""
+
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -7,10 +16,16 @@ from django.test import RequestFactory
 
 
 def uid():
+    """生成一个随机 UUID 字符串，供各测试构造互不冲突的标识。
+
+    Returns:
+        str: 新生成的 UUID 字符串。
+    """
     return str(uuid4())
 
 
 def test_preview_is_admin_and_owner_only(monkeypatch):
+    """验证预览相关接口对非超管用户一律返回 403，即使请求体自称超管。"""
     from backend.api.environment_preview import previews, preview, ticket, H
     req = RequestFactory()
     for verb, view, args in (
@@ -26,6 +41,14 @@ def test_preview_is_admin_and_owner_only(monkeypatch):
 
 @pytest.fixture
 def setup(monkeypatch):
+    """准备预览仓储夹具：注册生命周期模型并预置一条可用的构建产物链。
+
+    Args:
+        monkeypatch: pytest 提供的补丁夹具，用于替换生命周期模型清单。
+
+    Returns:
+        tuple: (PreviewRepository 实例, attempt 主键, 已声明的 v3 模型字典)。
+    """
     import test_v3_lifecycle as lifecycle
     from test_environment import config
     from test_v3_image_rollout import _template_row
@@ -51,6 +74,7 @@ def setup(monkeypatch):
 
 
 def test_create_idempotency_and_owner(setup):
+    """验证按幂等键重复创建返回同一预览，他人不可见不可操作，冲突与非法名称被拒。"""
     from backend.exceptions import WorkspaceForbidden, WorkspaceConflictError, WorkspaceValidationError
     repo, attempt, models = setup
     now = datetime.now(timezone.utc)
@@ -71,6 +95,7 @@ def test_create_idempotency_and_owner(setup):
 
 
 def test_preview_rejects_failed_and_mismatching_build(setup):
+    """验证构建尝试处于失败态或镜像摘要与产物不一致时拒绝创建预览。"""
     from backend.exceptions import WorkspaceConflictError
     repo, attempt, models = setup
     row = models["WorkspaceEnvAttempt"].rows[0]
@@ -81,6 +106,7 @@ def test_preview_rejects_failed_and_mismatching_build(setup):
 
 
 def test_preview_spec_disallows_secrets_and_network_and_wrong_arch(setup):
+    """验证预览运行规格不含密钥与出网、卷引用绑定工作区，且架构不匹配的池被拒。"""
     from backend.services.environment_preview import _attempt, _pool, _runtime_request
     from backend.runtime_identity import to_host_runtime_identity
     from backend.exceptions import WorkspaceConflictError
@@ -101,13 +127,16 @@ def test_preview_spec_disallows_secrets_and_network_and_wrong_arch(setup):
     assert spec["network"]["allowed_hosts"] == []
     assert spec["plugin_environment"] == {"SM_WORKSPACE_ENV_PREVIEW": "1"}
     assert spec["volume"]["volume_ref"] == "workspace-volume://" + spec["workspace_id"]
-    # Validate against the actual host's strict wire schema, not a fixture DTO.
+    # 用宿主真实的严格线格式校验，而不是夹具 DTO。
     parsed = parse_runtime_spec(to_host_runtime_identity(spec))
     assert parsed.resource_id == spec["workspace_id"]
 
 
 class Host:
+    """假运行时宿主：按固定顺序记录调用，并模拟租约、placement 与缺席状态。"""
+
     def __init__(self):
+        """初始化池、租约、placement 标识与调用记录，缺席标记默认为假。"""
         self.pool = uid()
         self.lease = uid()
         self.placement = uid()
@@ -115,26 +144,32 @@ class Host:
         self.absent = False
 
     def list_pools(self, _):
+        """返回单个可用且未排空的 arm64 节点本地池。"""
         return [{"id": self.pool, "architectures": ["arm64"], "available": True,
                  "draining": False, "storage_mode": "node_local"}]
 
     def summary(self, rid, state="active"):
+        """构造指定状态的租约摘要，有效期为当前时间加 180 秒。"""
         return {"workspace_id": rid, "lease_id": self.lease, "placement_id": self.placement,
                 "state": state, "fencing_epoch": 1, "placement_version": 1,
                 "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=180)).isoformat()}
 
     def prepare_runtime(self, request):
+        """记录 prepare 调用，返回 acquiring 状态摘要。"""
         self.calls.append(("prepare", request))
         return self.summary(request["spec"]["workspace_id"], "acquiring")
 
     def resolve_runtime_placement(self, rid):
+        """返回目标池与 arm64 架构，并声明支持磁盘硬配额。"""
         return {"workspace_id": rid, "pool_id": self.pool, "architecture": "arm64", "disk_hard_quota": True}
 
     def start_runtime(self, request):
+        """记录 start 调用，返回 active 状态摘要。"""
         self.calls.append(("start", request))
         return self.summary(request["spec"]["workspace_id"])
 
     def cancel_runtime_start(self, request):
+        """记录 cancel 调用并把运行时标记为已缺席。"""
         self.calls.append(("cancel", request))
         self.absent = True
         return {"workspace_id": request["workspace_id"], "request_id": request["request_id"],
@@ -142,24 +177,37 @@ class Host:
                 "placement_version": 1, "forced_with_unsaved_risk": False}
 
     def resolve_runtime_absence(self, rid):
+        """按当前缺席标记返回运行时是否存在。"""
         return {"workspace_id": rid, "absent": self.absent}
 
     def delete_volume(self, request):
+        """断言运行时已缺席后记录 delete 调用，并返回卷删除成功。"""
         assert self.absent
         self.calls.append(("delete", request))
         return {"workspace_id": request["workspace_id"], "volume_ref": request["volume_ref"], "deleted": True}
 
     def resolve_runtime_lease(self, rid):
+        """按缺席标记返回租约是否活跃，有效期为当前时间加 20 秒。"""
         return {"workspace_id": rid, "active": not self.absent, "lease_id": self.lease,
                 "fencing_epoch": 1, "placement_version": 1,
                 "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=20)).isoformat()}
 
     def renew_runtime(self, request):
+        """记录 renew 调用，返回续租后的摘要。"""
         self.calls.append(("renew", request))
         return self.summary(request["workspace_id"])
 
 
 def _run_sweep(module, plugin):
+    """跑一轮对账并把入队任务逐个执行完，同时断言入队数量与返回值一致。
+
+    Args:
+        module: 被测的 environment_preview 服务模块。
+        plugin: 提供数据上下文与入队能力的假插件对象。
+
+    Returns:
+        None: 仅执行副作用，不返回结果。
+    """
     tasks = []
     plugin.host_enqueue_task = lambda queue, task_type, payload, **kwargs: tasks.append((task_type, payload))
     result = module.reconcile_previews(plugin, {})
@@ -169,6 +217,7 @@ def _run_sweep(module, plugin):
 
 
 def test_preview_worker_start_renew_expire_and_cleanup(setup, monkeypatch):
+    """验证预览从启动、续租到过期清理的完整循环，并按租约校验运行时事件。"""
     from backend.services import environment_preview as module
     repo, attempt, _ = setup
     created = repo.create(1, attempt, uid(), now=datetime.now(timezone.utc))
@@ -196,6 +245,7 @@ def test_preview_worker_start_renew_expire_and_cleanup(setup, monkeypatch):
 
 
 def test_preview_uncertain_start_reclaims_before_delete(setup, monkeypatch):
+    """验证启动结果不确定时先取消回收再删卷，两轮收敛到 deleted 状态。"""
     from backend.services import environment_preview as module
     repo, attempt, _ = setup
     created = repo.create(1, attempt, uid(), now=datetime.now(timezone.utc))
@@ -213,6 +263,7 @@ def test_preview_uncertain_start_reclaims_before_delete(setup, monkeypatch):
     assert [kind for kind, _ in host.calls] == ["prepare", "start", "cancel", "delete"]
 
 def test_preview_wrong_placement_never_dispatches(setup, monkeypatch):
+    """验证 placement 架构不匹配时不启动运行时，仅准备后取消并删卷。"""
     from backend.services import environment_preview as module
     repo, attempt, _ = setup
     created = repo.create(1, attempt, uid(), now=datetime.now(timezone.utc))
@@ -228,6 +279,7 @@ def test_preview_wrong_placement_never_dispatches(setup, monkeypatch):
 
 
 def test_preview_ticket_owner_state_lease_and_namespace(setup, monkeypatch):
+    """验证票据签发受所有者、运行状态与租约有效期约束，且 URL 与审计均脱敏。"""
     from backend.api import environment_preview as api
     from backend.services.ide_public_endpoint import WorkspaceIdePublicEndpoint
     import json
@@ -241,6 +293,7 @@ def test_preview_ticket_owner_state_lease_and_namespace(setup, monkeypatch):
     host = Host()
     issued = []
     def issue(request):
+        """记录签发请求并返回带过期时间的测试票据。"""
         issued.append(request)
         return {"workspace_id": rid, "ticket": "wrt2.test", "expires_at": int((now + timedelta(seconds=30)).timestamp())}
     host.issue_ticket = issue
@@ -271,7 +324,11 @@ def test_preview_ticket_owner_state_lease_and_namespace(setup, monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_preview_real_plugin_data_transactions_and_worker(setup_real_preview, monkeypatch):
-    """Real PluginDataGateway/model contract, not the in-memory SDK emulator."""
+    """在真实 PluginData 网关与模型契约上验证预览创建幂等与启停收敛。
+
+    刻意不使用内存 SDK 模拟器，确认预览记录独立于 Workspace 模型且不产生能力
+    授权与 Git 绑定副作用。
+    """
     repo, attempt, models = setup_real_preview
     from backend.services import environment_preview as module
     from backend.api import environment_preview as api
@@ -307,6 +364,14 @@ def test_preview_real_plugin_data_transactions_and_worker(setup_real_preview, mo
 
 @pytest.fixture
 def setup_real_preview(workspace_database):
+    """在真实数据库上预置产物链并交出预览仓储，用后清理相关记录。
+
+    Args:
+        workspace_database: 提供真实 Django 模型与数据库会话的夹具。
+
+    Yields:
+        tuple: (基于真实网关的 PreviewRepository, attempt 主键, 模型字典)。
+    """
     from src.plugin_sdk.data import DataClient
     from test_v3_lifecycle_real_host import _Gateway
     from test_environment import config
@@ -339,6 +404,7 @@ def setup_real_preview(workspace_database):
             models[name].objects.all().delete()
 
 def test_preview_refuses_unenforceable_disk_quota(setup, monkeypatch):
+    """验证池不支持磁盘硬配额时拒绝启动并留下容量错误，随后取消并删卷。"""
     from backend.services import environment_preview as module
     repo, attempt, _ = setup
     created = repo.create(1, attempt, uid(), now=datetime.now(timezone.utc))
@@ -357,6 +423,7 @@ def test_preview_refuses_unenforceable_disk_quota(setup, monkeypatch):
 
 
 def test_preview_dispatch_is_rpc_free_and_splits_renewals_and_operations(setup, monkeypatch):
+    """验证调度只入队不直连宿主，按状态拆分续租与操作任务并拒绝类型错配。"""
     from backend.services import environment_preview as module
     repo, attempt, _ = setup
     now = datetime.now(timezone.utc)
@@ -383,6 +450,7 @@ def test_preview_dispatch_is_rpc_free_and_splits_renewals_and_operations(setup, 
 
 
 def test_preview_dispatch_pages_all_active_rows(setup, monkeypatch):
+    """验证调度分页覆盖全部活跃预览，超过单页容量时一条不漏地入队。"""
     from backend.services import environment_preview as module
     repo, attempt, _ = setup
     now = datetime.now(timezone.utc)
@@ -396,6 +464,7 @@ def test_preview_dispatch_pages_all_active_rows(setup, monkeypatch):
 
 
 def test_preview_renewal_runs_while_independent_start_is_blocked(setup, monkeypatch):
+    """验证一个预览的启动被阻塞时，另一预览的续租仍能并发完成互不干扰。"""
     import threading
     from backend.services import environment_preview as module
     repo, attempt, _ = setup
@@ -410,11 +479,13 @@ def test_preview_renewal_runs_while_independent_start_is_blocked(setup, monkeypa
     monkeypatch.setattr(module, "workspace_runtime_host", lambda _: object())
 
     def slow_start(repo, host, row):
+        """标记启动已进入并等待放行，用于模拟长时间阻塞的启动过程。"""
         start_entered.set()
         assert unblock_start.wait(3)
         return row
 
     def renew(repo, host, row, now):
+        """断言启动仍未放行时完成续租，证明两类任务互不阻塞。"""
         assert not unblock_start.is_set()
         renewed.set()
         return row
@@ -438,6 +509,7 @@ def test_preview_renewal_runs_while_independent_start_is_blocked(setup, monkeypa
 
 
 def test_preview_corrupt_expiry_is_never_renewed(setup, monkeypatch):
+    """验证持久化有效期损坏时按操作类任务处理，绝不作为续租依据。"""
     from backend.services import environment_preview as module
     repo, attempt, models = setup
     created = repo.create(1, attempt, uid(), now=datetime.now(timezone.utc))

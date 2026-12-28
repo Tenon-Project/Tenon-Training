@@ -1,3 +1,11 @@
+"""校验上游推理服务转发器的端点选择、尺寸上限、错误脱敏与中转鉴权头策略。
+
+以自注入的 ``connect`` 回调替代真实 TLS 连接，逐条验证：按准入协议选择
+端点路径、直连模式使用 Bearer 头而中转模式改用宿主票据头、请求与响应
+超出字节上限时在缓存前失败、重定向与上游错误不回显响应体、流式转发
+按 chunked 逐块产出而不整体缓冲。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +17,14 @@ from workspace_inference_broker import BrokerAdmission, InferenceBrokerError, Pr
 
 
 def _admission(**changes: object) -> BrokerAdmission:
+    """构造一条完整的推理准入记录，允许按关键字覆盖任意字段。
+
+    Args:
+        **changes: 需要覆盖的准入字段，未给出的字段使用默认值。
+
+    Returns:
+        填充完毕的 ``BrokerAdmission`` 实例。
+    """
     values: dict[str, object] = {
         "run_id": "run-1",
         "provider_id": "provider-1",
@@ -27,24 +43,31 @@ def _admission(**changes: object) -> BrokerAdmission:
 
 
 class _Writer:
+    """把写入内容累积到内存字节缓冲的假流写入端，用于断言请求报文。"""
+
     def __init__(self) -> None:
         self.written = bytearray()
         self.closed = False
 
     def write(self, data: bytes) -> None:
+        """追加数据到内存缓冲，不落盘也不走网络。"""
         self.written.extend(data)
 
     async def drain(self) -> None:
+        """空实现，保持与 ``asyncio.StreamWriter`` 一致的异步背压接口。"""
         return None
 
     def close(self) -> None:
+        """标记连接已关闭，供断言转发器在结束或失败时释放连接。"""
         self.closed = True
 
     async def wait_closed(self) -> None:
+        """空实现，保持与 ``asyncio.StreamWriter`` 一致的关闭等待接口。"""
         return None
 
 
 def _reader(response: bytes) -> asyncio.StreamReader:
+    """把给定响应字节一次性喂入 ``StreamReader`` 并标记流结束。"""
     reader = asyncio.StreamReader()
     reader.feed_data(response)
     reader.feed_eof()
@@ -53,6 +76,7 @@ def _reader(response: bytes) -> asyncio.StreamReader:
 
 @pytest.mark.asyncio
 async def test_forward_posts_json_to_protocol_endpoint_with_bearer_auth_and_usage() -> None:
+    """验证请求以 Bearer 头发往协议端点、携带正确 Content-Length，并把上游用量归一化为三元组。"""
     writer = _Writer()
     calls: list[tuple[str, int, str | None]] = []
 
@@ -90,6 +114,7 @@ async def test_forward_posts_json_to_protocol_endpoint_with_bearer_auth_and_usag
     ],
 )
 async def test_forward_selects_only_the_admitted_provider_endpoint(protocol: str, endpoint: bytes) -> None:
+    """验证转发路径严格由准入协议决定，不接受调用方自选端点。"""
     writer = _Writer()
 
     async def connect(_host: str, _port: int, _server_hostname: str | None) -> tuple[asyncio.StreamReader, _Writer]:
@@ -108,6 +133,7 @@ async def test_forward_selects_only_the_admitted_provider_endpoint(protocol: str
 
 @pytest.mark.asyncio
 async def test_forward_rejects_conflicting_provider_total_token_usage() -> None:
+    """验证上游 total_tokens 与分项之和冲突时判为用量非法并关闭连接。"""
     writer = _Writer()
     response_body = b'{"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":1}}'
 
@@ -136,6 +162,7 @@ async def test_forward_rejects_conflicting_provider_total_token_usage() -> None:
     ],
 )
 async def test_forward_rejects_unsafe_admission_urls_without_connecting(base_url: str) -> None:
+    """验证明文 HTTP、内嵌凭据、回环地址与带查询串的目标地址均被拒绝且不发起连接。"""
     async def connect(*_args: object) -> Connection:
         pytest.fail("unsafe URL must not connect")
 
@@ -145,6 +172,7 @@ async def test_forward_rejects_unsafe_admission_urls_without_connecting(base_url
 
 @pytest.mark.asyncio
 async def test_forward_rejects_oversized_requests_and_responses_before_buffering() -> None:
+    """验证请求体超限在连接前拦截，响应声明长度超限在缓冲前拦截并关闭连接。"""
     async def no_connect(*_args: object) -> Connection:
         pytest.fail("oversized request must not connect")
 
@@ -167,6 +195,7 @@ async def test_forward_rejects_oversized_requests_and_responses_before_buffering
 
 @pytest.mark.asyncio
 async def test_forward_does_not_follow_upstream_errors_or_leak_credential_or_body() -> None:
+    """验证不跟随重定向，且异常信息不含凭据与请求体内容。"""
     writer = _Writer()
 
     async def connect(_host: str, _port: int, _server_hostname: str | None) -> tuple[asyncio.StreamReader, _Writer]:
@@ -185,6 +214,7 @@ async def test_forward_does_not_follow_upstream_errors_or_leak_credential_or_bod
 
 @pytest.mark.asyncio
 async def test_forward_maps_non_redirect_upstream_errors_without_exposing_response_body() -> None:
+    """验证非重定向的上游错误统一映射为泛化错误，不回显上游响应体。"""
     writer = _Writer()
 
     async def connect(_host: str, _port: int, _server_hostname: str | None) -> tuple[asyncio.StreamReader, _Writer]:
@@ -200,6 +230,7 @@ async def test_forward_maps_non_redirect_upstream_errors_without_exposing_respon
 
 @pytest.mark.asyncio
 async def test_forward_stream_yields_upstream_chunks_without_whole_response_buffering() -> None:
+    """验证流式转发按 chunked 分块逐块产出，不整体缓冲响应且结束时关闭连接。"""
     writer = _Writer()
 
     async def connect(_host: str, _port: int, _server_hostname: str | None) -> tuple[asyncio.StreamReader, _Writer]:

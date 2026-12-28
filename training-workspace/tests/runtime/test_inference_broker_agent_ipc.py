@@ -1,3 +1,10 @@
+"""校验推理代理经 Unix socket 与 Agent 控制面通信的请求构造与响应绑定策略。
+
+用真实的 ``asyncio`` Unix domain server 充当 Agent 侧，验证客户端只在
+workspace/lease/fencing epoch 与 nonce 全部绑定的成功响应上返回数据，
+错误响应转为 ``AgentBrokerControlError``，非法参数在连接前即被拒绝。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -20,6 +27,11 @@ LEASE_ID = "123e4567-e89b-12d3-a456-426614174003"
 
 @pytest.fixture
 def socket_path() -> Path:
+    """提供独占权限的临时 socket 路径，用例结束后清理整个目录。
+
+    Yields:
+        临时目录下的 ``admit.sock`` 路径。
+    """
     root = Path("/tmp") / f"sm-broker-client-{uuid.uuid4().hex[:12]}"
     root.mkdir(mode=0o700)
     try:
@@ -29,6 +41,7 @@ def socket_path() -> Path:
 
 
 def client(path: Path) -> AgentBrokerControlClient:
+    """构造绑定固定 workspace、lease 与 fencing epoch 7 的代理控制客户端。"""
     return AgentBrokerControlClient(
         socket_path=path,
         workspace_id=WORKSPACE_ID,
@@ -39,6 +52,7 @@ def client(path: Path) -> AgentBrokerControlClient:
 
 @pytest.mark.asyncio
 async def test_agent_broker_client_requires_bound_success_response(socket_path: Path) -> None:
+    """验证客户端在身份三元组与 nonce 全部绑定的成功响应上返回 data，且请求载荷字段完整。"""
     received: list[dict[str, object]] = []
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -81,6 +95,7 @@ async def test_agent_broker_client_requires_bound_success_response(socket_path: 
 
 @pytest.mark.asyncio
 async def test_agent_broker_client_rejects_unbound_or_error_response(socket_path: Path) -> None:
+    """验证 ok=false 的响应被转为携带错误码的 AgentBrokerControlError。"""
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         request = json.loads(await reader.readline())
         writer.write(json.dumps({
@@ -111,6 +126,7 @@ async def test_agent_broker_client_rejects_unbound_or_error_response(socket_path
 
 @pytest.mark.asyncio
 async def test_agent_broker_client_sends_bounded_settlement(socket_path: Path) -> None:
+    """验证结算请求只携带 run_id、用量与结局三类字段，并原样返回结算状态。"""
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         request = json.loads(await reader.readline())
         assert request["type"] == "settle"
@@ -140,6 +156,7 @@ async def test_agent_broker_client_sends_bounded_settlement(socket_path: Path) -
 
 
 def test_agent_broker_client_rejects_malformed_request_before_connect(socket_path: Path) -> None:
+    """验证 capability 含空格等非法字符时在建立连接前即被拒绝。"""
     with pytest.raises(AgentBrokerControlError, match="invalid"):
         asyncio.run(client(socket_path).admit(
             capability="bad value",
@@ -151,6 +168,7 @@ def test_agent_broker_client_rejects_malformed_request_before_connect(socket_pat
 
 
 def test_agent_broker_client_rejects_inconsistent_usage_before_connect(socket_path: Path) -> None:
+    """验证用量分项之和与 total_tokens 不一致时在建立连接前即被拒绝。"""
     with pytest.raises(AgentBrokerControlError, match="invalid"):
         asyncio.run(client(socket_path).settle(
             run_id=WORKSPACE_ID,

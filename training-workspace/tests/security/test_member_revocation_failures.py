@@ -1,3 +1,10 @@
+"""校验成员撤权在各边界失败时的重试语义与策略版本防倒灌。
+
+覆盖：撤权在能力、停止、状态查询或密钥撤销任一环节失败时保留待应用策略供
+重试、单个工作区失败不跳过后续工作区、SCM 同步失败前重新加载当前策略，以及
+本地策略版本落后于原生策略时不应用过期撤权。
+"""
+
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -9,6 +16,7 @@ from test_code_access_repository import PROJECT, REPOSITORY, environment
 
 
 def key_receipt(operation, value):
+    """构造一条部署密钥回执，按操作名与用途推导访问级别与状态。"""
     return {
         'grant_id': REPOSITORY, 'code_repository_id': REPOSITORY,
         'consumer_resource_id': value['consumer_resource_id'], 'purpose': value['purpose'],
@@ -20,17 +28,20 @@ def key_receipt(operation, value):
 
 @pytest.mark.parametrize('failed_step', ['capability', 'stop', 'interactive-status', 'interactive-revoke', 'snapshot-status'])
 def test_revocation_attempts_every_boundary_and_preserves_pending_policy_for_retry(failed_step):
+    """验证任一环节失败仍尝试完所有边界，并保留待应用策略供恢复后重试。"""
     from backend.services.code_access_enforcement import WorkspaceCodeAccessEnforcer
 
     _, repository, workspace_id = environment()
     calls = []
 
     def local(step, *_args):
+        """记录本地步骤调用，命中失败点时抛出不可用错误。"""
         calls.append(step)
         if step == failed_step:
             raise PluginUnavailableError('unavailable')
 
     def scm(operation, value):
+        """记录 SCM 步骤调用并按需注入失败，否则返回密钥回执。"""
         prefix = 'interactive' if value['purpose'] == 'interactive_git' else 'snapshot'
         step = prefix + '-' + operation.rsplit('.', 1)[-1]
         calls.append(step)
@@ -58,6 +69,7 @@ def test_revocation_attempts_every_boundary_and_preserves_pending_policy_for_ret
 
 
 def test_one_workspace_failure_does_not_skip_later_workspaces():
+    """验证单个工作区撤权失败不跳过后续工作区，全部工作区都被访问过。"""
     from backend.services.code_access_enforcement import WorkspaceCodeAccessEnforcer
 
     _, source, _ = environment()
@@ -72,6 +84,7 @@ def test_one_workspace_failure_does_not_skip_later_workspaces():
     )
 
     def revoke(workspace_id, _version):
+        """记录能力撤权调用；首个工作区命中时抛出不可用错误。"""
         visited.append(('capability', workspace_id))
         if workspace_id == first.workspace_id:
             raise PluginUnavailableError('unavailable')
@@ -86,16 +99,19 @@ def test_one_workspace_failure_does_not_skip_later_workspaces():
 
 @pytest.mark.parametrize('provider_failure', ['offline', 'invalid-receipt', 'unbound'])
 def test_failed_scm_sync_reloads_current_policy_before_local_enforcement(monkeypatch, provider_failure):
+    """验证 SCM 同步失败前重新加载的当前策略才是本地执行的依据，未绑定时直接降级。"""
     from backend.services import scm_membership as module
 
     snapshots = iter((('read', 2), ('write', 3)))
     enforced = []
 
     def snapshot(*_args):
+        """按预设顺序返回两次策略快照，模拟同步失败后的重新加载。"""
         role, version = next(snapshots)
         return {'project_id': PROJECT, 'user_id': 42, 'desired_role': role, 'membership_version': version}
 
     def provider(*_args):
+        """按失败类型抛出离线、未绑定异常，或返回正常的同步结果。"""
         if provider_failure == 'offline':
             raise PluginUnavailableError('unavailable')
         if provider_failure == 'unbound':
@@ -114,6 +130,7 @@ def test_failed_scm_sync_reloads_current_policy_before_local_enforcement(monkeyp
 
 
 def test_newer_native_policy_does_not_apply_a_stale_local_revocation(monkeypatch):
+    """验证原生策略版本更新时不应用过期的本地撤权，直接忽略并回报状态。"""
     from backend.services import scm_membership as module
 
     monkeypatch.setattr(module, 'enforce_member_workspace_access', lambda *_args, **_kwargs: pytest.fail('stale policy'))

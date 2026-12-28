@@ -1,3 +1,10 @@
+"""校验面板运行时事件端点的签名鉴权、重放防护、绑定新鲜度与宿主归属约束。
+
+覆盖活动事件只派发给归属插件、错误签名与重放与过期绑定分别被拒、流量用量
+只接受释放后的近期尾包、卷用量必须绑定宿主且接受获取中与释放尾包，以及
+插件 SDK 只能解析自己归属且在尾窗内的用量租约。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -23,6 +30,16 @@ PATH = "/_internal/runtime/events"
 
 
 def _headers(body: bytes, *, nonce: str, timestamp: int | None = None):
+    """按规范化串生成事件端点要求的 HMAC 签名请求头。
+
+    Args:
+        body: 待签名的请求体字节。
+        nonce: 请求 nonce，参与规范化串与重放去重。
+        timestamp: 签发时间戳（秒）；缺省取当前时间。
+
+    Returns:
+        含时间戳、nonce 与签名三个 HTTP 头的字典。
+    """
     issued_at = int(time.time()) if timestamp is None else timestamp
     digest = hashlib.sha256(body).hexdigest()
     canonical = f"v1\nPOST\n{PATH}\n{issued_at}\n{nonce}\n{digest}".encode()
@@ -42,6 +59,7 @@ def _event(
     event_type="activity",
     traffic_ended_at_ms=None,
 ):
+    """构造一条与给定绑定对齐的运行时事件；流量用量类型附带协议与窗口字段。"""
     event = {
         "resource_id": binding.resource_id,
         "lease_id": binding.lease_id,
@@ -67,6 +85,7 @@ def _event(
 
 
 def _volume_event(binding, lease, *, generation=1, measured_at=None):
+    """构造一条卷用量事件，附带宿主标识与代次、测量时间等负载字段。"""
     now = int(time.time()) if measured_at is None else measured_at
     return {
         "resource_id": binding.resource_id,
@@ -92,6 +111,7 @@ def _volume_event(binding, lease, *, generation=1, measured_at=None):
 def test_panel_runtime_event_endpoint_authenticates_and_dispatches_only_to_owner(
     client, settings, tmp_path, monkeypatch
 ):
+    """验证签名合法的事件返回成功包裹结构，且只派发给绑定归属插件的处理器。"""
     from src.apps.core.runtime_control.control_plane import RuntimeControlService
     from src.apps.core.runtime_control.events import default_runtime_event_registry
 
@@ -151,6 +171,7 @@ def test_panel_runtime_event_endpoint_authenticates_and_dispatches_only_to_owner
 def test_panel_runtime_event_endpoint_rejects_bad_signature_replay_and_stale_binding(
     client, settings, tmp_path, monkeypatch
 ):
+    """验证错误签名返回 403、nonce 重放与过期 fencing epoch 返回 409，且处理器只被调用一次。"""
     from src.apps.core.runtime_control.control_plane import RuntimeControlService
     from src.apps.core.runtime_control.events import default_runtime_event_registry
 
@@ -235,6 +256,7 @@ def test_panel_runtime_event_accepts_recent_released_traffic_tail_only(
     tmp_path,
     monkeypatch,
 ):
+    """验证租约释放后窗口内的流量尾包被接受，而 epoch 不符或超出尾窗的被拒绝。"""
     from django.utils import timezone
 
     from src.apps.core.runtime_control.control_plane import RuntimeControlService
@@ -353,6 +375,7 @@ def test_panel_volume_usage_is_host_bound_and_accepts_acquiring_and_released_tai
     tmp_path,
     monkeypatch,
 ):
+    """验证卷用量必须携带匹配的宿主标识，接受获取中与释放尾包，缺少宿主字段判为负载非法。"""
     from django.utils import timezone
 
     from src.apps.core.runtime_control.control_plane import RuntimeControlService
@@ -398,6 +421,7 @@ def test_panel_volume_usage_is_host_bound_and_accepts_acquiring_and_released_tai
         return {"accepted": True}
 
     def post(event, label):
+        """序列化事件并带签名头投递到事件端点，nonce 按标签区分以避免重放干扰。"""
         body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode()
         return client.post(
             PATH,
@@ -454,6 +478,7 @@ def test_panel_volume_usage_is_host_bound_and_accepts_acquiring_and_released_tai
 
 @pytest.mark.django_db(transaction=True)
 def test_plugin_sdk_resolves_only_owned_usage_lease_within_tail_window():
+    """验证插件 SDK 只能解析自身归属且在尾窗内的用量租约，越权与超窗均降级为不可用。"""
     from django.utils import timezone
 
     from src.apps.core.runtime_control.control_plane import RuntimeControlService
@@ -478,6 +503,7 @@ def test_plugin_sdk_resolves_only_owned_usage_lease_within_tail_window():
     lease.save(update_fields=["state", "released_at", "updated_at"])
 
     def gateway(plugin_id: str) -> PluginCapabilityGateway:
+        """构造仅持有租约读权限的插件能力网关，用于模拟不同插件身份。"""
         plugin = SimpleNamespace(
             plugin_id=plugin_id,
             context=SimpleNamespace(

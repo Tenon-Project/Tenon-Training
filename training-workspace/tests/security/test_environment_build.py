@@ -1,4 +1,9 @@
-"""Security regressions for the managed build/API trust boundary."""
+"""校验托管构建与 API 信任边界的安全回归。
+
+覆盖：构建回执的跨范围篡改与未扫描产物拒绝、构建反馈接口在依赖解析前的
+系统管理员校验、日志查询参数去重与上界约束、日志与详情接口不泄露脚本或
+密钥文本，以及目录筛选只保留策展版本。
+"""
 import hashlib
 import json
 from types import SimpleNamespace
@@ -8,6 +13,11 @@ import pytest
 from django.test import RequestFactory
 
 def _receipt():
+    """构造一份自洽的构建任务、配方与成功结果回执，供各篡改用例派生。
+
+    Returns:
+        任务、配方与结果字典的三元组。
+    """
     from backend.services.environment import EnvironmentRecipe
     from test_environment import config
 
@@ -36,6 +46,7 @@ def _receipt():
     ("lock_ref", "https://evil.test/secret"), ("startup_digest", "sha256:"+"e"*64),
 ])
 def test_builder_receipt_rejects_cross_scope_tamper_and_unscanned_artifacts(field, value):
+    """验证原始回执可校验通过，而任一跨范围字段篡改或未扫描产物都被拒绝。"""
     from backend.services.environment_worker import verify_receipt, WorkspaceConflictError
     task, recipe, result = _receipt()
     assert verify_receipt(task, recipe, result) == result["digest"]
@@ -44,6 +55,7 @@ def test_builder_receipt_rejects_cross_scope_tamper_and_unscanned_artifacts(fiel
 
 
 def _request(url, admin):
+    """构造带 JWT 载荷的测试请求，可指定是否超管身份。"""
     request = RequestFactory().get(url)
     request.context = None
     request.jwt_payload = SimpleNamespace(user_id=1, username="user", is_superuser=admin)
@@ -52,6 +64,7 @@ def _request(url, admin):
 
 @pytest.mark.parametrize("endpoint", ["logs", "catalog", "detail"])
 def test_build_feedback_enforces_system_admin_before_dependencies(monkeypatch, endpoint):
+    """验证非超管访问构建反馈接口在触及构建服务之前就被 403 拒绝。"""
     from backend.api import environment_build as api
     monkeypatch.setattr(api.H, "plugin_service", lambda: pytest.fail("nonadmin reached build service"))
     if endpoint == "logs":
@@ -71,6 +84,7 @@ def test_build_feedback_enforces_system_admin_before_dependencies(monkeypatch, e
     "arch=amd64&attempt=1&cursor=0",
 ])
 def test_build_log_rejects_duplicate_unbounded_and_unknown_selectors(monkeypatch, query):
+    """验证重复游标、路径穿越、超上界游标、负数尝试号与非白名单架构均在服务前被 400 拒绝。"""
     from backend.api import environment_build as api
     monkeypatch.setattr(api.H, "plugin_service", lambda: pytest.fail("invalid query reached build service"))
     response = api.environment_build_logs(_request("/?" + query, True), str(uuid4()))
@@ -78,6 +92,7 @@ def test_build_log_rejects_duplicate_unbounded_and_unknown_selectors(monkeypatch
 
 
 def test_build_logs_do_not_return_script_or_secret_text(monkeypatch):
+    """验证上游构建器返回疑似凭据文本时接口降级为 502 且不回显该内容。"""
     from backend.api import environment_build as api
     bid = str(uuid4())
     job = bid + ":arm64:1"
@@ -93,6 +108,7 @@ def test_build_logs_do_not_return_script_or_secret_text(monkeypatch):
 
 
 def test_unknown_build_detail_returns_not_found(monkeypatch):
+    """验证查询不存在的构建详情返回 404 而不是泄露存在性信息。"""
     from backend.api import environment_build as api
     from test_v3_lifecycle import _host
     monkeypatch.setattr(api.H, "plugin_service", lambda: SimpleNamespace(ctx=_host().context()))
@@ -101,10 +117,12 @@ def test_unknown_build_detail_returns_not_found(monkeypatch):
 
 
 def test_catalog_filter_preserves_only_curated_versions(monkeypatch):
+    """验证目录接口只回策展版本，且对上游的调用固定为无参数的 GET /catalog。"""
     from backend.api import environment_build as api
     monkeypatch.setattr(api.H, "plugin_service", lambda: SimpleNamespace())
     calls = []
     def builder(*_args, **kwargs):
+        """记录调用参数并返回含多架构版本的假上游响应。"""
         calls.append(kwargs)
         return SimpleNamespace(status_code=200, text=json.dumps({"architectures":{
             "arm64":["4.150.0","4.128.0"], "loongarch64":[], "x86_64":["4.150.0"]}}))

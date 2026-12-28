@@ -1,9 +1,31 @@
+"""校验渲染器进程与监听端口的归属证明：cgroup、网络命名空间、可执行文件与父子关系。
+
+以合成的 /proc 目录树模拟容器内进程，验证监听套接字必须由托管容器内、与
+init 同网络命名空间、可执行文件受信任的进程持有；并验证容器内探针脚本可
+独立编译、以同 uid 无 ptrace 方式执行，扩展宿主必须是服务端直接派生的进程。
+"""
+
 from pathlib import Path
 
 from workspace_runtime_agent.renderer_process import verify_listener
 
 
 def proc(path: Path, pid: int, container_id: str, start: int, *, port=8080, owned=True, executable="/usr/lib/code-server/lib/node", parent=None):
+    """在临时目录下合成一个进程的 /proc 目录树（stat、cgroup、命名空间、exe、cmdline、监听套接字）。
+
+    Args:
+        path: 合成根目录。
+        pid: 进程号。
+        container_id: 该进程所属的容器 ID，写入 cgroup 路径。
+        start: 进程启动时间（时钟节拍）。
+        port: 该进程持有的监听端口。
+        owned: 是否为该监听套接字持有描述符。
+        executable: exe 符号链接指向的可执行文件路径。
+        parent: 父进程号；缺省按测试约定推导。
+
+    Returns:
+        该进程的合成 /proc 根目录路径。
+    """
     root = path / str(pid)
     (root / "ns").mkdir(parents=True)
     (root / "net").mkdir()
@@ -20,6 +42,7 @@ def proc(path: Path, pid: int, container_id: str, start: int, *, port=8080, owne
 
 
 def test_renderer_server_must_own_exact_managed_container_listener(tmp_path):
+    """验证只有真正持有监听套接字描述符的对端进程才通过校验，失去描述符即失败。"""
     cid = "a" * 64
     proc(tmp_path,101,cid,100)
     peer = proc(tmp_path,102,cid,200)
@@ -28,6 +51,7 @@ def test_renderer_server_must_own_exact_managed_container_listener(tmp_path):
     assert verify_listener(container_id=cid,init_pid=101,peer_pid=102,port=8080,proc_root=tmp_path) is None
 
 def test_wrong_cgroup_netns_executable_and_port_rejected(tmp_path):
+    """验证容器不匹配、网络命名空间不同、可执行文件不受信任或端口不符均被拒绝。"""
     cid="a"*64
     proc(tmp_path,101,cid,100)
     peer=proc(tmp_path,102,"b"*64,200)
@@ -43,6 +67,7 @@ def test_wrong_cgroup_netns_executable_and_port_rejected(tmp_path):
 
 
 def test_namespace_identity_falls_back_without_ptrace_and_rechecks_starttime(tmp_path):
+    """验证命名空间身份回退路径无需 ptrace，且进程启动时间变化后身份立即失效。"""
     from workspace_runtime_agent.renderer_process import namespace_identity, container_listener_source
     cid="a"*64
     init=proc(tmp_path,101,cid,100)
@@ -60,6 +85,7 @@ import pytest
 
 @pytest.mark.asyncio
 async def test_renderer_verification_uses_same_uid_immutable_container_probe_without_ptrace(monkeypatch):
+    """验证渲染器校验用同 uid 的不可变容器内探针执行，且探针源码与参数长度受限。"""
     from dataclasses import replace
     from workspace_runtime_agent import adapters
     from workspace_runtime_agent.runtime import RuntimeObservation
@@ -96,6 +122,7 @@ async def test_renderer_verification_uses_same_uid_immutable_container_probe_wit
 
 
 def test_renderer_authority_rejects_other_node_script_and_wrong_wrapper(tmp_path):
+    """验证入口脚本不是受信任 node entry 时拒绝，包装进程父进程不符时也拒绝。"""
     cid="a"*64
     proc(tmp_path,101,cid,100)
     peer=proc(tmp_path,102,cid,200)
@@ -110,6 +137,7 @@ def test_renderer_authority_rejects_other_node_script_and_wrong_wrapper(tmp_path
 
 
 def test_extension_peer_must_be_exact_server_forked_container_process(tmp_path):
+    """验证扩展宿主必须是服务端进程直接派生的同容器进程，进程身份任一字段不符即拒绝。"""
     from workspace_runtime_agent.renderer_process import verify_extension_peer
     cid="a"*64
     server=proc(tmp_path,102,cid,200,parent=101)

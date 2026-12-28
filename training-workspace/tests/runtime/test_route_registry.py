@@ -1,3 +1,10 @@
+"""校验网关路由注册表的持久化契约：严格解析、幂等发布、水位推进与原子回滚。
+
+覆盖发布/撤销指令的冻结与字段白名单、同幂等键的冲突检测、过期与歧义版本
+拒绝、主机隔离与重连核对、时间戳不可回退、并发首发只有一个胜者、事务失败
+恢复旧活动路由，以及会话兑换与解析必须绑定精确的活动路由。
+"""
+
 from __future__ import annotations
 
 import sqlite3
@@ -19,6 +26,14 @@ SPEC_SHA256 = "a" * 64
 
 
 def publish_payload(**overrides: object) -> dict[str, object]:
+    """返回一条字段完整的路由发布载荷，允许按关键字覆盖任意字段。
+
+    Args:
+        **overrides: 需要覆盖的载荷字段。
+
+    Returns:
+        可直接交给注册表解析的发布载荷字典。
+    """
     payload: dict[str, object] = {
         "schema_version": 1,
         "route_id": ROUTE_ID,
@@ -40,6 +55,14 @@ def publish_payload(**overrides: object) -> dict[str, object]:
 
 
 def revoke_payload(**overrides: object) -> dict[str, object]:
+    """返回一条字段完整的路由撤销载荷，允许按关键字覆盖任意字段。
+
+    Args:
+        **overrides: 需要覆盖的载荷字段。
+
+    Returns:
+        可直接交给注册表解析的撤销载荷字典。
+    """
     payload: dict[str, object] = {
         "schema_version": 1,
         "resource_id": WORKSPACE_ID,
@@ -55,6 +78,7 @@ def revoke_payload(**overrides: object) -> dict[str, object]:
 
 
 def test_route_commands_are_strict_frozen_contracts():
+    """验证路由指令解析为冻结对象，且未知字段、外部端点、非法摘要与摘要外理由均被拒。"""
     import dataclasses
 
     from workspace_runtime_gateway.routes import (
@@ -84,6 +108,7 @@ def test_route_commands_are_strict_frozen_contracts():
 
 
 def test_publish_is_persistent_idempotent_and_has_one_current_route(tmp_path):
+    """验证发布持久幂等、只有一条活动路由，且数据库以 WAL 模式与固定 schema 版本落盘。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
     database = tmp_path / "gateway.sqlite3"
@@ -116,6 +141,7 @@ def test_publish_is_persistent_idempotent_and_has_one_current_route(tmp_path):
 
 
 def test_authenticated_host_disconnect_atomically_revokes_routes_and_watermarks(tmp_path):
+    """验证主机断连原子地撤销其全部路由并推进工作区水位，重复撤销为空操作。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
     database = tmp_path / "gateway.sqlite3"
@@ -156,6 +182,7 @@ def test_authenticated_host_disconnect_atomically_revokes_routes_and_watermarks(
 
 
 def test_quarantined_host_instance_is_persistent_and_cannot_publish_routes(tmp_path):
+    """验证主机实例隔离状态跨进程持久，且隔离期间拒绝任何新路由发布。"""
     from workspace_runtime_gateway.routes import (
         GatewayRouteRegistry,
         RouteConflict,
@@ -205,6 +232,7 @@ def test_quarantined_host_instance_is_persistent_and_cannot_publish_routes(tmp_p
 
 
 def test_host_reconnect_keeps_exact_routes_and_revokes_missing_or_old_instance(tmp_path):
+    """验证重连核对保留精确匹配的既有路由，撤销未上报的孤儿路由并拒绝新增工作区。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
     registry = GatewayRouteRegistry(tmp_path / "gateway.sqlite3")
@@ -254,6 +282,7 @@ def test_host_reconnect_keeps_exact_routes_and_revokes_missing_or_old_instance(t
 
 
 def test_same_idempotency_key_with_changed_binding_is_rejected(tmp_path):
+    """验证同一幂等键配不同载荷被判为幂等冲突，不会被静默当作重试。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry, RouteIdempotencyConflict
 
     registry = GatewayRouteRegistry(tmp_path / "gateway.sqlite3")
@@ -276,6 +305,7 @@ def test_same_idempotency_key_with_changed_binding_is_rejected(tmp_path):
     ],
 )
 def test_stale_or_ambiguous_route_publish_is_rejected(tmp_path, overrides):
+    """验证过期 epoch、过期 placement/route 版本与重复版本号发布均被拒绝且不改动当前路由。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry, StaleRouteError
 
     registry = GatewayRouteRegistry(tmp_path / "gateway.sqlite3")
@@ -287,6 +317,7 @@ def test_stale_or_ambiguous_route_publish_is_rejected(tmp_path, overrides):
 
 
 def test_higher_route_atomically_fences_old_route_and_advances_watermark(tmp_path):
+    """验证更高版本路由原子地围栏旧路由并推进水位，历史记录保留 revoked 与 active 两条。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
     database = tmp_path / "gateway.sqlite3"
@@ -326,6 +357,7 @@ def test_higher_route_atomically_fences_old_route_and_advances_watermark(tmp_pat
 
 
 def test_higher_epoch_must_replace_lease_and_may_advance_placement(tmp_path):
+    """验证更高 fencing epoch 的发布必须换租约，并可同时推进 placement 版本。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
     registry = GatewayRouteRegistry(tmp_path / "gateway.sqlite3")
@@ -369,6 +401,7 @@ def test_higher_epoch_must_replace_lease_and_may_advance_placement(tmp_path):
     ],
 )
 def test_same_epoch_cannot_change_runtime_identity_or_spec(tmp_path, overrides):
+    """验证同一 epoch 内不允许更换主机实例或改变 spec 摘要。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry, StaleRouteError
 
     registry = GatewayRouteRegistry(tmp_path / "gateway.sqlite3")
@@ -380,6 +413,7 @@ def test_same_epoch_cannot_change_runtime_identity_or_spec(tmp_path, overrides):
 
 
 def test_route_publish_timestamp_cannot_regress(tmp_path):
+    """验证发布时间戳回退被拒绝，防止用旧时间覆盖新路由。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry, StaleRouteError
 
     registry = GatewayRouteRegistry(tmp_path / "gateway.sqlite3")
@@ -397,6 +431,7 @@ def test_route_publish_timestamp_cannot_regress(tmp_path):
 
 
 def test_revoke_is_immediate_idempotent_and_preserves_history(tmp_path):
+    """验证撤销立即生效且幂等、历史保留撤销原因，撤销后不接受过期版本再发布。"""
     from workspace_runtime_gateway.routes import (
         GatewayRouteRegistry,
         RouteIdempotencyConflict,
@@ -433,6 +468,7 @@ def test_revoke_is_immediate_idempotent_and_preserves_history(tmp_path):
 
 
 def test_route_revoke_timestamp_cannot_precede_publish(tmp_path):
+    """验证撤销时间戳早于发布时间时被判过期，当前路由保持不变。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry, StaleRouteError
 
     registry = GatewayRouteRegistry(tmp_path / "gateway.sqlite3")
@@ -444,6 +480,7 @@ def test_route_revoke_timestamp_cannot_precede_publish(tmp_path):
 
 
 def test_publish_transaction_failure_restores_old_active_route(tmp_path):
+    """验证注入的插入失败让发布事务整体回滚，旧活动路由与水位保持不变。"""
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
     database = tmp_path / "gateway.sqlite3"
@@ -490,6 +527,7 @@ def test_publish_transaction_failure_restores_old_active_route(tmp_path):
 
 
 def test_concurrent_initial_publish_has_exactly_one_winner(tmp_path):
+    """验证并发首发只有一个胜者，其余全部判冲突，历史只留一条记录。"""
     from workspace_runtime_gateway.routes import (
         GatewayRouteRegistry,
         RouteConflict,
@@ -499,6 +537,7 @@ def test_concurrent_initial_publish_has_exactly_one_winner(tmp_path):
     registry = GatewayRouteRegistry(tmp_path / "gateway.sqlite3")
 
     def publish(index: int) -> str:
+        """执行一次发布并按结果返回 created 或 conflict 标记。"""
         try:
             registry.publish(
                 publish_payload(
@@ -520,6 +559,7 @@ def test_concurrent_initial_publish_has_exactly_one_winner(tmp_path):
 
 
 def test_session_exchange_and_resolution_require_exact_active_route(tmp_path):
+    """验证会话兑换与解析都要求精确匹配的活动路由，路由升级或撤销后旧会话立即失效。"""
     from src.apps.core.runtime_control.gateway_tickets import GatewayTicketIssuer
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
     from workspace_runtime_gateway.security import GatewayTicketVerifier
@@ -536,6 +576,7 @@ def test_session_exchange_and_resolution_require_exact_active_route(tmp_path):
     store = GatewaySessionStore(database)
 
     def claims(**overrides: object) -> dict[str, object]:
+        """返回一份字段完整的票据声明，允许按关键字覆盖以构造各类越权场景。"""
         payload: dict[str, object] = {
             "schema_version": 1,
             "aud": "resource-gateway",
@@ -602,6 +643,7 @@ def test_session_exchange_and_resolution_require_exact_active_route(tmp_path):
 
 
 def test_gateway_route_registry_is_declared_in_security_matrix():
+    """验证路由注册表已在安全矩阵中声明，且覆盖单活动路由、事务回滚与精确匹配。"""
     from scripts.generate_security_matrix import security_matrix
 
     entry = next(

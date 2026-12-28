@@ -1,3 +1,10 @@
+"""校验经双向 TLS 签名的管理面触发镜像缓存预热时不触碰运行时租约与卷。
+
+在真实 mTLS 控制隧道与本地 HTTP 管理面上验证：错误共享密钥与未绑定主机实例
+被拒、Agent 未声明能力时直接失败、摘要不在白名单或架构不符时失败关闭，
+合法请求触发一次拉取并在并发下合并，缓存淘汰后重拉，全程不产生运行时绑定。
+"""
+
 from __future__ import annotations
 import asyncio
 import datetime as dt
@@ -22,8 +29,11 @@ DIGEST='sha256:'+'c'*64
 REF='registry.internal:5000/runtime@'+DIGEST
 
 class CacheRunner:
+    """假 Docker runner：只允许预热指定引用，并记录拉取次数与阻塞状态。"""
+
     def __init__(self):self.cache=False;self.pulls=0;self.release=asyncio.Event();self.entered=asyncio.Event()
     async def run(self,argv,*,timeout):
+        """分派 image inspect 与 pull：inspect 查缓存，pull 阻塞到显式放行。"""
         assert argv[-1]==REF
         if argv[1:3]==('image','inspect'):
             if not self.cache:return CommandResult(1,'','No such image')
@@ -34,6 +44,7 @@ class CacheRunner:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("supports_preparation", [True, False])
 async def test_signed_management_mtls_cache_prepare_no_runtime_lease_or_volume(tmp_path, supports_preparation):
+    """验证签名管理面的镜像预热请求在 mTLS 鉴权与能力声明门控下工作，且不派生运行时租约或卷。"""
     ca_key,ca,gateway_key,gateway_cert=certificate_chain(eku=ExtendedKeyUsageOID.SERVER_AUTH,dns_name='workspace-gateway.internal',return_keys=True)
     _,_,agent_key,agent_cert=certificate_chain(authority=(ca_key,ca),return_keys=True)
     ca_file=write_tls_file(tmp_path/'ca.pem',pem(ca))
@@ -42,6 +53,7 @@ async def test_signed_management_mtls_cache_prepare_no_runtime_lease_or_volume(t
     gateway_ssl=create_gateway_server_ssl_context(ca_file=ca_file,certificate_file=gateway_cert_file,private_key_file=gateway_key_file)
     agent_ssl=create_agent_client_ssl_context(ca_file=ca_file,certificate_file=agent_cert_file,private_key_file=agent_key_file)
     now=1752355200
+    # 缓存预热属于纯镜像操作，任何触及真实运行时、租约或卷的路径都应立即失败。
     async def forbidden(*args,**kwargs):raise AssertionError('Cache preparation must not touch a real runtime/lease/volume')
     watchdog=RuntimeLeaseWatchdog(policy=LeaseLostPolicy(30,180,180),clock=lambda:now,revoke_route=forbidden,fence_runtime=forbidden)
     bindings=AgentRuntimeBindingRegistry();cache=CacheRunner()

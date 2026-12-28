@@ -1,3 +1,10 @@
+"""校验 Workspace 可观测性门禁脚本的契约检查与发布就绪判定。
+
+按文件路径动态加载 ``scripts/check_observability.py``，确认其对当前仓库返回
+零违规、契约报告标记通过，但因缺少目标池冷启动/热恢复分位与 Git 镜像缓存
+命中样本而判定尚不具备 R48 发布条件。
+"""
+
 from __future__ import annotations
 from src.tests.plugin_modules import REPOSITORY_ROOT, plugin_paths_for
 
@@ -6,6 +13,7 @@ from pathlib import Path
 
 
 def test_workspace_runtime_instrumentation_contract_has_real_production_callers():
+    """验证可观测性门禁对当前仓库无违规，且缺发布证据时明确判定未就绪。"""
     module_path = (
         plugin_paths_for(__file__).root
         / "scripts"

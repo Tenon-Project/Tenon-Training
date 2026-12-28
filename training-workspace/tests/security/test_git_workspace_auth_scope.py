@@ -25,6 +25,7 @@ CAPABILITY = "c" * 64
 
 
 def grant() -> WorkspaceCapabilityGrantRecord:
+    """构造一条绑定读写作用域且未过期的工作区能力授权记录。"""
     workspace_id, project_id, operation_id = (str(uuid4()) for _ in range(3))
     digest = sha256(CAPABILITY.encode()).hexdigest()
     return WorkspaceCapabilityGrantRecord(
@@ -38,22 +39,30 @@ def grant() -> WorkspaceCapabilityGrantRecord:
 
 
 def binding(g: WorkspaceCapabilityGrantRecord, target: str) -> dict[str, object]:
+    """构造一条指向指定克隆地址的活动仓库绑定。"""
     return {"project_id": g.project_id, "owner_plugin_id": "training-workspace",
             "code_repository_id": str(uuid4()), "https_clone_url": target, "state": "active"}
 
 
 def auth_fixture():
+    """搭建可逐项开关的 Git HTTP 认证夹具：授权记录、绑定列表与作用域检查记录。
+
+    Returns:
+        认证服务实例与可变状态字典的二元组。
+    """
     g = grant()
     state = {"grant": g, "active": True, "write": True, "authorized": True,
              "bindings": [binding(g, REMOTE), binding(g, OTHER)], "checks": []}
 
     def check_active(current, capability, scope):
+        """校验授权与能力一致，并按开关决定是否放行该作用域。"""
         assert current is g and capability == CAPABILITY
         state["checks"].append(scope)
         if not state["active"] or scope == "git:write" and not state["write"]:
             raise PermissionError("denied")
 
     def authorize(current, repository_id, operation):
+        """校验成员资格与仓库归属，未授权或仓库不在绑定列表时拒绝。"""
         assert current is g
         if not state["authorized"]:
             raise PermissionError("no membership")
@@ -68,12 +77,14 @@ def auth_fixture():
 
 
 def request(service, remote, service_name, *, token=None):
+    """对指定远端发起一次 Git 智能 HTTP 认证请求，可替换为外部提供的令牌。"""
     target = clone_target(remote)
     return service.authenticate(token or issue_token(CAPABILITY, target, NOW),
                                 authority=target.authority, uri=f"{target.path}/info/refs?service={service_name}", method="GET")
 
 
 def test_workspace_git_distinct_repositories_and_read_write():
+    """验证不同仓库各自独立鉴权，写作用域关闭时读仍可用而写被拒。"""
     service, state = auth_fixture()
     assert request(service, REMOTE, "git-upload-pack").user_id == 17
     assert request(service, OTHER, "git-receive-pack").user_id == 17
@@ -85,6 +96,7 @@ def test_workspace_git_distinct_repositories_and_read_write():
 
 
 def test_scope_token_wrong_repository_wrong_project_and_stopped_lease():
+    """验证令牌跨仓库失效、跨项目与租约停止、成员资格撤销及授权失效均被拒。"""
     service, state = auth_fixture()
     stolen = issue_token(CAPABILITY, clone_target(REMOTE), NOW)
     with pytest.raises(ValueError):
@@ -107,6 +119,7 @@ def test_scope_token_wrong_repository_wrong_project_and_stopped_lease():
 
 
 def test_expiry_and_new_credentials():
+    """验证令牌在有效期边界内可用、到期即失效，且新凭据与旧值不同并按能力绑定。"""
     target = clone_target(REMOTE)
     old = issue_token(CAPABILITY, target, NOW)
     verify_token(old, CAPABILITY, target, NOW + 119)
@@ -120,6 +133,7 @@ def test_expiry_and_new_credentials():
 
 
 def test_native_basic_credentials_unchanged():
+    """验证仅工作区专用前缀的 Basic 凭据被解析，普通与 Bearer 凭据不受影响。"""
     ordinary = "Basic " + base64.b64encode(b"developer:password").decode()
     temporary = "Basic " + base64.b64encode(b"tenon-ws:temporary-proof").decode()
     assert workspace_password(ordinary) is None
@@ -139,11 +153,13 @@ def test_native_basic_credentials_unchanged():
     "/team/repo.git/info/lfs/../../other",
 ])
 def test_ambiguous_request_target_denied(uri):
+    """验证重复 service 参数、空字节、路径穿越、空段、百分号编码与越界路径均被拒。"""
     with pytest.raises(ValueError):
         git_operation("git.example.test", uri, "POST")
 
 
 def test_credential_helper_only_https_matching_project_namespace():
+    """验证凭据助手只接受 HTTPS 且项目命名空间完全匹配的输入，多余主机、明文与越界路径被拒。"""
     target = clone_target(OTHER)
     assert credential_fields(["protocol=https", f"host={target.authority}", f"path={target.path[1:]}"], REMOTE) == target
     assert credential_fields(["protocol=https", f"host={target.authority}", f"path={target.path[1:]}", "username="], REMOTE) == target
@@ -167,6 +183,7 @@ def test_credential_helper_only_https_matching_project_namespace():
     ("GET", "objects/deadbeef"),
 ])
 def test_lfs_metadata_not_allowed_without_validated_json_or_malformed_data_path(method, suffix):
+    """验证 LFS 元数据路径不能经通用操作解析器通过，凭据助手仅对批处理与校验放行。"""
     target = clone_target(REMOTE)
     with pytest.raises(ValueError):
         git_operation(target.authority, f"{target.path}/info/lfs/{suffix}", method)
@@ -183,11 +200,13 @@ def test_lfs_metadata_not_allowed_without_validated_json_or_malformed_data_path(
     ("POST", "locks/123/unlock", "git:write"),
 ])
 def test_workspace_lfs_locks_live_repository_scope(method, suffix, scope):
+    """验证 LFS 锁接口按活仓库作用域鉴权，跨仓库、写权限关闭、撤权与令牌过期均被拒。"""
     service, state = auth_fixture()
     target = clone_target(REMOTE)
     other = clone_target(OTHER)
     proof = issue_token(CAPABILITY, target, NOW)
     def access(token=proof, repo=target):
+        """以给定令牌与仓库发起一次 LFS 锁路径认证。"""
         return service.authenticate(token, authority=repo.authority,
                                     uri=f"{repo.path}/info/lfs/{suffix}", method=method)
     assert access().repository_id == state["bindings"][0]["code_repository_id"]
@@ -228,6 +247,7 @@ def test_workspace_lfs_locks_live_repository_scope(method, suffix, scope):
     ("GET", "locks?id=-1"), ("GET", "locks?repository=other"), ("GET", "locks?path=a;id=1"),
 ])
 def test_lfs_lock_unrecognized_or_ambiguous_operation_denied(method, suffix):
+    """验证方法不匹配、锁 id 非规范（前导零、零、溢出、编码）、路径歧义与重复/非法查询参数均被拒。"""
     target = clone_target(REMOTE)
     with pytest.raises(ValueError):
         git_operation(target.authority, f"{target.path}/info/lfs/{suffix}", method)
@@ -240,6 +260,7 @@ def test_lfs_lock_unrecognized_or_ambiguous_operation_denied(method, suffix):
     ("/locks/123/unlock/../", False),
 ])
 def test_lfs_lock_credential_helper_target_scope(suffix, allowed):
+    """验证凭据助手只对规范加锁路径放行，非规范锁 id、多余动作与尾部歧义被拒。"""
     target = clone_target(REMOTE)
     candidate = credential_fields(["protocol=https", f"host={target.authority}",
                                   f"path={target.path[1:]}/info/lfs{suffix}"], REMOTE)
@@ -247,6 +268,7 @@ def test_lfs_lock_credential_helper_target_scope(suffix, allowed):
 
 
 def test_internal_http_callback_checks_live_scope_and_returns_only_identity(monkeypatch):
+    """验证内部 HTTP 回调逐步检查活作用域与仓库授权，且响应只回传用户身份头。"""
     from backend.api import git_http
 
     g = grant()
@@ -257,25 +279,32 @@ def test_internal_http_callback_checks_live_scope_and_returns_only_identity(monk
     b = binding(g, REMOTE)
 
     class FakeRepository:
+        """假能力仓库：按令牌摘要返回授权记录，并按开关决定运行时是否活跃。"""
+
         def get_active_grant_by_token_hash(self, digest):
+            """按令牌摘要返回未撤权的授权记录，否则返回 None。"""
             return g if digest == g.token_hash and not state["revoked"] else None
 
         def git_runtime_is_active(self, value):
+            """断言入参为同一条授权记录，并按开关返回运行时活跃状态。"""
             assert value == g
             return state["active"]
 
     def resolve(namespace, key):
+        """按命名空间与键解析密钥引用，返回带能力值的假密钥对象。"""
         return SimpleNamespace(plugin_id="training-workspace", namespace=namespace, key=key,
                                secret_ref=g.secret_ref, claim_id=g.secret_claim_id,
                                claim_generation=g.secret_claim_generation, value=CAPABILITY)
 
     def authorize(plugin, project_id, user_id, repository_id):
+        """断言项目、用户与仓库归属一致，并按开关决定仓库授权是否通过。"""
         assert project_id == g.project_id and user_id == g.user_id and repository_id == b["code_repository_id"]
         if not state["repo"]:
             raise PermissionError
         return SimpleNamespace(web_url=REMOTE.removesuffix(".git"))
 
     def provider(name, payload):
+        """假 SCM 提供方：按名称分派仓库列表、LFS 元数据与用户访问校验。"""
         if name == "repository.list":
             return [b]
         if name == "repository.workspace_lfs_metadata":
@@ -363,6 +392,7 @@ def test_internal_http_callback_checks_live_scope_and_returns_only_identity(monk
 
 
 def test_https_ipv6_origin_is_canonical_and_bound():
+    """验证 IPv6 源的方括号规范形式被正确规范化，且令牌与源地址严格绑定。"""
     target = clone_target("https://[2001:db8::1]:8443/team/repo.git")
     assert target.authority == "[2001:db8::1]:8443"
     token = issue_token(CAPABILITY, target, NOW)

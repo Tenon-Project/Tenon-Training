@@ -18,6 +18,14 @@ _AUDIT_ACTION_RE = re.compile(r"@audit_action\(\s*[\"']([a-z0-9_][a-z0-9_.]*)[\"
 
 
 def _collect(pattern: re.Pattern[str]) -> dict[str, set[str]]:
+    """按正则扫描 backend 全部源码，汇总命中项及其来源文件名。
+
+    Args:
+        pattern: 用于提取审计动作名的预编译正则。
+
+    Returns:
+        dict[str, set[str]]: 动作名到出现该动作的源码文件名集合的映射。
+    """
     hits: dict[str, set[str]] = {}
     for path in sorted(BACKEND_ROOT.rglob("*.py")):
         source = path.read_text(encoding="utf-8")
@@ -35,6 +43,11 @@ def test_every_write_audit_action_is_registered() -> None:
 
 
 def test_literal_audit_modules_match_registered_actions() -> None:
+    """以 AST 提取字面量 (动作, 模块) 组合，要求 write_audit 写入项全部已注册。
+
+    与正则版互补：这里解析真实调用位置与关键字参数，能发现模块名错配，并顺带
+    断言 E85 涉及的具体组合确实被写入过。
+    """
     registered = set()
     calls = set()
     for path in BACKEND_ROOT.rglob("*.py"):

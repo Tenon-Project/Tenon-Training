@@ -1,3 +1,10 @@
+"""校验能力密钥申领的并发收敛、冲突重试、检查点往返与清理隔离边界。
+
+覆盖：并发申领恢复出同一哈希与有效期、补读缺失时保留可重试冲突、意图检查点
+往返不含令牌且拒绝非法字段、孤儿恢复只撤销已有申领、跨作用域与过期清理不得
+误删他人凭据，以及删除响应畸形时按协议错误拒绝。
+"""
+
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -10,6 +17,8 @@ from src.plugin_sdk.errors import PluginConflictError
 
 @dataclass
 class SecretRow:
+    """假宿主中一条已落库的能力密钥记录，repr 屏蔽明文与申领令牌。"""
+
     value: str = field(repr=False)
     claim_token: str = field(repr=False)
     metadata: dict
@@ -20,12 +29,16 @@ class SecretRow:
 
 
 class SecretHost:
+    """假宿主密钥服务：按 (命名空间, 键) 存行，模拟申领、解析与删除语义。"""
+
     def __init__(self):
+        """初始化行存储、删除记录与删除失败开关。"""
         self.rows = {}
         self.deletions = []
         self.fail_delete = False
 
     def reference(self, namespace, key):
+        """返回该键的脱敏引用信息，不含明文值。"""
         row = self.rows[(namespace, key)]
         return {
             'plugin_id': 'training-workspace', 'namespace': namespace, 'key': key,
@@ -35,6 +48,7 @@ class SecretHost:
         }
 
     def host_claim_secret(self, namespace, key, value, claim_token, *, metadata, expires_at):
+        """模拟宿主申领：新建或复用已撤销行，占用不一致时抛冲突错误。"""
         row = self.rows.get((namespace, key))
         created = row is None or row.revoked
         if row is not None and not row.revoked:
@@ -49,9 +63,11 @@ class SecretHost:
         }
 
     def host_describe_secret(self, namespace, key):
+        """返回该键的脱敏引用信息，供上层校验存在性。"""
         return self.reference(namespace, key)
 
     def host_resolve_secret(self, namespace, key):
+        """解析出明文与申领凭证；已撤销的键抛 KeyError 表示不存在。"""
         row = self.rows[(namespace, key)]
         if row.revoked:
             raise KeyError('revoked')
@@ -62,6 +78,7 @@ class SecretHost:
         )
 
     def host_delete_claimed_secret(self, namespace, key, claim_token, claim_id, claim_generation):
+        """按申领凭证删除密钥；凭证不匹配视为过期，重复删除标记为重放。"""
         if self.fail_delete:
             raise RuntimeError('Secret service unavailable')
         row = self.rows.get((namespace, key))
@@ -74,6 +91,11 @@ class SecretHost:
 
 
 def intent():
+    """构造一份固定时间基准的能力密钥申领意图，含项目、工作区与租约标识。
+
+    Returns:
+        CapabilitySecretIntent: 过期时间为基准时间加一小时的申领意图。
+    """
     from backend.capability_contracts import CapabilitySecretIntent
 
     now = datetime(2026, 10, 24, 8, tzinfo=timezone.utc)
@@ -85,6 +107,7 @@ def intent():
 
 
 def test_concurrent_issuers_recover_same_claim_hash_and_expiry():
+    """验证并发申领者收敛到同一结果与同一行，且返回结果不泄漏明文令牌。"""
     from backend.services.capability_secrets import claim_capability_secret
 
     host, request = SecretHost(), intent()
@@ -152,6 +175,7 @@ def test_claim_conflict_preserves_retry_when_persisted_secret_is_unavailable(
 
 
 def test_intent_checkpoint_round_trip_contains_no_token():
+    """验证意图检查点往返保持等价，且载荷字段集合不含任何令牌或明文。"""
     from backend.capability_contracts import CapabilitySecretIntent
 
     request = intent()
@@ -164,6 +188,7 @@ def test_intent_checkpoint_round_trip_contains_no_token():
     {'created_at': '2026-10-24T08:00:00'}, {'expires_at': 'not-a-time'},
 ])
 def test_intent_checkpoint_rejects_unknown_fields_and_invalid_values(changed):
+    """验证检查点携带未知字段、类型不符或时间格式非法时解析被拒。"""
     from backend.capability_contracts import CapabilitySecretIntent
     from backend.exceptions import WorkspaceProtocolError
 
@@ -172,6 +197,7 @@ def test_intent_checkpoint_rejects_unknown_fields_and_invalid_values(changed):
 
 
 def test_orphan_recovery_only_resolves_and_deletes_existing_claim():
+    """验证孤儿恢复只处理已存在的申领，无记录时不凭空创建。"""
     from backend.services.capability_secrets import claim_capability_secret, recover_capability_secret
 
     host, request = SecretHost(), intent()
@@ -185,6 +211,7 @@ def test_orphan_recovery_only_resolves_and_deletes_existing_claim():
 
 @pytest.mark.parametrize('changed', ['project_id', 'lease_id', 'user_id', 'scopes', 'fencing_epoch'])
 def test_claim_collision_cannot_reuse_other_scope(changed):
+    """验证项目、租约、用户、作用域或纪元任一不同都构成冲突，不得复用他人凭据。"""
     from backend.exceptions import WorkspaceProtocolError
     from backend.services.capability_secrets import claim_capability_secret
 
@@ -197,6 +224,7 @@ def test_claim_collision_cannot_reuse_other_scope(changed):
 
 
 def test_old_cleanup_cannot_delete_replacement_claim():
+    """验证旧申领的清理不会误删替代者新建的凭据，替代申领保持有效。"""
     from backend.services.capability_secrets import claim_capability_secret, delete_capability_secret
 
     host, request = SecretHost(), intent()
@@ -209,6 +237,7 @@ def test_old_cleanup_cannot_delete_replacement_claim():
 
 
 def test_runtime_and_inference_and_operations_have_independent_claims():
+    """验证运行时、推理受众与不同操作各自派生独立引用，互不覆盖。"""
     from backend.services.capability_secrets import claim_capability_secret
 
     host, request = SecretHost(), intent()
@@ -220,6 +249,7 @@ def test_runtime_and_inference_and_operations_have_independent_claims():
 
 @pytest.mark.parametrize('response', [None, {}, {'deleted': 1, 'replayed': False, 'stale': False}, {'deleted': False, 'replayed': False, 'stale': False}, {'deleted': True, 'replayed': True, 'stale': False}, {'deleted': True, 'replayed': False, 'stale': False, 'unknown': True}])
 def test_delete_rejects_malformed_response(response):
+    """验证删除回执缺失、类型不符、语义矛盾或夹带未知字段时按协议错误拒绝。"""
     from backend.exceptions import WorkspaceProtocolError
     from backend.services.capability_secrets import claim_capability_secret, delete_capability_secret
 
@@ -231,6 +261,7 @@ def test_delete_rejects_malformed_response(response):
 
 
 def test_failed_grant_write_does_not_delete_another_issuers_claim():
+    """验证后一次申领收敛到同一结果，且不触发对他人凭据的删除。"""
     from backend.services.capability_secrets import claim_capability_secret
 
     host, request = SecretHost(), intent()
@@ -246,6 +277,7 @@ def test_failed_grant_write_does_not_delete_another_issuers_claim():
     'plugin-secret://training-workspace/runtime-capability/workspace-probe',
 ])
 def test_cleanup_ref_cannot_escape_capability_namespace(reference):
+    """验证跨插件、跨命名空间与键名不符的清理引用在解析阶段被拒。"""
     from backend.capability_contracts import secret_key
 
     with pytest.raises(ValueError):

@@ -1,3 +1,9 @@
+"""校验代码访问策略仓储的版本推进、过期覆盖拒绝与写入门禁的瞬态语义。
+
+覆盖：策略更新不改动运行时工作区版本、旧撤权不得覆盖更新的写策略、写入门禁区分
+瞬态 pending 与终态冲突，以及未完成的策略在 SCM 已最新时仍被重新入队。
+"""
+
 import pytest
 
 from src.plugin_sdk.data import CreateRecord, RecordKey
@@ -10,6 +16,11 @@ REPOSITORY = '22222222-2222-4222-8222-222222222222'
 
 
 def environment():
+    """按测试清单声明三个相关模型，并预置一个活跃绑定与工作区。
+
+    Returns:
+        tuple: (数据客户端, WorkspaceCodeAccessRepository, 工作区 id 字符串)。
+    """
     from backend.repositories.code_access import WorkspaceCodeAccessRepository
     host = FakeHost(plugin_id='training-workspace')
     models = load_test_manifest()['database_models']
@@ -29,6 +40,7 @@ def environment():
 
 
 def test_policy_updates_do_not_change_the_runtime_workspace_version():
+    """验证策略推进只更新已应用版本，不影响运行时工作区记录的版本号。"""
     data, repository, workspace = environment()
     before = data.repository('Workspace').get(key=RecordKey(workspace)).version
     fact = repository.workspaces(PROJECT, user_id=42)[0]
@@ -40,6 +52,7 @@ def test_policy_updates_do_not_change_the_runtime_workspace_version():
 
 
 def test_old_revocation_cannot_complete_over_a_newer_write_policy():
+    """验证低版本的旧撤权完成调用不覆盖已提交的高版本写策略与密钥状态。"""
     _, repository, _ = environment()
     original = repository.workspaces(PROJECT, user_id=42)[0]
     old = repository.begin(original, role='read', version=1)
@@ -53,6 +66,7 @@ def test_old_revocation_cannot_complete_over_a_newer_write_policy():
 
 
 def test_write_gate_requires_completed_matching_policy():
+    """验证写入门禁在未开始与 begin 后均报瞬态 pending，完成后才放行。"""
     from backend.exceptions import WorkspaceCodeAccessPending, WorkspaceConflictError
     _, repository, workspace = environment()
     # 未开始应用：瞬态 pending（子类保持，API 409 语义不变）
@@ -86,6 +100,7 @@ def test_write_gate_pending_is_distinct_from_terminal_conflict():
 
 
 def test_unfinished_workspace_policy_is_requeued_even_when_scm_is_current():
+    """验证策略未 complete 时该用户仍在待处理集合内，完成后被移出。"""
     _, repository, _ = environment()
     current = repository.begin(repository.workspaces(PROJECT)[0], role='read', version=2)
     assert repository.pending_users(PROJECT, 2) == {42}

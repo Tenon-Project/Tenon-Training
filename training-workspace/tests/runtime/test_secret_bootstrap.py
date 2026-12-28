@@ -1,3 +1,10 @@
+"""校验运行时密钥自举生成的完整证书链、清单文件、权限收紧与不覆盖语义。
+
+验证一次自举产出全套 CA/网关/Agent 证书与票据密钥、可信主机与镜像目录清单，
+私钥与共享密钥权限为 0600，票据公钥与私钥数学一致，重复自举拒绝覆盖，
+可变或畸形身份输入在生成前即被拒绝。
+"""
+
 from __future__ import annotations
 
 import base64
@@ -17,6 +24,7 @@ IMAGE_REFERENCE = f"registry.internal/code-server@{IMAGE_DIGEST}"
 
 
 def test_bootstrap_generates_complete_non_overwriting_runtime_secret_set(tmp_path):
+    """验证自举产出完整证书链与清单、私钥权限收紧，且拒绝覆盖已有输出目录。"""
     from bootstrap_secrets import bootstrap
 
     target = tmp_path / "workspace-runtime"
@@ -120,6 +128,7 @@ def test_bootstrap_generates_complete_non_overwriting_runtime_secret_set(tmp_pat
     ],
 )
 def test_bootstrap_rejects_mutable_or_malformed_identity_inputs(tmp_path, field, value):
+    """验证可变或畸形的身份输入（网关名、摘要长度、镜像标签、密钥 id）在生成前即被拒绝。"""
     from bootstrap_secrets import bootstrap
 
     arguments = {
