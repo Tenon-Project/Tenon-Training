@@ -1,3 +1,9 @@
+"""V3 数据集版本读取仓储测试。
+
+验证 require_for_project / get_for_project 的项目作用域隔离
+（跨项目版本拒绝、详情返回 None）、UUID 格式变体归一化等价且不
+放宽项目边界。
+"""
 from __future__ import annotations
 
 import pytest
@@ -7,6 +13,11 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _dataset_version_host() -> FakeHost:
+    """构造声明 DatasetVersion 读取模型的 FakeHost。
+
+    Returns:
+        已声明 DatasetVersion 模型（支持 id 的 eq/in 过滤）的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "DatasetVersion",
         fields={
@@ -56,6 +67,16 @@ def _dataset_version_host() -> FakeHost:
 
 
 def _create_version(host: FakeHost, *, project_id: str, key: str):
+    """在指定项目下创建数据集版本记录。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        key: 幂等键。
+
+    Returns:
+        创建出的 DatasetVersion 记录对象。
+    """
     return host.context().data.repository("DatasetVersion").create(
         CreateRecord({
             "dataset_id": f"dataset-{project_id}",
@@ -74,6 +95,7 @@ def _create_version(host: FakeHost, *, project_id: str, key: str):
 
 
 def test_v3_dataset_version_read_repository_rejects_cross_project_input_versions():
+    """验证批量读取要求版本属于当前项目，跨项目版本抛 PermissionError。"""
     from backend.repositories import DatasetVersionReadRepository
 
     host = _dataset_version_host()
@@ -89,6 +111,7 @@ def test_v3_dataset_version_read_repository_rejects_cross_project_input_versions
 
 
 def test_v3_dataset_version_read_repository_scopes_detail_to_project():
+    """验证单条详情读取限定项目作用域，跨项目返回 None。"""
     from backend.repositories.dataset_version_reads import DatasetVersionReadRepository
 
     host = _dataset_version_host()
@@ -103,6 +126,7 @@ def test_v3_dataset_version_read_repository_scopes_detail_to_project():
 
 
 def test_v3_dataset_version_read_repository_accepts_uuid_format_variants():
+    """验证 UUID 格式变体与规范形等价，且不放宽项目边界。"""
     from backend.repositories.dataset_version_reads import DatasetVersionReadRepository
 
     host = _dataset_version_host()

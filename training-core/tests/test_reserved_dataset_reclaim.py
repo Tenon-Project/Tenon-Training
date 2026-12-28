@@ -15,10 +15,25 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def declared_dataset_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _reserve(user_id: int, project_id: str, name: str) -> str:
+    """在项目中预留一个零版本数据集空壳。
+
+    Args:
+        user_id: 发起预留的用户 ID。
+        project_id: 目标项目 ID。
+        name: 数据集名称。
+
+    Returns:
+        预留数据集的 ID 字符串。
+    """
     from backend.services.dataset import reserve_dataset
 
     reserved = reserve_dataset(F.actor(user_id), project_id=str(project_id), name=name)

@@ -24,6 +24,14 @@ from backend.services import tensorboard_parser as P
 
 
 def _varint(value: int) -> bytes:
+    """将整数编码为 protobuf varint 字节序列。
+
+    Args:
+        value: 待编码的非负整数。
+
+    Returns:
+        varint 编码后的字节串。
+    """
     out = bytearray()
     while True:
         byte = value & 0x7F
@@ -37,26 +45,40 @@ def _varint(value: int) -> bytes:
 
 
 def _tag(field: int, wire_type: int) -> bytes:
+    """构造 protobuf 字段标签（字段号与线型）。"""
     return _varint((field << 3) | wire_type)
 
 
 def _length_delimited(field: int, payload: bytes) -> bytes:
+    """构造 protobuf 长度分隔字段（线型 2）。"""
     return _tag(field, 2) + _varint(len(payload)) + payload
 
 
 def _fixed32(field: int, value: float) -> bytes:
+    """构造 protobuf 32 位定长字段（线型 5，单精度浮点）。"""
     return _tag(field, 5) + struct.pack('<f', value)
 
 
 def _fixed64(field: int, value: float) -> bytes:
+    """构造 protobuf 64 位定长字段（线型 1，双精度浮点）。"""
     return _tag(field, 1) + struct.pack('<d', value)
 
 
 def _varint_field(field: int, value: int) -> bytes:
+    """构造 protobuf varint 编码字段（线型 0）。"""
     return _tag(field, 0) + _varint(value)
 
 
 def _make_value(tag: str, *, simple: float | None = None) -> bytes:
+    """构造 TensorBoard Summary.Value：标签与可选 simple 浮点值。
+
+    Args:
+        tag: 指标标签名。
+        simple: 可选的 simple_value 浮点数。
+
+    Returns:
+        序列化后的 Summary.Value 字节。
+    """
     payload = bytearray()
     payload += _length_delimited(1, tag.encode('utf-8'))
     if simple is not None:
@@ -65,6 +87,7 @@ def _make_value(tag: str, *, simple: float | None = None) -> bytes:
 
 
 def _make_summary(values: list[bytes]) -> bytes:
+    """构造 TensorBoard Summary：内嵌若干 Summary.Value。"""
     payload = bytearray()
     for value in values:
         payload += _length_delimited(1, value)
@@ -72,6 +95,7 @@ def _make_summary(values: list[bytes]) -> bytes:
 
 
 def _make_event(wall_time: float, step: int, summary: bytes | None = None) -> bytes:
+    """构造 TFRecord Event proto：墙钟时间、步数与可选 Summary。"""
     payload = bytearray()
     payload += _fixed64(1, wall_time)
     payload += _varint_field(2, step)
@@ -81,6 +105,7 @@ def _make_event(wall_time: float, step: int, summary: bytes | None = None) -> by
 
 
 def _frame(payload: bytes) -> bytes:
+    """为 Event 载荷封装 TFRecord 帧：长度、长度 CRC、数据与数据 CRC。"""
     length = len(payload)
     length_crc = P._mask(P._crc32c(struct.pack('<Q', length)))
     data_crc = P._mask(P._crc32c(payload))
@@ -88,6 +113,7 @@ def _frame(payload: bytes) -> bytes:
 
 
 def _make_event_file_bytes(events: list[bytes]) -> bytes:
+    """将多个 Event 组装为完整 TFRecord event 文件字节。"""
     out = bytearray()
     for event in events:
         out += _frame(event)
@@ -98,10 +124,16 @@ class _FakePlugin(F.DeclaredWorkerPlugin):
     """模拟插件实例，提供 host_storage_read。"""
 
     def __init__(self, objects: dict[str, bytes]):
+        """初始化内存对象存储字典。
+
+        Args:
+            objects: 对象键到内容的映射。
+        """
         super().__init__()
         self._objects = objects
 
     def host_storage_read(self, key: str, *, max_bytes: int | None = None):
+        """模拟宿主对象存储读取，支持按上限截断返回。"""
         data = self._objects.get(key, b'')
         if max_bytes is not None and len(data) > max_bytes:
             return data[:max_bytes]
@@ -110,6 +142,14 @@ class _FakePlugin(F.DeclaredWorkerPlugin):
 
 @pytest.fixture
 def fake_plugin(monkeypatch):
+    """构造绑定假对象存储的插件上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具。
+
+    Yields:
+        绑定的假插件实例，其 _objects 可直接注入测试对象。
+    """
     objects: dict[str, bytes] = {}
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_FakePlugin(objects)))
     import backend as backend_module
@@ -118,7 +158,14 @@ def fake_plugin(monkeypatch):
 
 
 def _make_job_and_run(user_id: int = 901):
-    """创建 project → experiment → job → TrackingRun。"""
+    """创建 project → experiment → job → TrackingRun。
+
+    Args:
+        user_id: 提交者与项目所有者的用户 ID。
+
+    Returns:
+        (项目, 实验, 任务, 已开始的 TrackingRun) 四元组。
+    """
     from backend.services.submission import SubmissionService
     from backend.services import tracking
 
@@ -156,6 +203,18 @@ def _register_event_file(
     rank: int = 0,
     node_uuid: str = 'node-abc',
 ):
+    """以固定测试参数注册 TensorBoard event 文件。
+
+    Args:
+        job: 关联任务。
+        started: 已开始的 TrackingRun。
+        object_key: 对象存储键。
+        rank: 分布式 rank 序号。
+        node_uuid: 上报节点 UUID。
+
+    Returns:
+        注册结果字典（含 event_file_id）。
+    """
     return ingest.register_event_file(
         job_id=str(job.id),
         project_id=str(job.project_id),
@@ -172,6 +231,7 @@ def _register_event_file(
 
 @pytest.mark.django_db(transaction=True)
 def test_ingest_scalars_to_tracking_metric_sample(fake_plugin):
+    """验证 scalar 值幂等摄取为 TrackingMetricSample（按 step/name 落库、来源与 rank 正确）。"""
     project, _exp, job, started = _make_job_and_run(901)
 
     event_bytes = _make_event_file_bytes([
@@ -206,6 +266,7 @@ def test_ingest_scalars_to_tracking_metric_sample(fake_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_ingest_is_idempotent_on_reparse(fake_plugin):
+    """验证重复解析同一 event 文件幂等：游标不动、样本不重复、指标计数为 0。"""
     project, _exp, job, started = _make_job_and_run(902)
 
     event_bytes = _make_event_file_bytes([
@@ -234,6 +295,7 @@ def test_ingest_is_idempotent_on_reparse(fake_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_ingest_incremental_cursor_appends_new_events(fake_plugin):
+    """验证增量解析从游标处追加新 event，游标推进且不超过文件长度。"""
     project, _exp, job, started = _make_job_and_run(903)
 
     first_batch = _make_event_file_bytes([
@@ -273,6 +335,7 @@ def test_ingest_incremental_cursor_appends_new_events(fake_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_ingest_tolerates_truncated_half_written_file(fake_plugin):
+    """验证尾部截断（半写）的 event 文件仍能解析出完整帧的指标。"""
     project, _exp, job, started = _make_job_and_run(904)
 
     full = _make_event_file_bytes([
@@ -330,6 +393,7 @@ def test_ingest_skips_when_no_run_associated(fake_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_ingest_multi_rank_isolation(fake_plugin):
+    """验证多 rank 的 event 文件按各自 rank 与 node_uuid 隔离落库。"""
     project, _exp, job, started = _make_job_and_run(906)
 
     rank0_bytes = _make_event_file_bytes([
@@ -362,6 +426,7 @@ def test_ingest_multi_rank_isolation(fake_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_register_event_file_is_idempotent(fake_plugin):
+    """验证同一对象键重复注册 event 文件幂等：返回既有记录并更新大小。"""
     project, _exp, job, started = _make_job_and_run(907)
     object_key = f'tb-events/{job.id}/events.out.tfevents.1700000000.host.0'
 
@@ -391,6 +456,7 @@ def test_register_event_file_is_idempotent(fake_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_scan_pending_processes_multiple_files(fake_plugin):
+    """验证多文件批量解析均成功且指标总数正确。"""
     project, _exp, job, started = _make_job_and_run(908)
 
     key_a = f'tb-events/{job.id}/events.out.tfevents.1700000000.host.0'
@@ -428,6 +494,7 @@ def test_scan_pending_processes_multiple_files(fake_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_ingest_profiler_summary(fake_plugin):
+    """验证 Profiler 摘要 event 写入 ProfilerTraceSummary 并计入摄取统计。"""
     project, _exp, job, started = _make_job_and_run(909)
 
     summary = _make_summary([

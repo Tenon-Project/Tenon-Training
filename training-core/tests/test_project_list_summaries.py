@@ -29,6 +29,11 @@ from training_core_test_security import (
 
 @pytest.fixture(autouse=True)
 def _declared_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
@@ -56,6 +61,18 @@ def _require_http_auth_backend(resp):
 
 
 def _make_job(*, project, exp, env, user_id: int, state: str):
+    """创建指定状态的训练任务记录，用于列表聚合指标测试。
+
+    Args:
+        project: 任务所属项目。
+        exp: 任务所属实验。
+        env: 任务使用的训练环境预设版本。
+        user_id: 任务提交者用户 ID。
+        state: 任务初始状态。
+
+    Returns:
+        创建出的 TrainingJob 实例。
+    """
     TrainingJob = F.get_model('TrainingJob')
     return TrainingJob.objects.create(
         id=uuid.uuid4(),
@@ -83,6 +100,7 @@ def _make_job(*, project, exp, env, user_id: int, state: str):
 
 @pytest.mark.django_db(transaction=True)
 def test_project_list_summaries_counts_and_roles():
+    """验证项目列表聚合的成员/实验/运行中/总任务计数、项目状态与角色摘要（owner/developer/外部用户）。"""
     F.make_user_pool(user_id=510, total=None)
     F.make_user_pool(user_id=511, total=None)
     F.make_user_pool(user_id=512, total=None)
@@ -124,6 +142,7 @@ def test_project_list_summaries_counts_and_roles():
 
 @pytest.mark.django_db(transaction=True)
 def test_project_list_summaries_superuser_role():
+    """验证 superuser 的项目角色显示为 superuser 且可管理项目，无任务项目状态为 idle。"""
     owner, _ = bootstrap_super_admin(username='sb-p01-sum-admin')
     F.make_user_pool(user_id=owner.id, total=None)
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
@@ -143,6 +162,7 @@ def test_project_list_summaries_superuser_role():
 
 @pytest.mark.django_db(transaction=True)
 def test_project_list_summaries_empty_dtos():
+    """验证空项目行集合返回空摘要字典。"""
     po = _po()
     assert po.project_list_summaries(F.actor(1), ()) == {}
 
@@ -173,6 +193,7 @@ def test_project_list_summaries_uses_constant_batch_queries():
 
 @pytest.mark.django_db(transaction=True)
 def test_project_list_http_rows_include_summaries():
+    """验证 HTTP 项目列表行包含聚合字段（成员/实验/运行中计数、项目状态、角色与管理权限）。"""
     user, token = bootstrap_super_admin(username='sb-p01-list')
     F.make_user_pool(user_id=user.id, total=None)
     project = F.make_project(owner_user_id=user.id, pool_total='100')
@@ -290,6 +311,7 @@ def test_preempted_jobs_do_not_mark_project_as_error():
     (('running', 'failed'), 'running'),
 ])
 def test_activity_status_uses_latest_job_and_active_priority(states, expected):
+    """验证项目活动状态由 ACTIVE 任务优先、否则由最新终态任务决定，且 include_activity_status=False 时不计算。"""
     F.make_user_pool(user_id=523, total=None)
     project = F.make_project(owner_user_id=523, pool_total='100')
     exp = F.make_experiment(project_id=project.id, created_by_id=523)
@@ -310,6 +332,7 @@ def test_activity_status_uses_latest_job_and_active_priority(states, expected):
 
 @pytest.mark.django_db(transaction=True)
 def test_activity_status_same_submission_time_does_not_invent_failure_order():
+    """验证提交时间相同的成功与失败任务不会因臆造先后顺序把项目误判为异常。"""
     F.make_user_pool(user_id=524, total=None)
     project = F.make_project(owner_user_id=524, pool_total='100')
     exp = F.make_experiment(project_id=project.id, created_by_id=524)

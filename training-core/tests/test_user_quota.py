@@ -11,6 +11,14 @@ from backend.services import user_quota
 
 
 def _pool(**overrides):
+    """构造用户资源池策略桩对象。
+
+    Args:
+        **overrides: 覆盖默认限额与配额字段的键值。
+
+    Returns:
+        携带各维度限额与配额 JSON 的 SimpleNamespace 桩。
+    """
     values = {
         'gpu_cards_limit': 4,
         'runtime_instances_limit': 2,
@@ -26,6 +34,7 @@ def _pool(**overrides):
 
 
 def test_quota_policy_rejects_unknown_and_duplicate_dimensions():
+    """验证额度策略归一化拒绝未知字段、重复维度与非整数值。"""
     with pytest.raises(ValidationError):
         user_quota.normalize_gpu_quotas([{
             'vendor': 'nvidia', 'model': 'H100', 'memory_gb': 80, 'limit': 1, 'extra': True,
@@ -40,6 +49,7 @@ def test_quota_policy_rejects_unknown_and_duplicate_dimensions():
 
 
 def test_workspace_snapshot_is_strict_and_preserves_unavailable_as_null():
+    """验证工作区快照严格校验字段集且不可用时保持 null 语义。"""
     payload = {
         'runtime_instances_used': 1,
         'workspace_concurrency_used': 1,
@@ -61,14 +71,15 @@ def test_workspace_snapshot_is_strict_and_preserves_unavailable_as_null():
 
 
 def test_quota_overview_merges_policy_and_real_source_states(monkeypatch: pytest.MonkeyPatch):
+    """验证额度总览合并策略限额、任务/调度器/工作区三来源真实用量与状态。"""
     actor = ActorContext(user_id=1, username='admin', is_superuser=True)
     project_id = '11111111-1111-4111-8111-111111111111'
     project = SimpleNamespace(id=project_id, name='Vision project', slug='vision', archived=False)
     monkeypatch.setattr(user_quota.identity, 'active_user_summaries', lambda: [
         {'id': 7, 'display_name': 'Training user', 'username': 'training-user'},
     ])
-    # project facade owns the legacy operation aliases and must be initialized
-    # before importing its implementation module.
+    # project 门面持有旧操作别名，必须先完成初始化
+    # 才能导入其实现模块。
     from backend.services import project as _project_facade  # noqa: F401
     from backend.services import project_operations
     monkeypatch.setattr(project_operations, 'repo', lambda: SimpleNamespace(
@@ -108,6 +119,7 @@ def test_quota_overview_merges_policy_and_real_source_states(monkeypatch: pytest
 
 
 def test_quota_overview_fails_closed_for_non_admin():
+    """验证非管理员查询他人额度总览被 IDOR 拦截（fail-closed）。"""
     with pytest.raises(IDORError):
         user_quota.quota_overview(
             ActorContext(user_id=7, username='user', is_superuser=False),

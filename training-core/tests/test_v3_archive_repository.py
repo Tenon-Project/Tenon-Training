@@ -1,3 +1,9 @@
+"""V3 归档仓储测试。
+
+验证归档读取的项目作用域与稳定排序、UUID 主键格式归一与非法 ID 拒绝、
+待归档扫描的事务性与有界分页重放安全（含中途失败整批回滚与已发布
+事件重发），以及 handler 对非法 payload 的拒绝。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -15,6 +21,8 @@ NOW = datetime(2026, 7, 19, 6, 50, tzinfo=timezone.utc)
 
 
 class _FailingOutboxGateway(FakeHostGateway):
+    """可注入故障的宿主网关桩：在第 N 次 outbox 创建时抛错并计数。"""
+
     fail_outbox_create_at: int = 0
     outbox_create_count: int = 0
 
@@ -27,6 +35,14 @@ class _FailingOutboxGateway(FakeHostGateway):
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
+    """构造声明项目、成员、归档、任务与 outbox 模型的 FakeHost。
+
+    Args:
+        gateway: 可选的自定义网关桩，缺省使用默认 FakeHostGateway。
+
+    Returns:
+        完成模型声明的 FakeHost 实例。
+    """
     host = FakeHost(plugin_id="training-core", gateway=gateway)
     host.declare_model(
         "Project",
@@ -99,6 +115,15 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
 
 
 def _project(host: FakeHost, *, owner: int = 7) -> str:
+    """创建项目并返回其 ID 字符串。
+
+    Args:
+        host: FakeHost 实例。
+        owner: 项目所有者用户 ID，缺省 7。
+
+    Returns:
+        项目 ID 字符串。
+    """
     record = host.context().data.repository("Project").create(
         CreateRecord({"owner_user_id": owner, "name": "project"}),
         idempotency_key=f"project-{owner}",
@@ -107,6 +132,16 @@ def _project(host: FakeHost, *, owner: int = 7) -> str:
 
 
 def _job(host: FakeHost, project_id: str, *, state: str = "completed"):
+    """在指定项目下创建任务记录。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        state: 任务状态，缺省 completed。
+
+    Returns:
+        创建出的任务记录对象。
+    """
     return host.context().data.repository("TrainingJob").create(
         CreateRecord({
             "experiment_id": str(uuid4()), "project_id": project_id, "state": state,
@@ -116,6 +151,17 @@ def _job(host: FakeHost, project_id: str, *, state: str = "completed"):
 
 
 def _archive(host: FakeHost, project_id: str, job_id: str, *, at: str):
+    """为指定任务创建实验归档记录。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        job_id: 所属任务 ID。
+        at: 归档时间（ISO 字符串）。
+
+    Returns:
+        创建出的 ExperimentArchive 记录对象。
+    """
     return host.context().data.repository("ExperimentArchive").create(
         CreateRecord({
             "experiment_id": str(uuid4()), "project_id": project_id, "job_id": job_id,
@@ -128,6 +174,7 @@ def _archive(host: FakeHost, project_id: str, job_id: str, *, at: str):
 
 
 def test_v3_archive_reads_are_project_scoped_and_stably_ordered() -> None:
+    """验证归档读取限定项目作用域、按归档时间倒序稳定排序并拦截越权与不存在。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError, NotFound
     from backend.services.archive import get_archive, list_project_archives
@@ -205,6 +252,7 @@ def test_v3_archive_repository_get_rejects_non_uuid_identifier() -> None:
 
 
 def test_v3_archive_scanner_is_transactional_bounded_and_replay_safe() -> None:
+    """验证待归档扫描在单事务内有界批量入队且重放不产生重复 outbox 行。"""
     from backend.repositories.archive import ArchiveRepository
 
     host = _host()
@@ -235,6 +283,7 @@ def test_v3_archive_scanner_is_transactional_bounded_and_replay_safe() -> None:
 
 
 def test_v3_archive_scanner_reemits_after_published_event_without_archive() -> None:
+    """验证无归档的已发布事件按时间桶推进后会被重新入队。"""
     from backend.repositories.archive import ArchiveRepository
 
     host = _host()
@@ -255,6 +304,7 @@ def test_v3_archive_scanner_reemits_after_published_event_without_archive() -> N
 
 
 def test_v3_archive_scanner_rolls_back_all_outbox_rows_on_mid_batch_failure() -> None:
+    """验证扫描中途 outbox 创建失败时整批入队回滚不留下部分行。"""
     from backend.repositories.archive import ArchiveRepository
 
     gateway = _FailingOutboxGateway(plugin_id="training-core")
@@ -271,6 +321,7 @@ def test_v3_archive_scanner_rolls_back_all_outbox_rows_on_mid_batch_failure() ->
 
 
 def test_v3_archive_scanner_rotates_bounded_pages() -> None:
+    """验证扫描超量任务时按有界分页轮转覆盖全部目标且无重复入队。"""
     from backend.repositories.archive import ArchiveRepository
 
     host = _host()
@@ -289,6 +340,7 @@ def test_v3_archive_scanner_rotates_bounded_pages() -> None:
 
 @pytest.mark.parametrize("payload", (None, [], {"limit": 1}))
 def test_v3_archive_handler_rejects_nonempty_or_nonobject_payload(payload) -> None:
+    """验证 handler 拒绝非空对象形式的 payload（None/列表/非空字典）。"""
     from backend.services.archive import archive_pending_handler
 
     with pytest.raises(ValueError, match="空对象"):

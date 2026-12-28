@@ -1,3 +1,10 @@
+"""V3 Run 对比读取仓储测试。
+
+验证指标/参数/标签按固定查询读取过滤冻结记录、子行项目作用域
+强制（跨项目子行不可见）、有界分页与 page_size/总行数/UTF-8 字节
+预算拒绝、可检测分页漂移 fail-closed，以及仓储仅使用声明的 SDK
+数据面（无 Django import、无反射与 ORM 调用）。
+"""
 from __future__ import annotations
 
 import ast
@@ -15,6 +22,12 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明 Tracking 指标/参数/标签模型的 FakeHost。
+
+    Returns:
+        已声明 TrackingMetricSample、TrackingParam 与 TrackingTag
+        三个模型（含 run_id/name/key 过滤）的 FakeHost。
+    """
     host = FakeHost(plugin_id="training-core")
     for name, fields, filters, ordering in (
         (
@@ -75,6 +88,17 @@ def _host() -> FakeHost:
 
 
 def _create(host: FakeHost, repository: str, values: dict[str, object], *, key: str) -> str:
+    """在指定仓储创建记录并返回其 ID 字符串。
+
+    Args:
+        host: FakeHost 实例。
+        repository: 仓储名称。
+        values: 记录字段值。
+        key: 幂等键。
+
+    Returns:
+        创建出的记录 ID 字符串。
+    """
     record = host.context().data.repository(repository).create(
         CreateRecord(values),
         idempotency_key=key,
@@ -83,6 +107,7 @@ def _create(host: FakeHost, repository: str, values: dict[str, object], *, key: 
 
 
 def test_v3_run_comparison_repository_reads_filtered_frozen_records_with_fixed_queries():
+    """验证按固定查询读取过滤后的冻结记录：空值过滤、中文名保留、不可变与固定排序。"""
     from backend.repositories.run_comparison_reads import RunComparisonReadRepository
 
     host = _host()
@@ -181,6 +206,7 @@ def test_v3_run_comparison_repository_reads_filtered_frozen_records_with_fixed_q
 
 
 def test_v3_run_comparison_repository_enforces_child_project_scope_even_for_owned_run_id():
+    """验证即使 run_id 相同，挂在其他项目下的子行也不可见。"""
     from backend.repositories.run_comparison_reads import RunComparisonReadRepository
 
     host = _host()
@@ -208,6 +234,7 @@ def test_v3_run_comparison_repository_enforces_child_project_scope_even_for_owne
 
 
 def test_v3_run_comparison_repository_paginates_in_bounded_pages_and_rejects_page_size_over_500():
+    """验证超量指标分页读取有界翻页且 page_size 超 500 被拒绝。"""
     from backend.repositories.run_comparison_reads import RunComparisonReadRepository
 
     host = _host()
@@ -242,6 +269,7 @@ def test_v3_run_comparison_repository_paginates_in_bounded_pages_and_rejects_pag
 
 
 def test_v3_run_comparison_repository_rejects_total_rows_over_the_fixed_quota():
+    """验证参数总行数超过固定上限 1000 时 fail-closed 拒绝。"""
     from backend.repositories.run_comparison_reads import RunComparisonReadRepository
 
     host = _host()
@@ -263,6 +291,7 @@ def test_v3_run_comparison_repository_rejects_total_rows_over_the_fixed_quota():
 
 
 def test_v3_run_comparison_repository_enforces_parameter_utf8_value_and_request_budgets():
+    """验证参数值单条 UTF-8 字节与请求累计字节预算的拒绝。"""
     from backend.repositories.run_comparison_reads import RunComparisonReadRepository
 
     host = _host()
@@ -307,6 +336,7 @@ def test_v3_run_comparison_repository_enforces_parameter_utf8_value_and_request_
 
 
 def test_v3_run_comparison_repository_fails_closed_on_detectable_same_total_page_turnover():
+    """验证可检测的分页漂移（产生重复主键）时 fail-closed 拒绝。"""
     from backend.repositories.run_comparison_reads import RunComparisonReadRepository
 
     host = _host()
@@ -357,6 +387,7 @@ def test_v3_run_comparison_repository_fails_closed_on_detectable_same_total_page
 
 
 def test_v3_run_comparison_repository_uses_only_the_declared_sdk_data_surface():
+    """验证仓储源码仅使用声明的 SDK 数据面：无 django 导入、无反射与 ORM 调用。"""
     source_path = Path(__file__).resolve().parents[1] / "backend" / "repositories" / "run_comparison_reads.py"
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
     imports = {

@@ -1,3 +1,8 @@
+"""V3 项目授权仓储测试。
+
+验证项目管理员判定区分所有者/admin 成员与普通成员、
+跨项目 owner 角色不误放行，以及 require_admin 对非管理员拒绝。
+"""
 from __future__ import annotations
 
 import pytest
@@ -7,6 +12,11 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _project_host() -> FakeHost:
+    """构造声明 Project 与 ProjectMember 的 FakeHost。
+
+    Returns:
+        已声明两个模型（成员支持角色 in 过滤）的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "Project",
         fields={"id": "uuid", "owner_user_id": "int", "name": "str"},
@@ -27,6 +37,7 @@ def _project_host() -> FakeHost:
 
 
 def test_v3_project_authorization_distinguishes_member_from_project_admin():
+    """验证管理员判定仅放行所有者与 admin 成员，普通成员与跨项目 owner 拒绝。"""
     from backend.repositories.project_authorization import ProjectAuthorizationRepository
 
     host = _project_host()
@@ -62,6 +73,7 @@ def test_v3_project_authorization_distinguishes_member_from_project_admin():
 
 
 def test_v3_project_authorization_rejects_non_admin_members():
+    """验证普通成员调用 require_admin 时被拒绝并提示所需权限。"""
     from backend.repositories.project_authorization import ProjectAuthorizationRepository
 
     host = _project_host()

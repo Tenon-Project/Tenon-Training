@@ -1,3 +1,11 @@
+"""V3 日志摄入服务测试。
+
+验证日志块摄入的幂等（含指标单次入库与提交后入队）、指标失败回滚、
+对象读取失败回退内联指标、store 写对象与持久化推送、重放不覆盖既有
+内容与元数据、offset 类型强制与溢出拒绝、历史查询的授权/有界/时序
+语义、游标双向分页的对象读取预算、503 单块失败重试、导出流的正常/
+损坏/字节上限/IDOR 边界，以及 HTTP 视图的响应头与参数校验。
+"""
 from __future__ import annotations
 
 import base64
@@ -14,6 +22,8 @@ NOW = datetime(2026, 7, 17, 17, 0, tzinfo=timezone.utc)
 
 
 class _FailingMetricGateway(FakeHostGateway):
+    """可注入故障的宿主网关桩：按需让指标创建失败。"""
+
     fail_metric = False
 
     def call_data(self, repository: str, operation: str, request: object):
@@ -23,6 +33,15 @@ class _FailingMetricGateway(FakeHostGateway):
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
+    """构造声明日志摄入相关 v3 模型的 FakeHost。
+
+    Args:
+        gateway: 可选的自定义网关桩，缺省使用默认 FakeHostGateway。
+
+    Returns:
+        已声明游标、outbox、任务、日志块（含最大 seq 命名查询）、
+        指标、项目与成员模型的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
         "TrainingReliableOutputCursor",fields={"id":"uuid","job_id":"uuid","project_id":"uuid",
             "exec_handle_id":"str","node_uuid":"str","runner_kind":"str"},
@@ -88,6 +107,14 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
 
 
 def _facts(host: FakeHost) -> str:
+    """创建 docker 任务与项目成员存量事实数据。
+
+    Args:
+        host: FakeHost 实例。
+
+    Returns:
+        创建出的任务 ID 字符串。
+    """
     data = host.context().data
     job = data.repository("TrainingJob").create(CreateRecord({
         "project_id": "project-a", "submitted_by_user_id": 7, "runner_kind": "docker", "runner_exec_handle": "execution-1",
@@ -99,6 +126,18 @@ def _facts(host: FakeHost) -> str:
 
 
 def _service(host: FakeHost, objects: dict[str, bytes], *, observability=None, pushes=None, writes=None):
+    """构造 LogIngestV3Service 并注入内存对象存储与依赖桩。
+
+    Args:
+        host: FakeHost 实例，提供数据上下文。
+        objects: 模拟对象存储的字典（键为对象键，值为内容字节）。
+        observability: 收集可观测性入队调用的列表，缺省新建。
+        pushes: 收集实时推送调用的列表，缺省新建。
+        writes: 收集对象写入调用的列表，缺省新建。
+
+    Returns:
+        注入依赖桩后的 LogIngestV3Service 实例。
+    """
     from backend.services.log_ingest_v3 import LogIngestDependencies, LogIngestV3Service
 
     observability = [] if observability is None else observability
@@ -119,6 +158,7 @@ def _service(host: FakeHost, objects: dict[str, bytes], *, observability=None, p
 
 
 def test_v3_log_ingest_persists_chunk_metrics_once_and_enqueues_after_commit() -> None:
+    """验证日志摄入幂等：块与指标各入库一次，重放不重复且提交后入队可观测。"""
     host = _host()
     job_id = _facts(host)
     key = f"jobs/{job_id}/logs/stdout/000.bin"
@@ -137,6 +177,7 @@ def test_v3_log_ingest_persists_chunk_metrics_once_and_enqueues_after_commit() -
 
 
 def test_v3_log_ingest_metric_failure_rolls_back_chunk() -> None:
+    """验证指标创建失败时日志块行整体回滚不残留。"""
     gateway = _FailingMetricGateway(plugin_id="training-core")
     host = _host(gateway)
     job_id = _facts(host)
@@ -152,6 +193,7 @@ def test_v3_log_ingest_metric_failure_rolls_back_chunk() -> None:
 
 
 def test_v3_log_ingest_uses_inline_metrics_when_object_read_fails() -> None:
+    """验证对象读取失败时回退使用事件内联指标入库。"""
     from backend.services.log_ingest_v3 import LogIngestDependencies, LogIngestV3Service
 
     host = _host()
@@ -186,6 +228,7 @@ def test_v3_log_ingest_uses_inline_metrics_when_object_read_fails() -> None:
 
 
 def test_v3_log_store_writes_owned_object_then_persists_and_pushes() -> None:
+    """验证 store 写入自有命名对象、持久化日志块并实时推送。"""
     host = _host()
     job_id = _facts(host)
     objects, pushes, writes = {}, [], []
@@ -202,6 +245,7 @@ def test_v3_log_store_writes_owned_object_then_persists_and_pushes() -> None:
 
 
 def test_v3_log_replay_cannot_overwrite_persisted_content_or_metadata() -> None:
+    """验证同 offset 重放不覆盖既有内容与元数据，变更内容冲突拒绝。"""
     from backend.exceptions import Conflict
     host = _host()
     job_id = _facts(host)
@@ -221,6 +265,7 @@ def test_v3_log_replay_cannot_overwrite_persisted_content_or_metadata() -> None:
 
 @pytest.mark.parametrize('offset', [True, -1, 1.2, '1', 2**63])
 def test_v3_log_offsets_reject_coercion_and_overflow(offset):
+    """验证 offset 拒绝类型强制（bool/浮点/字符串）与 int64 溢出。"""
     from backend.exceptions import ValidationError
     host = _host()
     job_id = _facts(host)
@@ -232,6 +277,7 @@ def test_v3_log_offsets_reject_coercion_and_overflow(offset):
 
 
 def test_v3_log_history_is_authorized_bounded_and_chronological() -> None:
+    """验证历史查询经授权、受字节预算约束且按时间顺序返回。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError
 
@@ -256,6 +302,7 @@ def test_v3_log_history_is_authorized_bounded_and_chronological() -> None:
 
 
 def test_v3_combined_logs_preserve_sequence_stream_and_scope() -> None:
+    """验证合并流（all）保持序号与流归属、票据流名正确且 IDOR/非法流拒绝。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError, ValidationError
 
@@ -290,10 +337,13 @@ def test_v3_combined_logs_preserve_sequence_stream_and_scope() -> None:
 
 
 def test_job_history_cursor_paginates_both_directions_without_reading_extra_objects():
+    """验证游标双向分页不读多余对象：热路径零读取、冷路径按需读取。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError, ValidationError
 
     class CountedObjects(dict):
+        """记录对象读取次数的计数字典桩。"""
+
         reads = []
 
         def get(self, key, default=None):
@@ -342,10 +392,13 @@ def test_job_history_cursor_paginates_both_directions_without_reading_extra_obje
 
 
 def test_cursor_byte_budget_checks_metadata_before_next_object_read():
+    """验证字节预算先检查元数据再读下一个对象，避免超预算读取。"""
     from backend.dtos import ActorContext
     from backend.repositories.log_ingest import LogIngestRepository
 
     class CountedObjects(dict):
+        """记录对象读取次数的计数字典桩。"""
+
         reads = []
 
         def get(self, key, default=None):
@@ -368,11 +421,14 @@ def test_cursor_byte_budget_checks_metadata_before_next_object_read():
 
 
 def test_job_history_rejects_mismatched_legacy_object_without_reading():
+    """验证历史对象键与任务不匹配（跨任务）时按 IDOR 拒绝且不发起读取。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError
     from backend.repositories.log_ingest import LogIngestRepository
 
     class NoReads(dict):
+        """禁止任何对象读取的字典桩（被读取即测试失败）。"""
+
         def get(self, *_):
             pytest.fail('cross-job object must not be requested')
 
@@ -386,6 +442,7 @@ def test_job_history_rejects_mismatched_legacy_object_without_reading():
 
 
 def test_v3_log_history_single_chunk_failure_retries_same_cursor_on_503() -> None:
+    """验证单块对象读取失败返回脱敏 503，同游标重试后完整恢复内容。"""
     from backend.dtos import ActorContext
     from backend.exceptions import TrainingCoreError
     from backend.services.log_ingest_v3 import LogIngestDependencies, LogIngestV3Service
@@ -439,6 +496,7 @@ def test_v3_log_history_single_chunk_failure_retries_same_cursor_on_503() -> Non
 
 
 def test_v3_log_export_stream_normal_corrupt_bounded_and_idor() -> None:
+    """验证导出流按序合并、损坏对象不产成功部分附件、字节上限 413 与 IDOR 同步拒绝。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError, TrainingCoreError, UpstreamUnavailable, ValidationError
     from backend.services.log_ingest_v3 import LogIngestDependencies, LogIngestV3Service
@@ -474,13 +532,13 @@ def test_v3_log_export_stream_normal_corrupt_bounded_and_idor() -> None:
         exec_handle_id="execution-1", runner_kind="docker",
     )["object_key"]
 
-    # Normal chronological full export
+    # 正常时序全量导出
     exported_all = b"".join(service.export_stream(ActorContext(user_id=7), job_id, stream="all"))
     assert exported_all == b"line-1\nerr-2\nline-3\n"
     exported_stdout = b"".join(service.export_stream(ActorContext(user_id=7), job_id, stream="stdout"))
     assert exported_stdout == b"line-1\nline-3\n"
 
-    # A failed object never produces a successful partial attachment.
+    # 对象读取失败绝不产生成功的部分附件。
     failing_keys.add(k1)
     with pytest.raises(UpstreamUnavailable) as failed:
         service.export_stream(ActorContext(user_id=7), job_id, stream="all")
@@ -489,12 +547,12 @@ def test_v3_log_export_stream_normal_corrupt_bounded_and_idor() -> None:
     failing_keys.clear()
     assert b"".join(service.export_stream(ActorContext(user_id=7), job_id, stream="all")) == exported_all
 
-    # The byte limit rejects before exposing a partial attachment.
+    # 字节上限在暴露部分附件前即拒绝。
     with pytest.raises(TrainingCoreError) as bounded:
         service.export_stream(ActorContext(user_id=7), job_id, stream="all", max_bytes=10)
     assert bounded.value.http_status == 413
 
-    # IDOR / auth / validation checks fail synchronously before streaming
+    # IDOR / 鉴权 / 校验在流式输出前同步失败
     with pytest.raises(IDORError):
         service.export_stream(ActorContext(user_id=999), job_id, stream="all")
     with pytest.raises(IDORError):
@@ -505,6 +563,7 @@ def test_v3_log_export_stream_normal_corrupt_bounded_and_idor() -> None:
 
 
 def test_export_job_logs_http_view_headers_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证导出 HTTP 视图的附件响应头、未知参数拒绝与 IDOR 403 传播。"""
     from types import SimpleNamespace
     from backend.exceptions import IDORError
     from backend.api import jobs as jobs_api
@@ -526,11 +585,11 @@ def test_export_job_logs_http_view_headers_and_validation(monkeypatch: pytest.Mo
     assert resp["X-Content-Type-Options"] == "nosniff"
     assert resp["Cache-Control"] == "no-store"
 
-    # Unknown query parameter rejected
+    # 未知查询参数被拒绝
     bad = jobs_api.export_job_logs(_req({"stream": "all", "extra": "1"}), job_id)
     assert bad.status_code == 400
 
-    # IDOR propagated as 403 JSON error
+    # IDOR 以 403 JSON 错误传播
     def _deny(*_a, **_kw):
         raise IDORError("无权读取任务日志")
 

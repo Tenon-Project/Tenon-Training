@@ -1,3 +1,8 @@
+"""V3 检查点可见性仓储测试。
+
+验证 require_visible 同时校验产出物所属项目、调用者项目成员身份，
+且产出物被软删除后按 NotFound 处理（fail-closed）。
+"""
 from __future__ import annotations
 
 import pytest
@@ -10,6 +15,11 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明检查点可见性相关 v3 模型的 FakeHost。
+
+    Returns:
+        已声明 Checkpoint、TrainingArtifact、Project 与 ProjectMember 的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "Checkpoint",
         fields={"id": "uuid", "artifact_id": "uuid", "project_id": "uuid"},
@@ -46,6 +56,7 @@ def _host() -> FakeHost:
 
 
 def test_v3_checkpoint_visibility_checks_artifact_project_and_membership() -> None:
+    """验证检查点可见性校验项目匹配与成员身份，产出物删除后返回 NotFound。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError, NotFound
     from backend.repositories.checkpoint_visibility import CheckpointVisibilityRepository

@@ -1,3 +1,9 @@
+"""V3 归档物化服务测试。
+
+基于 FakeHost 声明 v3 模型，验证归档打包提交与重放幂等（不二次上传）、
+outbox 失败回滚与上传清理、零保留期日志删除失败行保留、未结算任务拒绝
+归档，以及被取代（superseded）Worker 删除自身带版本号的对象。
+"""
 from __future__ import annotations
 
 import io
@@ -14,6 +20,8 @@ NOW = datetime(2026, 7, 17, 16, 0, tzinfo=timezone.utc)
 
 
 class _FailingOutboxGateway(FakeHostGateway):
+    """可注入故障的宿主网关桩：按需让 JobOutboxEvent 创建失败。"""
+
     fail_outbox = False
 
     def call_data(self, repository: str, operation: str, request: object):
@@ -23,6 +31,14 @@ class _FailingOutboxGateway(FakeHostGateway):
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
+    """构造声明归档相关 v3 模型的 FakeHost。
+
+    Args:
+        gateway: 可选的自定义网关桩，缺省使用默认 FakeHostGateway。
+
+    Returns:
+        已声明游标、任务、认领、归档、指标、日志块与 outbox 模型的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
         "TrainingReliableOutputCursor", fields={"id":"uuid","job_id":"uuid","terminal_final_sequence":"bigint",
             "terminal_ack_sequence":"bigint","next_sequence":"bigint","capture_incomplete":"bool"},operations=("list",),
@@ -112,6 +128,15 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
 
 
 def _facts(host: FakeHost, *, logs: bool = True) -> str:
+    """创建已完成任务的存量事实数据（指标，可选日志块）。
+
+    Args:
+        host: FakeHost 实例，数据写入其宿主上下文。
+        logs: 是否同时创建 stdout/stderr 日志块。
+
+    Returns:
+        创建出的任务 ID 字符串。
+    """
     data = host.context().data
     job = data.repository("TrainingJob").create(CreateRecord({
         "experiment_id": "00000000-0000-0000-0000-000000000011",
@@ -136,6 +161,17 @@ def _facts(host: FakeHost, *, logs: bool = True) -> str:
 
 
 def _service(host: FakeHost, *, uploaded: dict, deleted: list, retention=30):
+    """构造 ArchivalV3Service 并注入记录上传/删除的依赖桩。
+
+    Args:
+        host: FakeHost 实例，提供数据上下文。
+        uploaded: 收集上传对象键与内容的字典。
+        deleted: 收集被删除对象键的列表。
+        retention: 日志保留天数，缺省 30。
+
+    Returns:
+        注入依赖桩后的 ArchivalV3Service 实例。
+    """
     from backend.services.archival_v3 import ArchivalDependencies, ArchivalV3Service
 
     def upload(key, payload, content_type):
@@ -149,6 +185,7 @@ def _service(host: FakeHost, *, uploaded: dict, deleted: list, retention=30):
 
 
 def test_v3_archival_packs_commits_and_replays_without_second_upload() -> None:
+    """验证归档打包提交归档行与 outbox 事件，重放幂等跳过且不二次上传。"""
     host = _host()
     job_id = _facts(host)
     host.gateway.declared_v3_models['TrainingJob'].rows[0]['repro_bundle_json']['_submission_intent_sha256'] = 'a' * 64
@@ -170,6 +207,7 @@ def test_v3_archival_packs_commits_and_replays_without_second_upload() -> None:
 
 
 def test_v3_archival_outbox_failure_rolls_back_archive_and_cleans_upload() -> None:
+    """验证 outbox 创建失败时归档行回滚、认领置 failed 且已上传对象被清理。"""
     gateway = _FailingOutboxGateway(plugin_id="training-core")
     host = _host(gateway)
     job_id = _facts(host)
@@ -185,6 +223,7 @@ def test_v3_archival_outbox_failure_rolls_back_archive_and_cleans_upload() -> No
 
 
 def test_v3_archival_zero_retention_keeps_failed_object_delete_row() -> None:
+    """验证零保留期下对象删除失败的日志块行被保留（其余行正常删除）。"""
     from backend.services.archival_v3 import ArchivalDependencies, ArchivalV3Service
 
     host = _host()
@@ -209,6 +248,7 @@ def test_v3_archival_zero_retention_keeps_failed_object_delete_row() -> None:
 
 
 def test_v3_archival_rejects_unsettled_job_before_claim_or_upload() -> None:
+    """验证未终态结算的任务在认领或上传前即被拒绝归档。"""
     host = _host()
     job_id = _facts(host, logs=False)
     host.gateway.declared_v3_models["TrainingJob"].rows[0]["actual_gpu_hours"] = None
@@ -225,6 +265,7 @@ def test_v3_archival_rejects_unsettled_job_before_claim_or_upload() -> None:
 
 
 def test_v3_archival_superseded_worker_deletes_own_versioned_object() -> None:
+    """验证被取代的 Worker 检出 superseded 后删除自身带版本号的对象且不落归档。"""
     from src.plugin_sdk.data import RecordKey, UpdateRecord
     from backend.services.archival_v3 import ArchivalDependencies, ArchivalV3Service
 

@@ -27,10 +27,20 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_tensorboard_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _session_service():
+    """构造 TensorBoard 会话服务测试门面。
+
+    Returns:
+        TensorBoardLiveTestFacade 实例。
+    """
     return F.TensorBoardLiveTestFacade()
 
 
@@ -41,15 +51,39 @@ def _exc():
 
 
 def _make_project_owner(user_id: int = 1001):
+    """创建用户资源池与名下项目。
+
+    Args:
+        user_id: 项目所有者的用户 ID。
+
+    Returns:
+        创建出的 Project 实例。
+    """
     F.make_user_pool(user_id=user_id, total=None)
     return F.make_project(owner_user_id=user_id, pool_total='100')
 
 
 def _actor(user_id: int):
+    """构造指定用户的 actor 上下文。
+
+    Args:
+        user_id: 用户 ID。
+
+    Returns:
+        ActorContext 实例。
+    """
     return F.actor(user_id)
 
 
 def _make_job(user_id: int):
+    """创建项目、实验、环境并提交任务，得到可绑定会话的任务。
+
+    Args:
+        user_id: 提交者与项目所有者的用户 ID。
+
+    Returns:
+        (项目, 实验, 任务) 三元组。
+    """
     from backend.services.submission import SubmissionService
     project = _make_project_owner(user_id)
     exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
@@ -63,6 +97,14 @@ def _make_job(user_id: int):
 
 
 def _valid_prefix(job_id) -> str:
+    """构造合法的 logdir 对象前缀。
+
+    Args:
+        job_id: 任务 ID。
+
+    Returns:
+        tb-events/<job_id>/ 形式的前缀字符串。
+    """
     return f'tb-events/{job_id}/'
 
 
@@ -70,6 +112,11 @@ class _TensorBoardRuntimePlugin:
     """记录 TensorBoard Worker 使用的全部宿主端口调用。"""
 
     def __init__(self, data_dir: Path) -> None:
+        """初始化记录容器与私有数据目录。
+
+        Args:
+            data_dir: 插件私有数据根目录。
+        """
         self.data_dir = data_dir
         self.enqueued: list[tuple[str, str, dict[str, object], str | None]] = []
         self.started: list[dict[str, object]] = []
@@ -90,12 +137,15 @@ class _TensorBoardRuntimePlugin:
         return 'task-1'
 
     def write_audit(self, *_args: object, **_kwargs: object) -> None:
+        """吸收审计写入调用（测试内不校验内容）。"""
         return None
 
     def host_get_user_summary(self, user_id: int) -> dict[str, object]:
+        """返回固定结构的用户摘要。"""
         return {'id': user_id, 'username': f'user-{user_id}', 'is_active': True}
 
     def host_get_user_account_status(self, user_id: int) -> dict[str, object]:
+        """返回固定结构的用户账户状态（恒活跃）。"""
         return {'user_id': user_id, 'is_active': True, 'email': ''}
 
     def host_storage_list(self, prefix: str) -> list[str]:
@@ -151,6 +201,7 @@ class _TensorBoardRuntimePlugin:
 
 @pytest.mark.django_db(transaction=True)
 def test_create_session_returns_proxy_path_and_expires(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """验证创建会话返回代理路径与过期时间，并以幂等键入队准备任务。"""
     project, _exp, job = _make_job(1010)
     actor = _actor(1010)
 
@@ -187,6 +238,7 @@ def test_create_session_returns_proxy_path_and_expires(monkeypatch: pytest.Monke
 
 @pytest.mark.django_db(transaction=True)
 def test_create_session_default_expires_is_4h():
+    """验证不传 expires_seconds 时会话默认过期时间存在（默认 4 小时）。"""
     project, _exp, job = _make_job(1011)
     actor = _actor(1011)
 
@@ -201,6 +253,7 @@ def test_create_session_default_expires_is_4h():
 
 @pytest.mark.django_db(transaction=True)
 def test_create_session_rejects_non_member_idor():
+    """验证非项目成员创建会话时被 IDOR 拒绝。"""
     project, _exp, job = _make_job(1012)
     other_actor = _actor(9999)
     with pytest.raises(_exc().IDORError):
@@ -238,6 +291,7 @@ def test_create_session_rejects_cross_project_job_and_mismatched_prefix():
 
 @pytest.mark.django_db(transaction=True)
 def test_create_session_requires_run_or_job():
+    """验证不带 run 与 job 的会话创建请求被校验拒绝。"""
     project = _make_project_owner(1013)
     actor = _actor(1013)
     with pytest.raises(_exc().ValidationError):
@@ -252,6 +306,7 @@ def test_create_session_requires_run_or_job():
 
 @pytest.mark.django_db(transaction=True)
 def test_create_session_rejects_too_short_expires():
+    """验证低于最小过期时长（60 秒）的会话创建被拒绝。"""
     project, _exp, job = _make_job(1014)
     actor = _actor(1014)
     with pytest.raises(_exc().ValidationError):
@@ -266,6 +321,7 @@ def test_create_session_rejects_too_short_expires():
 
 @pytest.mark.django_db(transaction=True)
 def test_create_session_rejects_too_long_expires():
+    """验证超过最大过期时长（24 小时）的会话创建被拒绝。"""
     project, _exp, job = _make_job(1015)
     actor = _actor(1015)
     with pytest.raises(_exc().ValidationError):
@@ -290,6 +346,7 @@ def test_create_session_rejects_too_long_expires():
     'tb-events/job with space/',
 ])
 def test_create_session_rejects_invalid_prefixes(prefix):
+    """验证各类非法 logdir 前缀（绝对路径、穿越、反斜杠、空字节、双斜杠、非法字符等）被拒绝。"""
     project, _exp, job = _make_job(1016)
     actor = _actor(1016)
     with pytest.raises(_exc().ValidationError):
@@ -303,6 +360,7 @@ def test_create_session_rejects_invalid_prefixes(prefix):
 
 @pytest.mark.django_db(transaction=True)
 def test_create_session_normalizes_missing_trailing_slash():
+    """验证缺失结尾斜杠的 logdir 前缀被自动归一化补全。"""
     project, _exp, job = _make_job(1017)
     actor = _actor(1017)
     session = _session_service().create_session(
@@ -319,6 +377,7 @@ def test_list_sessions_filters_by_project_and_status(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):
+    """验证会话列表按项目与状态过滤的正确性。"""
     project, _exp, job = _make_job(1018)
     actor = _actor(1018)
     service = _session_service()
@@ -346,6 +405,7 @@ def test_list_sessions_filters_by_project_and_status(
 
 @pytest.mark.django_db(transaction=True)
 def test_list_sessions_rejects_non_member():
+    """验证非项目成员列出项目会话时被 IDOR 拒绝。"""
     project, _exp, job = _make_job(1019)
     actor = _actor(1019)
     _session_service().create_session(
@@ -358,6 +418,7 @@ def test_list_sessions_rejects_non_member():
 
 @pytest.mark.django_db(transaction=True)
 def test_get_session_returns_owner_metadata():
+    """验证查询会话详情返回正确的会话 ID 与所有者元数据。"""
     project, _exp, job = _make_job(1020)
     actor = _actor(1020)
     s = _session_service().create_session(
@@ -561,6 +622,7 @@ def test_stop_session_stops_host_local_service(
 
 @pytest.mark.django_db(transaction=True)
 def test_get_session_rejects_non_member():
+    """验证非项目成员读取会话详情时被 IDOR 拒绝。"""
     project, _exp, job = _make_job(1021)
     actor = _actor(1021)
     s = _session_service().create_session(
@@ -573,6 +635,7 @@ def test_get_session_rejects_non_member():
 
 @pytest.mark.django_db(transaction=True)
 def test_get_session_unknown_returns_not_found():
+    """验证查询未知会话 ID 返回 NotFound。"""
     import uuid as uuid_mod
     with pytest.raises(_exc().NotFound):
         _session_service().get_session(_actor(1), str(uuid_mod.uuid4()))
@@ -580,6 +643,7 @@ def test_get_session_unknown_returns_not_found():
 
 @pytest.mark.django_db(transaction=True)
 def test_touch_session_updates_last_accessed():
+    """验证 touch 会话更新最近访问时间且不早于原值。"""
     project, _exp, job = _make_job(1022)
     actor = _actor(1022)
     s = _session_service().create_session(
@@ -593,6 +657,7 @@ def test_touch_session_updates_last_accessed():
 
 @pytest.mark.django_db(transaction=True)
 def test_stop_session_owner_only():
+    """验证仅会话所有者可停止会话，普通成员被 Forbidden 拒绝。"""
     project, _exp, job = _make_job(1023)
     owner = _actor(1023)
     s = _session_service().create_session(
@@ -609,6 +674,7 @@ def test_stop_session_owner_only():
 
 @pytest.mark.django_db(transaction=True)
 def test_stop_session_idempotent():
+    """验证重复停止已停止的会话幂等返回 stopped。"""
     project, _exp, job = _make_job(1024)
     owner = _actor(1024)
     s = _session_service().create_session(
@@ -623,6 +689,7 @@ def test_stop_session_idempotent():
 
 @pytest.mark.django_db(transaction=True)
 def test_extend_session_owner_only():
+    """验证仅会话所有者可延长会话，非 owner 成员被 Forbidden 拒绝。"""
     project, _exp, job = _make_job(1025)
     owner = _actor(1025)
     s = _session_service().create_session(
@@ -639,6 +706,7 @@ def test_extend_session_owner_only():
 
 @pytest.mark.django_db(transaction=True)
 def test_extend_rejects_stopped_session():
+    """验证已停止的会话不允许延长，抛出 Conflict。"""
     project, _exp, job = _make_job(1026)
     owner = _actor(1026)
     s = _session_service().create_session(
@@ -652,6 +720,7 @@ def test_extend_rejects_stopped_session():
 
 @pytest.mark.django_db(transaction=True)
 def test_sweep_marks_expired_sessions():
+    """验证 sweep 将超过 expires_at 的会话标记为 expired。"""
     project, _exp, job = _make_job(1027)
     owner = _actor(1027)
     s = _session_service().create_session(
@@ -740,6 +809,14 @@ def test_sweep_requeues_active_session_when_runtime_is_missing(
 
 
 def _now_minus_seconds(seconds: int):
+    """返回当前 UTC 时间减去指定秒数（无 tzinfo 的 naive 值）。
+
+    Args:
+        seconds: 要减去的秒数。
+
+    Returns:
+        回退后的时间对象。
+    """
     from django.utils import timezone as dj_tz
     from datetime import timezone as dt_tz
     now = dj_tz.now()
@@ -750,6 +827,7 @@ def _now_minus_seconds(seconds: int):
 
 @pytest.mark.django_db(transaction=True)
 def test_touch_expired_session_raises_conflict():
+    """验证 touch 已过期的会话被拒绝并抛出 Conflict。"""
     project, _exp, job = _make_job(1028)
     owner = _actor(1028)
     s = _session_service().create_session(

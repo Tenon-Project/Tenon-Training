@@ -1,3 +1,8 @@
+"""V3 实验读取仓储测试。
+
+验证实验详情与列表读取均限定项目作用域：本项目两条可见，
+跨项目实验详情返回 None 且不出现在列表中。
+"""
 from __future__ import annotations
 
 from src.plugin_sdk.data import CreateRecord
@@ -5,6 +10,11 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _experiment_host() -> FakeHost:
+    """构造声明 Experiment 读取模型的 FakeHost。
+
+    Returns:
+        已声明 Experiment 模型（按 created_at 排序）的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "Experiment",
         fields={
@@ -43,6 +53,7 @@ def _experiment_host() -> FakeHost:
 
 
 def test_v3_experiment_read_repository_keeps_detail_and_list_in_project_scope():
+    """验证实验详情与列表保持项目作用域隔离，跨项目实验不可见。"""
     from backend.repositories.experiment_reads import ExperimentReadRepository
 
     host = _experiment_host()

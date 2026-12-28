@@ -1,3 +1,10 @@
+"""V3 实验报告服务测试。
+
+验证报告创建的幂等重放、项目报告数量上限与超限回滚、成员读写与
+删除的项目作用域（创建者/项目管理员可删）、actor 身份与伪造创建者
+校验、live 门面幂等与响应契约、超管无成员资格放行，以及 UUID
+格式变体归一化重放。
+"""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -9,6 +16,13 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _host() -> FakeHost:
+    """构造声明实验报告相关 v3 模型的 FakeHost。
+
+    Returns:
+        已声明 ProjectDeletionIntent（按模型定义投影）、Project、
+        Experiment、ProjectMember 与 ExperimentReport（含计数命名
+        查询）的 FakeHost。
+    """
     from backend.model_definitions import DATABASE_MODELS_BY_NAME
 
     intent = DATABASE_MODELS_BY_NAME["ProjectDeletionIntent"]
@@ -104,6 +118,15 @@ def _host() -> FakeHost:
 
 
 def _project(host: FakeHost, *, owner_user_id: int) -> str:
+    """创建项目并附带一个对应的 Experiment 行。
+
+    Args:
+        host: FakeHost 实例。
+        owner_user_id: 项目所有者用户 ID。
+
+    Returns:
+        项目 ID 字符串（关联实验 ID 为 experiment-<项目ID>）。
+    """
     record = host.context().data.repository("Project").create(
         CreateRecord({"owner_user_id": owner_user_id, "name": "project", "membership_version":1}),
         idempotency_key=f"project-{owner_user_id}",
@@ -114,6 +137,14 @@ def _project(host: FakeHost, *, owner_user_id: int) -> str:
 
 
 def _member(host: FakeHost, *, project_id: str, user_id: int, role: str = "developer") -> None:
+    """在项目下创建成员记录。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        user_id: 成员用户 ID。
+        role: 成员角色，缺省 developer。
+    """
     host.context().data.repository("ProjectMember").create(
         CreateRecord({"project_id": project_id, "user_id": user_id, "role": role}),
         idempotency_key=f"member-{project_id}-{user_id}",
@@ -121,6 +152,16 @@ def _member(host: FakeHost, *, project_id: str, user_id: int, role: str = "devel
 
 
 def _draft(project_id: str, *, created_by_user_id: int, title: str = "report"):
+    """构造实验报告草稿。
+
+    Args:
+        project_id: 所属项目 ID。
+        created_by_user_id: 报告创建者用户 ID。
+        title: 报告标题，缺省 report。
+
+    Returns:
+        含 markdown 快照的 ExperimentReportDraft。
+    """
     from backend.repositories.experiment_reports import ExperimentReportDraft
 
     return ExperimentReportDraft(
@@ -133,6 +174,7 @@ def _draft(project_id: str, *, created_by_user_id: int, title: str = "report"):
 
 
 def test_v3_experiment_report_service_creates_and_replays_idempotently():
+    """验证报告创建幂等：同幂等键重放返回同一记录且标记非新建。"""
     from backend.repositories.experiment_reports import ExperimentReportRecord
     from backend.services.v3_experiment_reports import ExperimentReportV3Service
 
@@ -158,6 +200,7 @@ def test_v3_experiment_report_service_creates_and_replays_idempotently():
 
 
 def test_v3_experiment_report_service_preserves_replay_at_the_project_limit_and_rolls_back_overflow():
+    """验证达到项目报告上限时重放仍成功，超限创建回滚不产生新行。"""
     from backend.repositories.experiment_reports import ExperimentReportRepository
     from backend.services.v3_experiment_reports import ExperimentReportV3Service
 
@@ -187,6 +230,7 @@ def test_v3_experiment_report_service_preserves_replay_at_the_project_limit_and_
 
 
 def test_v3_experiment_report_service_scopes_member_reads_and_deletes_to_the_project():
+    """验证成员读写删除限定项目作用域，删除仅限创建者或项目管理员。"""
     from backend.repositories.experiment_reports import ExperimentReportPage, ExperimentReportRecord
     from backend.services.v3_experiment_reports import ExperimentReportV3Service
 
@@ -246,6 +290,7 @@ def test_v3_experiment_report_service_scopes_member_reads_and_deletes_to_the_pro
 
 
 def test_v3_experiment_report_service_rejects_invalid_actor_forged_creator_and_non_members():
+    """验证非法 actor_user_id、伪造创建者与跨项目非成员均被拒绝。"""
     from backend.services.v3_experiment_reports import ExperimentReportV3Service
 
     host = _host()
@@ -298,6 +343,7 @@ def test_v3_experiment_report_service_rejects_invalid_actor_forged_creator_and_n
 
 
 def test_v3_experiment_report_live_facade_is_idempotent_and_preserves_response_contract():
+    """验证 live 门面幂等、响应契约（大小/快照）与幂等键冲突检测。"""
     from backend.dtos import ActorContext
     from backend.exceptions import NotFound, ValidationError
     from backend.services.experiment_reports import (
@@ -347,6 +393,7 @@ def test_v3_experiment_report_live_facade_is_idempotent_and_preserves_response_c
 
 
 def test_v3_experiment_report_live_facade_allows_authenticated_superuser_without_membership():
+    """验证已认证超管无需项目成员资格即可生成报告。"""
     from backend.dtos import ActorContext
     from backend.services.experiment_reports import generate_experiment_report
 

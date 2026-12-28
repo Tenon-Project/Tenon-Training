@@ -1,4 +1,4 @@
-"""Real Django declared-data database tests for reliable frame migration."""
+"""可靠日志帧迁移的真实 Django 声明式数据数据库测试。"""
 from decimal import Decimal
 from uuid import uuid4
 import pytest
@@ -13,6 +13,7 @@ pytestmark=pytest.mark.django_db(transaction=True)
 
 
 def test_real_cursor_receipt_storage_retry_and_derived_metric(monkeypatch):
+    """验证帧存储失败留 pending 回执且重试成功、重复写入幂等、游标与回执推进、JSON 帧派生训练指标，以及跨节点与序列缺口被拒绝。"""
     plugin=F.bind_declared_worker_plugin(monkeypatch)
     data=plugin.ctx.data
     project=F.make_project(owner_user_id=7)

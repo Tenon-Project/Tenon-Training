@@ -1,3 +1,9 @@
+"""V3 任务重试与克隆重提交服务测试。
+
+验证 retry/clone 基于源任务构建血缘 spec（不依赖 ORM）、
+retry 要求项目成员资格、可重试状态与已结算前置条件，以及相应
+异常路径（IDOR、非法状态迁移、未结算等待）。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -13,6 +19,11 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明重提交相关 v3 模型的 FakeHost。
+
+    Returns:
+        已声明 TrainingJob（全字段）、Project 与 ProjectMember 的 FakeHost。
+    """
     job_fields = {
         "id": "uuid", "project_id": "uuid", "experiment_id": "uuid", "state": "str",
         "actual_gpu_hours": "decimal", "parent_job_id": "uuid", "retry_attempt": "int",
@@ -54,6 +65,17 @@ def _host() -> FakeHost:
 
 
 def _job(host: FakeHost, *, state="failed", actual="1", parent=None):
+    """创建含完整 spec 字段的源任务（Secret 绑定、环境、端点等）。
+
+    Args:
+        host: FakeHost 实例。
+        state: 任务状态，缺省 failed。
+        actual: 实际 GPU 小时字符串，缺省 "1"。
+        parent: 可选的父任务 ID。
+
+    Returns:
+        创建出的 TrainingJob 记录对象。
+    """
     return host.context().data.repository("TrainingJob").create(CreateRecord({
         "project_id": "project-a", "experiment_id": "experiment-a", "state": state,
         "actual_gpu_hours": actual, "parent_job_id": parent, "retry_attempt": 2,
@@ -78,6 +100,11 @@ def _job(host: FakeHost, *, state="failed", actual="1", parent=None):
 
 
 def _result():
+    """构造提交桩的标准 SubmissionResult。
+
+    Returns:
+        queued 状态、保留 1 GPU 小时的 SubmissionResult。
+    """
     from backend.dtos import SubmissionResult
 
     return SubmissionResult(
@@ -88,6 +115,7 @@ def _result():
 
 
 def test_v3_retry_and_clone_build_lineage_specs_without_orm() -> None:
+    """验证 retry/clone 不依赖 ORM 即构建血缘 spec：字段继承、覆盖与 Secret 绑定保留。"""
     from backend.dtos import ActorContext
     from backend.services.resubmission_v3 import ResubmissionV3Service
 
@@ -123,6 +151,7 @@ def test_v3_retry_and_clone_build_lineage_specs_without_orm() -> None:
 
 
 def test_v3_retry_requires_membership_retryable_state_and_settlement() -> None:
+    """验证 retry 依次要求成员资格、可重试状态与已结算前置条件。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError, InvalidStateTransition
     from backend.services.resubmission_v3 import ResubmissionV3Service

@@ -21,15 +21,30 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_tracking_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _tracking_service():
+    """获取 tracking 服务模块。
+
+    Returns:
+        backend.services.tracking 模块对象。
+    """
     from backend.services import tracking
     return tracking
 
 
 def _exceptions():
+    """惰性获取 backend.exceptions 模块。
+
+    Returns:
+        backend.exceptions 模块对象。
+    """
     from backend import exceptions
     return exceptions
 
@@ -67,6 +82,12 @@ class _TelemetryPlugin:
     """记录通用 TDengine 查询并返回预置指标点的宿主端口桩。"""
 
     def __init__(self, rows: tuple[object, ...], *, raises: bool = False) -> None:
+        """初始化预置指标行、失败开关与调用记录。
+
+        Args:
+            rows: 预置返回的指标点元组。
+            raises: 为 True 时查询抛异常模拟 TDengine 不可用。
+        """
         self.rows = rows
         self.raises = raises
         self.calls: list[dict[str, object]] = []
@@ -92,6 +113,14 @@ class _TelemetryPlugin:
 
 
 def _submitted_job(user_id: int = 801):
+    """创建用户资源池、项目、实验、环境并提交任务。
+
+    Args:
+        user_id: 提交者与项目所有者的用户 ID。
+
+    Returns:
+        (项目, 实验, 任务) 三元组。
+    """
     from backend.services.submission import SubmissionService
 
     F.make_user_pool(user_id=user_id, total=None)
@@ -107,6 +136,14 @@ def _submitted_job(user_id: int = 801):
 
 
 def _started_run_with_data(user_id: int = 801):
+    """创建带任务的项目并开始 Tracking Run，随后刷入样本指标数据。
+
+    Args:
+        user_id: 提交者与项目所有者的用户 ID。
+
+    Returns:
+        (项目, 实验, 已开始的 TrackingRun) 三元组。
+    """
     project, exp, job = _submitted_job(user_id)
     dataset_version = F.make_dataset_version(project_id=project.id, created_by_id=user_id)
     actor = F.actor(user_id)
@@ -139,6 +176,7 @@ def _started_run_with_data(user_id: int = 801):
 
 @pytest.mark.django_db(transaction=True)
 def test_run_names_use_exact_task_and_attempt_across_read_search_compare_and_reports():
+    """验证 run 展示名在列表/详情/搜索/对比/报告中统一解析为任务名+attempt，且历史错误关联不泄漏外部项目名。"""
     from backend.services.experiment_reports import _format_markdown_report
     from backend.services.run_compare import compare_runs
     from backend.services.run_search_executor import search_runs
@@ -161,7 +199,7 @@ def test_run_names_use_exact_task_and_attempt_across_read_search_compare_and_rep
                              attempt_id=str(second.id), name=auto_name, source="runner")
     named = tracking.start_run(actor, str(project.id), str(experiment.id), name="用户定义运行", source="sdk")
     unnamed = tracking.start_run(actor, str(project.id), str(experiment.id), source="sdk")
-    # Historical broken association must never resolve a foreign project's name/attempt.
+    # 历史错误关联绝不能解析出外部项目的名称/attempt。
     foreign_project, foreign_experiment, foreign_job = _submitted_job(805)
     foreign_job.name = "其他项目绝密名称"
     foreign_job.save(update_fields=["name"])
@@ -195,6 +233,7 @@ def test_run_names_use_exact_task_and_attempt_across_read_search_compare_and_rep
 
 @pytest.mark.django_db(transaction=True)
 def test_get_run_detail_returns_params_metrics_artifacts_datasets_attempt():
+    """验证 run 详情返回参数、标签、指标摘要、任务、输入数据集与 attempt 字段。"""
     project, _exp, started = _started_run_with_data(801)
     tracking = _tracking_service()
     detail = tracking.get_run_detail(F.actor(801), str(started['id']))
@@ -217,6 +256,7 @@ def test_get_run_detail_returns_params_metrics_artifacts_datasets_attempt():
 
 @pytest.mark.django_db(transaction=True)
 def test_get_run_metrics_returns_downsampled_series_and_filters():
+    """验证 run 指标序列按名称过滤返回降采样点，不存在的指标返回空序列。"""
     _project, _exp, started = _started_run_with_data(801)
     tracking = _tracking_service()
     payload = tracking.get_run_metrics(F.actor(801), str(started['id']), name='loss')
@@ -332,9 +372,8 @@ def test_training_tracking_reads_real_tdengine_before_and_after_fallback(setting
         payload = _tracking_service().get_run_metrics(F.actor(801), str(run['id']), name='live_only')
         return [point['step'] for series in payload['series'] for point in series['points']]
 
-    # Record the connections opened by the real runtime's async executors.
-    # The recovery is synchronous at this boundary, so the test owns their
-    # lifetime after it returns.
+    # 记录真实运行时异步执行器打开的数据库连接。
+    # 恢复在该边界是同步的，因此返回后由本测试负责其生命周期。
     from django.db.backends.signals import connection_created
     opened = []
     def remember_connection(sender, connection, **kwargs):
@@ -363,16 +402,16 @@ def test_training_tracking_reads_real_tdengine_before_and_after_fallback(setting
             asyncio.run(tdengine_client._raw_aexecute(f'DROP DATABASE IF EXISTS {database}'))
         settings.TDENGINE = original
         tdengine_client.reconfigure()
-        # Recovery uses asgiref's thread-sensitive ORM executor; close that
-        # connection in its owning thread before pytest destroys the test DB.
+        # 恢复使用 asgiref 的线程敏感 ORM 执行器；在 pytest 销毁测试库
+        # 之前，须在所属线程内关闭该连接。
         from asgiref.sync import sync_to_async
         from django.db import connections
         asyncio.run(sync_to_async(connections.close_all, thread_sensitive=True)())
         connections.close_all()
         connection_created.disconnect(remember_connection)
-        # Django normally prohibits cross-thread connection access. These
-        # completed executor tasks no longer use their test-only wrappers.
-        # Explicitly permit closing those wrappers, not sharing live requests.
+        # Django 通常禁止跨线程访问连接。这些已完成的执行器任务不再
+        # 使用其测试专用包装器。显式允许关闭这些包装器，而非共享
+        # 活跃请求。
         for connection in opened:
             if connection.connection is not None:
                 connection.inc_thread_sharing()
@@ -384,6 +423,7 @@ def test_training_tracking_reads_real_tdengine_before_and_after_fallback(setting
 
 @pytest.mark.django_db(transaction=True)
 def test_list_run_metric_names_returns_distinct_names():
+    """验证 run 指标名列表返回去重后的 (name, rank) 组合。"""
     _project, _exp, started = _started_run_with_data(801)
     tracking = _tracking_service()
     payload = tracking.list_run_metric_names(F.actor(801), str(started['id']))
@@ -409,6 +449,7 @@ def test_list_run_metric_names_merges_tdengine_only_metric(monkeypatch: pytest.M
 
 @pytest.mark.django_db(transaction=True)
 def test_get_sdk_guide_returns_framework_snippets_without_token():
+    """验证 SDK 指南返回安装命令、框架片段与环境变量列表且不含明文 token。"""
     project, _exp, _job = _submitted_job(801)
     tracking = _tracking_service()
     guide = tracking.get_sdk_guide(F.actor(801), str(project.id))
@@ -429,6 +470,7 @@ def test_get_sdk_guide_returns_framework_snippets_without_token():
 
 @pytest.mark.django_db(transaction=True)
 def test_non_member_cannot_read_run_detail_or_metrics():
+    """验证非项目成员读取 run 详情或指标时被 IDOR 拒绝。"""
     _project, _exp, started = _started_run_with_data(801)
     tracking = _tracking_service()
     other = F.actor(802)
@@ -440,6 +482,7 @@ def test_non_member_cannot_read_run_detail_or_metrics():
 
 @pytest.mark.django_db(transaction=True)
 def test_non_member_cannot_read_sdk_guide():
+    """验证非项目成员读取 SDK 指南时被 IDOR 拒绝。"""
     project, _exp, _job = _submitted_job(801)
     tracking = _tracking_service()
     with pytest.raises(_exceptions().IDORError):
@@ -448,6 +491,7 @@ def test_non_member_cannot_read_sdk_guide():
 
 @pytest.mark.django_db(transaction=True)
 def test_get_run_detail_unknown_run_returns_not_found():
+    """验证查询未知 run ID 返回 NotFound。"""
     tracking = _tracking_service()
     with pytest.raises(_exceptions().NotFound):
         tracking.get_run_detail(F.actor(801), '00000000-0000-0000-0000-000000000000')
@@ -455,11 +499,11 @@ def test_get_run_detail_unknown_run_returns_not_found():
 
 @pytest.mark.django_db(transaction=True)
 def test_runner_run_projects_real_single_attempt_job_facts_without_mutating_tracking():
-    """Historical runner facts remain visible and exact without synthesizing SDK rows."""
+    """验证 Runner run 精确投影单 attempt 任务事实（指标/产物/数据集）且不伪造 SDK 行、不泄漏敏感参数。"""
     project, exp, job = _submitted_job(811)
     dataset = F.make_dataset_version(project_id=project.id, created_by_id=811, version='v7')
     job.dataset_version_ids_json = [str(dataset.id)]
-    # Arguments and environment variables can contain secrets; they are not tracking parameters.
+    # 参数与环境变量可能包含密钥；它们不是 tracking 参数。
     job.args_json = ['--token=synthetic-secret']
     job.env_vars_json = {'SECRET': 'synthetic-secret'}
     job.save(update_fields=['dataset_version_ids_json', 'args_json', 'env_vars_json'])
@@ -508,6 +552,7 @@ def test_runner_run_projects_real_single_attempt_job_facts_without_mutating_trac
 
 @pytest.mark.django_db(transaction=True)
 def test_runner_run_never_attributes_ambiguous_multi_attempt_job_facts():
+    """验证多 attempt 任务时 Runner run 不归属歧义任务级事实（指标/产物/数据集只认精确 attempt 数据）。"""
     project, exp, job = _submitted_job(813)
     dataset = F.make_dataset_version(project_id=project.id, created_by_id=813)
     job.dataset_version_ids_json = [str(dataset.id)]

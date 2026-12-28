@@ -12,6 +12,11 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_submission_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
@@ -480,6 +485,7 @@ def test_runner_execution_registry_is_idempotent_and_caller_scoped():
 
 
 def test_active_runner_execution_api_pages_beyond_500(monkeypatch):
+    """验证活跃 Runner 执行列表 API 在超过 500 条时正确分页并返回真实 total。"""
     tracking = _tracking_service()
     now = timezone.now()
     rows = [SimpleNamespace(
@@ -491,16 +497,23 @@ def test_active_runner_execution_api_pages_beyond_500(monkeypatch):
     ) for index in range(501)]
 
     class _Repository:
+        """假仓库：按页切片预置 attempt 行。"""
+
         def page(self, model, filters, *, ordering, page, page_size):
+            """模拟按页取数，仅允许 TrainingJobAttempt 模型。"""
             assert model == 'TrainingJobAttempt'
             start = (page - 1) * page_size
             return tuple(rows[start:start + page_size]), len(rows)
 
     class _JobQueries:
+        """假任务查询：按 ID 批量构造任务摘要。"""
+
         def __init__(self, data):
+            """吸收数据上下文参数（测试内不使用）。"""
             pass
 
         def get_many(self, job_ids):
+            """批量返回与 job_ids 对应的任务摘要映射。"""
             return {
                 job_id: SimpleNamespace(
                     id=job_id,

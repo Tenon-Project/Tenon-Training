@@ -18,25 +18,56 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_timeline_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _timeline_service():
+    """获取统一时间线服务模块。
+
+    Returns:
+        backend.services.unified_timeline 模块对象。
+    """
     from backend.services import unified_timeline
     return unified_timeline
 
 
 def _exc():
+    """惰性获取 backend.exceptions 模块。
+
+    Returns:
+        backend.exceptions 模块对象。
+    """
     from backend import exceptions
     return exceptions
 
 
 def _make_project(user_id: int = 1101):
+    """创建用户资源池与名下项目。
+
+    Args:
+        user_id: 项目所有者的用户 ID。
+
+    Returns:
+        创建出的 Project 实例。
+    """
     F.make_user_pool(user_id=user_id, total=None)
     return F.make_project(owner_user_id=user_id, pool_total='100')
 
 
 def _make_job_with_run(user_id: int = 1102):
+    """创建项目、实验、环境并提交任务，随后开始一个 Tracking Run。
+
+    Args:
+        user_id: 提交者与项目所有者的用户 ID。
+
+    Returns:
+        (项目, 实验, 任务, 已开始的 TrackingRun) 四元组。
+    """
     from backend.services.submission import SubmissionService
     from backend.services import tracking
 
@@ -67,6 +98,7 @@ def _make_job_with_run(user_id: int = 1102):
 
 @pytest.mark.django_db(transaction=True)
 def test_record_unified_event_creates_row():
+    """验证记录统一事件创建时间线行并返回事件 ID。"""
     project = _make_project(1201)
     svc = _timeline_service()
 
@@ -90,6 +122,7 @@ def test_record_unified_event_creates_row():
 
 @pytest.mark.django_db(transaction=True)
 def test_record_unified_event_is_idempotent_by_source_key():
+    """验证相同 source_key 重复记录幂等：返回同一事件且不重复创建。"""
     project = _make_project(1202)
     svc = _timeline_service()
 
@@ -109,6 +142,7 @@ def test_record_unified_event_is_idempotent_by_source_key():
 
 @pytest.mark.django_db(transaction=True)
 def test_record_unified_event_rejects_invalid_source():
+    """验证非法 source 值被校验拒绝。"""
     project = _make_project(1203)
     svc = _timeline_service()
     with pytest.raises(_exc().ValidationError):
@@ -122,6 +156,7 @@ def test_record_unified_event_rejects_invalid_source():
 
 @pytest.mark.django_db(transaction=True)
 def test_record_unified_event_rejects_invalid_status():
+    """验证非法 status 值被校验拒绝。"""
     project = _make_project(1204)
     svc = _timeline_service()
     with pytest.raises(_exc().ValidationError):
@@ -136,6 +171,7 @@ def test_record_unified_event_rejects_invalid_status():
 
 @pytest.mark.django_db(transaction=True)
 def test_record_unified_event_requires_run_or_job():
+    """验证既无 run 也无 job 的事件记录被校验拒绝。"""
     project = _make_project(1205)
     svc = _timeline_service()
     with pytest.raises(_exc().ValidationError):
@@ -148,6 +184,7 @@ def test_record_unified_event_requires_run_or_job():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_unified_timeline_filters_by_source():
+    """验证时间线查询按 source 过滤且结果与记录一致。"""
     project, _exp, job, started = _make_job_with_run(1210)
     actor = F.actor(1210)
     svc = _timeline_service()
@@ -213,6 +250,7 @@ def test_list_unified_timeline_filters_by_node_and_rank():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_unified_timeline_orders_by_wall_time_ascending():
+    """验证时间线按 wall_time 升序返回事件。"""
     project, _exp, job, started = _make_job_with_run(1211)
     actor = F.actor(1211)
     svc = _timeline_service()
@@ -237,6 +275,7 @@ def test_list_unified_timeline_orders_by_wall_time_ascending():
 
 @pytest.mark.django_db(transaction=True)
 def test_run_timeline_includes_only_verified_single_attempt_unbound_job_events_and_pages_ties(monkeypatch):
+    """验证 Run 时间线仅纳入已验证单 attempt 的未绑定任务事件：同 wall_time 分页平票不重不漏，跨 attempt 记录不被旧 Run 吸收，且带 IDOR/参数校验。"""
     project, exp, job, started = _make_job_with_run(1250)
     actor = F.actor(1250)
     svc = _timeline_service()
@@ -277,8 +316,8 @@ def test_run_timeline_includes_only_verified_single_attempt_unbound_job_events_a
     with pytest.raises(_exc().ValidationError):
         svc.list_unified_timeline(actor, project_id=str(project.id), run_id=started['id'], cursor_wall_time='v1.bad')
 
-    # A new attempt admitted between scope resolution and page reading must
-    # never let the old Run absorb unbound records from that new attempt.
+    # 在范围解析与分页读取之间新 admit 的 attempt，绝不能让旧 Run
+    # 吸收该新 attempt 的未绑定记录。
     from backend.repositories.unified_timeline import UnifiedTimelineRepository
     actual_list = UnifiedTimelineRepository.list
     inserted = False
@@ -305,6 +344,7 @@ def test_run_timeline_includes_only_verified_single_attempt_unbound_job_events_a
 
 @pytest.mark.django_db(transaction=True)
 def test_list_unified_timeline_pagination_uses_cursor():
+    """验证时间线分页使用 wall_time 游标翻页且游标指向正确位置。"""
     project, _exp, job, started = _make_job_with_run(1212)
     actor = F.actor(1212)
     svc = _timeline_service()
@@ -328,6 +368,7 @@ def test_list_unified_timeline_pagination_uses_cursor():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_unified_timeline_rejects_non_member():
+    """验证非项目成员查询时间线被 IDOR 拦截。"""
     project = _make_project(1213)
     svc = _timeline_service()
     svc.record_unified_event(
@@ -340,6 +381,7 @@ def test_list_unified_timeline_rejects_non_member():
 
 @pytest.mark.django_db(transaction=True)
 def test_get_unified_timeline_summary_returns_distribution():
+    """验证时间线摘要返回来源/状态分布与首末墙钟时间。"""
     project, _exp, job, started = _make_job_with_run(1214)
     actor = F.actor(1214)
     svc = _timeline_service()
@@ -369,6 +411,7 @@ def test_get_unified_timeline_summary_returns_distribution():
 
 @pytest.mark.django_db(transaction=True)
 def test_materialize_from_outbox_projects_events():
+    """验证从 outbox 物化事件：按前缀解析来源、生成中文标签与状态并写入时间线。"""
     project, _exp, job, _started = _make_job_with_run(1215)
     svc = _timeline_service()
 
@@ -412,6 +455,7 @@ def test_materialize_from_outbox_projects_events():
 
 
 def test_default_outbox_label_and_status_humanization():
+    """验证 outbox 事件默认标签中文化与默认状态映射规则。"""
     svc = _timeline_service()
     assert svc._default_outbox_label('training.job.dispatch_committed.v3', {}) == '已提交派发'
     assert svc._default_outbox_label('training.job.state_changed', {'new_state': 'deleted'}) == '任务状态更新为已删除'
@@ -424,6 +468,7 @@ def test_default_outbox_label_and_status_humanization():
 
 @pytest.mark.django_db(transaction=True)
 def test_materialize_from_outbox_is_idempotent():
+    """验证 outbox 物化幂等：重复投影全部跳过不产生重复事件。"""
     project, _exp, job, _started = _make_job_with_run(1216)
 
     JobOutboxEvent = F.get_model('JobOutboxEvent')
@@ -487,6 +532,7 @@ def test_materialize_from_outbox_filters_to_requested_event():
 
 @pytest.mark.django_db(transaction=True)
 def test_materialize_handler_validates_payload():
+    """验证物化 handler 对缺失 ID 的 payload 返回 missing_ids 拒绝。"""
     svc = _timeline_service()
     result = svc.materialize_unified_timeline_handler({})
     assert result['projected'] == 0
@@ -494,6 +540,7 @@ def test_materialize_handler_validates_payload():
 
 
 def test_resolve_source_by_event_type_prefix():
+    """验证按事件类型前缀解析事件来源的映射规则及未知回退。"""
     svc = _timeline_service()
     assert svc._resolve_source('runner.exec.log_chunk') == 'runner'
     assert svc._resolve_source('scheduler.queue.allocated') == 'scheduler'

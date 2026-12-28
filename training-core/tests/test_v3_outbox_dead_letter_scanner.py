@@ -1,3 +1,9 @@
+"""V3 outbox 死信扫描器测试。
+
+验证扫描按 TTL 过滤、按时序排序、有界批量发布死信检测事件、
+单事件发布失败计数不中断其余事件、live 门面结果信封与未知字段
+拒绝，以及越界参数的校验拒绝。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -13,6 +19,11 @@ _NOW = datetime(2026, 7, 17, 4, 0, tzinfo=timezone.utc)
 
 
 def _host() -> FakeHost:
+    """构造声明 JobOutboxEvent 扫描模型的 FakeHost。
+
+    Returns:
+        已声明 JobOutboxEvent（支持 published 与 created_at 过滤）的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "JobOutboxEvent",
         fields={
@@ -36,6 +47,17 @@ def _host() -> FakeHost:
 
 
 def _create(host: FakeHost, *, key: str, age_seconds: int, published: bool = False):
+    """创建指定年龄与发布状态的 outbox 事件行。
+
+    Args:
+        host: FakeHost 实例。
+        key: 幂等键标识（聚合 ID 派生自它）。
+        age_seconds: 事件年龄（秒），创建时间 = NOW - age_seconds。
+        published: 是否已发布，缺省 False。
+
+    Returns:
+        创建出的 JobOutboxEvent 记录对象。
+    """
     return host.context().data.repository("JobOutboxEvent").create(
         CreateRecord({
             "aggregate_id": f"job-{key}",
@@ -49,6 +71,7 @@ def _create(host: FakeHost, *, key: str, age_seconds: int, published: bool = Fal
 
 
 def test_v3_outbox_scanner_filters_orders_and_publishes_bounded_events():
+    """验证扫描按 TTL 与发布状态过滤、按创建时序排序且有界发布死信事件。"""
     from backend.services.outbox_dead_letter_v3 import OutboxDeadLetterV3Scanner
 
     host = _host()
@@ -74,6 +97,7 @@ def test_v3_outbox_scanner_filters_orders_and_publishes_bounded_events():
 
 
 def test_v3_outbox_scanner_counts_publish_failure_without_aborting_other_events():
+    """验证单事件发布失败计入 error_count 且不中断其余事件发布。"""
     from backend.services.outbox_dead_letter_v3 import OutboxDeadLetterV3Scanner
 
     host = _host()
@@ -96,6 +120,7 @@ def test_v3_outbox_scanner_counts_publish_failure_without_aborting_other_events(
 
 
 def test_v3_outbox_live_facade_preserves_result_envelope_and_rejects_unknown_fields():
+    """验证 live 门面保留结果信封结构并拒绝未知参数字段。"""
     from backend.services.outbox_dead_letter_scanner import scan_outbox_dead_letters
 
     host = _host()
@@ -125,6 +150,7 @@ def test_v3_outbox_live_facade_preserves_result_envelope_and_rejects_unknown_fie
     ((59, 10), (604801, 10), (600, 0), (600, 501), (True, 10)),
 )
 def test_v3_outbox_scanner_rejects_unbounded_requests(ttl_seconds, limit):
+    """验证 TTL 与 limit 越界、非法类型均被拒绝（防无界扫描）。"""
     from backend.services.outbox_dead_letter_v3 import OutboxDeadLetterV3Scanner
 
     scanner = OutboxDeadLetterV3Scanner(_host().context().data, lambda *_args: None)

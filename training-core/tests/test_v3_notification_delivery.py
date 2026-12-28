@@ -1,3 +1,10 @@
+"""V3 通知投递服务测试。
+
+验证投递 claim 的缓存丢失重放幂等（用户可见效果一次）、按事件/
+接收者/通道作用域隔离、payload 篡改冲突先于效果拒绝、不确定效果
+经宿主幂等重试（错误脱敏）、消息发送先于事务提交的顺序，以及
+claim 模型作为持久事实的声明契约。
+"""
 from __future__ import annotations
 
 import uuid
@@ -12,6 +19,12 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明通知投递 claim 模型的 FakeHost。
+
+    Returns:
+        已声明 TrainingNotificationDeliveryClaim（含幂等键与版本字段、
+        默认 pending 状态）的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "TrainingNotificationDeliveryClaim",
         fields={
@@ -83,6 +96,16 @@ def _host() -> FakeHost:
 
 
 def _intent(*, event_key: str = "event-0001", channel: str = "site", recipient_key: str = "7"):
+    """构造投递意图（job.failed 站内信）。
+
+    Args:
+        event_key: 事件键，缺省 event-0001。
+        channel: 投递通道，缺省 site。
+        recipient_key: 接收者键，缺省 "7"。
+
+    Returns:
+        含固定项目、事件类型与中文文案的 NotificationDeliveryIntent。
+    """
     from backend.services.notification_delivery_v3 import NotificationDeliveryIntent
 
     return NotificationDeliveryIntent(
@@ -99,6 +122,14 @@ def _intent(*, event_key: str = "event-0001", channel: str = "site", recipient_k
 
 
 def _claims(host: FakeHost):
+    """查询测试项目的全部投递 claim 记录。
+
+    Args:
+        host: FakeHost 实例。
+
+    Returns:
+        该项目下投递 claim 的记录列表。
+    """
     return host.context().data.repository("TrainingNotificationDeliveryClaim").list(
         DataQuery(
             filters=(
@@ -115,6 +146,7 @@ def _claims(host: FakeHost):
 
 
 def test_v3_notification_replay_after_cache_loss_has_one_user_visible_effect():
+    """验证缓存丢失后重放幂等：用户可见效果一次、claim 唯一且不经缓存操作。"""
     from backend.services.notification_delivery_v3 import NotificationDeliveryV3Service
 
     host = _host()
@@ -139,6 +171,7 @@ def test_v3_notification_replay_after_cache_loss_has_one_user_visible_effect():
 
 
 def test_v3_notification_claim_is_scoped_by_event_recipient_and_channel():
+    """验证投递 claim 按事件/接收者/通道组合隔离，不同组合互不抢占。"""
     from backend.services.notification_delivery_v3 import NotificationDeliveryV3Service
 
     host = _host()
@@ -157,6 +190,7 @@ def test_v3_notification_claim_is_scoped_by_event_recipient_and_channel():
 
 
 def test_v3_notification_same_event_with_changed_payload_conflicts_before_effect():
+    """验证同事件键但 payload 变化的重放先冲突拒绝，不产生任何消息。"""
     from backend.services.notification_delivery_v3 import (
         NotificationDeliveryConflict,
         NotificationDeliveryIntent,
@@ -188,6 +222,7 @@ def test_v3_notification_same_event_with_changed_payload_conflicts_before_effect
 
 
 def test_v3_notification_uncertain_effect_is_retried_through_host_idempotency():
+    """验证宿主发送结果不确定时错误脱敏，重试经宿主幂等收敛到一次效果。"""
     from backend.services.notification_delivery_v3 import (
         NotificationDeliveryDispatchError,
         NotificationDeliveryV3Service,
@@ -197,6 +232,8 @@ def test_v3_notification_uncertain_effect_is_retried_through_host_idempotency():
     context = host.context()
 
     class UncertainMessages:
+        """首次发送即抛错的宿主消息桩，模拟结果不确定的失败。"""
+
         def __init__(self):
             self.calls = 0
 
@@ -224,6 +261,7 @@ def test_v3_notification_uncertain_effect_is_retried_through_host_idempotency():
 
 
 def test_v3_notification_claim_model_is_declared_as_durable_fact():
+    """验证 claim 模型按持久事实声明：表名、唯一幂等键、版本与可空时间。"""
     from backend.model_definitions import DATABASE_MODELS_BY_NAME
 
     model = DATABASE_MODELS_BY_NAME["TrainingNotificationDeliveryClaim"]

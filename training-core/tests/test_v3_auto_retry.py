@@ -1,3 +1,10 @@
+"""V3 任务自动重试服务测试。
+
+验证失败任务自动重试的判定与提交：成功标记 handled 且重放安全、
+不可重试失败类型与退避未到的明确跳过、耗尽标记与 outbox 的原子性、
+崩溃间隙后复用既有子任务、扫描游标越过首批已处理任务，以及 handler
+对非法 payload 的拒绝。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -16,6 +23,8 @@ NOW = datetime(2026, 7, 17, 8, 0, tzinfo=timezone.utc)
 
 
 class _FailingOutboxGateway(FakeHostGateway):
+    """可注入故障的宿主网关桩：按需让 JobOutboxEvent 创建失败。"""
+
     fail_outbox = False
 
     def call_data(self, repository: str, operation: str, request: object):
@@ -25,6 +34,14 @@ class _FailingOutboxGateway(FakeHostGateway):
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
+    """构造声明自动重试相关 v3 模型的 FakeHost。
+
+    Args:
+        gateway: 可选的自定义网关桩，缺省使用默认 FakeHostGateway。
+
+    Returns:
+        已声明 TrainingJob 与 JobOutboxEvent 模型的 FakeHost。
+    """
     fields = {
         "id": "uuid", "project_id": "uuid", "submitted_by_user_id": "int",
         "state": "str", "retry_attempt": "int", "auto_retry_enabled": "bool",
@@ -86,6 +103,24 @@ def _job(
     derived_from_job_id: str | None = None,
     lineage_kind: str = "original",
 ) -> str:
+    """创建具有自动重试配置的存量失败任务。
+
+    Args:
+        host: FakeHost 实例。
+        state: 任务状态，缺省 failed。
+        failure_type: 失败类型，缺省 infrastructure。
+        failure_types: 可重试失败类型列表，缺省仅 infrastructure。
+        retry_attempt: 已重试次数，缺省 0。
+        max_attempts: 最大重试次数，缺省 2。
+        backoff_seconds: 重试退避秒数，缺省 0。
+        handled_at: 已处理标记时间，缺省 None。
+        exhausted_at: 耗尽标记时间，缺省 None。
+        derived_from_job_id: 血缘父任务 ID，缺省 None。
+        lineage_kind: 血缘类型，缺省 original。
+
+    Returns:
+        创建出的任务 ID 字符串。
+    """
     record = host.context().data.repository("TrainingJob").create(CreateRecord({
         "project_id": str(uuid4()), "submitted_by_user_id": 7, "state": state,
         "retry_attempt": retry_attempt, "auto_retry_enabled": True,
@@ -106,6 +141,14 @@ def _job(
 
 
 def _result(job_id: str):
+    """构造重试提交后的标准 SubmissionResult。
+
+    Args:
+        job_id: 重试任务 ID。
+
+    Returns:
+        queued 状态、保留 1 GPU 小时的 SubmissionResult。
+    """
     from backend.dtos import SubmissionResult
 
     return SubmissionResult(
@@ -119,6 +162,7 @@ def _result(job_id: str):
 
 
 def test_v3_auto_retry_success_is_marked_handled_and_replay_safe() -> None:
+    """验证自动重试成功后标记 handled，重放时复用结果且不重复提交。"""
     from backend.services.auto_retry import attempt_auto_retry
 
     host = _host()
@@ -144,6 +188,7 @@ def test_v3_auto_retry_success_is_marked_handled_and_replay_safe() -> None:
 
 
 def test_v3_auto_retry_marks_definitive_skip_but_preserves_backoff_candidate() -> None:
+    """验证不可重试失败类型标记 handled 跳过，而退避未到的任务保留候选资格。"""
     from backend.services.auto_retry import attempt_auto_retry
 
     host = _host()
@@ -162,6 +207,7 @@ def test_v3_auto_retry_marks_definitive_skip_but_preserves_backoff_candidate() -
 
 
 def test_v3_auto_retry_exhaustion_and_outbox_are_atomic() -> None:
+    """验证重试耗尽标记与 outbox 事件原子提交：outbox 失败则全部回滚。"""
     from backend.services.auto_retry import attempt_auto_retry
 
     gateway = _FailingOutboxGateway(plugin_id="training-core")
@@ -179,6 +225,7 @@ def test_v3_auto_retry_exhaustion_and_outbox_are_atomic() -> None:
 
 
 def test_v3_auto_retry_recovers_existing_child_after_crash_gap() -> None:
+    """验证崩溃间隙后重试提交器不再被调用，直接复用既有子任务并标记 handled。"""
     from backend.services.auto_retry import attempt_auto_retry
 
     host = _host()
@@ -205,6 +252,7 @@ def test_v3_auto_retry_recovers_existing_child_after_crash_gap() -> None:
 
 
 def test_v3_auto_retry_scan_advances_past_handled_first_batch() -> None:
+    """验证扫描游标越过首批已处理任务，后续扫描推进到新候选。"""
     from backend.services.auto_retry import scan_auto_retries
 
     host = _host()
@@ -228,6 +276,7 @@ def test_v3_auto_retry_scan_advances_past_handled_first_batch() -> None:
 
 @pytest.mark.parametrize("payload", ([], {"limit": True}, {"limit": 0}, {"unknown": 1}))
 def test_v3_auto_retry_handler_rejects_invalid_payload_before_context(payload) -> None:
+    """验证 handler 在访问上下文前拒绝非法 payload（列表/非法类型/零值/未知键）。"""
     from backend.services.auto_retry import scan_auto_retries_handler
 
     with pytest.raises(ValueError):

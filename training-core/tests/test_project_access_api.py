@@ -1,3 +1,9 @@
+"""项目访问与角色目录 API 测试。
+
+验证 training.project.access 插件 API 的声明、角色查询返回的归一化角色摘要、
+非成员访问的 IDOR 拦截、项目列表角色投影与逐项目查询的一致性及数据库
+往返优化，以及宿主身份与委托范围的复验逻辑。
+"""
 from __future__ import annotations
 
 import pytest
@@ -6,6 +12,7 @@ import training_core_test_factories as F
 
 
 def test_project_access_api_is_declared_by_plugin_hooks():
+    """验证插件 manifest 声明了 training.project.access 跨插件 API。"""
     from training_core_manifest_utils import effective_manifest
 
     api_names = {
@@ -16,6 +23,7 @@ def test_project_access_api_is_declared_by_plugin_hooks():
 
 @pytest.mark.django_db
 def test_project_access_api_returns_only_normalized_role_summary():
+    """验证角色查询仅返回归一化角色摘要（owner/admin/member），developer 归一为 member。"""
     project = F.make_project(owner_user_id=701)
     ProjectMember = F.get_model("ProjectMember")
     ProjectMember.objects.create(project_id=project.id, user_id=702, role="admin")
@@ -39,6 +47,7 @@ def test_project_access_api_returns_only_normalized_role_summary():
 
 @pytest.mark.django_db
 def test_project_access_api_rejects_non_member_without_leaking_project():
+    """验证非项目成员查询角色时被 IDOR 拒绝，不泄漏项目存在性。"""
     project = F.make_project(owner_user_id=711)
 
     from backend.exceptions import IDORError
@@ -50,6 +59,7 @@ def test_project_access_api_rejects_non_member_without_leaking_project():
 
 @pytest.mark.django_db
 def test_project_role_catalog_matches_single_access_and_reduces_database_round_trips():
+    """验证项目列表的角色投影与逐项目角色查询结果一致，且数据库往返更少、字段收敛、非法 include_role 被拒。"""
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
     from backend.services.job_query import api_project_access, api_project_list
@@ -82,6 +92,7 @@ def test_project_role_catalog_matches_single_access_and_reduces_database_round_t
 
 @pytest.mark.django_db
 def test_project_role_catalog_revalidates_host_actor_and_delegation():
+    """验证角色目录复验宿主 actor 身份（忽略伪造的 is_superuser）并拒绝超出委托范围的项目。"""
     from backend.exceptions import IDORError
     from backend.services.job_query import api_project_list
     from src.plugin_sdk.system.users import CurrentUserProfile
@@ -109,6 +120,7 @@ def test_project_role_catalog_revalidates_host_actor_and_delegation():
 
 @pytest.mark.django_db
 def test_project_role_catalog_pages_memberships_and_limits_in_predicates():
+    """验证 501 个项目的成员关系可全量分页读出，且角色投影限定在谓词内。"""
     import uuid
     from backend.services.job_query import api_project_list
 

@@ -1,3 +1,9 @@
+"""V3 实验服务测试。
+
+验证实验创建的幂等与单 outbox 事件、同键不同请求冲突拒绝、
+项目缺失 NotFound、读取的项目作用域隔离、分析结果不泄漏内部
+提交指纹，以及删除实验级联自有行写 outbox 与活动任务回滚。
+"""
 from __future__ import annotations
 
 import uuid
@@ -11,11 +17,20 @@ import training_core_test_factories as F
 
 @pytest.fixture
 def declared_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+
+    Returns:
+        声明式插件上下文对象（提供 ctx.data 数据面）。
+    """
     return F.bind_declared_worker_plugin(monkeypatch)
 
 
 @pytest.mark.django_db(transaction=True)
 def test_create_experiment_is_idempotent_with_single_outbox(declared_plugin):
+    """验证实验创建幂等：同键重放复用同一实验且仅产生一条 outbox 事件。"""
     project = F.make_project(owner_user_id=1201)
     from backend.services.experiment import create_experiment
 
@@ -39,6 +54,7 @@ def test_create_experiment_is_idempotent_with_single_outbox(declared_plugin):
 
 @pytest.mark.django_db(transaction=True)
 def test_create_experiment_rejects_same_key_for_different_request(declared_plugin):
+    """验证同幂等键用于不同请求时被拒绝（冲突检测）。"""
     project = F.make_project(owner_user_id=1202)
     from backend.exceptions import ValidationError
     from backend.services.experiment import create_experiment
@@ -56,6 +72,7 @@ def test_create_experiment_rejects_same_key_for_different_request(declared_plugi
 
 @pytest.mark.django_db(transaction=True)
 def test_create_experiment_rejects_missing_project_for_superuser(declared_plugin):
+    """验证超管为不存在的项目创建实验时返回 NotFound（不因特权放行）。"""
     from backend.exceptions import NotFound
     from backend.services.experiment import create_experiment
 
@@ -68,6 +85,7 @@ def test_create_experiment_rejects_missing_project_for_superuser(declared_plugin
 
 @pytest.mark.django_db(transaction=True)
 def test_experiment_reads_are_project_scoped(declared_plugin):
+    """验证实验列表与详情读取限定项目作用域，非成员被 IDOR 拦截。"""
     project = F.make_project(owner_user_id=1203)
     experiment = F.make_experiment(project_id=project.id, created_by_id=1203)
     from backend.exceptions import IDORError
@@ -86,6 +104,16 @@ def test_experiment_reads_are_project_scoped(declared_plugin):
 
 
 def _job(project, experiment, *, state: str):
+    """在项目与实验下创建指定状态的训练任务。
+
+    Args:
+        project: 项目对象。
+        experiment: 实验对象。
+        state: 任务状态。
+
+    Returns:
+        创建出的 TrainingJob 实例。
+    """
     env = F.make_env_preset_version(project_id=project.id, created_by_id=project.owner_user_id)
     TrainingJob = F.get_model("TrainingJob")
     return TrainingJob.objects.create(
@@ -101,6 +129,7 @@ def _job(project, experiment, *, state: str):
 
 @pytest.mark.django_db(transaction=True)
 def test_experiment_analysis_does_not_expose_internal_submission_fingerprint(declared_plugin):
+    """验证实验分析结果剥离内部提交指纹字段，仅保留业务 repro_bundle。"""
     from backend.services.experiment import experiment_analysis
 
     project = F.make_project(owner_user_id=1250)
@@ -114,6 +143,7 @@ def test_experiment_analysis_does_not_expose_internal_submission_fingerprint(dec
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_experiment_cascades_owned_rows_and_writes_outbox(declared_plugin):
+    """验证审批通过后删除实验级联自有任务/指标/日志/归档行并写删除 outbox。"""
     project = F.make_project(owner_user_id=1204)
     experiment = F.make_experiment(project_id=project.id, created_by_id=1204)
     job = _job(project, experiment, state="completed")
@@ -151,6 +181,7 @@ def test_delete_experiment_cascades_owned_rows_and_writes_outbox(declared_plugin
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_experiment_active_job_rolls_back_without_outbox(declared_plugin):
+    """验证存在未结束任务时删除被 Conflict 拒绝且全部回滚不写 outbox。"""
     project = F.make_project(owner_user_id=1205)
     experiment = F.make_experiment(project_id=project.id, created_by_id=1205)
     job = _job(project, experiment, state="running")

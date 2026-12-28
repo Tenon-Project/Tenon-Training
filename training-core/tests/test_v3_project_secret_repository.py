@@ -1,3 +1,8 @@
+"""V3 项目 Secret 仓储测试。
+
+验证 active_by_names 过滤已吊销与已过期行、list_for_project 排序、
+update 的 CAS 乐观版本防陈旧写入，以及创建的幂等与同键不同请求冲突。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -13,6 +18,11 @@ NOW = datetime(2026, 7, 17, 12, 0, tzinfo=timezone.utc)
 
 
 def _host() -> FakeHost:
+    """构造声明 TrainingProjectSecret 模型的 FakeHost。
+
+    Returns:
+        已声明带宿主 claim 令牌/代次与版本字段的 Secret 模型的 FakeHost。
+    """
     fields = {
         "id": "uuid", "project_id": "uuid", "name": "str", "description": "str",
         "host_secret_ref": "str", "masked_value": "str", "metadata_json": "json",
@@ -47,6 +57,16 @@ def _host() -> FakeHost:
 
 
 def _draft(name: str, *, key: str, expires_at=None):
+    """构造项目 Secret 草稿。
+
+    Args:
+        name: Secret 名称。
+        key: 幂等键（同时作为 claim token）。
+        expires_at: 可选过期时间。
+
+    Returns:
+        含宿主引用、掩码值与元数据的 ProjectSecretDraft。
+    """
     from backend.repositories.project_secrets import ProjectSecretDraft
 
     return ProjectSecretDraft(
@@ -60,6 +80,7 @@ def _draft(name: str, *, key: str, expires_at=None):
 
 
 def test_v3_project_secret_repository_filters_active_rows_and_updates_with_cas() -> None:
+    """验证 active 过滤排除吊销与过期行，更新带 CAS 版本且拒绝陈旧写入。"""
     from backend.repositories.project_secrets import ProjectSecretRepository
 
     repository = ProjectSecretRepository(_host().context().data)
@@ -84,6 +105,7 @@ def test_v3_project_secret_repository_filters_active_rows_and_updates_with_cas()
 
 
 def test_v3_project_secret_repository_is_idempotent_and_rejects_changed_replay() -> None:
+    """验证创建幂等复用同一行，同键不同请求冲突拒绝。"""
     from backend.repositories.project_secrets import ProjectSecretRepository
 
     repository = ProjectSecretRepository(_host().context().data)

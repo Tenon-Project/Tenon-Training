@@ -1,3 +1,10 @@
+"""V3 代码快照物化仓储与 Worker 测试。
+
+验证快照认领/完成/失败的状态机与乐观版本防抢占（claim busy、stale
+worker 不覆盖、superseded 清理）、跨项目仓库拒绝、上传哈希失败原子
+更新快照与上传包、临时凭据吊销、恢复 Worker 与丢失提交回执下的对象
+一致性（只保留当前对象的归档）。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -12,6 +19,11 @@ NOW = datetime.fromtimestamp(1_700_000_000, tz=timezone.utc)
 
 
 def _host() -> FakeHost:
+    """构造声明代码快照物化相关 v3 模型的 FakeHost。
+
+    Returns:
+        已声明 CodeSnapshot、CodeRepository 与 CodeUploadPackage 的 FakeHost。
+    """
     host = FakeHost(plugin_id="training-core").declare_model(
         "CodeSnapshot",
         fields={
@@ -61,6 +73,14 @@ def _host() -> FakeHost:
 
 
 def _git_snapshot(host: FakeHost) -> tuple[str, str]:
+    """创建 git 来源的代码仓库与 pending 状态快照。
+
+    Args:
+        host: FakeHost 实例。
+
+    Returns:
+        (仓库 ID, 快照 ID) 二元组。
+    """
     data = host.context().data
     repository = data.repository("CodeRepository").create(CreateRecord({
         "project_id": "project-a", "url": "https://git.invalid/repo.git",
@@ -76,6 +96,7 @@ def _git_snapshot(host: FakeHost) -> tuple[str, str]:
 
 
 def test_v3_snapshot_git_claim_complete_and_ready_replay() -> None:
+    """验证 git 快照认领、完成转 ready，重放认领复用结果不再二次物化。"""
     from backend.repositories.code_snapshot_materialization import CodeSnapshotMaterializationRepository
 
     host = _host()
@@ -96,6 +117,7 @@ def test_v3_snapshot_git_claim_complete_and_ready_replay() -> None:
 
 
 def test_v3_snapshot_managed_source_fact_is_loaded_from_repository_not_task_payload():
+    """验证托管来源事实从仓库记录加载而非任务 payload，并影响出口策略判定。"""
     from uuid import uuid4
     from backend.repositories.code_snapshot_materialization import CodeSnapshotMaterializationRepository
     from backend.services.code_source_policy import source_archive_egress
@@ -111,6 +133,7 @@ def test_v3_snapshot_managed_source_fact_is_loaded_from_repository_not_task_payl
 
 
 def test_v3_snapshot_fresh_claim_is_busy_and_stale_worker_cannot_overwrite() -> None:
+    """验证认领超时内的重复认领返回 busy，超时后新认领接管且旧 Worker 完成被拒。"""
     from backend.repositories.code_snapshot_materialization import CodeSnapshotMaterializationRepository
 
     host = _host()
@@ -135,6 +158,7 @@ def test_v3_snapshot_fresh_claim_is_busy_and_stale_worker_cannot_overwrite() -> 
 
 
 def test_v3_snapshot_upload_failure_updates_snapshot_and_package_atomically() -> None:
+    """验证上传失败时快照与上传包状态原子更新为 failed。"""
     from backend.repositories.code_snapshot_materialization import CodeSnapshotMaterializationRepository
 
     host = _host()
@@ -161,6 +185,7 @@ def test_v3_snapshot_upload_failure_updates_snapshot_and_package_atomically() ->
 
 
 def test_v3_snapshot_rejects_cross_project_repository_before_claim_write() -> None:
+    """验证仓库跨项目时认领在写状态前即被拒绝，快照保持 pending。"""
     from backend.exceptions import ValidationError
     from backend.repositories.code_snapshot_materialization import CodeSnapshotMaterializationRepository
 
@@ -180,6 +205,7 @@ def test_v3_snapshot_rejects_cross_project_repository_before_claim_write() -> No
 
 
 def test_v3_snapshot_worker_git_success_revokes_ephemeral_credential() -> None:
+    """验证 git 物化成功后临时凭据被吊销。"""
     from backend.services.code_snapshot_worker_v3 import (
         CodeSnapshotWorkerDependencies, CodeSnapshotWorkerV3Service,
         CredentialBinding, SourceArchive,
@@ -211,6 +237,7 @@ def test_v3_snapshot_worker_git_success_revokes_ephemeral_credential() -> None:
 
 
 def test_v3_snapshot_worker_upload_hash_failure_deletes_and_expires_source() -> None:
+    """验证上传哈希校验失败时删除源对象并把上传包置为 expired。"""
     from backend.services.code_snapshot_worker_v3 import (
         CodeSnapshotWorkerDependencies, CodeSnapshotWorkerV3Service,
     )
@@ -247,6 +274,7 @@ def test_v3_snapshot_worker_upload_hash_failure_deletes_and_expires_source() -> 
 
 
 def test_v3_snapshot_worker_deletes_git_archive_when_claim_is_superseded() -> None:
+    """验证认领被取代时 Worker 删除已生成的 git 归档对象。"""
     from src.plugin_sdk.data import RecordKey, UpdateRecord
     from backend.services.code_snapshot_worker_v3 import (
         CodeSnapshotWorkerDependencies, CodeSnapshotWorkerV3Service,
@@ -286,6 +314,7 @@ def test_v3_snapshot_worker_deletes_git_archive_when_claim_is_superseded() -> No
 
 
 def test_recovered_git_worker_keeps_its_archive_when_older_worker_finishes():
+    """验证恢复的新 Worker 保留自身归档，旧 Worker 完成时删除自己的过期对象。"""
     from backend.services.code_snapshot_worker_v3 import (
         CodeSnapshotWorkerDependencies, CodeSnapshotWorkerV3Service, CredentialBinding, SourceArchive,
     )
@@ -325,6 +354,7 @@ def test_recovered_git_worker_keeps_its_archive_when_older_worker_finishes():
 
 
 def test_ready_git_archive_survives_a_lost_commit_receipt(monkeypatch):
+    """验证提交回执丢失时已就绪的 git 归档保留且仅吊销一次凭据。"""
     from backend.repositories.code_snapshot_materialization import CodeSnapshotMaterializationRepository
     from backend.services.code_snapshot_worker_v3 import (
         CodeSnapshotWorkerDependencies, CodeSnapshotWorkerV3Service, CredentialBinding, SourceArchive,
@@ -362,6 +392,7 @@ def test_ready_git_archive_survives_a_lost_commit_receipt(monkeypatch):
 
 
 def test_unknown_snapshot_owner_does_not_revoke_a_credential(monkeypatch):
+    """验证归属未知且数据库不可用时不吊销凭据（凭据生命周期交由恢复流程）。"""
     from backend.repositories.code_snapshot_materialization import CodeSnapshotMaterializationRepository
     from backend.services.code_snapshot_worker_v3 import (
         CodeSnapshotWorkerDependencies, CodeSnapshotWorkerV3Service, CredentialBinding,

@@ -1,9 +1,8 @@
-"""Cross-plugin plugin_api contract tests.
+"""跨插件 plugin_api 契约测试。
 
-These verify ``training.job.update_state``, ``training.budget.snapshot``,
-``training.dataset.resolve`` and friends are gated correctly via the
-invocation context (for scheduler/runner only paths) and respect
-membership/IDOR (for actor-context paths).
+验证 ``training.job.update_state``、``training.budget.snapshot``、
+``training.dataset.resolve`` 等接口按调用上下文正确门控：调度器/Runner
+专用路径仅接受可信调用方，actor 上下文路径遵循成员归属与 IDOR 约束。
 """
 from __future__ import annotations
 
@@ -17,10 +16,23 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_data_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+    """
     F.bind_declared_worker_plugin(monkeypatch)
 
 
 def _ctx(caller='training-scheduler'):
+    """构造跨插件调用的 SDK 调用上下文。
+
+    Args:
+        caller: 发起调用的插件 ID，默认为调度器插件。
+
+    Returns:
+        绑定调用方、目标插件与 plugin.api 能力的调用上下文对象。
+    """
     return F.sdk_call_context(
         caller_plugin_id=caller,
         target_plugin_id='training-core',
@@ -30,6 +42,14 @@ def _ctx(caller='training-scheduler'):
 
 
 def _job_in_queued_state(*, user_id):
+    """创建用户资源池、项目、实验与环境预设并提交任务，使任务进入 queued 状态。
+
+    Args:
+        user_id: 任务提交者与项目所有者的用户 ID。
+
+    Returns:
+        包含 (项目对象, 任务 ID) 的元组。
+    """
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
     exp = F.make_experiment(project_id=project.id)
@@ -42,6 +62,7 @@ def _job_in_queued_state(*, user_id):
 
 @pytest.mark.django_db(transaction=True)
 def test_update_state_rejects_non_scheduler_non_runner_caller():
+    """验证非调度器、非 Runner 的调用方（含空调用方）更新任务状态时被跨插件授权拒绝。"""
     _, job_id = _job_in_queued_state(user_id=500)
 
     from backend.exceptions import CrossPluginAuthzError
@@ -55,6 +76,7 @@ def test_update_state_rejects_non_scheduler_non_runner_caller():
 
 @pytest.mark.django_db(transaction=True)
 def test_update_state_accepts_scheduler_caller():
+    """验证调度器调用方可将 queued 任务推进为 allocating，且返回携带版本号的 DTO。"""
     _, job_id = _job_in_queued_state(user_id=501)
 
     from backend.services.job_query import update_state
@@ -115,6 +137,7 @@ def test_update_state_can_preempt_running_job_and_sync_attempt():
 
 @pytest.mark.django_db(transaction=True)
 def test_update_state_accepts_runner_caller():
+    """验证 Runner 调用方可将任务置为 running，并正确记录执行句柄与 runner 类型。"""
     _, job_id = _job_in_queued_state(user_id=502)
 
     from backend.services.job_query import update_state
@@ -174,6 +197,7 @@ def test_update_state_completed_persists_zero_exit_code_on_job_and_attempt():
 
 @pytest.mark.django_db(transaction=True)
 def test_update_state_uses_runner_timestamps_and_syncs_assignments_to_attempt():
+    """验证 Runner 上报的起止时间戳与节点/GPU 分配信息同步写入 Job 与 Attempt。"""
     _, job_id = _job_in_queued_state(user_id=524)
     TrainingJob = F.get_model('TrainingJob')
     TrainingJobAttempt = F.get_model('TrainingJobAttempt')
@@ -224,6 +248,7 @@ def test_update_state_uses_runner_timestamps_and_syncs_assignments_to_attempt():
 
 @pytest.mark.django_db(transaction=True)
 def test_update_state_rejects_invalid_runner_timestamps_without_mutation():
+    """验证非法 Runner 时间戳（布尔、非数字、小数、未来时间）被拒绝且不产生任何状态变更。"""
     _, job_id = _job_in_queued_state(user_id=525)
     TrainingJob = F.get_model('TrainingJob')
 
@@ -342,6 +367,7 @@ def test_actor_required_cancel_seam_rejects_forged_service_and_accepts_bound_sch
 
 @pytest.mark.django_db(transaction=True)
 def test_update_state_optimistic_lock_conflict_raises():
+    """验证携带过期期望版本更新任务状态时抛出乐观锁冲突。"""
     _, job_id = _job_in_queued_state(user_id=503)
 
     from backend.exceptions import OptimisticLockConflict
@@ -359,6 +385,7 @@ def test_update_state_optimistic_lock_conflict_raises():
 
 @pytest.mark.django_db(transaction=True)
 def test_update_state_rejects_invalid_transition():
+    """验证跳过中间状态的非法迁移（queued 直接 running）被拒绝。"""
     _, job_id = _job_in_queued_state(user_id=504)
 
     from backend.exceptions import InvalidStateTransition
@@ -370,6 +397,7 @@ def test_update_state_rejects_invalid_transition():
 
 @pytest.mark.django_db(transaction=True)
 def test_budget_snapshot_returns_real_decimals():
+    """验证预算快照返回项目与用户资源池的真实 Decimal 数值。"""
     F.make_user_pool(user_id=505, total='1000', reserved='10', used='5')
     project = F.make_project(owner_user_id=505, pool_total='200', pool_used='3.5', pool_reserved='1.25')
 
@@ -387,6 +415,7 @@ def test_budget_snapshot_returns_real_decimals():
 
 @pytest.mark.django_db(transaction=True)
 def test_dataset_resolve_cross_project_denied():
+    """验证非项目成员解析数据集版本时被 IDOR 校验拒绝。"""
     F.make_user_pool(user_id=506, total=None)
     F.make_user_pool(user_id=507, total=None)
     project = F.make_project(owner_user_id=506, pool_total='100')
@@ -401,6 +430,7 @@ def test_dataset_resolve_cross_project_denied():
 
 @pytest.mark.django_db(transaction=True)
 def test_env_resolve_cross_project_denied():
+    """验证非项目成员解析环境预设版本时被 IDOR 校验拒绝。"""
     F.make_user_pool(user_id=508, total=None)
     F.make_user_pool(user_id=509, total=None)
     project = F.make_project(owner_user_id=508, pool_total='100')
@@ -415,6 +445,7 @@ def test_env_resolve_cross_project_denied():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_jobs_filters_to_member_projects():
+    """验证 list_jobs 仅返回调用者所属项目的任务。"""
     F.make_user_pool(user_id=510, total=None)
     F.make_user_pool(user_id=511, total=None)
     project_a = F.make_project(owner_user_id=510, pool_total='100')
@@ -443,6 +474,7 @@ def test_list_jobs_filters_to_member_projects():
 
 @pytest.mark.django_db(transaction=True)
 def test_api_job_list_filters_by_experiment_and_page_size_contract():
+    """验证任务列表 API 按实验过滤并遵守 pageSize 分页契约。"""
     F.make_user_pool(user_id=512, total=None)
     project = F.make_project(owner_user_id=512, pool_total='100')
     exp_a = F.make_experiment(project_id=project.id)
@@ -476,7 +508,7 @@ def test_api_job_list_filters_by_experiment_and_page_size_contract():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_jobs_active_excludes_terminal():
-    """list_jobs(active=True) must exclude all JobState.TERMINAL members."""
+    """验证 list_jobs(active=True) 排除所有终态（TERMINAL）任务。"""
     from backend.services.job_query import list_jobs
     from backend.services.submission import SubmissionService
     from backend.models import JobState
@@ -561,7 +593,7 @@ def test_archive_job_rejects_active_and_cross_project_users():
 
 @pytest.mark.django_db(transaction=True)
 def test_list_jobs_node_uuid_filters_by_assigned_nodes():
-    """list_jobs(node_uuid=X) returns only jobs whose assigned_node_uuids_json contains X."""
+    """验证 list_jobs(node_uuid=X) 仅返回 assigned_node_uuids_json 包含 X 的任务。"""
     from backend.services.job_query import list_jobs
     from backend.services.submission import SubmissionService
 
@@ -587,6 +619,7 @@ def test_list_jobs_node_uuid_filters_by_assigned_nodes():
 
 @pytest.mark.django_db(transaction=True)
 def test_get_job_cross_project_denied():
+    """验证跨项目读取任务详情时被 IDOR 校验拒绝。"""
     F.make_user_pool(user_id=512, total=None)
     F.make_user_pool(user_id=513, total=None)
     project = F.make_project(owner_user_id=512, pool_total='100')

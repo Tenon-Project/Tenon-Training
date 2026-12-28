@@ -1,3 +1,9 @@
+"""项目 Secret 管理测试。
+
+验证项目 Secret 的创建/列表/删除委托宿主存储且只暴露掩码值、名称项目内唯一、
+任务提交仅记录 Secret 引用不落明文、Runner 专用明文解析与使用审计，以及
+Agent 等非 Runner 调用方的越权拦截。
+"""
 from __future__ import annotations
 
 import uuid
@@ -10,13 +16,17 @@ import training_core_test_factories as F
 
 
 class _FakeSecretHost:
+    """模拟宿主 Secret 存储能力的内存假对象，记录存储/删除/认领/审计调用。"""
+
     def __init__(self):
+        """初始化存储、删除、审计与认领记录的内存容器。"""
         self.stored = []
         self.deleted = []
         self.audits = []
         self.claims = {}
 
     def host_store_secret(self, namespace, key, value, **kwargs):
+        """模拟宿主存储明文 Secret，返回 secret 引用与掩码值。"""
         self.stored.append((namespace, key, value, kwargs))
         return {
             'secret_ref': f'plugin-secret://training-core/{namespace}/{key}',
@@ -24,6 +34,7 @@ class _FakeSecretHost:
         }
 
     def host_claim_secret(self, namespace, key, value, claim_token, **kwargs):
+        """模拟宿主认领 Secret：首次认领创建记录，值或令牌不一致的重复认领抛冲突。"""
         identity = (namespace, key)
         existing = self.claims.get(identity)
         created = existing is None
@@ -51,6 +62,7 @@ class _FakeSecretHost:
         }
 
     def host_delete_claimed_secret(self, namespace, key, token, claim_id, generation):
+        """模拟宿主删除已认领 Secret，仅认领凭据完全匹配时移除认领记录。"""
         existing = self.claims.get((namespace, key))
         if existing and (
             existing['claim_token'] == token
@@ -62,11 +74,13 @@ class _FakeSecretHost:
         return True
 
     def host_delete_secret(self, namespace, key):
+        """模拟宿主直接删除 Secret 并清理对应认领记录。"""
         self.claims.pop((namespace, key), None)
         self.deleted.append((namespace, key))
         return True
 
     def host_resolve_secret(self, namespace, key):
+        """模拟宿主解析 Secret 明文：优先认领记录、其次历史存储，未找到抛 KeyError。"""
         existing = self.claims.get((namespace, key))
         if existing is not None:
             value = existing['value']
@@ -88,10 +102,19 @@ class _FakeSecretHost:
         raise KeyError('secret not found')
 
     def write_audit(self, user_id, action, module, content):
+        """将审计条目追加到内存审计列表。"""
         self.audits.append((user_id, action, module, content))
 
 
 def _bind_secret_host(monkeypatch):
+    """将假 Secret 宿主绑定为插件上下文并替换服务层的插件解析入口。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原。
+
+    Returns:
+        (假宿主实例, secrets 服务模块) 元组。
+    """
     host = F.bind_declared_data_context(F.bind_sdk_context(_FakeSecretHost()))
     import backend
     from backend.services import secrets
@@ -102,6 +125,7 @@ def _bind_secret_host(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_project_secret_create_list_and_delete_delegate_plaintext_to_host(monkeypatch):
+    """验证项目 Secret 的创建/列表/删除将明文委托给宿主存储，且响应只返回掩码值。"""
     host, secrets = _bind_secret_host(monkeypatch)
 
     F.make_user_pool(user_id=1, total=None)
@@ -134,6 +158,7 @@ def test_project_secret_create_list_and_delete_delegate_plaintext_to_host(monkey
 
 @pytest.mark.django_db(transaction=True)
 def test_project_secret_names_are_project_scoped_and_unique(monkeypatch):
+    """验证 Secret 名称在项目内唯一，重名创建被冲突拒绝。"""
     host, secrets = _bind_secret_host(monkeypatch)
 
     F.make_user_pool(user_id=2, total=None)
@@ -148,6 +173,7 @@ def test_project_secret_names_are_project_scoped_and_unique(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_with_secret_refs_stores_only_names_and_rejects_sensitive_env(monkeypatch):
+    """验证提交任务只记录 Secret 名称引用不落明文，且以明文环境变量提交敏感值被拒绝。"""
     host, secrets = _bind_secret_host(monkeypatch)
 
     F.make_user_pool(user_id=3, total=None)
@@ -215,6 +241,7 @@ def test_secret_binding_cannot_target_platform_env_namespace(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_rejects_missing_secret_refs(monkeypatch):
+    """验证提交任务引用不存在的 Secret 时被 NotFound 拒绝。"""
     _bind_secret_host(monkeypatch)
     F.make_user_pool(user_id=4, total=None)
     project = F.make_project(owner_user_id=4, pool_total='100')
@@ -232,6 +259,7 @@ def test_submit_rejects_missing_secret_refs(monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 def test_runner_only_resolves_job_secrets_and_updates_usage(monkeypatch):
+    """验证仅 Runner 调用方可解析任务 Secret 明文，且解析后更新最近使用时间与审计。"""
     host, secrets = _bind_secret_host(monkeypatch)
 
     F.make_user_pool(user_id=5, total=None)
@@ -317,6 +345,7 @@ def test_secret_binding_resolves_internal_ref_to_requested_env_name(monkeypatch)
 
 @pytest.mark.django_db(transaction=True)
 def test_agent_cannot_resolve_job_secret_plaintext(monkeypatch):
+    """验证非 Runner 插件（Agent）解析任务 Secret 明文时被跨插件授权拒绝。"""
     host, secrets = _bind_secret_host(monkeypatch)
 
     F.make_user_pool(user_id=6, total=None)

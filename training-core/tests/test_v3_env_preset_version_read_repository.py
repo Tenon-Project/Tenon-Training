@@ -1,3 +1,8 @@
+"""V3 环境预设版本读取仓储测试。
+
+验证 get_for_project 详情与 list_for_preset 列表均限定项目作用域，
+spec_json 以冻结映射返回，跨项目访问不可见。
+"""
 from __future__ import annotations
 
 from types import MappingProxyType
@@ -7,6 +12,11 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _env_version_host() -> FakeHost:
+    """构造声明 EnvPresetVersion 读取模型的 FakeHost。
+
+    Returns:
+        已声明 EnvPresetVersion 模型（按 version 排序）的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "EnvPresetVersion",
         fields={
@@ -44,6 +54,18 @@ def _env_version_host() -> FakeHost:
 
 
 def _create_env_version(host: FakeHost, *, project_id: str, preset_id: str, version: int, key: str):
+    """创建指定项目与预设的环境版本记录。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        preset_id: 所属预设 ID。
+        version: 预设版本号。
+        key: 幂等键。
+
+    Returns:
+        创建出的 EnvPresetVersion 记录对象。
+    """
     return host.context().data.repository("EnvPresetVersion").create(
         CreateRecord({
             "preset_id": preset_id,
@@ -58,6 +80,7 @@ def _create_env_version(host: FakeHost, *, project_id: str, preset_id: str, vers
 
 
 def test_v3_env_preset_version_read_repository_scopes_detail_to_project():
+    """验证环境版本详情读取限定项目作用域且 spec_json 返回冻结映射。"""
     from backend.repositories import EnvPresetVersionReadRepository
 
     host = _env_version_host()
@@ -78,6 +101,7 @@ def test_v3_env_preset_version_read_repository_scopes_detail_to_project():
 
 
 def test_v3_env_preset_version_read_repository_scopes_preset_version_list():
+    """验证预设版本列表限定项目作用域，仅含本项目版本且按版本号排序。"""
     from backend.repositories.env_preset_version_reads import EnvPresetVersionReadRepository
 
     host = _env_version_host()

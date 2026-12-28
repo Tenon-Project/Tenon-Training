@@ -1,4 +1,9 @@
-"""Settlement service tests."""
+"""结算服务测试。
+
+验证按实际 GPU 时长结算与退款、幂等重复结算不二次扣费、运行中 attempt
+收尾、超承诺标记的自动解除条件、结算事件落 outbox、调用方授权门控，
+以及 Runner 终态事件的单次结算与回执重放确认。
+"""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -9,17 +14,29 @@ import training_core_test_factories as F
 
 
 class _Plugin(F.DeclaredWorkerPlugin):
+    """记录入队任务调用的声明式 Worker 插件。"""
+
     def __init__(self) -> None:
+        """初始化入队记录容器。"""
         super().__init__()
         self.enqueued = []
 
     def host_enqueue_task(self, queue, task_type, payload, *, idempotency_key):
+        """模拟宿主任务入队，记录队列、任务类型、负载与幂等键。"""
         self.enqueued.append((queue, task_type, dict(payload), idempotency_key))
         return {"task_id": f"task-{len(self.enqueued)}"}
 
 
 @pytest.fixture(autouse=True)
 def _bound_settlement_plugin(monkeypatch):
+    """绑定假插件宿主为当前测试的插件上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原。
+
+    Returns:
+        绑定的插件实例，供测试断言入队调用。
+    """
     import backend
 
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_Plugin()))
@@ -28,6 +45,16 @@ def _bound_settlement_plugin(monkeypatch):
 
 
 def _make_job_ready_for_settle(*, user_id: int, pool_total='100', reserved='2'):
+    """创建用户资源池、项目并提交任务，得到可结算的 queued 任务。
+
+    Args:
+        user_id: 提交者与项目所有者的用户 ID。
+        pool_total: 项目池总 GPU 小时。
+        reserved: 任务预留的 GPU 小时。
+
+    Returns:
+        包含 (项目对象, 任务 ID) 的元组。
+    """
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total=pool_total)
     exp = F.make_experiment(project_id=project.id)
@@ -45,6 +72,18 @@ def _make_job_ready_for_settle(*, user_id: int, pool_total='100', reserved='2'):
 
 
 def _settle(*, job_id, actual, outcome='completed', caller='training-scheduler', user_id=1):
+    """以指定调用方身份对任务执行结算。
+
+    Args:
+        job_id: 目标任务 ID。
+        actual: 实际 GPU 小时数。
+        outcome: 结算终态结果。
+        caller: 发起结算的调用方插件 ID。
+        user_id: actor 上下文的用户 ID。
+
+    Returns:
+        结算结果 DTO。
+    """
     from backend.dtos import ActorContext
     from backend.services.settlement import SettlementService
     return SettlementService.settle(
@@ -57,6 +96,15 @@ def _settle(*, job_id, actual, outcome='completed', caller='training-scheduler',
 
 
 def _make_running_attempt(*, project, job_id):
+    """为任务创建一条 running 状态的执行 attempt 记录。
+
+    Args:
+        project: 任务所属项目。
+        job_id: 目标任务 ID。
+
+    Returns:
+        创建出的 TrainingJobAttempt 实例。
+    """
     import uuid as uuid_mod
 
     TrainingJob = F.get_model('TrainingJob')
@@ -76,6 +124,7 @@ def _make_running_attempt(*, project, job_id):
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_refund_when_actual_less_than_reserved():
+    """验证实际用量低于预留时结算退款差额并正确记账。"""
     project, job_id = _make_job_ready_for_settle(user_id=101)
 
     result = _settle(job_id=job_id, actual='1.5', user_id=101)
@@ -91,6 +140,7 @@ def test_settle_refund_when_actual_less_than_reserved():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_charge_when_actual_above_reserved():
+    """验证实际用量高于预留时按实际值计费且不产生退款。"""
     project, job_id = _make_job_ready_for_settle(user_id=102, pool_total='1000')
 
     result = _settle(job_id=job_id, actual='5.0', user_id=102)
@@ -104,6 +154,7 @@ def test_settle_charge_when_actual_above_reserved():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_exact_reserved():
+    """验证实际用量恰好等于预留时计费等于预留、无退款。"""
     project, job_id = _make_job_ready_for_settle(user_id=103)
 
     result = _settle(job_id=job_id, actual='2.0', user_id=103)
@@ -114,6 +165,7 @@ def test_settle_exact_reserved():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_idempotent_second_call_returns_same_result_no_double_debit():
+    """验证重复结算幂等：第二次调用返回首次结果且不二次扣费。"""
     project, job_id = _make_job_ready_for_settle(user_id=104)
 
     first = _settle(job_id=job_id, actual='1.5', user_id=104)
@@ -130,6 +182,7 @@ def test_settle_idempotent_second_call_returns_same_result_no_double_debit():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_closes_latest_running_attempt():
+    """验证结算将最新 running attempt 收尾为对应终态并写结束时间。"""
     project, job_id = _make_job_ready_for_settle(user_id=115)
     attempt = _make_running_attempt(project=project, job_id=job_id)
 
@@ -142,6 +195,7 @@ def test_settle_closes_latest_running_attempt():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_idempotently_repairs_stale_running_attempt():
+    """验证被人为改回 running 的陈旧 attempt 在重复结算时被幂等修复为终态。"""
     project, job_id = _make_job_ready_for_settle(user_id=116)
     attempt = _make_running_attempt(project=project, job_id=job_id)
     _settle(job_id=job_id, actual='0.25', outcome='completed', user_id=116)
@@ -156,6 +210,7 @@ def test_settle_idempotently_repairs_stale_running_attempt():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_preserves_accepted_cancel_intent_when_runner_reports_failed():
+    """验证 Runner 上报失败但取消请求已接受时，结算保留取消意图（final_state=cancelled）并纠正失败原因。"""
     project, job_id = _make_job_ready_for_settle(user_id=113)
     TrainingJob = F.get_model('TrainingJob')
     JobOutboxEvent = F.get_model('JobOutboxEvent')
@@ -194,6 +249,7 @@ def test_settle_preserves_accepted_cancel_intent_when_runner_reports_failed():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_idempotently_corrects_previously_failed_cancelled_job():
+    """验证已失败但携带取消请求的任务在结算时幂等纠正为 cancelled 且保留原实际用量。"""
     project, job_id = _make_job_ready_for_settle(user_id=114)
     TrainingJob = F.get_model('TrainingJob')
     JobOutboxEvent = F.get_model('JobOutboxEvent')
@@ -222,6 +278,7 @@ def test_settle_idempotently_corrects_previously_failed_cancelled_job():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_authz_rejects_non_scheduler_caller():
+    """验证非调度器调用方（Runner、空、Agent）结算时被跨插件授权拒绝。"""
     _, job_id = _make_job_ready_for_settle(user_id=105)
 
     from backend.exceptions import CrossPluginAuthzError
@@ -238,6 +295,7 @@ def test_settle_authz_rejects_non_scheduler_caller():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_rejects_non_terminal_outcome():
+    """验证非终态结果（running）结算被非法状态迁移拒绝。"""
     _, job_id = _make_job_ready_for_settle(user_id=106)
 
     from backend.exceptions import InvalidStateTransition
@@ -248,12 +306,13 @@ def test_settle_rejects_non_terminal_outcome():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_auto_clears_over_committed_when_math_allows():
+    """验证结算后项目预留余量转正时自动解除超承诺标记。"""
     F.make_user_pool(user_id=107, total=None, reserved='2')
     project = F.make_project(owner_user_id=107, pool_total='1', pool_reserved='2', over_committed=True)
     exp = F.make_experiment(project_id=project.id)
     env = F.make_env_preset_version(project_id=project.id)
 
-    # Insert a job manually since SubmissionService refuses over_committed projects.
+    # 由于 SubmissionService 拒绝超承诺项目提交任务，这里手动插入任务记录。
     import uuid as uuid_mod
     TrainingJob = F.get_model('TrainingJob')
     job = TrainingJob.objects.create(
@@ -290,6 +349,7 @@ def test_settle_auto_clears_over_committed_when_math_allows():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_does_not_clear_over_committed_when_math_still_negative():
+    """验证结算后余量仍为负时保持超承诺标记不解除。"""
     F.make_user_pool(user_id=108, total=None, reserved='2')
     project = F.make_project(owner_user_id=108, pool_total='1', pool_reserved='5', over_committed=True)
     exp = F.make_experiment(project_id=project.id)
@@ -326,6 +386,7 @@ def test_settle_does_not_clear_over_committed_when_math_still_negative():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_writes_outbox_event():
+    """验证结算写入 training.job.settled outbox 事件且负载携带任务名。"""
     _, job_id = _make_job_ready_for_settle(user_id=109)
 
     _settle(job_id=job_id, actual='1.0', user_id=109)
@@ -341,6 +402,7 @@ def test_settle_writes_outbox_event():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_decrements_user_pool_used_and_reserved():
+    """验证结算同时递减用户池本周期预留并累加已用量。"""
     F.make_user_pool(user_id=110, total='1000', reserved='2', used='10')
     project = F.make_project(owner_user_id=110, pool_total='1000', pool_reserved='2')
 
@@ -380,6 +442,7 @@ def test_settle_decrements_user_pool_used_and_reserved():
 def test_runner_terminal_event_settles_once_and_acknowledges_replay(
     _bound_settlement_plugin, monkeypatch, kind, cancel,
 ):
+    """验证 Runner 终态事件仅结算一次：取消场景校验派发代次与清理回执、拒绝提前终态帧与过期版本，重放回执幂等确认。"""
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
     from src.plugin_sdk.events import PluginEvent
@@ -402,7 +465,7 @@ def test_runner_terminal_event_settles_once_and_acknowledges_replay(
     entry = repository.enqueue_queue_entry(job_id=job_id, priority=1)
     claimed = repository.claim_queue_entry(entry.id)
     if cancel:
-        # Bind the exact allocating queue generation before the dispatched state.
+        # 在 dispatched 状态前绑定精确的 allocating 队列代次。
         repository.record_venv_dispatch_identity(
             entry_id=entry.id, job_id=job_id, project_id=str(project.id),
             dispatch_id=dispatch_id, node_uuid=node_uuid, queue_entry_version=claimed.version,
@@ -426,7 +489,7 @@ def test_runner_terminal_event_settles_once_and_acknowledges_replay(
     with F.sdk_call_context(caller_plugin_id=source, target_plugin_id='training-core',
                             capability='plugin.api', callable_name='runner.exec.state_changed'):
         if cancel:
-            # A pre-cancel terminal frame and wrong generation must not settle.
+            # 取消前的终态帧与错误的派发代次不得触发结算。
             old = PluginEvent(name='runner.exec.state_changed', source_plugin=source, data=event_data)
             pending = handle_runner_exec_state_changed_v3(plugin, old)
             assert pending['cancel_cleanup_pending'] is True
@@ -460,9 +523,7 @@ def test_runner_terminal_event_settles_once_and_acknowledges_replay(
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_via_api_handler_resolves_caller_from_invocation_context():
-    """The api_settle plugin_api handler must read caller_plugin_id from the
-    invocation context — never from the payload — and refuse when not
-    scheduler."""
+    """验证 api_settle 插件入口从调用上下文（而非负载）读取调用方插件 ID，非调度器调用被拒绝。"""
     from backend.exceptions import CrossPluginAuthzError
     from backend.services.settlement import api_settle
 
@@ -480,6 +541,7 @@ def test_settle_via_api_handler_resolves_caller_from_invocation_context():
 
 @pytest.mark.django_db(transaction=True)
 def test_settle_via_api_handler_succeeds_for_scheduler():
+    """验证调度器经 api_settle 插件入口结算成功并返回 Decimal 实际时长。"""
     from backend.services.settlement import api_settle
 
     _, job_id = _make_job_ready_for_settle(user_id=112)

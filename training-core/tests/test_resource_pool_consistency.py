@@ -1,11 +1,10 @@
-"""Resource pool consistency contract tests.
+"""资源池一致性契约测试。
 
-Strict requirements (user choices in design):
-  - UserResourcePool.total_gpu_hours_per_month nullable (null = unlimited)
-  - NO ``reset_day_of_month`` field on UserResourcePool (user chose "no auto reset")
-  - Project.budget_source_user_id present (immutability enforced at service
-    layer; here we just assert the field exists)
-  - Project.agent_auto_approve_threshold_gpu_hours nullable (null = always approval)
+设计阶段确认的严格约束：
+  - UserResourcePool.total_gpu_hours_per_month 可为空（null = 无上限）
+  - UserResourcePool 不得存在 ``reset_day_of_month`` 字段（用户选择"不自动重置"）
+  - Project.budget_source_user_id 必须存在（不可变性在服务层强制，此处只断言字段存在）
+  - Project.agent_auto_approve_threshold_gpu_hours 可为空（null = 一律审批）
 """
 from __future__ import annotations
 
@@ -18,15 +17,25 @@ from training_core_manifest_utils import effective_manifest
 
 @pytest.fixture(scope='module')
 def models_by_name() -> Dict[str, dict]:
+    """按名称索引插件 manifest 声明的数据库模型。
+
+    Args:
+        无（模块级 fixture，作用于整个测试模块）。
+
+    Returns:
+        模型名到 manifest 模型定义字典的映射。
+    """
     manifest = effective_manifest()
     return {m['name']: m for m in manifest.get('database_models') or []}
 
 
 def test_user_pool_present(models_by_name):
+    """验证 manifest 声明了 UserResourcePool 模型。"""
     assert 'UserResourcePool' in models_by_name
 
 
 def test_user_pool_user_id_unique(models_by_name):
+    """验证 user_id 唯一约束（OneToOne 语义，每用户最多一行资源池）。"""
     fields = models_by_name['UserResourcePool']['fields']
     assert fields['user_id'].get('unique') is True, (
         '每用户最多一行（OneToOne 语义）'
@@ -34,6 +43,7 @@ def test_user_pool_user_id_unique(models_by_name):
 
 
 def test_user_pool_nullable_total_means_unlimited(models_by_name):
+    """验证月度 GPU 小时上限字段可为空，表示无上限。"""
     fields = models_by_name['UserResourcePool']['fields']
     assert 'total_gpu_hours_per_month' in fields
     f = fields['total_gpu_hours_per_month']
@@ -43,10 +53,7 @@ def test_user_pool_nullable_total_means_unlimited(models_by_name):
 
 
 def test_user_pool_has_no_auto_reset_field(models_by_name):
-    """User chose NO automatic reset; admin manually adjusts.
-
-    The deprecated `reset_day_of_month` field MUST NOT be present.
-    """
+    """验证用户已选择不自动重置；已废弃的 reset_day_of_month 字段不得存在，由管理员手动调整。"""
     fields = models_by_name['UserResourcePool']['fields']
     assert 'reset_day_of_month' not in fields, (
         '用户已选 §14.8 不自动重置；不应有 reset_day_of_month 字段'
@@ -54,10 +61,11 @@ def test_user_pool_has_no_auto_reset_field(models_by_name):
 
 
 def test_user_pool_tracks_used_and_reserved(models_by_name):
+    """验证用户池声明本周期已用/预留字段，last_reset_at 保留为手动调整的审计时间戳。"""
     fields = models_by_name['UserResourcePool']['fields']
     assert 'used_this_cycle' in fields
     assert 'reserved_this_cycle' in fields
-    # last_reset_at retained as a manual-adjust audit timestamp.
+    # last_reset_at 保留为手动调整的审计时间戳。
     assert 'last_reset_at' in fields
     assert fields['last_reset_at'].get('null') is True
 
@@ -76,16 +84,18 @@ def test_user_pool_declares_resource_limit_fields(models_by_name):
 
 
 def test_project_budget_source_user_id_field_exists(models_by_name):
+    """验证项目预算源用户字段存在，且被服务层声明为不可变字段。"""
     fields = models_by_name['Project']['fields']
     assert 'budget_source_user_id' in fields, (
         '项目预算源用户必须显式记录；服务层强制不可变（IMMUTABLE）'
     )
-    # Document constraint at the source-of-truth level too.
+    # 在权威来源层面也确认该约束。
     from backend.models import PROJECT_IMMUTABLE_FIELDS
     assert 'budget_source_user_id' in PROJECT_IMMUTABLE_FIELDS
 
 
 def test_project_pool_fields_present(models_by_name):
+    """验证项目池声明了总量/已用/预留三个 GPU 小时字段。"""
     fields = models_by_name['Project']['fields']
     for fname in (
         'pool_total_gpu_hours',
@@ -96,7 +106,7 @@ def test_project_pool_fields_present(models_by_name):
 
 
 def test_project_agent_threshold_nullable(models_by_name):
-    """Null threshold means full-approval."""
+    """验证 Agent 自动审批阈值字段可为空，null 表示全部走审批。"""
     fields = models_by_name['Project']['fields']
     assert 'agent_auto_approve_threshold_gpu_hours' in fields
     f = fields['agent_auto_approve_threshold_gpu_hours']
@@ -106,26 +116,28 @@ def test_project_agent_threshold_nullable(models_by_name):
 
 
 def test_project_archived_flag_present(models_by_name):
+    """验证项目声明 archived 归档标记字段且默认为 False。"""
     fields = models_by_name['Project']['fields']
     assert 'archived' in fields
     assert fields['archived'].get('default') is False
 
 
 def test_project_member_role_and_uniqueness(models_by_name):
+    """验证项目成员声明 role 字段（默认值合法）且 (project, user) 联合唯一。"""
     from backend.models import ProjectRole
 
     fields = models_by_name['ProjectMember']['fields']
     assert 'role' in fields
     assert fields['role'].get('default') in ProjectRole.ALL
-    # unique (project, user)
+    # (project, user) 联合唯一
     ut = models_by_name['ProjectMember'].get('unique_together') or []
     flat = [tuple(entry) for entry in ut]
     assert ('project_id', 'user_id') in flat
 
 
-# Manifest declares the user-facing project admin permission so service
-# layer can gate pool updates.
+# manifest 声明面向用户的项目管理权限，服务层据此门控资源池更新。
 def test_project_admin_permission_declared():
+    """验证 manifest 声明了 project.admin 权限项。"""
     manifest = effective_manifest()
     declared = {item['permission'] for item in (manifest.get('permission_items') or [])}
     assert 'project.admin' in declared
@@ -169,6 +181,7 @@ GPU_HOUR_DECIMAL_FIELDS = {
     ],
 )
 def test_gpu_hour_fields_use_decimal_not_string(models_by_name, model_name, field_name):
+    """验证各模型 GPU 小时字段声明为 decimal 类型且精度满足要求，防止字符串存储引发字典序比较。"""
     fields = models_by_name[model_name]['fields']
     assert field_name in fields, f'{model_name}.{field_name} missing'
     field = fields[field_name]

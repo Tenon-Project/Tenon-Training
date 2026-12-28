@@ -1,3 +1,10 @@
+"""V3 数据集消费档案服务测试。
+
+验证消费档案按 (数据集版本, 提供方插件, 模板) 幂等 upsert 并带
+CAS 版本推进、伪造提供方与跨项目 IDOR 在写入前拒绝、解析档案时
+强制校验当前项目与已选数据集版本、列表超过声明上限与宿主畸形
+payload 的 fail-closed 行为。
+"""
 from __future__ import annotations
 
 from uuid import uuid4
@@ -12,6 +19,12 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明数据集消费相关 v3 模型的 FakeHost。
+
+    Returns:
+        已声明 Project、ProjectMember、DatasetVersion 与
+        DatasetConsumptionProfile 的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "Project",
         fields={"id": "uuid", "owner_user_id": "int", "name": "str"},
@@ -82,6 +95,15 @@ def _host() -> FakeHost:
 
 
 def _project(host: FakeHost, *, owner_user_id: int = 7) -> str:
+    """创建项目并返回其 ID 字符串。
+
+    Args:
+        host: FakeHost 实例。
+        owner_user_id: 项目所有者用户 ID，缺省 7。
+
+    Returns:
+        项目 ID 字符串。
+    """
     record = host.context().data.repository("Project").create(
         CreateRecord({"owner_user_id": owner_user_id, "name": "project"}),
         idempotency_key=f"project-{owner_user_id}-{uuid4()}",
@@ -90,6 +112,16 @@ def _project(host: FakeHost, *, owner_user_id: int = 7) -> str:
 
 
 def _version(host: FakeHost, project_id: str, *, creator: int = 7) -> str:
+    """在指定项目下创建数据集版本并返回其 ID。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        creator: 创建者用户 ID，缺省 7。
+
+    Returns:
+        数据集版本 ID 字符串。
+    """
     record = host.context().data.repository("DatasetVersion").create(
         CreateRecord({
             "dataset_id": str(uuid4()), "project_id": project_id, "version": "v1",
@@ -103,6 +135,15 @@ def _version(host: FakeHost, project_id: str, *, creator: int = 7) -> str:
 
 
 def _payload(version_id: str, **overrides: object) -> dict[str, object]:
+    """构造消费档案注册 payload，可用 overrides 覆盖字段。
+
+    Args:
+        version_id: 数据集版本 ID。
+        **overrides: 需要覆盖的字段键值。
+
+    Returns:
+        含提供方、模板与入口配置的 payload 字典。
+    """
     payload: dict[str, object] = {
         "dataset_version_id": version_id,
         "provider_plugin_id": "dataset-provider",
@@ -119,6 +160,7 @@ def _payload(version_id: str, **overrides: object) -> dict[str, object]:
 
 
 def test_v3_consumption_register_upserts_with_cas_and_lists_stably(monkeypatch) -> None:
+    """验证消费档案注册幂等 upsert：同键复用行且 CAS 版本推进、列表稳定。"""
     from backend.dtos import ActorContext
     from backend.services import dataset_consumption as service
 
@@ -148,6 +190,7 @@ def test_v3_consumption_register_upserts_with_cas_and_lists_stably(monkeypatch) 
 
 
 def test_v3_consumption_rejects_forged_provider_and_project_idor_before_write(monkeypatch) -> None:
+    """验证伪造提供方插件与跨项目 IDOR 均在写入前拒绝，不落任何档案行。"""
     from backend.dtos import ActorContext
     from backend.exceptions import CrossPluginAuthzError, IDORError
     from backend.services import dataset_consumption as service
@@ -168,6 +211,7 @@ def test_v3_consumption_rejects_forged_provider_and_project_idor_before_write(mo
 
 
 def test_v3_consumption_resolve_requires_project_and_selected_version(monkeypatch) -> None:
+    """验证解析消费档案强制校验当前项目归属与已选数据集版本。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError
     from backend.services import dataset_consumption as service
@@ -201,6 +245,7 @@ def test_v3_consumption_resolve_requires_project_and_selected_version(monkeypatc
 
 
 def test_v3_consumption_list_fails_closed_above_declared_limit() -> None:
+    """验证版本消费档案数量超过声明上限时列表 fail-closed 抛错。"""
     from backend.repositories.dataset_consumption import DatasetConsumptionRepository
 
     host = _host()
@@ -223,6 +268,7 @@ def test_v3_consumption_list_fails_closed_above_declared_limit() -> None:
 
 
 def test_v3_consumption_rejects_malformed_host_payload() -> None:
+    """验证宿主返回畸形 payload（args 非数组）时列表拒绝。"""
     from backend.repositories.dataset_consumption import DatasetConsumptionRepository
 
     host = _host()

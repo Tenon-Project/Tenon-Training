@@ -1,4 +1,4 @@
-"""Complete runner delivery through real declared PG and RustFS storage."""
+"""通过真实声明式 PG 与 RustFS 存储的完整 Runner 数据集交付测试。"""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +27,15 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 @pytest.fixture
 def real_storage(monkeypatch, tmp_path):
+    """构造真实 RustFS 端点与配额受限存储适配器的测试夹具。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具。
+        tmp_path: pytest 临时目录，作为存储适配器的本地根。
+
+    Yields:
+        (插件宿主, boto3 S3 客户端, bucket 名) 三元组；缺少真实端点时跳过。
+    """
     from src.apps.s3_storage import state
     endpoint = os.getenv("TEST_GUARDED_LOG_S3_ENDPOINT")
     if not endpoint:
@@ -53,13 +62,26 @@ def real_storage(monkeypatch, tmp_path):
 
 
 def _native_fixture(project, client, bucket, *, count=761, omit_index=(), size=32_000):
+    """构造原生目录形态的数据集版本：上传合成 blob 并写入清单对象。
+
+    Args:
+        project: 数据集所属项目。
+        client: boto3 S3 客户端。
+        bucket: 目标 bucket。
+        count: 合成文件数量。
+        omit_index: 不写入文件索引的序号集合（用于制造索引缺失）。
+        size: 每个合成文件的内容字节数。
+
+    Returns:
+        (数据集版本, 路径到内容的期望映射) 元组。
+    """
     from backend.services import dataset as ds
     version = F.make_dataset_version(project_id=project.id, created_by_id=7, version="native-test")
     rows, manifest_files, expected, blobs = [], [], {}, []
     model = F.get_model("DatasetFile")
     digester = sha256()
     for i in range(count):
-        # Synthetic bytes of roughly the real 24.5MB directory, no user data.
+        # 合成约 24.5MB 真实目录规模的字节，不含任何用户数据。
         path = f"Campus-native-directory/{'data.yaml' if i == 0 else f'train/images/{i:04d}.bin'}"
         prefix = (f"synthetic-{i:04d}-").encode()
         body = b"train: train/images\n" if i == 0 else (prefix * (size // len(prefix) + 1))[:size]
@@ -91,6 +113,7 @@ def _native_fixture(project, client, bucket, *, count=761, omit_index=(), size=3
 
 
 def test_complete_761_native_files_actual_pg_sdk_rustfs_tar_and_cache(real_storage, monkeypatch):
+    """验证 761 个原生文件走真实 PG/SDK/RustFS 打包为 v3 tar 归档：预签名 URL 可下载、权限归一、二次请求命中缓存不再触发 compose。"""
     from backend.services import dataset as ds, job_query
     from backend.dtos import SchedulerServiceActor
     from backend.repositories.datasets import DatasetRepository
@@ -114,10 +137,10 @@ def test_complete_761_native_files_actual_pg_sdk_rustfs_tar_and_cache(real_stora
         if model=="DatasetFile": calls.append(("rows",len(result)))
         return result
     monkeypatch.setattr(DatasetRepository,"all",all_rows)
-    # Actual planning call must not enumerate or touch object storage.
+    # 真实的规划调用不得枚举文件或触碰对象存储。
     payload=job_query.api_job_get(actor,str(job.id),include_dataset_refs=False)
     assert payload["id"]==str(job.id) and not calls
-    # Seed the real prior archive format, including the restrictive file mode.
+    # 预埋真实的旧版归档格式，包含受限的文件模式。
     old_buffer=io.BytesIO()
     with tarfile.open(fileobj=old_buffer, mode="w") as old_archive:
         for path, content in expected.items():
@@ -171,6 +194,7 @@ def test_complete_761_native_files_actual_pg_sdk_rustfs_tar_and_cache(real_stora
 
 
 def test_native_manifest_missing_repeat_wrong_scope_and_cap_reject(real_storage, monkeypatch):
+    """验证清单缺失、重复版本、错误项目范围、文件数超限、索引不完整/重复及 blob 损坏/缺失均被拒绝且不产生归档。"""
     from backend.services import dataset as ds
     from backend.repositories.datasets import DatasetRepository
     from backend.dtos import SchedulerServiceActor
@@ -192,8 +216,8 @@ def test_native_manifest_missing_repeat_wrong_scope_and_cap_reject(real_storage,
             ds.build_runner_dataset_refs(actor,[str(version2.id)],project_id=str(project.id))
     with pytest.raises(ds.ValidationError,match="重复"):
         ds.build_runner_dataset_refs(actor,[str(version2.id), str(version2.id)],project_id=str(project.id))
-    # The existing repository's strict paging rejects duplicate/short pages;
-    # simulate a contradictory result after genuine DB count.
+    # 既有仓库的严格分页会拒绝重复页或不足页；这里在真实 DB count 之后
+    # 模拟一个自相矛盾的结果。
     original=DatasetRepository.all
     def incomplete(self,model,*args,**kwargs):
         rows=original(self,model,*args,**kwargs)
@@ -211,7 +235,7 @@ def test_native_manifest_missing_repeat_wrong_scope_and_cap_reject(real_storage,
             ds.build_runner_dataset_refs(actor,[str(version2.id)],project_id=str(project.id))
     direct=ds.build_runner_dataset_refs(actor,[str(version2.id)],project_id=str(project.id))
     assert len(direct[0]["files"])==4 and "volumes" not in direct[0]
-    # A genuinely missing blob and corrupt same-size blob must never create a ready index.
+    # 真实缺失的 blob 与同尺寸的损坏 blob 都不得生成 ready 索引。
     mpath=F.get_model("DatasetFile").objects.filter(version_id=version2.id).order_by("path").first()
     raw_key="plugin/training-core/"+ds._cas_object_key(mpath.blob_hash)
     client.put_object(Bucket=bucket,Key=raw_key,Body=b"X"*mpath.size_bytes)
@@ -232,6 +256,7 @@ def test_native_manifest_missing_repeat_wrong_scope_and_cap_reject(real_storage,
 
 
 def test_scheduler_identity_metadata_only_and_per_job_limit_isolation(real_storage, monkeypatch):
+    """验证调度器身份解析只取任务元数据、超限任务仅自身进入失败队列而无关任务正常准备、失败条目经持久化终态路径结算且不触碰存储。"""
     from backend.services import dataset as ds, job_query
     from backend.dtos import SchedulerServiceActor
     from backend.scheduler.repositories import SchedulerDataRepository
@@ -262,8 +287,8 @@ def test_scheduler_identity_metadata_only_and_per_job_limit_isolation(real_stora
         config=SchedulerPlanningConfig(aging=None,fair_share=None,dispatch_limit=2,waiting_scan_limit=2),
         resolve_fair_share_job_identity=adapter.resolve_fair_share_identity,
         resolve_candidate_identity=adapter.resolve_candidate_identity)
-    # Actual job API runs before capacity/runner selection; only the bad job
-    # raises. No real GPU or remote process is touched in this fixture.
+    # 真实任务 API 在容量与 Runner 选择之前执行；只有坏任务会失败。
+    # 本夹具不触碰真实 GPU 或远程进程。
     def resolve(job_id):
         payload=adapter._job_payload(job_id)
         assert payload["id"]==str(good.id)
@@ -280,8 +305,8 @@ def test_scheduler_identity_metadata_only_and_per_job_limit_isolation(real_stora
     assert len(batch.outcomes)==1 and batch.outcomes[0].status=="prepared"
     assert batch.outcomes[0].intent.job_id==str(good.id)
     assert repository.get_queue_entry_by_job(str(good.id)).state=="allocating"
-    # Consume only the rejected candidate through the actual durable queue
-    # terminal path; the unrelated prepared CPU entry remains untouched.
+    # 仅通过真实持久化队列终态路径消费被拒绝的候选；
+    # 无关的已准备 CPU 条目保持不动。
     from backend.scheduler.services.scheduler_preparation_v3 import SchedulerPreparationBatch,SchedulerPreparationCounts
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
     failed=batch.failures[0]
@@ -299,7 +324,7 @@ def test_scheduler_identity_metadata_only_and_per_job_limit_isolation(real_stora
 
 
 def test_actual_loaded_sandbox_api_builds_first_tar(real_storage):
-    """The actual registered host sandbox must permit no extra SDK capabilities."""
+    """验证真实注册的宿主沙箱 API 在不多授 SDK 能力的前提下成功构建首个 tar 归档。"""
     from src.apps.plugin.core.manager import plugin_manager
     plugin,client,bucket=real_storage
     project,_exp,job=_facts("queued")

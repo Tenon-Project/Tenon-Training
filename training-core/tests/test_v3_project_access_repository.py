@@ -1,3 +1,8 @@
+"""V3 项目访问仓储测试。
+
+验证成员判定仅承认项目所有者或显式声明的成员，
+非成员 require_member 抛 PermissionError。
+"""
 from __future__ import annotations
 
 import pytest
@@ -7,6 +12,11 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _project_host() -> FakeHost:
+    """构造声明 Project 与 ProjectMember 的 FakeHost。
+
+    Returns:
+        已声明两个模型（成员支持项目/用户过滤）的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core").declare_model(
         "Project",
         fields={"id": "uuid", "owner_user_id": "int", "name": "str"},
@@ -27,6 +37,7 @@ def _project_host() -> FakeHost:
 
 
 def test_v3_project_access_repository_allows_only_owner_or_declared_member():
+    """验证成员判定仅放行所有者与已声明成员，非成员被拒绝。"""
     from backend.repositories.project_access import ProjectAccessRepository
 
     host = _project_host()

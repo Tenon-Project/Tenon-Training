@@ -1,3 +1,10 @@
+"""V3 任务状态对账服务测试。
+
+验证无 Runner 时任务置 blocked_no_runner 并在恢复后解除（事件幂等）、
+积压 queued 任务的周期性重发（同窗口幂等）、仅回退停滞的中间态且
+不回退已有派发绑定的任务、终态任务一次性结算 GPU 小时、outbox 失败
+整体回滚状态。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -14,6 +21,8 @@ NOW = datetime(2026, 7, 17, 15, 0, tzinfo=timezone.utc)
 
 
 class _FailingOutboxGateway(FakeHostGateway):
+    """可注入故障的宿主网关桩：按需让对账 outbox 创建失败。"""
+
     fail_outbox = False
 
     def call_data(self, repository: str, operation: str, request: object):
@@ -23,6 +32,15 @@ class _FailingOutboxGateway(FakeHostGateway):
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
+    """构造声明对账相关 v3 模型的 FakeHost。
+
+    Args:
+        gateway: 可选的自定义网关桩，缺省使用默认 FakeHostGateway。
+
+    Returns:
+        已声明 TrainingJob（含版本与幂等键）、EnvPresetVersion 与
+        JobOutboxEvent 的 FakeHost。
+    """
     return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
         "TrainingJob",
         fields={
@@ -73,6 +91,15 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
 
 
 def _env(host: FakeHost, *, kind: str = "docker") -> str:
+    """创建环境预设版本并返回其 ID。
+
+    Args:
+        host: FakeHost 实例。
+        kind: 环境种类，缺省 docker。
+
+    Returns:
+        环境预设版本 ID 字符串。
+    """
     record = host.context().data.repository("EnvPresetVersion").create(CreateRecord({
         "project_id": "project-a", "kind": kind,
     }), idempotency_key=f"env-{kind}")
@@ -80,6 +107,18 @@ def _env(host: FakeHost, *, kind: str = "docker") -> str:
 
 
 def _job(host: FakeHost, env_id: str, *, state: str, key: str, **overrides) -> str:
+    """创建指定状态与覆盖字段的训练任务。
+
+    Args:
+        host: FakeHost 实例。
+        env_id: 环境预设版本 ID。
+        state: 任务状态。
+        key: 幂等键。
+        **overrides: 覆盖默认字段的键值（如时间戳、优先级、执行句柄）。
+
+    Returns:
+        创建出的任务 ID 字符串。
+    """
     values = {
         "project_id": "project-a", "env_preset_version_id": env_id, "state": state,
         "submitted_at": NOW - timedelta(minutes=10), "state_changed_at": None,
@@ -95,6 +134,7 @@ def _job(host: FakeHost, env_id: str, *, state: str, key: str, **overrides) -> s
 
 
 def test_v3_reconciler_blocks_and_unblocks_with_idempotent_events() -> None:
+    """验证无 Runner 阻塞与恢复解除，重复对账幂等且恢复时重发提交事件。"""
     from backend.services.reconciler_v3 import JobReconcilerV3Service
 
     host = _host()
@@ -116,6 +156,7 @@ def test_v3_reconciler_blocks_and_unblocks_with_idempotent_events() -> None:
 
 
 def test_v3_reconciler_periodically_reemits_stale_queued_submission() -> None:
+    """验证积压 queued 任务周期性重发提交事件，同窗口重放幂等。"""
     from backend.services.reconciler_v3 import JobReconcilerV3Service
 
     host = _host()
@@ -141,6 +182,7 @@ def test_v3_reconciler_periodically_reemits_stale_queued_submission() -> None:
 
 
 def test_v3_reconciler_recovers_only_stale_mid_state() -> None:
+    """验证仅停滞超阈值的中间态任务被回退 queued，新鲜中间态保持不动。"""
     from backend.services.reconciler_v3 import JobReconcilerV3Service
 
     host = _host()
@@ -192,6 +234,7 @@ def test_v3_reconciler_never_reverts_jobs_that_already_have_a_dispatch_binding()
 
 
 def test_v3_reconciler_calculates_unsettled_gpu_hours_once() -> None:
+    """验证终态任务一次性结算实际 GPU 小时（2 卡 2 小时 = 3.666667）。"""
     from backend.services.reconciler_v3 import JobReconcilerV3Service
 
     host = _host()
@@ -211,6 +254,7 @@ def test_v3_reconciler_calculates_unsettled_gpu_hours_once() -> None:
 
 
 def test_v3_reconciler_outbox_failure_rolls_back_state() -> None:
+    """验证对账 outbox 创建失败时任务状态回滚且不留部分事件。"""
     from backend.services.reconciler_v3 import JobReconcilerV3Service
 
     gateway = _FailingOutboxGateway(plugin_id="training-core")

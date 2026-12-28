@@ -1,4 +1,4 @@
-"""Real dispatch ledger, protected RustFS objects, and two-stage terminal settlement."""
+"""真实调度账本、受保护 RustFS 对象与两段式终态结算测试。"""
 from datetime import timedelta
 from decimal import Decimal
 import base64
@@ -24,6 +24,15 @@ NODE="20000000-0000-4000-8000-000000000001"
 
 
 def _started(monkeypatch, *, outputs=True):
+    """准备并启动一个处于 running 状态的任务执行环境。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具。
+        outputs: 是否向复现包注入产物输出定义。
+
+    Returns:
+        (数据上下文, 仓库, 任务, 调度账本负载, 启动时间戳) 元组。
+    """
     data,repo,job,batch,build,core=_prepare('venv',True,node=NODE)
     F.make_user_pool(user_id=7,total=None)
     F.get_model("TrainingJob").objects.filter(pk=job.id).update(actual_gpu_hours=None)
@@ -57,6 +66,18 @@ def _started(monkeypatch, *, outputs=True):
 
 
 def _receipt(job,p,finished,*,capture=False,quiescent=True):
+    """构造 Runner 终态退出回执（含可选的静止性证明）。
+
+    Args:
+        job: 目标任务。
+        p: 调度账本负载。
+        finished: 结束时间戳。
+        capture: 是否标记输出捕获不完整。
+        quiescent: 是否携带静止性证明。
+
+    Returns:
+        终态进程回执字典。
+    """
     handle=job.runner_exec_handle
     proof={"version":1,"workload_id":str(job.id),"exec_handle_id":handle,"attempt_id":handle,
            "generation":p["intent"]["entry_version"],"pid":123,"finished_at":finished,
@@ -67,6 +88,7 @@ def _receipt(job,p,finished,*,capture=False,quiescent=True):
 
 @pytest.mark.parametrize("capture_incomplete,resume_upload",[(False,False),(True,False),(False,True)])
 def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypatch, guarded, capture_incomplete, resume_upload):
+    """验证 GPU 与算力预留须待日志与产物双通道确认后释放，覆盖错误回执拒绝、事务回滚、幂等重放与终态结算顺序。"""
     import backend
     from backend.services import _auth
     from backend.scheduler.services import terminal_events_v3 as terminal
@@ -89,8 +111,8 @@ def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypat
     assert store.seal(scope,1,capture_incomplete,0)["terminal_ack_sequence"]==0
     finished=started+100
     process=_receipt(job,p,finished,capture=capture_incomplete)
-    # A real valid receipt has exact generation and PID; an incorrect one
-    # cannot release an active GPU/compute reservation.
+    # 真实有效的回执带有精确的 generation 与 PID；错误的回执不能释放
+    # 活跃的 GPU/算力预留。
     wrong={**process,"quiescence_receipt":{**process["quiescence_receipt"],"generation":p["intent"]["entry_version"]+1}}
     with pytest.raises(Forbidden):record_exit(data,scope,final_sequence=1,process=wrong)
     assert F.get_model("GpuAllocation").objects.filter(job_id=job.id,state__in=["reserved","active"]).count()==1
@@ -120,8 +142,8 @@ def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypat
     assert int(__import__("datetime").datetime.fromisoformat(projection["actual_finished_at"]).timestamp())==finished
     assert F.get_model("JobOutboxEvent").objects.filter(aggregate_id=job.id,event_type="training.job.reliable_exit.recorded").count()==1
     assert F.get_model("JobOutboxEvent").objects.filter(aggregate_id=job.id,event_type="training.job.reliable_exit.compute_released").count()==1
-    # Actual registered caller API returns the durable exit after loss of
-    # worker cache; legacy callers do not get a schema extension by default.
+    # 真实注册的调用方 API 在 worker 缓存丢失后仍返回持久化退出记录；
+    # 旧调用方默认不会获得该 schema 扩展。
     from backend.services import tracking, reliable_logs, workers_live_v3
     from backend.services.log_ingest_v3 import LogIngestV3Service
     with F.sdk_call_context(caller_plugin_id="training-runner-venv",target_plugin_id="training-core",
@@ -140,8 +162,8 @@ def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypat
     from backend.repositories.cancellation import CancellationUnitOfWork
     with pytest.raises(Exception,match="退出"):
         CancellationUnitOfWork(data).cancel(jid,actor_user_id=7,now=timezone.now())
-    # The pre-existing collector can protect artifacts before the last ACK,
-    # but finalization must not settle or reclaim the source execution.
+    # 既有收集器可以在最后一次 ACK 之前保护产物，但终态化不得
+    # 提前结算或回收源执行。
     import importlib
     artifact_delivery=importlib.import_module("backend.services.artifact_delivery")
     terminal=importlib.import_module("backend.scheduler.services.terminal_events_v3")
@@ -187,8 +209,8 @@ def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypat
             assert saved["guarded_offsets"]["0"]["next_offset"]==G.CHUNK_LIMIT
             with pytest.raises(Exception):
                 artifact_delivery.api_retry_artifact_collection(F.actor(999),jid)
-            # A real project member is downgraded between the first check and
-            # the transaction. The transaction's fresh role check must reject.
+            # 真实项目成员在首次检查与事务之间被降权；事务内的新鲜
+            # 角色检查必须拒绝该请求。
             member=F.get_model("ProjectMember").objects.create(project_id=job.project_id,user_id=811,role="developer")
             from backend.repositories.project_access import ProjectAccessRepository
             from django.db.models import F as DBF
@@ -234,7 +256,7 @@ def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypat
         assert store.store(last)["ack_global_seq"]==1
         assert store.store(last)["ack_global_seq"]==1
         assert store.seal(scope,1,capture_incomplete,1)["terminal_ack_sequence"]==1
-        # Replaying the collector and terminal receipt must be idempotent.
+        # 重放收集器与终态回执必须保持幂等。
         assert artifact_delivery.api_finish_runner_artifacts(**bind,transfer_id=plan["transfer_id"],receipts=receipts)["finished"]
         assert artifact_delivery.api_runner_artifact_cleanup_done(**bind,finalize_only=True,**epoch)["finalized"]
         job.refresh_from_db(); assert job.state==("failed" if capture_incomplete else "completed")
@@ -245,7 +267,7 @@ def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypat
         assert F.get_model("TrainingReliableOutputReceipt").objects.filter(job_id=job.id,state="committed").count()==2
         assert F.get_model("JobOutboxEvent").objects.filter(aggregate_id=job.id,event_type="training.job.settled").count()==1
         assert len([event for event in published if event[0]==("training.scheduler.job.failed" if capture_incomplete else "training.scheduler.job.completed")])==1
-        # Confirm cleanup only after both protected streams were complete.
+        # 仅在两条受保护流全部完成后才确认清理。
         assert artifact_delivery.api_runner_artifact_cleanup_done(**bind,**epoch)["cleaned"]
         assert artifact_delivery.api_runner_artifact_cleanup_done(**bind,**epoch)["cleaned"]
         if resume_upload:
@@ -254,14 +276,13 @@ def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypat
             with pytest.raises(Exception,match="缺少产物执行记录"):
                 artifact_delivery.api_runner_artifact_cleanup_done(**{**bind,"exec_handle_id":absent_handle},finalize_only=True)
             F.get_model("TrainingJob").objects.filter(pk=job.id).update(runner_exec_handle=handle)
-        # A new allocating generation cannot inherit the completed old attempt.
+        # 新的 allocating 代次不得继承已完成的旧 attempt。
         from backend.services.reliable_exit import current_exit_for_id
         assert current_exit_for_id(data,jid) is None
         F.get_model("TrainingJob").objects.filter(pk=job.id).update(state="allocating")
         assert current_exit_for_id(data,jid) is None
-        # Independent DB fixture: establish a fresh current generation on the
-        # same logical job with its own reserved device and exact cancellation
-        # fence; the old immutable receipt remains in the historic attempt.
+        # 独立 DB 夹具：在同一逻辑任务上建立新的当前代次，携带自己的
+        # 预留设备与精确取消围栏；旧的不可变回执保留在历史 attempt 中。
         from uuid import uuid4
         from backend.repositories.cancellation_fence import pending_fence
         generation_handle="dispatch-"+"b"*64

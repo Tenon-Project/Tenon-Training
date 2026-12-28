@@ -1,3 +1,9 @@
+"""V3 outbox 发布器测试。
+
+验证发布 claim 仅在外部发布成功后确认、失败释放 claim 并在达到
+上限时置死信、确认崩溃经 claim 超时恢复后重发，以及死信重放仅
+超管可用且重置计数与状态并写审计。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -14,6 +20,8 @@ NOW = datetime(2026, 7, 17, 12, 0, tzinfo=timezone.utc)
 
 
 class _ConfirmationFailureGateway(FakeHostGateway):
+    """可注入故障的宿主网关桩：按需让一次 published 确认更新失败。"""
+
     fail_confirmation = False
 
     def call_data(self, repository: str, operation: str, request: object):
@@ -28,6 +36,14 @@ class _ConfirmationFailureGateway(FakeHostGateway):
 
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
+    """构造声明 JobOutboxEvent 发布模型的 FakeHost。
+
+    Args:
+        gateway: 可选的自定义网关桩，缺省使用默认 FakeHostGateway。
+
+    Returns:
+        已声明带 claim 令牌/超时与死信字段的 JobOutboxEvent 模型的 FakeHost。
+    """
     fields = {
         "id": "uuid", "aggregate_id": "uuid", "project_id": "uuid", "event_type": "str",
         "payload_json": "json", "published": "bool", "publish_claim_token": "str",
@@ -57,6 +73,15 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
 
 
 def _event(host: FakeHost, *, key: str = "event-1"):
+    """创建一条未发布的 training.job.submitted outbox 事件。
+
+    Args:
+        host: FakeHost 实例。
+        key: 幂等键，缺省 event-1。
+
+    Returns:
+        创建出的 JobOutboxEvent 记录对象。
+    """
     return host.context().data.repository("JobOutboxEvent").create(CreateRecord({
         "aggregate_id": "11111111-1111-1111-1111-111111111111",
         "project_id": "22222222-2222-2222-2222-222222222222",
@@ -68,6 +93,17 @@ def _event(host: FakeHost, *, key: str = "event-1"):
 
 
 def _service(host: FakeHost, published: list, *, clock, consume=lambda _event: None):
+    """构造 OutboxPublisherV3Service 并注入发布/时钟/消费依赖桩。
+
+    Args:
+        host: FakeHost 实例，提供数据上下文。
+        published: 收集 (event_type, payload) 发布调用的列表。
+        clock: 返回当前时间的时钟函数。
+        consume: 消费回调桩，缺省空操作。
+
+    Returns:
+        注入依赖桩后的 OutboxPublisherV3Service 实例。
+    """
     from backend.services.outbox_publisher_v3 import (
         OutboxPublisherDependencies,
         OutboxPublisherV3Service,
@@ -85,6 +121,7 @@ def _service(host: FakeHost, published: list, *, clock, consume=lambda _event: N
 
 
 def test_v3_outbox_marks_published_only_after_external_publish() -> None:
+    """验证 published 标记仅在外部发布成功后写入（发布时仍持有 claim）。"""
     host = _host()
     _event(host)
     observed_claim_state = []
@@ -113,6 +150,7 @@ def test_v3_outbox_marks_published_only_after_external_publish() -> None:
 
 
 def test_v3_outbox_failure_releases_claim_and_dead_letters_at_limit() -> None:
+    """验证发布失败释放 claim，累计失败达上限后置死信时间戳。"""
     host = _host()
     _event(host)
     calls = []
@@ -134,6 +172,7 @@ def test_v3_outbox_failure_releases_claim_and_dead_letters_at_limit() -> None:
 
 
 def test_v3_outbox_confirmation_crash_is_recovered_after_claim_timeout() -> None:
+    """验证确认更新崩溃后 claim 超时接管，恢复重发且不产生重复可见发布。"""
     gateway = _ConfirmationFailureGateway(plugin_id="training-core")
     host = _host(gateway)
     _event(host)
@@ -155,6 +194,7 @@ def test_v3_outbox_confirmation_crash_is_recovered_after_claim_timeout() -> None
 
 
 def test_v3_outbox_dead_letter_replay_requires_superuser_and_resets_state() -> None:
+    """验证死信重放仅超管可用，重置失败计数与死信状态并写审计。"""
     from backend.dtos import ActorContext
     from backend.exceptions import Forbidden
     from backend.services.outbox_publisher_v3 import (

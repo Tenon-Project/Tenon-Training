@@ -1,3 +1,11 @@
+"""V3 Run 对比服务与可视化测试。
+
+验证对比服务保持 Run 顺序、指标降采样与双向排名、指标/参数过滤、
+非成员与跨项目拒绝、严格 actor 校验、有界输入前置校验、同 step
+按 created_at 取最新与稳定平票、非有限值排除、宿主返回未请求
+run_id 的 fail-closed，以及可视化构建（平行坐标/散点）、IDOR 与
+非法维度拒绝、live 门面 JSON 契约、超管访问与 UUID 变体归一。
+"""
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
@@ -14,6 +22,12 @@ pytestmark = pytest.mark.unit
 
 
 def _host() -> FakeHost:
+    """构造声明 Run 对比相关 v3 模型的 FakeHost。
+
+    Returns:
+        已声明 Project、ProjectMember、TrackingRun 与三个 Tracking
+        子模型（指标/参数/标签）的 FakeHost。
+    """
     host = FakeHost(plugin_id="training-core").declare_model(
         "Project",
         fields={"id": "uuid", "owner_user_id": "int", "name": "str"},
@@ -136,6 +150,17 @@ def _host() -> FakeHost:
 
 
 def _create(host: FakeHost, repository: str, values: dict[str, object], *, key: str) -> str:
+    """在指定仓储创建记录并返回其 ID 字符串。
+
+    Args:
+        host: FakeHost 实例。
+        repository: 仓储名称。
+        values: 记录字段值。
+        key: 幂等键。
+
+    Returns:
+        创建出的记录 ID 字符串。
+    """
     return str(host.context().data.repository(repository).create(
         CreateRecord(values),
         idempotency_key=key,
@@ -143,10 +168,26 @@ def _create(host: FakeHost, repository: str, values: dict[str, object], *, key: 
 
 
 def _project(host: FakeHost, *, owner: int) -> str:
+    """创建项目并返回其 ID 字符串。
+
+    Args:
+        host: FakeHost 实例。
+        owner: 项目所有者用户 ID。
+
+    Returns:
+        项目 ID 字符串。
+    """
     return _create(host, "Project", {"owner_user_id": owner, "name": f"project-{owner}"}, key=f"project-{owner}")
 
 
 def _member(host: FakeHost, *, project_id: str, user_id: int) -> None:
+    """在项目下创建 developer 角色成员记录。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        user_id: 成员用户 ID。
+    """
     _create(
         host,
         "ProjectMember",
@@ -156,6 +197,17 @@ def _member(host: FakeHost, *, project_id: str, user_id: int) -> None:
 
 
 def _run(host: FakeHost, *, project_id: str, name: str, key: str) -> str:
+    """创建 finished 状态的 TrackingRun 并返回其 ID。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        name: Run 名称。
+        key: 幂等键。
+
+    Returns:
+        Run ID 字符串。
+    """
     return _create(
         host,
         "TrackingRun",
@@ -186,6 +238,18 @@ def _metric(
     created_at: datetime | None = None,
     key_suffix: str = "",
 ) -> None:
+    """创建一条指标样本（可选显式 created_at 与幂等键后缀）。
+
+    Args:
+        host: FakeHost 实例。
+        project_id: 所属项目 ID。
+        run_id: 所属 Run ID。
+        name: 指标名称。
+        step: 步号。
+        value: 十进制值字符串。
+        created_at: 可选的创建时间。
+        key_suffix: 幂等键后缀，用于区分同键记录。
+    """
     values = {
         "project_id": project_id,
         "run_id": run_id,
@@ -205,6 +269,7 @@ def _metric(
 
 
 def test_v3_run_comparison_service_preserves_run_order_downsamples_and_ranks_both_directions():
+    """验证对比保持请求 Run 顺序、指标降采样保留首末点、双向排名与参数标签对齐。"""
     from backend.services.v3_run_comparison import RunComparisonV3Service
 
     host = _host()
@@ -266,6 +331,7 @@ def test_v3_run_comparison_service_preserves_run_order_downsamples_and_ranks_bot
 
 
 def test_v3_run_comparison_service_applies_metric_and_param_filters():
+    """验证按指定指标名与参数键过滤对比结果。"""
     from backend.services.v3_run_comparison import RunComparisonV3Service
 
     host = _host()
@@ -295,6 +361,7 @@ def test_v3_run_comparison_service_applies_metric_and_param_filters():
 
 
 def test_v3_run_comparison_service_rejects_non_member_cross_project_runs_and_scoped_children():
+    """验证非成员、跨项目 Run 与伪造项目归属子行均被拒绝或不泄漏。"""
     from backend.services.v3_run_comparison import RunComparisonV3Service
 
     host = _host()
@@ -329,6 +396,7 @@ def test_v3_run_comparison_service_rejects_non_member_cross_project_runs_and_sco
     (True, False, 0, -1, 7.0, Decimal("7"), " 7 ", "+7", "7.0", "user"),
 )
 def test_v3_run_comparison_service_requires_strict_actor(actor: object):
+    """验证严格 actor_user_id 校验：bool/0/负数/浮点/Decimal/空白字符串均拒绝。"""
     from backend.services.v3_run_comparison import RunComparisonV3Service
 
     host = _host()
@@ -344,6 +412,7 @@ def test_v3_run_comparison_service_requires_strict_actor(actor: object):
 
 
 def test_v3_run_comparison_service_validates_bounded_inputs_before_data_reads():
+    """验证有界输入（Run/指标/参数数量与 max_points）在数据读取前校验拒绝。"""
     from backend.services.v3_run_comparison import RunComparisonV3Service
 
     host = _host()
@@ -367,6 +436,7 @@ def test_v3_run_comparison_service_validates_bounded_inputs_before_data_reads():
 
 
 def test_v3_run_comparison_service_uses_created_at_then_id_for_same_step_latest_and_stable_ties():
+    """验证同 step 取 created_at 最新样本，排名平票按顺序稳定。"""
     from backend.services.v3_run_comparison import RunComparisonV3Service
 
     host = _host()
@@ -412,6 +482,7 @@ def test_v3_run_comparison_service_uses_created_at_then_id_for_same_step_latest_
 
 
 def test_v3_run_comparison_service_omits_non_finite_latest_values_from_rankings():
+    """验证最新值为 NaN/Infinity 的 Run 从排名中排除。"""
     from backend.services.v3_run_comparison import RunComparisonV3Service
 
     host = _host()
@@ -437,6 +508,7 @@ def test_v3_run_comparison_service_omits_non_finite_latest_values_from_rankings(
 
 
 def test_v3_run_comparison_service_fails_closed_when_host_returns_an_unrequested_run_id():
+    """验证宿主返回未请求的 run_id 时服务 fail-closed 抛错。"""
     from src.plugin_sdk.data import PageDTO, RecordDTO, RecordKey
 
     from backend.services.v3_run_comparison import RunComparisonV3Service
@@ -447,6 +519,8 @@ def test_v3_run_comparison_service_fails_closed_when_host_returns_an_unrequested
     data = host.context().data
 
     class SpoofedMetricRepository:
+        """返回未请求 run_id 的欺骗性指标仓储桩。"""
+
         def list(self, query: DataQuery) -> PageDTO:
             return PageDTO(
                 records=(RecordDTO(
@@ -467,6 +541,8 @@ def test_v3_run_comparison_service_fails_closed_when_host_returns_an_unrequested
             )
 
     class SpoofedData:
+        """把指标仓储替换为欺骗桩的数据面代理。"""
+
         def repository(self, name: str):
             if name == "TrackingMetricSample":
                 return SpoofedMetricRepository()
@@ -481,6 +557,7 @@ def test_v3_run_comparison_service_fails_closed_when_host_returns_an_unrequested
 
 
 def test_v3_run_visualization_builds_last_best_and_live_scatter_shapes():
+    """验证平行坐标 last/best 聚合与散点图的维度/坐标轴形状构建。"""
     from backend.dtos import ActorContext
     from backend.services.run_compare import build_parallel_coordinates, build_scatter_plot
 
@@ -527,6 +604,7 @@ def test_v3_run_visualization_builds_last_best_and_live_scatter_shapes():
 
 
 def test_v3_run_visualization_rejects_idor_bad_dimensions_and_unbounded_runs():
+    """验证可视化构建拒绝 IDOR、非法维度格式与 Run 数量越界。"""
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError, ValidationError
     from backend.services.run_compare import build_parallel_coordinates, build_scatter_plot
@@ -553,6 +631,7 @@ def test_v3_run_visualization_rejects_idor_bad_dimensions_and_unbounded_runs():
 
 
 def test_v3_run_comparison_live_facade_keeps_json_contract_and_superuser_access():
+    """验证 live 门面保持 JSON 响应契约且超管可跨成员资格访问。"""
     from backend.dtos import ActorContext
     from backend.services.run_compare import compare_runs
 

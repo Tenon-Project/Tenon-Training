@@ -1,4 +1,4 @@
-"""Unit tests for U-21: TrackingRun terminal state propagation and historical reconciliation."""
+"""U-21 单元测试：TrackingRun 终态传播与历史数据对账。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,11 @@ import training_core_test_factories as F
 
 @pytest.fixture(autouse=True)
 def _declared_data_plugin(monkeypatch):
+    """绑定声明式 Worker 插件到当前测试的调用上下文。
+
+    Args:
+        monkeypatch: pytest 猴子补丁夹具，测试结束后自动还原绑定。
+    """
     F.bind_declared_worker_plugin(monkeypatch)
 
 
@@ -23,6 +28,17 @@ def _create_job_and_run(
     run_status: str = 'running',
     finished_at=None,
 ):
+    """创建指定状态的任务与关联 TrackingRun 存量数据。
+
+    Args:
+        user_id: 项目所有者与创建者用户 ID。
+        job_state: 任务状态。
+        run_status: TrackingRun 状态。
+        finished_at: 可选的任务结束时间。
+
+    Returns:
+        (项目, 实验, 任务, TrackingRun) 四元组。
+    """
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
     exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
@@ -82,6 +98,7 @@ def _create_job_and_run(
 def test_job_transition_propagates_terminal_state_to_running_tracking_run(
     target_job_state: str, expected_run_status: str,
 ):
+    """验证任务状态迁移将终态映射传播给 running 状态的 TrackingRun 并写结束时间。"""
     user_id = 850
     _project, _exp, job, run = _create_job_and_run(user_id=user_id, job_state='running', run_status='running')
     from backend import _get_plugin
@@ -105,6 +122,7 @@ def test_job_transition_propagates_terminal_state_to_running_tracking_run(
 
 @pytest.mark.django_db(transaction=True)
 def test_job_transition_does_not_overwrite_already_terminal_tracking_run():
+    """验证已终态的 TrackingRun 不被后续任务状态迁移覆盖。"""
     user_id = 851
     _project, _exp, job, run = _create_job_and_run(user_id=user_id, job_state='running', run_status='finished')
     from backend import _get_plugin
@@ -126,6 +144,7 @@ def test_job_transition_does_not_overwrite_already_terminal_tracking_run():
 
 @pytest.mark.django_db(transaction=True)
 def test_settlement_syncs_running_tracking_run_to_terminal_status():
+    """验证结算将 running 状态的 TrackingRun 同步为对应终态并写结束时间。"""
     user_id = 852
     F.make_user_pool(user_id=user_id, total=None)
     project = F.make_project(owner_user_id=user_id, pool_total='100')
@@ -171,6 +190,7 @@ def test_settlement_syncs_running_tracking_run_to_terminal_status():
 
 @pytest.mark.django_db(transaction=True)
 def test_historical_running_tracking_run_reconciles_with_failed_job_on_read_and_search():
+    """验证历史存量（Job 已 failed 但 Run 仍 running）在读取、列表、分页与搜索路径上全部对账为 failed。"""
     user_id = 853
     finished_at = dj_timezone.now()
     # 模拟历史存量数据：Job 早已 failed，但 TrackingRun 仍停留在 running
