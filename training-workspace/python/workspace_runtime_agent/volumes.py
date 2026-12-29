@@ -1,3 +1,5 @@
+"""工作区卷控制器模块：管理卷挂载、fencing、恢复点、迁移与孤儿清理。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -44,10 +46,14 @@ _SAFE_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
 
 
 class VolumeFenceError(RuntimeError):
+    """卷 fencing 操作违反安全约束时抛出的异常。"""
+
     pass
 
 
 class WorkspaceVolumeController:
+    """工作区卷控制器：封装受管卷后端的挂载、恢复、迁移与用量查询。"""
+
     def __init__(
         self,
         *,
@@ -56,6 +62,7 @@ class WorkspaceVolumeController:
         maximum_recovery_bytes: int = 100 * 1024**3,
         ownership_applier: Callable[[Path, int, int], None] | None = None,
     ) -> None:
+        """初始化卷控制器，校验布局与恢复大小上限。"""
         if not isinstance(layout, ManagedVolumeLayout):
             raise TypeError("layout must be ManagedVolumeLayout")
         if (
@@ -75,6 +82,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeRecoveryCreateCommand,
     ) -> dict[str, object]:
+        """异步创建恢复点（委托线程池执行同步实现）。"""
         if not isinstance(command, RuntimeRecoveryCreateCommand):
             raise TypeError("command must be RuntimeRecoveryCreateCommand")
         loop = asyncio.get_running_loop()
@@ -88,6 +96,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeVolumeMigrateCommand,
     ) -> dict[str, object]:
+        """异步执行卷迁移（委托线程池执行同步实现）。"""
         if not isinstance(command, RuntimeVolumeMigrateCommand):
             raise TypeError("command must be RuntimeVolumeMigrateCommand")
         loop = asyncio.get_running_loop()
@@ -101,6 +110,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeRecoveryRestoreCommand,
     ) -> dict[str, object]:
+        """异步恢复恢复点（委托线程池执行同步实现）。"""
         if not isinstance(command, RuntimeRecoveryRestoreCommand):
             raise TypeError("command must be RuntimeRecoveryRestoreCommand")
         loop = asyncio.get_running_loop()
@@ -114,6 +124,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeRecoveryDeleteCommand,
     ) -> dict[str, object]:
+        """异步删除恢复点（委托线程池执行同步实现）。"""
         if not isinstance(command, RuntimeRecoveryDeleteCommand):
             raise TypeError("command must be RuntimeRecoveryDeleteCommand")
         loop = asyncio.get_running_loop()
@@ -124,6 +135,7 @@ class WorkspaceVolumeController:
         )
 
     async def delete_volume(self, command: RuntimeVolumeDeleteCommand) -> dict[str, object]:
+        """异步删除卷（委托线程池执行同步实现）。"""
         if not isinstance(command, RuntimeVolumeDeleteCommand):
             raise TypeError("command must be RuntimeVolumeDeleteCommand")
         loop = asyncio.get_running_loop()
@@ -148,6 +160,7 @@ class WorkspaceVolumeController:
         )
 
     def _read_extension_receipt(self, workspace_id: str) -> dict[str, object] | None:
+        """同步读取卷内受管扩展回执文件并校验安全性。"""
         root = self._workspace_path(workspace_id, create=False)
         path = root / "code-server" / "extensions" / ".tenon-managed-extensions.json"
         try:
@@ -186,6 +199,7 @@ class WorkspaceVolumeController:
         return value
 
     def _delete_volume(self, command: RuntimeVolumeDeleteCommand) -> dict[str, object]:
+        """同步删除受管卷（无记录时直接返回已删除）。"""
         record = self._managed_backend.read_record(command.workspace_id)
         if record is None:
             return {"workspace_id": command.workspace_id, "volume_ref": command.volume_ref, "deleted": True}
@@ -197,6 +211,7 @@ class WorkspaceVolumeController:
         }
 
     async def fence_and_mount(self, spec, fencing_epoch: int) -> WorkspaceVolumeMount:
+        """异步执行 fencing 并挂载卷（委托线程池执行同步实现）。"""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             _VOLUME_EXECUTOR,
@@ -206,6 +221,7 @@ class WorkspaceVolumeController:
         )
 
     async def release_writer(self, workspace_id: str, fencing_epoch: int) -> None:
+        """异步释放写入租约（委托线程池执行同步实现）。"""
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
             _VOLUME_EXECUTOR,
@@ -215,6 +231,7 @@ class WorkspaceVolumeController:
         )
 
     async def usage(self, workspace_id: str) -> dict[str, int]:
+        """异步查询卷用量（委托线程池执行同步实现）。"""
         workspace = str(UUID(workspace_id))
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
@@ -224,6 +241,7 @@ class WorkspaceVolumeController:
         )
 
     async def pending_usage(self, workspace_id: str) -> dict[str, int] | None:
+        """异步查询待上报用量（委托线程池执行同步实现）。"""
         workspace = str(UUID(workspace_id))
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
@@ -235,6 +253,7 @@ class WorkspaceVolumeController:
     async def mark_usage_delivered(
         self, workspace_id: str, generation: int
     ) -> bool:
+        """异步标记用量已上报（委托线程池执行同步实现）。"""
         workspace = str(UUID(workspace_id))
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
@@ -249,6 +268,7 @@ class WorkspaceVolumeController:
         workspace_id: str,
         maximum_fencing_epoch: int,
     ) -> None:
+        """异步释放不超过最大纪元的写入租约（委托线程池执行同步实现）。"""
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
             _VOLUME_EXECUTOR,
@@ -261,6 +281,7 @@ class WorkspaceVolumeController:
         self,
         valid_writer_epochs: Mapping[str, int],
     ) -> dict[str, object]:
+        """异步清理孤儿写入租约与临时目录（委托线程池执行同步实现）。"""
         if not isinstance(valid_writer_epochs, Mapping):
             raise TypeError("valid_writer_epochs must be a mapping")
         normalized: dict[str, int] = {}
@@ -283,6 +304,7 @@ class WorkspaceVolumeController:
         )
 
     def _fence_and_mount(self, spec, fencing_epoch: int) -> WorkspaceVolumeMount:
+        """同步执行 fencing 与挂载：校验卷引用、容量与绑定，初始化用户路径。"""
         workspace_id = str(UUID(spec.resource_id))
         if fencing_epoch <= 0:
             raise VolumeFenceError("fencing epoch must be positive")
@@ -370,6 +392,7 @@ class WorkspaceVolumeController:
         )
 
     def _release_writer(self, workspace_id: str, fencing_epoch: int) -> None:
+        """同步释放指定纪元的写入租约。"""
         normalized_id = str(UUID(workspace_id))
         try:
             self._managed_backend.detach(
@@ -380,6 +403,7 @@ class WorkspaceVolumeController:
             raise VolumeFenceError(str(error)) from error
 
     def _usage(self, workspace_id: str) -> dict[str, int]:
+        """同步查询卷用量并转换为载荷字典。"""
         try:
             usage = self._managed_backend.usage(workspace_id)
         except ManagedVolumeBackendError as error:
@@ -387,6 +411,7 @@ class WorkspaceVolumeController:
         return self._usage_payload(usage)
 
     def _pending_usage(self, workspace_id: str) -> dict[str, int] | None:
+        """同步查询待上报用量并转换为载荷字典。"""
         try:
             usage = self._managed_backend.pending_usage(workspace_id)
         except ManagedVolumeBackendError as error:
@@ -395,6 +420,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _usage_payload(usage) -> dict[str, int]:
+        """将用量对象转换为载荷字典。"""
         return {
             "logical_bytes_used": usage.logical_bytes_used,
             "physical_bytes_used": usage.physical_bytes_used,
@@ -408,6 +434,7 @@ class WorkspaceVolumeController:
         workspace_id: str,
         maximum_fencing_epoch: int,
     ) -> None:
+        """同步释放不超过最大纪元的所有写入租约。"""
         normalized_id = str(UUID(workspace_id))
         if (
             isinstance(maximum_fencing_epoch, bool)
@@ -432,6 +459,7 @@ class WorkspaceVolumeController:
         self,
         valid_writer_epochs: Mapping[str, int],
     ) -> dict[str, object]:
+        """同步清理孤儿写入租约、staging 临时目录与恢复临时目录。"""
         try:
             backend_result = self._managed_backend.reconcile(valid_writer_epochs)
         except ManagedVolumeBackendError as error:
@@ -448,6 +476,7 @@ class WorkspaceVolumeController:
         }
 
     def _remove_staging_temporaries(self) -> tuple[int, int]:
+        """清理 staging 根目录下的临时目录，返回移除数与恢复数。"""
         staging_root = self._root / ".tenon-staging"
         if not staging_root.exists():
             return 0, 0
@@ -491,6 +520,7 @@ class WorkspaceVolumeController:
         return removed, recovered
 
     def _remove_recovery_temporaries(self) -> int:
+        """清理恢复根目录下的临时目录，返回移除数。"""
         if not self._recovery_root.exists():
             return 0
         if self._recovery_root.is_symlink() or not self._recovery_root.is_dir():
@@ -533,6 +563,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeRecoveryCreateCommand,
     ) -> dict[str, object]:
+        """同步创建恢复点：加维护锁、断言无写入者后按后端类型分派。"""
         with self._maintenance_lock(command.workspace_id):
             self._assert_no_writer(command.workspace_id)
             if self._managed_backend.uses_docker_named_volumes:
@@ -554,6 +585,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeRecoveryCreateCommand,
     ) -> dict[str, object]:
+        """为 Docker 命名卷后端创建恢复点：导出卷内容到快照目录。"""
         recovery_id = hashlib.sha256(
             command.idempotency_key.encode("utf-8")
         ).hexdigest()[:32]
@@ -628,6 +660,7 @@ class WorkspaceVolumeController:
         command: RuntimeRecoveryCreateCommand,
         workspace_path: Path,
     ) -> dict[str, object]:
+        """从已挂载路径创建恢复点：扫描、复制并写入 manifest。"""
         if not workspace_path.is_dir() or workspace_path.is_symlink():
             raise VolumeFenceError("workspace volume is unavailable")
         recovery_id = hashlib.sha256(
@@ -692,6 +725,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeVolumeMigrateCommand,
     ) -> dict[str, object]:
+        """同步执行卷迁移：校验源 schema、复制到替换卷并健康检查。"""
         with self._maintenance_lock(command.workspace_id):
             self._assert_no_writer(command.workspace_id)
             if self._managed_backend.uses_docker_named_volumes:
@@ -742,6 +776,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeVolumeMigrateCommand,
     ) -> dict[str, object]:
+        """为 Docker 命名卷后端执行迁移：导出检查、staging 替换。"""
         recovery_dir = self._recovery_from_ref(command.recovery_ref)
         manifest = self._read_recovery_manifest(
             recovery_dir,
@@ -815,6 +850,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeRecoveryRestoreCommand,
     ) -> dict[str, object]:
+        """同步恢复恢复点：加维护锁后按后端类型分派替换。"""
         with self._maintenance_lock(command.workspace_id):
             self._assert_no_writer(command.workspace_id)
             if self._managed_backend.uses_docker_named_volumes:
@@ -848,6 +884,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeRecoveryRestoreCommand,
     ) -> dict[str, object]:
+        """为 Docker 命名卷后端恢复恢复点：从快照目录替换卷内容。"""
         recovery_dir = self._recovery_from_ref(command.recovery_ref)
         manifest = self._read_recovery_manifest(
             recovery_dir,
@@ -877,6 +914,7 @@ class WorkspaceVolumeController:
         self,
         command: RuntimeRecoveryDeleteCommand,
     ) -> dict[str, object]:
+        """同步删除恢复点：校验 manifest 身份后删除目录。"""
         with self._maintenance_lock(command.workspace_id):
             if self._managed_backend.uses_docker_named_volumes:
                 self._assert_no_writer(command.workspace_id)
@@ -904,6 +942,7 @@ class WorkspaceVolumeController:
             }
 
     def _maintenance_lock(self, workspace_id: str):
+        """创建工作区级文件锁上下文管理器（flock 排他锁）。"""
         lock_root = self._recovery_root / ".locks"
         self._secure_directory(self._recovery_root)
         self._secure_directory(lock_root)
@@ -911,11 +950,15 @@ class WorkspaceVolumeController:
         lock_file = lock_path.open("a+b")
 
         class LockedFile:
+            """工作区级 flock 排他锁上下文管理器。"""
+
             def __enter__(self_nonlocal):
+                """获取排他锁并返回锁文件。"""
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 return lock_file
 
             def __exit__(self_nonlocal, exc_type, exc, traceback):
+                """释放锁并关闭锁文件。"""
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
                 lock_file.close()
 
@@ -923,11 +966,13 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _operation_id(idempotency_key: str, purpose: str) -> str:
+        """由幂等键与用途生成确定性操作标识（UUIDv5）。"""
         if not isinstance(idempotency_key, str) or not isinstance(purpose, str):
             raise TypeError("workspace maintenance identity is invalid")
         return str(uuid5(NAMESPACE_URL, f"tenon:{purpose}:{idempotency_key}"))
 
     def _assert_no_writer(self, workspace_id: str) -> None:
+        """断言工作区卷当前没有写入者。"""
         normalized_workspace_id = str(UUID(workspace_id))
         if self._managed_backend.current_writer(normalized_workspace_id) is not None:
             raise VolumeFenceError(
@@ -941,6 +986,7 @@ class WorkspaceVolumeController:
         *,
         create_parent: bool,
     ) -> Path:
+        """解析恢复点目录路径并校验符号链接安全性。"""
         normalized = str(UUID(workspace_id))
         if not re.fullmatch(r"[0-9a-f]{32}", recovery_id):
             raise VolumeFenceError("workspace recovery ID is invalid")
@@ -956,6 +1002,7 @@ class WorkspaceVolumeController:
         return path
 
     def _recovery_from_ref(self, recovery_ref: str) -> Path:
+        """从恢复引用字符串解析恢复点目录路径。"""
         prefix = "resource-recovery://"
         if not recovery_ref.startswith(prefix):
             raise VolumeFenceError("workspace recovery reference is invalid")
@@ -966,6 +1013,7 @@ class WorkspaceVolumeController:
         return self._recovery_directory(parts[0], parts[1], create_parent=False)
 
     def _scan_tree(self, source: Path) -> tuple[int, int, str]:
+        """扫描目录树：统计总字节、文件数并计算内容摘要（拒绝符号链接与特殊文件）。"""
         total = 0
         files = 0
         digest = hashlib.sha256()
@@ -996,6 +1044,7 @@ class WorkspaceVolumeController:
         return total, files, f"sha256:{digest.hexdigest()}"
 
     def _require_recovery_capacity(self, total_bytes: int) -> None:
+        """校验恢复存储空间充足（含预留空间）。"""
         self._secure_directory(self._recovery_root)
         free = shutil.disk_usage(self._recovery_root).free
         reserve = min(1024**3, max(64 * 1024**2, total_bytes // 10))
@@ -1003,6 +1052,7 @@ class WorkspaceVolumeController:
             raise VolumeFenceError("workspace recovery storage is full")
 
     def _copy_tree(self, source: Path, target: Path) -> None:
+        """复制目录树到目标位置并扫描验证。"""
         if target.exists():
             raise VolumeFenceError("workspace staging directory already exists")
 
@@ -1010,6 +1060,7 @@ class WorkspaceVolumeController:
         self._scan_tree(target)
 
     def _copy_tree_contents(self, source: Path, target: Path) -> None:
+        """将源目录内容复制到目标目录（清空后复制并校验一致）。"""
         if (
             not source.is_dir()
             or source.is_symlink()
@@ -1040,6 +1091,7 @@ class WorkspaceVolumeController:
         workspace_id: str,
         volume_ref: str,
     ) -> dict[str, object]:
+        """读取并校验恢复点 manifest 文件的身份与字段。"""
         path = recovery_dir / "manifest.json"
         if not path.is_file() or path.is_symlink() or path.stat().st_size > 128 * 1024:
             raise VolumeFenceError("workspace recovery manifest is unavailable")
@@ -1077,6 +1129,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _assert_recovery_command(manifest: dict[str, object], command) -> None:
+        """校验 manifest 与恢复命令的身份一致。"""
         if (
             manifest["workspace_id"] != command.workspace_id
             or manifest["volume_ref"] != command.volume_ref
@@ -1088,6 +1141,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _recovery_result(manifest: dict[str, object]) -> dict[str, object]:
+        """由 manifest 构造恢复点操作结果字典。"""
         return {
             "workspace_id": manifest["workspace_id"],
             "recovery_ref": manifest["recovery_ref"],
@@ -1099,6 +1153,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _git_head(workspace_path: Path) -> str:
+        """读取工作区 project 目录的 Git HEAD 引用（解析符号引用，返回提交哈希）。"""
         git = workspace_path / "project" / ".git"
         head = git / "HEAD"
         if not head.is_file() or head.is_symlink() or head.stat().st_size > 4096:
@@ -1120,6 +1175,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _extension_inventory(workspace_path: Path) -> list[dict[str, str]]:
+        """扫描 code-server 扩展目录，返回扩展 ID 与版本清单。"""
         root = workspace_path / "code-server" / "extensions"
         if not root.is_dir() or root.is_symlink():
             return []
@@ -1150,6 +1206,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _read_schema_marker(workspace_path: Path) -> dict[str, object] | None:
+        """读取工作区 schema 标记文件（不存在时返回 None）。"""
         path = workspace_path / ".tenon-workspace-schema.json"
         if not path.exists():
             return None
@@ -1171,6 +1228,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _assert_source_schema(marker, config_version: int, volume_version: int) -> None:
+        """断言当前 schema 标记与迁移源版本一致。"""
         if marker is None:
             if (config_version, volume_version) != (1, 1):
                 raise VolumeFenceError("workspace source schema is unknown")
@@ -1186,6 +1244,7 @@ class WorkspaceVolumeController:
         staging: Path,
         command: RuntimeVolumeMigrateCommand,
     ) -> None:
+        """写入目标 schema 标记文件（禁止降级）。"""
         if (
             command.target_config_schema_version
             < command.source_config_schema_version
@@ -1208,6 +1267,7 @@ class WorkspaceVolumeController:
         staging: Path,
         command: RuntimeVolumeMigrateCommand,
     ) -> None:
+        """对迁移 staging 目录执行健康检查（目录结构与 schema 标记）。"""
         for relative in ("project", "home", "code-server"):
             path = staging / relative
             if not path.is_dir() or path.is_symlink():
@@ -1226,6 +1286,7 @@ class WorkspaceVolumeController:
     def _migration_result(
         command: RuntimeVolumeMigrateCommand,
     ) -> dict[str, object]:
+        """由迁移命令构造迁移结果字典。"""
         return {
             "workspace_id": command.workspace_id,
             "recovery_ref": command.recovery_ref,
@@ -1237,6 +1298,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _write_json(path: Path, value: dict[str, object]) -> None:
+        """原子写入 JSON 文件（临时文件 + replace + fsync）。"""
         temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         try:
@@ -1258,6 +1320,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _secure_directory(path: Path) -> None:
+        """确保安全目录存在（拒绝符号链接，设置 0700 权限）。"""
         if path.is_symlink():
             raise VolumeFenceError("workspace maintenance directory cannot be a symlink")
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1267,6 +1330,7 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _chmod_no_follow(path: Path, mode: int) -> None:
+        """不跟随符号链接地修改文件权限。"""
         if path.is_symlink():
             raise VolumeFenceError("workspace maintenance path cannot be a symlink")
         try:
@@ -1279,6 +1343,7 @@ class WorkspaceVolumeController:
             os.chmod(path, mode)
 
     def _workspace_path(self, workspace_id: str, *, create: bool) -> Path:
+        """解析工作区卷路径（可选创建，拒绝符号链接）。"""
         if self._root.is_symlink():
             raise VolumeFenceError("workspace volume root cannot be a symlink")
         if create:
@@ -1291,6 +1356,7 @@ class WorkspaceVolumeController:
         return path
 
     def _prepare_user_paths(self, root: Path, uid: int, gid: int) -> None:
+        """初始化工作区用户路径目录并设置属主。"""
         paths = (
             root / "project",
             root / "home",
@@ -1307,10 +1373,12 @@ class WorkspaceVolumeController:
 
     @staticmethod
     def _apply_ownership(path: Path, uid: int, gid: int) -> None:
+        """设置路径属主（不跟随符号链接）。"""
         os.chown(path, uid, gid, follow_symlinks=False)
 
     @staticmethod
     def _fsync_directory(path: Path) -> None:
+        """对目录执行 fsync 确保持久化。"""
         descriptor = os.open(path, os.O_RDONLY)
         try:
             os.fsync(descriptor)

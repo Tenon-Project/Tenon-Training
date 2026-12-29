@@ -1,3 +1,9 @@
+"""工作区运行时代理（Workspace Runtime Agent）核心生命周期模块。
+
+负责工作区容器的启动、停止、fencing、资源清理、密钥物化、Git 镜像解析，
+以及 Docker/Podman 启动计划的编译与资源配额分配。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -45,6 +51,17 @@ _T = TypeVar("_T")
 
 
 async def _finish_before_cancel(operation: Awaitable[_T]) -> _T:
+    """等待异步操作完成，即便外层任务被取消也不提前终止。
+
+    Args:
+        operation: 待等待的异步操作。
+
+    Returns:
+        操作结果。
+
+    Raises:
+        asyncio.CancelledError: 外层取消后操作仍继续执行，完成后重新抛出取消异常。
+    """
     pending = asyncio.ensure_future(operation)
     try:
         return await asyncio.shield(pending)
@@ -64,12 +81,17 @@ async def _finish_before_cancel(operation: Awaitable[_T]) -> _T:
 
 
 class RuntimeStopSaveBlocked(RuntimeIpcError):
+    """停止时无法确认工作区文档保存安全所抛出的异常。"""
+
     def __init__(self, runtime_id: str) -> None:
+        """记录被阻止停止的运行时标识。"""
         super().__init__("Workspace document save safety could not be confirmed")
         self.runtime_id = runtime_id
 
 
 class RuntimePolicyError(ValueError):
+    """运行时策略校验失败时抛出的异常。"""
+
     pass
 
 
@@ -97,10 +119,13 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class RuntimeStartupObservation:
-    phase: str
-    duration_seconds: float
+    """单个启动阶段的耗时观测记录。"""
+
+    phase: str  # 启动阶段名称。
+    duration_seconds: float  # 阶段耗时（秒）。
 
     def __post_init__(self) -> None:
+        """校验阶段名称与耗时的合法性。"""
         if self.phase not in _STARTUP_PHASES:
             raise RuntimePolicyError("runtime startup phase is invalid")
         if (
@@ -113,6 +138,7 @@ class RuntimeStartupObservation:
             raise RuntimePolicyError("runtime startup duration is invalid")
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为可观测性字典。"""
         return {
             "phase": self.phase,
             "duration_seconds": float(self.duration_seconds),
@@ -121,12 +147,15 @@ class RuntimeStartupObservation:
 
 @dataclass(frozen=True)
 class RuntimeCacheObservation:
-    cache_kind: str
-    result: str
-    downloaded_bytes: int | None = None
-    total_bytes: int | None = None
+    """缓存命中观测记录（镜像、卷、Git 镜像）。"""
+
+    cache_kind: str  # 缓存种类。
+    result: str  # 命中结果（hit/miss/unknown）。
+    downloaded_bytes: int | None = None  # 下载字节数（仅 miss 时有意义）。
+    total_bytes: int | None = None  # 总字节数（仅 miss 时有意义）。
 
     def __post_init__(self) -> None:
+        """校验缓存观测字段的合法性。"""
         if self.cache_kind not in _CACHE_KINDS or self.result not in _CACHE_RESULTS:
             raise RuntimePolicyError("runtime cache observation is invalid")
         if (
@@ -142,6 +171,7 @@ class RuntimeCacheObservation:
             raise RuntimePolicyError("runtime cache observation bytes are invalid")
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为可观测性字典。"""
         payload: dict[str, object] = {
             "cache_kind": self.cache_kind,
             "result": self.result,
@@ -155,15 +185,18 @@ class RuntimeCacheObservation:
 
 @dataclass(frozen=True)
 class RuntimeStartupFailureObservation:
-    startup_observations: tuple[RuntimeStartupObservation, ...]
-    cache_observations: tuple[RuntimeCacheObservation, ...]
-    failed_phase: str | None
-    failure_duration_seconds: float
-    error_type: str
-    rollback_result: str | None
-    rollback_error_type: str | None
+    """启动失败时的完整观测记录（阶段耗时、缓存、回滚结果）。"""
+
+    startup_observations: tuple[RuntimeStartupObservation, ...]  # 启动阶段观测。
+    cache_observations: tuple[RuntimeCacheObservation, ...]  # 缓存观测。
+    failed_phase: str | None  # 失败阶段（无阶段信息时为 None）。
+    failure_duration_seconds: float  # 失败耗时（秒）。
+    error_type: str  # 错误类型分类。
+    rollback_result: str | None  # 回滚结果（success/error/None）。
+    rollback_error_type: str | None  # 回滚错误类型。
 
     def __post_init__(self) -> None:
+        """校验启动失败观测记录的合法性。"""
         if (
             not isinstance(self.startup_observations, tuple)
             or any(
@@ -201,6 +234,7 @@ class RuntimeStartupFailureObservation:
             raise RuntimePolicyError("runtime startup failure observation is invalid")
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为可观测性字典。"""
         return {
             "startup_phases": [
                 item.to_dict() for item in self.startup_observations
@@ -224,85 +258,96 @@ class RuntimeStartupFailureObservation:
 
 @dataclass(frozen=True)
 class WorkspaceVolumeMount:
-    workspace_id: str
-    volume_ref: str
-    host_path: str
-    io_device_path: str
-    writer_epoch: int
-    docker_volume_name: str = ""
-    cache_hit: bool | None = None
-    runtime_tmp_path: str = ""
+    """工作区卷挂载描述（宿主路径、设备路径、写纪元等）。"""
+
+    workspace_id: str  # 工作区标识。
+    volume_ref: str  # 卷引用。
+    host_path: str  # 宿主挂载路径。
+    io_device_path: str  # IO 设备路径。
+    writer_epoch: int  # 写入纪元。
+    docker_volume_name: str = ""  # Docker 卷名（托管卷模式）。
+    cache_hit: bool | None = None  # 卷缓存命中。
+    runtime_tmp_path: str = ""  # 运行时临时目录宿主路径。
 
 
 @dataclass(frozen=True)
 class RuntimeSecretMount:
-    host_path: Path
-    mount_path: str
-    mode: int
+    """密钥挂载描述（宿主路径、容器内路径、权限模式）。"""
+
+    host_path: Path  # 宿主密钥文件路径。
+    mount_path: str  # 容器内挂载路径。
+    mode: int  # 文件权限模式。
 
 
 @dataclass(frozen=True)
 class RuntimeLaunchPlan:
-    workspace_id: str
-    runtime_id: str
-    image_reference: str
-    fencing_epoch: int
-    placement_version: int
-    spec_sha256: str
-    container_name: str
-    network_name: str
-    argv: tuple[str, ...]
-    volume_mount: WorkspaceVolumeMount
-    container_port: int | None = None
-    secret_mounts: tuple[RuntimeSecretMount, ...] = ()
-    ipc_mount: RuntimeIpcMount | None = None
-    egress_proxy_name: str | None = None
-    egress_proxy_argv: tuple[str, ...] = ()
-    broker_name: str | None = None
-    broker_argv: tuple[str, ...] = ()
-    broker_egress_proxy_name: str | None = None
-    broker_egress_proxy_argv: tuple[str, ...] = ()
-    local_git_host_gateway_host: str | None = None
-    local_storage_host_gateway_host: str | None = None
-    memory_high_bytes: int | None = None
-    storage_recovery: bool = False
+    """Docker/Podman 容器启动计划（argv、卷挂载、代理与 broker 配置）。"""
+
+    workspace_id: str  # 工作区标识。
+    runtime_id: str  # 运行时标识。
+    image_reference: str  # 镜像引用（含摘要）。
+    fencing_epoch: int  # 隔离纪元。
+    placement_version: int  # 放置版本号。
+    spec_sha256: str  # 规格摘要。
+    container_name: str  # 容器名称。
+    network_name: str  # 网络名称。
+    argv: tuple[str, ...]  # 容器创建命令行参数。
+    volume_mount: WorkspaceVolumeMount  # 卷挂载。
+    container_port: int | None = None  # 容器端口。
+    secret_mounts: tuple[RuntimeSecretMount, ...] = ()  # 密钥挂载列表。
+    ipc_mount: RuntimeIpcMount | None = None  # IPC 挂载。
+    egress_proxy_name: str | None = None  # 出口代理容器名。
+    egress_proxy_argv: tuple[str, ...] = ()  # 出口代理命令行参数。
+    broker_name: str | None = None  # 推理 broker 容器名。
+    broker_argv: tuple[str, ...] = ()  # 推理 broker 命令行参数。
+    broker_egress_proxy_name: str | None = None  # broker 出口代理容器名。
+    broker_egress_proxy_argv: tuple[str, ...] = ()  # broker 出口代理命令行参数。
+    local_git_host_gateway_host: str | None = None  # 本地 Git 主机网关。
+    local_storage_host_gateway_host: str | None = None  # 本地存储主机网关。
+    memory_high_bytes: int | None = None  # 内存高水位（字节）。
+    storage_recovery: bool = False  # 是否为存储恢复模式。
 
 
 @dataclass(frozen=True)
 class RuntimeObservation:
-    workspace_id: str
-    container_id: str
-    runtime_id: str
-    fencing_epoch: int
-    placement_version: int
-    spec_sha256: str
-    healthy: bool
-    managed: bool
-    running: bool = True
-    container_port: int | None = None
-    local_port: int | None = None
-    image_cache_hit: bool | None = None
-    image_downloaded_bytes: int | None = None
-    image_total_bytes: int | None = None
-    inference_broker_required: bool = False
-    storage_recovery: bool = False
+    """运行时观测记录（容器状态、健康、端口、缓存命中）。"""
+
+    workspace_id: str  # 工作区标识。
+    container_id: str  # 容器标识。
+    runtime_id: str  # 运行时标识。
+    fencing_epoch: int  # 隔离纪元。
+    placement_version: int  # 放置版本号。
+    spec_sha256: str  # 规格摘要。
+    healthy: bool  # 是否健康。
+    managed: bool  # 是否为托管容器。
+    running: bool = True  # 是否运行中。
+    container_port: int | None = None  # 容器端口。
+    local_port: int | None = None  # 宿主本地端口。
+    image_cache_hit: bool | None = None  # 镜像缓存命中。
+    image_downloaded_bytes: int | None = None  # 镜像下载字节数。
+    image_total_bytes: int | None = None  # 镜像总字节数。
+    inference_broker_required: bool = False  # 是否需要推理 broker。
+    storage_recovery: bool = False  # 是否为存储恢复模式。
 
 
 @dataclass(frozen=True)
 class RuntimeLifecycleResult:
-    workspace_id: str
-    state: str
-    runtime_id: str
-    container_id: str | None
-    fencing_epoch: int
-    reused: bool
-    container_port: int | None = None
-    local_port: int | None = None
-    forced_with_unsaved_risk: bool = False
-    startup_observations: tuple[RuntimeStartupObservation, ...] = ()
-    cache_observations: tuple[RuntimeCacheObservation, ...] = ()
+    """生命周期操作结果（启动/停止后的状态与观测记录）。"""
+
+    workspace_id: str  # 工作区标识。
+    state: str  # 状态。
+    runtime_id: str  # 运行时标识。
+    container_id: str | None  # 容器标识。
+    fencing_epoch: int  # 隔离纪元。
+    reused: bool  # 是否复用已有运行时。
+    container_port: int | None = None  # 容器端口。
+    local_port: int | None = None  # 宿主本地端口。
+    forced_with_unsaved_risk: bool = False  # 是否带未保存风险强制停止。
+    startup_observations: tuple[RuntimeStartupObservation, ...] = ()  # 启动阶段观测。
+    cache_observations: tuple[RuntimeCacheObservation, ...] = ()  # 缓存观测。
 
     def __post_init__(self) -> None:
+        """校验生命周期观测记录的合法性。"""
         if (
             not isinstance(self.startup_observations, tuple)
             or len(self.startup_observations) > len(_STARTUP_PHASES)
@@ -325,59 +370,103 @@ class RuntimeLifecycleResult:
 
 
 class RuntimeAdapter(Protocol):
-    async def fence_workspace(self, workspace_id: str, accepted_epoch: int) -> None: ...
+    """运行时适配器协议：定义容器生命周期操作的接口契约。"""
 
-    async def start(self, plan: RuntimeLaunchPlan) -> RuntimeObservation: ...
+    async def fence_workspace(self, workspace_id: str, accepted_epoch: int) -> None:
+        """对指定工作区执行 fencing 隔离。"""
+        ...
 
-    async def wait_healthy(self, observation: RuntimeObservation) -> None: ...
+    async def start(self, plan: RuntimeLaunchPlan) -> RuntimeObservation:
+        """按启动计划创建并启动运行时容器。"""
+        ...
+
+    async def wait_healthy(self, observation: RuntimeObservation) -> None:
+        """等待运行时容器达到健康状态。"""
+        ...
 
     async def stop_workspace(
         self, workspace_id: str, fencing_epoch: int, grace_seconds: int
-    ) -> None: ...
+    ) -> None:
+        """停止指定工作区的运行时容器。"""
+        ...
 
-    async def assert_absent(self, workspace_id: str, maximum_epoch: int) -> None: ...
+    async def assert_absent(self, workspace_id: str, maximum_epoch: int) -> None:
+        """断言指定工作区在最大纪元内不存在运行时容器。"""
+        ...
 
-    async def inspect_workspace(self, workspace_id: str) -> RuntimeObservation | None: ...
+    async def inspect_workspace(self, workspace_id: str) -> RuntimeObservation | None:
+        """检查工作区运行时状态并返回观测记录。"""
+        ...
 
 
 class VolumeController(Protocol):
+    """卷控制器协议：定义工作区卷挂载、释放与用量上报的接口契约。"""
+
     async def fence_and_mount(
         self, spec, fencing_epoch: int
-    ) -> WorkspaceVolumeMount: ...
+    ) -> WorkspaceVolumeMount:
+        """对卷执行 fencing 并挂载到工作区。"""
+        ...
 
-    async def release_writer(self, workspace_id: str, fencing_epoch: int) -> None: ...
+    async def release_writer(self, workspace_id: str, fencing_epoch: int) -> None:
+        """释放指定纪元的写入租约。"""
+        ...
 
-    async def usage(self, workspace_id: str) -> dict[str, int]: ...
+    async def usage(self, workspace_id: str) -> dict[str, int]:
+        """查询工作区卷用量。"""
+        ...
 
-    async def pending_usage(self, workspace_id: str) -> dict[str, int] | None: ...
+    async def pending_usage(self, workspace_id: str) -> dict[str, int] | None:
+        """查询待上报的卷用量。"""
+        ...
 
     async def mark_usage_delivered(
         self, workspace_id: str, generation: int
-    ) -> bool: ...
+    ) -> bool:
+        """标记用量已上报。"""
+        ...
 
     async def release_writer_through(
         self, workspace_id: str, maximum_fencing_epoch: int
-    ) -> None: ...
+    ) -> None:
+        """释放不超过最大纪元的所有写入租约。"""
+        ...
 
 
 class SecretController(Protocol):
+    """密钥控制器协议：定义密钥物化与清理的接口契约。"""
+
     async def materialize(
         self, command: RuntimeStartCommand
-    ) -> tuple[RuntimeSecretMount, ...]: ...
+    ) -> tuple[RuntimeSecretMount, ...]:
+        """按启动命令物化密钥挂载。"""
+        ...
 
-    async def cleanup(self, workspace_id: str, fencing_epoch: int) -> None: ...
+    async def cleanup(self, workspace_id: str, fencing_epoch: int) -> None:
+        """清理指定纪元的密钥。"""
+        ...
 
     async def cleanup_through(
         self, workspace_id: str, maximum_fencing_epoch: int
-    ) -> None: ...
+    ) -> None:
+        """清理不超过最大纪元的所有密钥。"""
+        ...
 
 
 class IpcController(Protocol):
-    async def prepare(self, command: RuntimeStartCommand) -> RuntimeIpcMount: ...
+    """IPC 控制器协议：定义运行时 IPC 通道准备、停止通知与清理的接口契约。"""
 
-    async def configure_git_bootstrap(self, command: RuntimeStartCommand, key_file: Path, hosts_file: Path) -> None: ...
+    async def prepare(self, command: RuntimeStartCommand) -> RuntimeIpcMount:
+        """准备 IPC 挂载。"""
+        ...
 
-    async def finish_git_bootstrap(self, workspace_id: str, fencing_epoch: int) -> None: ...
+    async def configure_git_bootstrap(self, command: RuntimeStartCommand, key_file: Path, hosts_file: Path) -> None:
+        """配置 Git SSH 引导所需密钥。"""
+        ...
+
+    async def finish_git_bootstrap(self, workspace_id: str, fencing_epoch: int) -> None:
+        """完成 Git SSH 引导。"""
+        ...
 
     async def wait_registered(
         self,
@@ -386,7 +475,9 @@ class IpcController(Protocol):
         lease_id: str,
         fencing_epoch: int,
         timeout_seconds: int,
-    ) -> str: ...
+    ) -> str:
+        """等待扩展端在 IPC 通道上完成注册。"""
+        ...
 
     async def prepare_stop(
         self,
@@ -396,7 +487,9 @@ class IpcController(Protocol):
         fencing_epoch: int,
         reason: str,
         timeout_seconds: int,
-    ) -> Mapping[str, object]: ...
+    ) -> Mapping[str, object]:
+        """停止前检查文档保存状态。"""
+        ...
 
     async def send_stop_notice(
         self,
@@ -408,16 +501,24 @@ class IpcController(Protocol):
         countdown_seconds: int,
         cancellable: bool,
         timeout_seconds: int = 10,
-    ) -> Mapping[str, object]: ...
+    ) -> Mapping[str, object]:
+        """向扩展端发送停止倒计时通知。"""
+        ...
 
-    async def cleanup(self, workspace_id: str, fencing_epoch: int) -> None: ...
+    async def cleanup(self, workspace_id: str, fencing_epoch: int) -> None:
+        """清理指定纪元的 IPC 资源。"""
+        ...
 
     async def cleanup_through(
         self, workspace_id: str, maximum_fencing_epoch: int
-    ) -> None: ...
+    ) -> None:
+        """清理不超过最大纪元的所有 IPC 资源。"""
+        ...
 
 
 class RuntimePlanCompiler(Protocol):
+    """启动计划编译器协议：将启动命令与挂载编译为容器启动计划。"""
+
     def compile(
         self,
         command: RuntimeStartCommand,
@@ -426,10 +527,14 @@ class RuntimePlanCompiler(Protocol):
         ipc_mount: RuntimeIpcMount | None = None,
         broker_ipc_mount: BrokerIpcMount | None = None,
         git_mirror_path: str | None = None,
-    ) -> RuntimeLaunchPlan: ...
+    ) -> RuntimeLaunchPlan:
+        """编译启动计划。"""
+        ...
 
 
 class RuntimeLifecycleManager:
+    """工作区运行时生命周期管理器：编排启动、停止、fencing 与资源清理。"""
+
     # 停止后的用量事件属于可重试记账：运行时与写租约已释放后，后台扫描会
     # 继续投递。这里绝不能等待完整隧道事件 deadline，否则编辑器保存、Docker
     # 优雅退出和控制面确认会串行耗尽 stop RPC 的整体预算。
@@ -451,6 +556,7 @@ class RuntimeLifecycleManager:
         git_mirror_cache: "GitMirrorCache | None" = None,
         image_preparer=None,
     ) -> None:
+        """初始化生命周期管理器并注入各控制器依赖。"""
         if not callable(monotonic_clock):
             raise TypeError("monotonic_clock must be callable")
         self._state = state
@@ -471,6 +577,7 @@ class RuntimeLifecycleManager:
     async def start(
         self, command: RuntimeStartCommand
     ) -> RuntimeLifecycleResult:
+        """启动工作区运行时：校验租约、可选镜像缓存检查，失败时记录观测。"""
         if not isinstance(command, RuntimeStartCommand):
             raise TypeError("command must be RuntimeStartCommand")
         self._startup_failures.pop(command.request_id, None)
@@ -516,6 +623,7 @@ class RuntimeLifecycleManager:
     def take_start_failure(
         self, request_id: str
     ) -> RuntimeStartupFailureObservation | None:
+        """取出并清除指定请求的启动失败观测记录。"""
         if not isinstance(request_id, str):
             raise TypeError("request_id must be a string")
         return self._startup_failures.pop(request_id, None)
@@ -523,6 +631,7 @@ class RuntimeLifecycleManager:
     async def _start(
         self, command: RuntimeStartCommand
     ) -> RuntimeLifecycleResult:
+        """执行实际启动流程：复用检查、fencing、卷挂载、IPC、镜像启动与健康等待。"""
         startup_started = float(self._monotonic())
         recovery = "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(command.spec.environment)
         now = int(self._clock())
@@ -828,6 +937,7 @@ class RuntimeLifecycleManager:
     async def stop(
         self, command: RuntimeStopCommand
     ) -> RuntimeLifecycleResult:
+        """停止工作区运行时（加操作锁后委托 _stop）。"""
         if not isinstance(command, RuntimeStopCommand):
             raise TypeError("command must be RuntimeStopCommand")
         async with self._operation_lock(command.workspace_id):
@@ -872,6 +982,7 @@ class RuntimeLifecycleManager:
         return isinstance(result, Mapping) and result.get("received") is True
 
     async def ensure_absent(self, payload: object) -> dict[str, object]:
+        """确保工作区运行时不存在：停止容器、清理资源并标记 absent 状态。"""
         command = (
             payload
             if isinstance(payload, RuntimeEnsureAbsentCommand)
@@ -916,6 +1027,7 @@ class RuntimeLifecycleManager:
     async def _stop(
         self, command: RuntimeStopCommand
     ) -> RuntimeLifecycleResult:
+        """执行实际停止流程：保存检查、停止容器、上报用量、清理资源。"""
         stop_started_at = float(self._monotonic())
         self._log_stop_phase(command, "begin", stop_started_at)
         current = await self._state_call(self._state.get, command.workspace_id)
@@ -1009,6 +1121,7 @@ class RuntimeLifecycleManager:
         phase: str,
         started_at: float,
     ) -> None:
+        """记录停止流程各阶段的耗时日志。"""
         logger.warning(
             "Workspace Runtime stop phase=%s workspace=%s epoch=%s elapsed_seconds=%.3f",
             phase,
@@ -1020,6 +1133,7 @@ class RuntimeLifecycleManager:
     async def _measure_and_report_start(
         self, command: RuntimeStartCommand
     ) -> float:
+        """测量卷扫描耗时并上报用量，同时校验逻辑存储限额。"""
         if self._report_volume_usage is None:
             raise RuntimePolicyError("managed volume usage reporting is unavailable")
         started_at = float(self._monotonic())
@@ -1098,6 +1212,7 @@ class RuntimeLifecycleManager:
     def _startup_observation(
         self, phase: str, started_at: float
     ) -> RuntimeStartupObservation:
+        """构造单个启动阶段的耗时观测记录。"""
         return RuntimeStartupObservation(
             phase=phase,
             duration_seconds=max(0.0, float(self._monotonic()) - started_at),
@@ -1109,6 +1224,7 @@ class RuntimeLifecycleManager:
         observation: RuntimeObservation | None,
         git_mirror_result: "GitMirrorResult | None" = None,
     ) -> tuple[RuntimeCacheObservation, ...]:
+        """汇总卷、镜像与 Git 镜像的缓存命中观测。"""
         values: list[RuntimeCacheObservation] = []
         if mount is not None and mount.cache_hit is not None:
             values.append(
@@ -1150,6 +1266,7 @@ class RuntimeLifecycleManager:
         request_id: str,
         observation: RuntimeStartupFailureObservation,
     ) -> None:
+        """记录启动失败观测（超出上限时淘汰最旧条目）。"""
         if len(self._startup_failures) >= 1024:
             self._startup_failures.pop(next(iter(self._startup_failures)))
         self._startup_failures[request_id] = observation
@@ -1165,9 +1282,11 @@ class RuntimeLifecycleManager:
         stop: RuntimeStopCommand | None = None,
         started_at: float = 0.0,
     ) -> tuple[bool, BaseException | None]:
+        """清理 absent 资源：密钥、IPC、broker 与写入租约，返回释放状态与首个错误。"""
         first_error: BaseException | None = None
 
         async def attempt(action, *args, **kwargs) -> bool:
+            """执行单项清理动作，记录首个错误并返回是否成功。"""
             nonlocal first_error
             try:
                 await action(*args, **kwargs)
@@ -1216,6 +1335,7 @@ class RuntimeLifecycleManager:
         release_writer: bool,
         partial_mount: bool = False,
     ) -> tuple[bool, BaseException | None]:
+        """启动失败后的回滚：停止容器、清理资源并更新失败状态。"""
         runtime_absent = False
         writer_released = not release_writer
         cleanup_error: BaseException | None = None
@@ -1264,6 +1384,7 @@ class RuntimeLifecycleManager:
 
     @staticmethod
     def _observability_error_type(error: BaseException) -> str:
+        """将异常映射为可观测性错误类型分类（沿 __cause__ 链最多追溯 4 层）。"""
         current: BaseException | None = error
         for _ in range(4):
             if current is None:
@@ -1285,6 +1406,7 @@ class RuntimeLifecycleManager:
     async def _prepare_stop(
         self, command: RuntimeStopCommand, current, observation: RuntimeObservation
     ) -> bool:
+        """停止前检查文档保存状态，非强制停止时阻止有未保存风险的停止。"""
         forced = command.reason in {
             "user_confirmed",
             "security_update",
@@ -1342,6 +1464,7 @@ class RuntimeLifecycleManager:
 
     @staticmethod
     def _block_unsafe_stop(command: RuntimeStopCommand, current, observation: RuntimeObservation) -> None:
+        """校验观测绑定一致后抛出停止阻断异常。"""
         if (
             current is None
             or current.state != "running"
@@ -1360,6 +1483,7 @@ class RuntimeLifecycleManager:
         raise RuntimeStopSaveBlocked(current.runtime_id)
 
     def _operation_lock(self, workspace_id: str) -> asyncio.Lock:
+        """按工作区标识获取或创建操作锁。"""
         key = UUID(workspace_id)
         lock = self._operation_locks.get(key)
         if lock is None:
@@ -1369,6 +1493,7 @@ class RuntimeLifecycleManager:
 
     @staticmethod
     async def _state_call(method, *args, **kwargs):
+        """在线程池中执行状态存储调用，避免阻塞事件循环。"""
         loop = asyncio.get_running_loop()
         return await _finish_before_cancel(
             loop.run_in_executor(_STATE_EXECUTOR, functools.partial(method, *args, **kwargs))
@@ -1379,6 +1504,7 @@ class RuntimeLifecycleManager:
         command: RuntimeStartCommand,
         observation: RuntimeObservation,
     ) -> None:
+        """校验运行时观测记录与启动命令的绑定一致。"""
         if (
             not observation.managed
             or observation.workspace_id != command.spec.workspace_id
@@ -1402,6 +1528,7 @@ class RuntimeLifecycleManager:
         startup_observations: tuple[RuntimeStartupObservation, ...] = (),
         cache_observations: tuple[RuntimeCacheObservation, ...] = (),
     ) -> RuntimeLifecycleResult:
+        """由状态记录与观测构造生命周期结果对象。"""
         return RuntimeLifecycleResult(
             workspace_id=record.workspace_id,
             state=record.state,
@@ -1429,10 +1556,12 @@ SecretResolver = Callable[
 
 @dataclass(frozen=True)
 class _RuntimeSecretBundle:
-    workspace_id: str
-    lease_id: str
-    fencing_epoch: int
-    values: Mapping[str, bytes]
+    """一次性密钥包（工作区、租约、纪元与密钥值映射）。"""
+
+    workspace_id: str  # 工作区标识。
+    lease_id: str  # 租约标识。
+    fencing_epoch: int  # 隔离纪元。
+    values: Mapping[str, bytes]  # 密钥引用到值的映射。
 
 
 class AgentRuntimeSecretBundleStore:
@@ -1442,6 +1571,7 @@ class AgentRuntimeSecretBundleStore:
     _MAXIMUM_TOTAL_BYTES = 32 * 1024
 
     def __init__(self) -> None:
+        """初始化空密钥包存储。"""
         self._bundles: dict[str, _RuntimeSecretBundle] = {}
         self._lock = asyncio.Lock()
 
@@ -1450,6 +1580,7 @@ class AgentRuntimeSecretBundleStore:
         command: RuntimeStartCommand,
         values: Mapping[str, bytes],
     ) -> None:
+        """暂存密钥包：校验与启动规格一致、大小受限后入库。"""
         refs = tuple(item.secret_ref for item in command.spec.secret_files)
         if not isinstance(values, Mapping) or set(values) != set(refs):
             raise RuntimePolicyError("runtime secret bundle differs from Runtime spec")
@@ -1481,6 +1612,7 @@ class AgentRuntimeSecretBundleStore:
         command: RuntimeStartCommand,
         refs: tuple[str, ...],
     ) -> Mapping[str, bytes]:
+        """消费并移除密钥包，校验绑定一致后返回密钥值。"""
         async with self._lock:
             bundle = self._bundles.pop(command.request_id, None)
         if bundle is None:
@@ -1495,11 +1627,14 @@ class AgentRuntimeSecretBundleStore:
         return dict(bundle.values)
 
     async def discard(self, request_id: str) -> None:
+        """丢弃指定请求的暂存密钥包。"""
         async with self._lock:
             self._bundles.pop(request_id, None)
 
 
 class AgentSecretMaterializer:
+    """密钥物化器：将解析出的密钥值安全写入宿主文件系统并生成挂载绑定。"""
+
     _MAXIMUM_SECRET_BYTES = 16 * 1024
     _MAXIMUM_TOTAL_BYTES = 32 * 1024
 
@@ -1510,6 +1645,7 @@ class AgentSecretMaterializer:
         resolve: SecretResolver,
         apply_owner: Callable[[int, int, int], None] = os.fchown,
     ) -> None:
+        """初始化密钥物化器，校验密钥根目录安全性。"""
         if not isinstance(root, Path) or not root.is_absolute():
             raise RuntimePolicyError("runtime secret root must be absolute")
         if str(root) in {"/", "/etc", "/run", "/var", "/srv"}:
@@ -1523,6 +1659,7 @@ class AgentSecretMaterializer:
     async def materialize(
         self, command: RuntimeStartCommand
     ) -> tuple[RuntimeSecretMount, ...]:
+        """解析并物化启动命令所需的密钥，返回挂载绑定列表。"""
         specs = command.spec.secret_files
         if not specs:
             return ()
@@ -1548,6 +1685,7 @@ class AgentSecretMaterializer:
         return await _finish_before_cancel(asyncio.to_thread(self._write, command, tuple(values)))
 
     async def cleanup(self, workspace_id: str, fencing_epoch: int) -> None:
+        """清理指定工作区与纪元的密钥目录。"""
         try:
             workspace = str(UUID(workspace_id))
         except (TypeError, ValueError, AttributeError) as error:
@@ -1565,6 +1703,7 @@ class AgentSecretMaterializer:
         workspace_id: str,
         maximum_fencing_epoch: int,
     ) -> None:
+        """清理不超过最大纪元的所有密钥目录。"""
         try:
             workspace = str(UUID(workspace_id))
         except (TypeError, ValueError, AttributeError) as error:
@@ -1582,6 +1721,7 @@ class AgentSecretMaterializer:
         )
 
     async def reconcile_orphans(self, valid_epochs: Mapping[str, int]) -> int:
+        """清理孤儿密钥目录（不在有效纪元映射中的），返回清理数量。"""
         if not isinstance(valid_epochs, Mapping):
             raise TypeError("valid secret epochs must be a mapping")
         normalized: dict[str, int] = {}
@@ -1606,6 +1746,7 @@ class AgentSecretMaterializer:
         command: RuntimeStartCommand,
         values: tuple[bytes, ...],
     ) -> tuple[RuntimeSecretMount, ...]:
+        """将密钥值写入宿主纪元目录并返回挂载绑定（失败时清理已写内容）。"""
         self._ensure_directory(self._root, mode=0o700)
         workspace_dir = self._root / command.spec.workspace_id
         self._ensure_directory(workspace_dir, mode=0o700)
@@ -1654,6 +1795,7 @@ class AgentSecretMaterializer:
 
     @staticmethod
     def _ensure_directory(path: Path, *, mode: int) -> None:
+        """确保目录存在且为安全目录（非符号链接、权限正确）。"""
         try:
             path.mkdir(parents=False, mode=mode)
         except FileExistsError:
@@ -1663,6 +1805,7 @@ class AgentSecretMaterializer:
             os.chmod(path, mode)
 
     def _cleanup_epoch(self, workspace_id: str, fencing_epoch: int) -> None:
+        """删除指定纪元目录及其中的密钥文件。"""
         workspace_dir = self._root / workspace_id
         epoch_dir = workspace_dir / str(fencing_epoch)
         try:
@@ -1691,6 +1834,7 @@ class AgentSecretMaterializer:
         workspace_id: str,
         maximum_fencing_epoch: int,
     ) -> None:
+        """删除工作区目录下不超过最大纪元的所有密钥纪元目录。"""
         workspace_dir = self._root / workspace_id
         try:
             metadata = workspace_dir.lstat()
@@ -1719,6 +1863,7 @@ class AgentSecretMaterializer:
             self._cleanup_epoch(workspace_id, fencing_epoch)
 
     def _reconcile_orphans(self, valid_epochs: Mapping[str, int]) -> int:
+        """扫描密钥根目录，清理不在有效纪元映射中的孤儿目录。"""
         if not self._root.exists():
             return 0
         if self._root.is_symlink() or not self._root.is_dir():
@@ -1766,24 +1911,27 @@ class AgentSecretMaterializer:
 
 @dataclass(frozen=True)
 class AgentRuntimePolicy:
-    runtime_executable: str
-    image_references: tuple[tuple[str, str], ...]
-    network_name: str
-    workspace_root: str = "/srv/workspaces"
-    secret_root: str = "/run/workspace-runtime-agent/secrets"
-    ipc_root: str = "/run/workspace-runtime-agent/ipc"
-    daemon_secret_root: str = ""
-    git_mirror_root: str = ""
-    daemon_git_mirror_root: str = ""
-    ipc_volume_name: str = ""
-    require_ipc: bool = False
-    local_git_host_gateway_host: str | None = None
-    local_storage_host_gateway_host: str | None = None
-    managed_image_repository: str = ""
-    storage_recovery_script: str = ""
-    workspace_trust_enabled: bool = False
+    """运行时代理部署策略：可执行文件、镜像目录、网络与各根目录配置。"""
+
+    runtime_executable: str  # 容器运行时可执行文件（docker/podman）。
+    image_references: tuple[tuple[str, str], ...]  # 镜像摘要到引用的目录。
+    network_name: str  # 网络名称前缀。
+    workspace_root: str = "/srv/workspaces"  # 工作区根目录。
+    secret_root: str = "/run/workspace-runtime-agent/secrets"  # 密钥根目录。
+    ipc_root: str = "/run/workspace-runtime-agent/ipc"  # IPC 根目录。
+    daemon_secret_root: str = ""  # Daemon 侧密钥根目录。
+    git_mirror_root: str = ""  # Git 镜像根目录。
+    daemon_git_mirror_root: str = ""  # Daemon 侧 Git 镜像根目录。
+    ipc_volume_name: str = ""  # IPC 卷名。
+    require_ipc: bool = False  # 是否强制要求 IPC。
+    local_git_host_gateway_host: str | None = None  # 本地 Git 主机网关。
+    local_storage_host_gateway_host: str | None = None  # 本地存储主机网关。
+    managed_image_repository: str = ""  # 受管镜像仓库。
+    storage_recovery_script: str = ""  # 存储恢复脚本路径。
+    workspace_trust_enabled: bool = False  # 是否启用工作区信任。
 
     def __post_init__(self) -> None:
+        """校验策略各字段的路径、命名与目录合法性。"""
         executable = Path(self.runtime_executable)
         if (
             not executable.is_absolute()
@@ -1908,7 +2056,10 @@ class AgentRuntimePolicy:
 
 
 class DockerRuntimePlanCompiler:
+    """Docker/Podman 启动计划编译器：校验绑定并生成容器与代理 argv。"""
+
     def __init__(self, policy: AgentRuntimePolicy) -> None:
+        """初始化编译器并注入运行时策略。"""
         self._policy = policy
 
     def compile(
@@ -1920,6 +2071,7 @@ class DockerRuntimePlanCompiler:
         broker_ipc_mount: BrokerIpcMount | None = None,
         git_mirror_path: str | None = None,
     ) -> RuntimeLaunchPlan:
+        """编译完整启动计划：校验卷/密钥/IPC 绑定，分配资源配额，生成 argv。"""
         spec = command.spec
         recovery = "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(spec.environment)
         preview = dict(spec.environment).get("SM_WORKSPACE_ENV_PREVIEW") == "1"
@@ -2455,6 +2607,7 @@ class DockerRuntimePlanCompiler:
             hostname = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
             def _valid_inference_host(host: str) -> bool:
+                """校验推理出口主机名或 IP 的合法性。"""
                 if host == host.lower() and hostname.fullmatch(host) is not None:
                     return True
                 try:
@@ -2543,6 +2696,7 @@ class DockerRuntimePlanCompiler:
 
     @staticmethod
     def _raw_connect_targets(spec) -> str:
+        """生成出口代理的原始 CONNECT 目标列表（Git SSH 目标）。"""
         if dict(spec.environment).get("SM_WORKSPACE_GIT_SSH_BROKER") == "1":
             # 新模板的工作区只通过 Agent Git 专用流，不开放容器任意 SSH TCP 转发。
             return ""
@@ -2566,6 +2720,7 @@ class DockerRuntimePlanCompiler:
         return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
     def _daemon_secret_path(self, source: Path) -> Path:
+        """将宿主密钥路径映射为 Daemon 侧可见路径。"""
         return self._daemon_path(
             source,
             local_root=Path(self._policy.secret_root),
@@ -2574,6 +2729,7 @@ class DockerRuntimePlanCompiler:
         )
 
     def _daemon_git_mirror_path(self, source: Path) -> Path:
+        """校验 Git 镜像目录安全并映射为 Daemon 侧可见路径。"""
         if not self._policy.git_mirror_root or not self._policy.daemon_git_mirror_root:
             raise RuntimePolicyError("runtime Git mirror roots are unavailable")
         try:
@@ -2597,6 +2753,7 @@ class DockerRuntimePlanCompiler:
         daemon_root: Path,
         label: str,
     ) -> Path:
+        """将本地根目录下的源路径转换为 Daemon 根目录下的对应路径并校验安全。"""
         try:
             relative = source.relative_to(local_root)
         except ValueError as error:

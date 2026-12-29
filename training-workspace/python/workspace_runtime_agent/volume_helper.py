@@ -1,3 +1,5 @@
+"""受管卷助手模块：在受限子进程内执行 ext4 卷镜像的创建、挂载与卸载。"""
+
 from __future__ import annotations
 
 import ctypes
@@ -41,40 +43,57 @@ _TOOLS = frozenset(
 
 
 class ManagedVolumeHelperError(RuntimeError):
+    """受管卷助手操作失败时抛出的异常。"""
+
     pass
 
 
 class ManagedVolumeImageAllocationError(ManagedVolumeHelperError):
+    """卷镜像分配失败时抛出的异常。"""
+
     pass
 
 
 @dataclass(frozen=True, slots=True)
 class HelperCommandResult:
-    returncode: int
-    stdout: str
-    stderr: str
+    """助手命令执行结果（返回码、标准输出、标准错误）。"""
+
+    returncode: int  # 进程返回码。
+    stdout: str  # 标准输出。
+    stderr: str  # 标准错误。
 
 
 class HelperCommandRunner(Protocol):
-    def run(
-        self,
-        argv: Sequence[str],
-        *,
-        timeout: float,
-    ) -> HelperCommandResult: ...
+    """助手命令运行器协议。"""
 
-
-class ImageAllocator(Protocol):
-    def allocate(self, path: Path, size: int) -> None: ...
-
-
-class SubprocessHelperCommandRunner:
     def run(
         self,
         argv: Sequence[str],
         *,
         timeout: float,
     ) -> HelperCommandResult:
+        """执行命令并返回结果。"""
+        ...
+
+
+class ImageAllocator(Protocol):
+    """卷镜像分配器协议。"""
+
+    def allocate(self, path: Path, size: int) -> None:
+        """在指定路径分配指定大小的镜像文件。"""
+        ...
+
+
+class SubprocessHelperCommandRunner:
+    """基于 subprocess 的命令运行器：白名单工具、超时与输出限制。"""
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float,
+    ) -> HelperCommandResult:
+        """执行白名单内的卷管理命令并返回结果。"""
         normalized = tuple(argv)
         if (
             not normalized
@@ -124,7 +143,10 @@ class SubprocessHelperCommandRunner:
 
 
 class SparseImageAllocator:
+    """稀疏镜像分配器：创建指定大小的稀疏文件并验证。"""
+
     def allocate(self, path: Path, size: int) -> None:
+        """创建稀疏卷镜像文件（O_EXCL + ftruncate + fsync）。"""
         if (
             not path.is_absolute()
             or path.exists()
@@ -152,6 +174,7 @@ class SparseImageAllocator:
 
 
 def _fsync_directory(path: Path) -> None:
+    """对目录执行 fsync 确保持久化。"""
     flags = os.O_RDONLY | _OPEN_DIRECTORY
     descriptor = os.open(path, flags)
     try:
@@ -161,6 +184,7 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _remove_owned_regular_file(path: Path) -> None:
+    """删除属于本进程的普通文件（仅常规文件，不跟随符号链接）。"""
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -171,6 +195,7 @@ def _remove_owned_regular_file(path: Path) -> None:
 
 
 def _secure_directory(path: Path, *, mode: int = 0o700) -> None:
+    """确保安全目录存在（拒绝符号链接，设置权限）。"""
     if path.is_symlink():
         raise ManagedVolumeHelperError("managed volume directory cannot be a symlink")
     path.mkdir(parents=True, exist_ok=True, mode=mode)
@@ -180,6 +205,7 @@ def _secure_directory(path: Path, *, mode: int = 0o700) -> None:
 
 
 def _loop_device_indexes(block_root: Path = Path("/sys/block")) -> tuple[int, ...]:
+    """枚举 /sys/block 下的 loop 设备索引。"""
     try:
         names = tuple(entry.name for entry in block_root.iterdir())
     except OSError as error:
@@ -207,6 +233,7 @@ def _ensure_loop_device_nodes(
     mknod: Callable[[str, int, int], None] = os.mknod,
 ) -> None:
     # Docker supplies loop-control; nodes are ephemeral in this helper's /dev.
+    """确保 /dev 下的 loop 设备节点存在（缺失时通过 mknod 创建）。"""
     for index in _loop_device_indexes(block_root):
         path = device_root / f"loop{index}"
         try:
@@ -232,6 +259,7 @@ def _ensure_loop_device_nodes(
 
 
 def _require_image(path: Path, expected_size: int) -> None:
+    """校验卷镜像文件存在、大小正确且无硬链接。"""
     if path.is_symlink() or not path.is_file():
         raise ManagedVolumeHelperError("managed volume image is unavailable")
     metadata = path.stat()
@@ -245,6 +273,7 @@ def _command(
     *,
     action: str,
 ) -> HelperCommandResult:
+    """执行命令并在返回码非零时抛出助手异常。"""
     result = commands.run(tuple(argv), timeout=_COMMAND_TIMEOUT_SECONDS)
     if result.returncode != 0:
         raise ManagedVolumeHelperError(f"managed volume {action} failed")
@@ -253,12 +282,15 @@ def _command(
 
 @dataclass(frozen=True, slots=True)
 class _FilesystemMetadata:
-    filesystem_uuid: str
-    inode_count: int
-    byte_count: int
+    """文件系统元数据（UUID、inode 数、字节数）。"""
+
+    filesystem_uuid: str  # 文件系统 UUID。
+    inode_count: int  # inode 总数。
+    byte_count: int  # 总字节数。
 
 
 def _format_inode_count(request: ManagedVolumeHelperRequest) -> int:
+    """按卷几何计算格式化时的 inode 数量（大卷按组对齐）。"""
     group_bytes = 4096 * 32768
     if request.bytes_logical_limit < 1024**3:
         return request.inodes_logical_limit
@@ -274,6 +306,7 @@ def _filesystem_metadata(
     request: ManagedVolumeHelperRequest,
     commands: HelperCommandRunner,
 ) -> _FilesystemMetadata:
+    """通过 tune2fs 读取并校验卷镜像的文件系统元数据。"""
     result = _command(
         commands,
         ("/usr/sbin/tune2fs", "-l", request.image_path),
@@ -315,6 +348,7 @@ def _filesystem_metadata(
 
 
 def _validate_loop_device(value: str) -> str:
+    """通过契约解析器校验 loop 设备名称合法性。"""
     try:
         request = ManagedVolumeHelperRequest.from_json(
             {
@@ -351,6 +385,7 @@ def _verify_mount(
     *,
     loop_device: str,
 ) -> None:
+    """通过 findmnt 校验挂载身份（源设备、fstype、目标路径与选项）。"""
     result = _command(
         commands,
         (
@@ -385,6 +420,7 @@ def _verify_mount(
 
 
 def _set_mount_ownership(path: Path, uid: int, gid: int) -> None:
+    """设置挂载点属主与权限（不跟随符号链接）。"""
     descriptor = os.open(
         path,
         os.O_RDONLY
@@ -409,6 +445,7 @@ def _result(
     state: str,
     loop_device: str,
 ) -> ManagedVolumeHelperResult:
+    """由请求与状态构造助手结果对象。"""
     return ManagedVolumeHelperResult.from_json(
         {
             "schema_version": MANAGED_VOLUME_SCHEMA_VERSION,
@@ -436,6 +473,7 @@ def execute_helper(
     syncfs: Callable[[Path], None],
     ownership: Callable[[Path, int, int], None] = _set_mount_ownership,
 ) -> ManagedVolumeHelperResult:
+    """执行受管卷助手请求：按 action 分派 create/inspect/attach/verify/sync/detach。"""
     if not isinstance(request, ManagedVolumeHelperRequest):
         raise TypeError("request must be ManagedVolumeHelperRequest")
     if not callable(syncfs) or not callable(ownership):
@@ -610,6 +648,7 @@ def execute_helper(
 
 
 def _default_syncfs(path: Path) -> None:
+    """通过 libc syncfs 系统调用同步文件系统。"""
     if not path.is_dir() or path.is_symlink():
         raise ManagedVolumeHelperError("managed volume sync path is invalid")
     descriptor = os.open(path, os.O_RDONLY | _OPEN_DIRECTORY)
@@ -626,6 +665,7 @@ def _default_syncfs(path: Path) -> None:
 
 
 def load_helper_request(path: Path) -> ManagedVolumeHelperRequest:
+    """安全加载助手请求文件：校验路径、权限、大小与维护目录身份。"""
     if not path.is_absolute():
         raise ManagedVolumeHelperError("managed volume request file is invalid")
     flags = os.O_RDONLY | _OPEN_NOFOLLOW
@@ -674,6 +714,7 @@ def load_helper_request(path: Path) -> ManagedVolumeHelperRequest:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """助手进程入口：解析请求、执行操作并输出 JSON 结果。"""
     arguments = tuple(sys.argv[1:] if argv is None else argv)
     try:
         if len(arguments) != 2 or arguments[0] != "--request":
