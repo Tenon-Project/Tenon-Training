@@ -67,7 +67,9 @@ class CommandRunner(Protocol):
 
     async def run(
         self, argv: Sequence[str], *, timeout: float, input_bytes: bytes | None = None
-    ) -> CommandResult: ...
+    ) -> CommandResult:
+        """在超时内执行命令向量并返回结果快照。"""
+        ...
 
 
 class SubprocessCommandRunner:
@@ -144,6 +146,7 @@ class SubprocessCommandRunner:
         )
 
         async def read_bounded(stream: asyncio.StreamReader) -> bytes:
+            """有上限地读取流输出，超出上限抛异常。"""
             output = bytearray()
             while True:
                 chunk = await stream.read(16 * 1024)
@@ -154,6 +157,7 @@ class SubprocessCommandRunner:
                     raise RuntimeCommandError("runtime command output exceeded limit")
 
         async def write_input() -> None:
+            """向子进程 stdin 写入输入字节并关闭写端。"""
             if input_bytes is None:
                 return
             assert process.stdin is not None
@@ -185,6 +189,7 @@ class SubprocessCommandRunner:
             await asyncio.gather(stdout_task, stderr_task, stdin_task, return_exceptions=True)
 
             async def discard(stream: asyncio.StreamReader) -> None:
+                """丢弃管道残余数据，避免子进程退出阻塞。"""
                 while await stream.read(16 * 1024):
                     pass
 

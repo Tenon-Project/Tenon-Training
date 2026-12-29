@@ -1,3 +1,4 @@
+"""工作区生命周期仓储模块：定义工作区创建、启动、停止、删除操作的持久化实现与停止围栏校验。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -32,6 +33,7 @@ _IDLE_STOP_SAVE_RETRY_SECONDS = 300
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
+    """将 RecordDTO 转为字典（含 id 与版本），校验无关联字段。"""
     if type(value) is not RecordDTO or value.relations:
         raise ValueError("workspace lifecycle 响应无效")
     result = dict(value.fields)
@@ -42,6 +44,7 @@ def _record(value: RecordDTO) -> dict[str, object]:
 
 
 def _records(page: PageDTO, *, maximum: int) -> tuple[RecordDTO, ...]:
+    """校验分页响应一致且未超限，返回记录元组。"""
     if (
         type(page) is not PageDTO
         or page.total != len(page.records)
@@ -53,18 +56,20 @@ def _records(page: PageDTO, *, maximum: int) -> tuple[RecordDTO, ...]:
 
 
 def _single(page: PageDTO) -> RecordDTO | None:
+    """从分页响应取唯一记录，无记录时返回 None。"""
     records = _records(page, maximum=1)
     return records[0] if records else None
 
 
 def _version(value: RecordDTO, field: str, *, minimum: int = 1) -> int:
+    """校验并返回记录版本号（不低于给定最小值）。"""
     if type(value.version) is not int or value.version < minimum:
         raise ValueError(f"{field} version 无效")
     return value.version
 
 
 def _storage_measurement_datetime(value: object) -> datetime | None:
-    """Decode an SDK timestamp without granting provenance to naive old values."""
+    """解码 SDK 时间戳；对不带时区的旧值不赋予来源可信度。"""
     if isinstance(value, str):
         try:
             value = datetime.fromisoformat(value)
@@ -74,6 +79,7 @@ def _storage_measurement_datetime(value: object) -> datetime | None:
 
 
 def _query_one(repository, *filters: DataFilter) -> RecordDTO | None:
+    """按过滤条件查询唯一记录（按 id 排序取首条）。"""
     return _single(repository.list(DataQuery(
         filters=tuple(filters),
         ordering=(DataSort("id"),),
@@ -91,6 +97,7 @@ _STOP_TELEMETRY_FIELDS = frozenset({
 
 
 def document_proof_fresh(proof: object, *, now: datetime) -> bool:
+    """校验文档指纹凭证结构合法且校验时间落在允许窗口内。"""
     return (isinstance(proof, Mapping) and set(proof) == {'fingerprint','checked_at_ms'}
             and type(proof.get('fingerprint')) is str and re.fullmatch(r'[0-9a-f]{64}', proof['fingerprint']) is not None
             and type(proof.get('checked_at_ms')) is int
@@ -98,29 +105,35 @@ def document_proof_fresh(proof: object, *, now: datetime) -> bool:
 
 
 def _stop_hash(value: object) -> str:
+    """对值做规范化 JSON 序列化并返回 SHA-256 十六进制摘要。"""
     return sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), default=str).encode()).hexdigest()
 
 
 def _stop_workspace_identity(workspace_id: str, fields: Mapping[str, object]) -> str:
+    """计算工作区身份摘要（排除遥测字段与 id）。"""
     stable = {key: value for key, value in fields.items() if key not in _STOP_TELEMETRY_FIELDS and key != 'id'}
     return _stop_hash([workspace_id, stable])
 
 
 def _stop_workspace_digest(workspace: RecordDTO) -> str:
+    """从工作区记录推导其身份摘要。"""
     return _stop_workspace_identity(str(workspace.key.id), workspace.fields)
 
 
 def _stop_binding_identity(binding_id: str, fields: Mapping[str, object]) -> str:
+    """计算运行时绑定身份摘要（绑定 id 与关键放置字段）。"""
     return _stop_hash([binding_id, *(fields.get(field) for field in ('workspace_id', 'pool_id', 'placement_id', 'placement_version'))])
 
 
 def _stop_reservation_digest(reservation: RecordDTO) -> str:
+    """计算存储预留摘要（排除版本、更新时间、状态与释放时间）。"""
     resources = {key: value for key, value in reservation.fields.items()
                  if key not in {'version', 'updated_at', 'state', 'released_at'}}
     return _stop_hash([str(reservation.key.id), resources])
 
 
 def _stop_fence(transaction, workspace: RecordDTO) -> dict[str, object] | None:
+    """构造停止操作围栏：校验绑定与预留一致并汇总各资源摘要。"""
     workspace_id = str(workspace.key.id)
     binding = _query_one(transaction.repository('WorkspaceRuntimeBinding'), DataFilter('workspace_id', 'eq', workspace_id))
     reservation = _query_one(transaction.repository('WorkspaceReservation'), DataFilter('workspace_id', 'eq', workspace_id))
@@ -148,6 +161,7 @@ def _stop_fence(transaction, workspace: RecordDTO) -> dict[str, object] | None:
 
 
 def _stop_ticket(operation: RecordDTO) -> int:
+    """从停止操作的期望版本推导票据版本号。"""
     initial = operation.fields.get('expected_workspace_version')
     if type(initial) is not int or initial < 1:
         raise ValueError('stop operation version is invalid')
@@ -155,6 +169,7 @@ def _stop_ticket(operation: RecordDTO) -> int:
 
 
 def _stop_fence_matches(transaction, workspace: RecordDTO, operation: RecordDTO) -> bool:
+    """校验停止围栏与当前资源一致；允许已停止租约的检查点重放。"""
     request = operation.fields.get('request_json')
     expected = request.get('stop_fence') if isinstance(request, Mapping) else None
     if not isinstance(expected, dict) or expected.get('schema') != 1:
@@ -183,6 +198,7 @@ _STOP_INTENT_TELEMETRY_FIELDS = _STOP_TELEMETRY_FIELDS | {'last_activity_at', 'i
 
 
 def _stop_intent_snapshot(transaction, workspace: RecordDTO) -> dict[str, object] | None:
+    """生成停止确认快照：校验运行/空闲状态、围栏、绑定与启动操作一致。"""
     fields = workspace.fields
     if (fields.get('state') not in {'running', 'idle'} or fields.get('desired_state') != 'running'
             or fields.get('deleted_at') is not None):
@@ -220,19 +236,24 @@ def _stop_intent_snapshot(transaction, workspace: RecordDTO) -> dict[str, object
 
 
 class _StopBeginCAS(Exception):
+    """停止操作开始阶段的 CAS 冲突信号（触发上层重试）。"""
     pass
 
 
 class WorkspaceLifecycleRepository:
+    """工作区生命周期仓储：封装工作区生命周期操作的数据库事务与状态机流转。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """初始化仓储：校验并注入数据客户端。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     @staticmethod
     def _has_newer_operation(operations, operation: RecordDTO, workspace_id: str) -> bool:
+        """判断工作区是否已有期望版本更高的生命周期操作（操作被取代）。"""
         version = operation.fields.get('expected_workspace_version')
         if type(version) is not int or version < 0:
             raise ValueError('operation workspace version is invalid')
@@ -250,6 +271,7 @@ class WorkspaceLifecycleRepository:
         *,
         dispatch_required: bool | None = None,
     ) -> dict[str, object]:
+        """组装操作结果字典（工作区与操作记录），可选附带派发标记。"""
         result: dict[str, object] = {
             "workspace": _record(workspace),
             "operation": _record(operation),
@@ -260,6 +282,7 @@ class WorkspaceLifecycleRepository:
 
     @staticmethod
     def _operation_replay(repository, idempotency_key: str) -> RecordDTO | None:
+        """按幂等键查询已有操作记录，用于幂等重放。"""
         return _query_one(
             repository,
             DataFilter("idempotency_key", "eq", idempotency_key),
@@ -382,7 +405,7 @@ class WorkspaceLifecycleRepository:
     def _assert_storage_release_delivered(
         transaction, *, workspace_id: str, reservation: RecordDTO | None,
     ) -> None:
-        """Local deletion does not imply the central storage ledger is released."""
+        """本地删除不代表中央存储台账已释放。"""
         repository = transaction.repository("WorkspaceStorageAccountingOutbox")
         page = repository.list(DataQuery(
             filters=(DataFilter("workspace_id", "eq", workspace_id),
@@ -497,6 +520,7 @@ class WorkspaceLifecycleRepository:
 
     @staticmethod
     def _lock_admission(transaction, owner_user_id: int) -> None:
+        """获取并递增用户工作区准入门锁（CAS 串行化配额校验）。"""
         repository = transaction.repository("WorkspaceQuotaLock")
         admission = _query_one(
             repository,
@@ -518,6 +542,7 @@ class WorkspaceLifecycleRepository:
 
     @staticmethod
     def _check_private_slot(transaction, project_id, owner_user_id):
+        """校验私有编辑器槽位：同项目同用户下不允许已存在的活动私有编辑器。"""
         rows = transaction.repository("Workspace").list(DataQuery(page_size=500, filters=(
             DataFilter("project_id", "eq", project_id),
             DataFilter("owner_user_id", "eq", owner_user_id),
@@ -534,6 +559,16 @@ class WorkspaceLifecycleRepository:
         max_workspaces_per_user: int,
         accounting_required: bool,
     ) -> dict[str, object]:
+        """创建工作区：在单事务内写入工作区、create 操作、镜像/Git 绑定与存储预留。
+
+        Args:
+            values: 创建工作区请求字段。
+            max_workspaces_per_user: 单用户可保留工作区上限。
+            accounting_required: 是否要求中央存储台账已提交分配。
+
+        Returns:
+            含工作区、操作记录及存储预留/分配 id 的结果字典。
+        """
         if type(accounting_required) is not bool:
             raise TypeError("accounting_required must be a boolean")
         owner_user_id = int(values["owner_user_id"])
@@ -821,6 +856,7 @@ class WorkspaceLifecycleRepository:
         idempotency_key: str,
         storage_reservation_id: str,
     ) -> dict[str, object]:
+        """将中央存储台账预留 id 绑定到工作区存储预留行（仅首次写入）。"""
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
             operation = self._operation_replay(operations, idempotency_key)
@@ -869,6 +905,7 @@ class WorkspaceLifecycleRepository:
         storage_reservation_id: str,
         storage_allocation_id: str,
     ) -> dict[str, object]:
+        """提交中央存储分配 id 到预留行与 create 操作结果，标记可派发。"""
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
             operation = self._operation_replay(operations, idempotency_key)
@@ -926,6 +963,7 @@ class WorkspaceLifecycleRepository:
 
     def read_stop_intent(self, *, workspace_id: str, project_id: str, actor_user_id: int,
                          allow_project_admin: bool, expected_version: int) -> dict[str, object] | None:
+        """读取停止确认快照：校验工作区归属与版本后返回当前快照，否则 None。"""
         with self.__data.transaction() as transaction:
             repository = transaction.repository('Workspace')
             workspace = repository.get(key=RecordKey(workspace_id))
@@ -962,6 +1000,34 @@ class WorkspaceLifecycleRepository:
         storage_backend_verified_at: int | None = None,
         stop_intent: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
+        """请求生命周期操作（启动/停止/删除）：校验状态、配额与停止意图，创建操作并推进工作区状态。
+
+        Args:
+            kind: 操作类型（start/stop/delete）。
+            target_state: 工作区目标状态。
+            desired_state: 工作区期望状态。
+            workspace_id: 工作区 id。
+            project_id: 项目 id。
+            actor_user_id: 操作者用户 id（0 表示系统）。
+            expected_version: 期望的工作区版本。
+            operation_id: 操作 id。
+            idempotency_key: 幂等键。
+            allow_project_admin: 是否允许项目管理员代操作。
+            system_reason: 系统触发原因（用户操作时为空）。
+            now: 当前时间。
+            max_running_workspaces_per_user: 单用户并发运行上限。
+            code_access_version: 代码访问版本（成员变更停止时必填）。
+            accounting_required: 是否要求中央存储台账。
+            environment_revision: 环境修订 id（可选）。
+            desired_disk_bytes: 期望磁盘字节数（可选）。
+            storage_recovery: 是否存储恢复模式。
+            storage_quota_metric: 存储配额度量（logical_bytes/referenced_bytes）。
+            storage_backend_verified_at: 存储后端校验时间戳（referenced_bytes 时必填）。
+            stop_intent: 停止意图确认（可选）。
+
+        Returns:
+            含工作区与操作记录的结果字典。
+        """
         with self.__data.transaction() as transaction:
             if system_reason == 'membership_changed':
                 if type(code_access_version) is not int or code_access_version < 1:
@@ -1242,6 +1308,7 @@ class WorkspaceLifecycleRepository:
         expected_version: int,
         now: datetime,
     ) -> dict[str, object]:
+        """开始操作（带停止 CAS 重试）：委托 _begin_operation，最多三次。"""
         for attempt in range(3):
             try:
                 return self._begin_operation(operation_id=operation_id, workspace_id=workspace_id,
@@ -1254,6 +1321,7 @@ class WorkspaceLifecycleRepository:
     def _begin_operation(
         self, *, operation_id: str, workspace_id: str, expected_version: int, now: datetime,
     ) -> dict[str, object]:
+        """在事务内将操作置为运行中：校验版本与停止围栏，start 操作同步推进工作区状态。"""
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
             operation = operations.get(key=RecordKey(operation_id))
@@ -1333,6 +1401,7 @@ class WorkspaceLifecycleRepository:
         now: datetime,
         reason: str,
     ) -> None:
+        """释放工作区运行时事实：释放预留、清空绑定租约并吊销凭证与能力授权。"""
         reservation_repo = transaction.repository("WorkspaceReservation")
         reservation = _query_one(
             reservation_repo,
@@ -1393,6 +1462,7 @@ class WorkspaceLifecycleRepository:
         now: datetime,
         reservation_id_override: object = None,
     ) -> None:
+        """登记中央存储释放 outbox 事件（幂等键去重，已登记则跳过）。"""
         reservation = _query_one(
             transaction.repository("WorkspaceReservation"),
             DataFilter("workspace_id", "eq", workspace_id),
@@ -1452,6 +1522,7 @@ class WorkspaceLifecycleRepository:
         self, *, kind: str, target_state: str, operation_id: str, workspace_id: str,
         expected_version: int, result: Mapping[str, object], now: datetime,
     ) -> dict[str, object]:
+        """完成操作（带停止冲突重试）：委托 _complete_operation_once，最多三次。"""
         for attempt in range(3):
             try:
                 return self._complete_operation_once(kind=kind, target_state=target_state, operation_id=operation_id,
@@ -1465,6 +1536,7 @@ class WorkspaceLifecycleRepository:
         self, *, kind: str, target_state: str, operation_id: str, workspace_id: str,
         expected_version: int, result: Mapping[str, object], now: datetime,
     ) -> dict[str, object]:
+        """在事务内完成操作：校验围栏与状态机，按类型写入工作区终态、清理绑定并释放资源。"""
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
             operation = operations.get(key=RecordKey(operation_id))
@@ -1604,6 +1676,7 @@ class WorkspaceLifecycleRepository:
         self, *, operation_id: str, workspace_id: str,
         checkpoint: Mapping[str, object], now: datetime,
     ) -> dict[str, object]:
+        """拒绝被存档阻塞的停止操作：按原因回退工作区状态并登记自动重试（空闲超时）。"""
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
             workspaces = transaction.repository("Workspace")
@@ -1671,6 +1744,7 @@ class WorkspaceLifecycleRepository:
         storage_reservation_id: object = None,
         error_details: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
+        """将操作标记为失败：处理被取代操作、create 存储释放、start 授权吊销与状态回退。"""
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
             operation = operations.get(key=RecordKey(operation_id))

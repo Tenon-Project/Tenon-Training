@@ -27,6 +27,7 @@ _ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
 @dataclass(frozen=True, slots=True)
 class BrokerAdmission:
+    """推理中转准入记录：一次放行允许的供应商、协议、限额与有效期。"""
     run_id: str
     provider_id: str
     protocol: str

@@ -109,10 +109,12 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
     authorize(actor, project_id)
 
     def check_budget():
+        """检查导出时间预算是否耗尽，耗尽则抛不可用。"""
         if monotonic() >= deadline:
             raise _unavailable()
 
     def reauthorize():
+        """复核时间预算、任务归属未变并重新鉴权。"""
         check_budget()
         current_project, _ = repository.job_identity(job_id)
         if current_project != project_id:
@@ -124,6 +126,7 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
     plan = []
 
     def reserve(size: int, *, object_required: bool = False):
+        """为单个日志对象预留导出预算，超出字节或分块上限则抛过大。"""
         nonlocal total_size, object_count
         if type(size) is not int or size < 0:
             raise _unavailable()

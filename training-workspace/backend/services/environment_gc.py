@@ -76,6 +76,7 @@ def image_reclamation_plan(data):
         operations = _all(tx, "WorkspaceOperation")
         recoveries = _all(tx, "WorkspaceRecoveryPoint")
     def value(row, field):
+        """读取行字段并转为字符串（空值返回 None）。"""
         raw = row.fields.get(field)
         return str(raw) if raw else None
     active_ids = {value(row, "active_revision_id") for row in heads}
@@ -85,6 +86,7 @@ def image_reclamation_plan(data):
     by_id = {str(row.key.id): row for row in images}
     reasons = {}
     def pin(identifier, reason):
+        """将制品标记为受保护并记录保护原因。"""
         if identifier is not None:
             protected.add(identifier)
             reasons.setdefault(identifier, set()).add(reason)

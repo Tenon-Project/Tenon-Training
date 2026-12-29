@@ -62,6 +62,7 @@ class ManagedSnapshotSources:
     """快照来源仓储：准备、就绪、清理与过期回收的状态流转。"""
 
     def __init__(self, data):
+        """初始化仓储：注入数据 API。"""
         self.data = data
 
     def get(self, snapshot_id: str) -> SnapshotSource | None:

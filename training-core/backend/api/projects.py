@@ -1,4 +1,4 @@
-"""Projects HTTP views."""
+"""训练项目 HTTP 视图。"""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -20,6 +20,7 @@ from . import _helpers as H
 
 
 def _project_dto_to_response(dto, *, actor=None, identities: dict[int, dict[str, object]] | None = None):
+    """将项目 DTO 转为响应字典，可为当前 actor 附加访问摘要。"""
     if identities is None:
         identities = user_summary_map((dto.created_by_id, dto.budget_source_user_id))
     created_by = identities[dto.created_by_id]
@@ -68,6 +69,7 @@ def _project_dto_to_response(dto, *, actor=None, identities: dict[int, dict[str,
 
 
 def list_projects(request: HttpRequest) -> JsonResponse:
+    """分页列出当前 actor 可见的训练项目。"""
     try:
         actor = H.require_actor(request)
         page, page_size = H.parse_pagination(request)
@@ -91,6 +93,7 @@ def list_projects(request: HttpRequest) -> JsonResponse:
 
 
 def create_project(request: HttpRequest) -> JsonResponse:
+    """创建训练项目。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -126,6 +129,7 @@ def create_project(request: HttpRequest) -> JsonResponse:
 
 
 def get_project(request: HttpRequest, project_id) -> JsonResponse:
+    """获取项目详情（含访问摘要与可选任务状态计数）。"""
     try:
         actor = H.require_actor(request)
         enforce_field_shape(dict(request.GET), allowed=set())
@@ -143,6 +147,7 @@ def get_project(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def update_project(request: HttpRequest, project_id) -> JsonResponse:
+    """更新项目基本信息（名称、描述、默认镜像与自动审批阈值）。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -177,6 +182,7 @@ def update_project(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def update_pool(request: HttpRequest, project_id) -> JsonResponse:
+    """更新项目 GPU 时池总额。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -194,6 +200,7 @@ def update_pool(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def list_resource_pool_options(request: HttpRequest, project_id) -> JsonResponse:
+    """列出项目可选的资源池选项。"""
     try:
         actor = H.require_actor(request)
         options = project_service.project_resource_pool_options(actor, str(project_id))
@@ -203,6 +210,7 @@ def list_resource_pool_options(request: HttpRequest, project_id) -> JsonResponse
 
 
 def update_resource_pool(request: HttpRequest, project_id) -> JsonResponse:
+    """更新项目默认资源池。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -227,7 +235,7 @@ def update_resource_pool(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def update_resource_settings(request: HttpRequest, project_id) -> JsonResponse:
-    """Save the resource/scheduling form atomically with unchanged field permissions."""
+    """原子化保存资源/调度表单，字段权限保持不变。"""
     try:
         actor = H.require_actor(request)
         pairs = (
@@ -274,6 +282,7 @@ def update_resource_settings(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def preview_pool_update(request: HttpRequest, project_id) -> JsonResponse:
+    """预览池总额更新的影响（不实际提交）。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -326,6 +335,7 @@ def list_members(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def list_member_candidates(request: HttpRequest, project_id) -> JsonResponse:
+    """搜索可添加为项目成员的用户候选。"""
     try:
         actor = H.require_actor(request)
         unknown = set(request.GET.keys()) - {'search', 'limit'}
@@ -368,6 +378,7 @@ def update_member_role(request: HttpRequest, project_id, member_user_id) -> Json
 
 
 def add_member(request: HttpRequest, project_id) -> JsonResponse:
+    """添加项目成员。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_request_body(
@@ -386,6 +397,7 @@ def add_member(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def remove_member(request: HttpRequest, project_id, member_user_id) -> JsonResponse:
+    """移除项目成员。"""
     try:
         actor = H.require_actor(request)
         deleted = project_service.remove_member(actor, str(project_id), user_id=int(member_user_id))
@@ -397,6 +409,7 @@ def remove_member(request: HttpRequest, project_id, member_user_id) -> JsonRespo
 
 
 def delete_project(request: HttpRequest, project_id) -> JsonResponse:
+    """删除项目（需审批与预检令牌，可能转入异步删除流程）。"""
     try:
         actor = H.require_actor(request)
         body = {}
@@ -419,6 +432,7 @@ def delete_project(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def project_delete_preview(request: HttpRequest, project_id) -> JsonResponse:
+    """预览项目删除的影响范围。"""
     try:
         actor = H.require_actor(request)
         enforce_field_shape(dict(request.GET), allowed=set())
@@ -428,6 +442,7 @@ def project_delete_preview(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def project_delete_status(request: HttpRequest, project_id) -> JsonResponse:
+    """查询项目删除审批的状态。"""
     try:
         actor = H.require_actor(request)
         from ..services.project_deletion_saga import status

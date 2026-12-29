@@ -1,4 +1,4 @@
-"""R43 cross-service storage quota and append-only accounting repository."""
+"""R43 跨服务存储配额与仅追加账本仓储。"""
 
 from __future__ import annotations
 
@@ -40,56 +40,66 @@ _INTERNAL_STORAGE_OWNERS = frozenset({"training-core", "training-workspace"})
 
 @dataclass(frozen=True)
 class StorageIdentity:
-    owner_plugin_id: str
-    project_id: str
-    user_id: int
-    workspace_id: str
-    resource_kind: str
+    """存储核算身份（所属插件、项目、用户、工作区与资源类型）。"""
+
+    owner_plugin_id: str  # 所属插件标识。
+    project_id: str  # 项目标识。
+    user_id: int  # 用户标识。
+    workspace_id: str  # 工作区标识。
+    resource_kind: str  # 资源类型。
 
     @property
     def metered_volume(self) -> bool:
+        """是否为需要计量的工作区卷。"""
         return self.owner_plugin_id == "training-workspace" and self.resource_kind == "workspace_volume"
 
 
 @dataclass(frozen=True)
 class StorageAmount:
-    logical_bytes: int
-    inodes: int
+    """存储用量数量（逻辑字节与 inode 数）。"""
+
+    logical_bytes: int  # 逻辑字节数。
+    inodes: int  # inode 数。
 
 
 @dataclass(frozen=True)
 class UsageMeasurement:
-    generation: int
-    logical_bytes: int
-    physical_bytes: int | None
-    inodes: int | None
-    accounting_complete: bool
-    measured_at: datetime
-    allocation_id: str | None = None
-    physical_scope: str = "project"
+    """用量测量事实（代次、字节、inode、核算完整性与测量时间）。"""
+
+    generation: int  # 测量代次。
+    logical_bytes: int  # 逻辑字节数。
+    physical_bytes: int | None  # 物理字节数。
+    inodes: int | None  # inode 数。
+    accounting_complete: bool  # 核算是否完整。
+    measured_at: datetime  # 测量时间。
+    allocation_id: str | None = None  # 关联分配标识。
+    physical_scope: str = "project"  # 物理用量范围。
 
 
 @dataclass(frozen=True)
 class _Scope:
-    id: str
-    version: int
-    scope_key: str
-    scope_kind: str
-    user_id: int | None
-    project_id: str | None
-    logical_bytes_limit: int
-    reserved_logical_bytes: int
-    allocated_logical_bytes: int
-    unallocated_logical_bytes: int
-    reserved_inodes: int
-    allocated_inodes: int
-    unallocated_inodes: int
-    physical_bytes: int
-    incomplete_usage_count: int
-    quota_state: str
+    """配额作用域快照（用户或项目维度的限额与用量）。"""
+
+    id: str  # 记录标识。
+    version: int  # 乐观版本号。
+    scope_key: str  # 作用域键。
+    scope_kind: str  # 作用域类型（user/project）。
+    user_id: int | None  # 用户标识。
+    project_id: str | None  # 项目标识。
+    logical_bytes_limit: int  # 逻辑字节限额。
+    reserved_logical_bytes: int  # 已预留逻辑字节。
+    allocated_logical_bytes: int  # 已分配逻辑字节。
+    unallocated_logical_bytes: int  # 未分配逻辑字节。
+    reserved_inodes: int  # 已预留 inode。
+    allocated_inodes: int  # 已分配 inode。
+    unallocated_inodes: int  # 未分配 inode。
+    physical_bytes: int  # 物理字节。
+    incomplete_usage_count: int  # 不完整核算计数。
+    quota_state: str  # 配额状态。
 
     @classmethod
     def from_dto(cls, value: RecordDTO) -> "_Scope":
+        """从 DTO 构造作用域快照。"""
         fields = value.fields
         return cls(
             id=str(value.key.id),
@@ -135,6 +145,7 @@ _USAGE_SELECT = (
 
 
 def _one(repository, query: DataQuery, *, label: str) -> RecordDTO | None:
+    """查询唯一记录（ total 必须为 0 或 1，否则视为唯一性损坏）。"""
     page = repository.list(query)
     if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
         raise Conflict(f"{label} 唯一性已损坏")
@@ -142,6 +153,7 @@ def _one(repository, query: DataQuery, *, label: str) -> RecordDTO | None:
 
 
 def _non_negative(value: object, *, field: str, positive: bool = False) -> int:
+    """将值规范化为非负整数（positive 时要求大于零）。"""
     if isinstance(value, bool):
         raise ValidationError(f"{field} 必须是整数")
     try:
@@ -154,6 +166,7 @@ def _non_negative(value: object, *, field: str, positive: bool = False) -> int:
 
 
 def _quota_bytes(value: object) -> int:
+    """将 GiB 配额值转换为字节数（校验有限性与正数）。"""
     if value is None:
         raise StorageQuotaUnconfigured("用户存储额度未配置")
     try:
@@ -169,6 +182,7 @@ def _quota_bytes(value: object) -> int:
 
 
 def _request_hash(identity: StorageIdentity, amount: StorageAmount) -> str:
+    """计算预留请求的幂等哈希（身份 + 用量）。"""
     value = "\x1f".join((
         identity.owner_plugin_id,
         identity.project_id,
@@ -182,6 +196,7 @@ def _request_hash(identity: StorageIdentity, amount: StorageAmount) -> str:
 
 
 def _usage_key(identity: StorageIdentity) -> str:
+    """计算用量记录的幂等键（身份五元组的 SHA-256）。"""
     value = "\x1f".join((
         identity.owner_plugin_id,
         identity.project_id,
@@ -193,7 +208,7 @@ def _usage_key(identity: StorageIdentity) -> str:
 
 
 def _ledger_idempotency_key(operation_key: str, scope_kind: str) -> str:
-    """Keep per-scope ledger writes inside the host data API key limit."""
+    """生成作用域账本写入的幂等键（控制在宿主数据 API 键长度限制内）。"""
     digest = sha256(
         f"{operation_key}\x1f{scope_kind}".encode("utf-8")
     ).hexdigest()
@@ -201,6 +216,7 @@ def _ledger_idempotency_key(operation_key: str, scope_kind: str) -> str:
 
 
 def _optional_record_int(value: object) -> int | None:
+    """将可空记录值转换为整数（None 保持 None）。"""
     return None if value is None else int(value)
 
 
@@ -210,6 +226,7 @@ def _record_datetime(
     field: str,
     nullable: bool = False,
 ) -> datetime | None:
+    """解析记录中的时间字段为 UTC datetime（nullable 时允许 None）。"""
     parsed = parse_datetime_value(value)
     if parsed is None and not nullable:
         raise Conflict(f"{field} 时间字段无效")
@@ -217,6 +234,7 @@ def _record_datetime(
 
 
 def _same_identity(fields: Mapping[str, object], identity: StorageIdentity) -> bool:
+    """判断记录字段与存储身份是否完全一致。"""
     return (
         str(fields["owner_plugin_id"]) == identity.owner_plugin_id
         and str(fields["project_id"]) == identity.project_id
@@ -227,6 +245,7 @@ def _same_identity(fields: Mapping[str, object], identity: StorageIdentity) -> b
 
 
 def _state_for(values: Mapping[str, int]) -> str:
+    """根据用量与限额计算配额状态（incomplete/over_limit/within_limit）。"""
     if int(values["incomplete_usage_count"]) > 0:
         return "accounting_incomplete"
     billable = (
@@ -238,16 +257,18 @@ def _state_for(values: Mapping[str, int]) -> str:
 
 
 class StorageAccountingRepository:
-    """Serializes user then project scope mutations through optimistic rows."""
+    """通过乐观锁行串行化用户与项目作用域的存储配额变更。"""
 
     __slots__ = ("__data", "__now")
 
     def __init__(self, data, *, now=None):
+        """初始化仓储：注入数据 API 与时钟。"""
         self.__data = data
         self.__now = now or (lambda: datetime.now(timezone.utc))
 
     @staticmethod
     def _identity_filters(identity: StorageIdentity) -> tuple[DataFilter, ...]:
+        """构造身份五元组的等值过滤条件。"""
         return (
             DataFilter("owner_plugin_id", "eq", identity.owner_plugin_id),
             DataFilter("project_id", "eq", identity.project_id),
@@ -258,6 +279,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _retry(operation):
+        """重试包装：乐观锁冲突时最多重试 3 次。"""
         last_error = None
         for _attempt in range(3):
             try:
@@ -267,10 +289,12 @@ class StorageAccountingRepository:
         raise Conflict("存储额度发生并发冲突，请重试") from last_error
 
     def _project_facts(self, transaction, identity: StorageIdentity) -> tuple[int, int]:
+        """获取项目事实：返回（项目属主用户，预算来源用户）。"""
         owner, budget_source, _project_token, _member_token = self._project_snapshot(transaction, identity)
         return owner, budget_source
 
     def _project_snapshot(self, transaction, identity: StorageIdentity) -> tuple[int, int, tuple, tuple | None]:
+        """读取项目快照：校验项目存在、未归档、用户为成员，返回属主与预算来源。"""
         projects = transaction.repository("Project")
         project = _one(projects, DataQuery(
             filters=(DataFilter("id", "eq", identity.project_id),),
@@ -300,6 +324,7 @@ class StorageAccountingRepository:
                 (str(project.key.id), project.version), member_token)
 
     def project_budget_identity(self, project_id: str) -> dict[str, object]:
+        """查询项目预算身份：预算来源用户与逻辑字节限额。"""
         with self.__data.transaction() as transaction:
             project = _one(transaction.repository("Project"), DataQuery(
                 filters=(DataFilter("id", "eq", project_id),),
@@ -326,6 +351,7 @@ class StorageAccountingRepository:
         }
 
     def project_status(self, project_id: str) -> dict[str, object]:
+        """查询项目存储状态：用户与项目作用域配额、核算完整性与可写性。"""
         now = self.__now()
         with self.__data.transaction() as transaction:
             project = _one(transaction.repository("Project"), DataQuery(
@@ -373,11 +399,13 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _pool_limit(transaction, user_id: int) -> int:
+        """查询用户资源池的逻辑字节限额。"""
         limit, _id, _version = StorageAccountingRepository._pool_snapshot(transaction, user_id)
         return limit
 
     @staticmethod
     def _pool_snapshot(transaction, user_id: int) -> tuple[int, str, int | None]:
+        """读取用户资源池快照：限额、记录标识与版本号。"""
         pool = _one(transaction.repository("UserResourcePool"), DataQuery(
             filters=(DataFilter("user_id", "eq", user_id),),
             page_size=1,
@@ -389,9 +417,11 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _scope_key(kind: str, value: object) -> str:
+        """构造作用域键（类型:值）。"""
         return f"{kind}:{value}"
 
     def _scope(self, transaction, *, kind: str, value: object, limit: int) -> _Scope:
+        """获取或创建配额作用域（幂等创建，带限额）。"""
         repository = transaction.repository("StorageQuotaScope")
         scope_key = self._scope_key(kind, value)
         found = _one(repository, DataQuery(
@@ -426,6 +456,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _scope_with_limit(scope: _Scope, *, limit: int) -> _Scope:
+        """用最新限额替换作用域限额并重算配额状态。"""
         adjusted = replace(scope, logical_bytes_limit=limit)
         quota_state = _state_for({
             "logical_bytes_limit": adjusted.logical_bytes_limit,
@@ -444,6 +475,7 @@ class StorageAccountingRepository:
         value: object,
         limit: int,
     ) -> _Scope:
+        """查询作用域，不存在时返回全零空作用域（不创建记录）。"""
         found = _one(transaction.repository("StorageQuotaScope"), DataQuery(
             filters=(DataFilter("scope_key", "eq", self._scope_key(kind, value)),),
             page_size=1,
@@ -471,6 +503,7 @@ class StorageAccountingRepository:
         )
 
     def _scopes(self, transaction, identity: StorageIdentity) -> tuple[_Scope, _Scope]:
+        """按固定顺序获取用户与项目作用域（用户作用域先读先更新）。"""
         _owner, budget_source = self._project_facts(transaction, identity)
         if (
             identity.owner_plugin_id not in _INTERNAL_STORAGE_OWNERS
@@ -488,6 +521,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _scope_values(scope: _Scope, **deltas: int) -> dict[str, int | str]:
+        """在作用域当前值上叠加增量，校验非负并重算配额状态。"""
         values: dict[str, int | str] = {
             "logical_bytes_limit": scope.logical_bytes_limit,
             "reserved_logical_bytes": scope.reserved_logical_bytes,
@@ -510,6 +544,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _assert_reservable(scope: _Scope, *, logical_delta: int) -> None:
+        """断言作用域可容纳新的预留（核算不完整或超额时抛异常）。"""
         if scope.incomplete_usage_count > 0:
             raise UpstreamUnavailable("存储核算不完整，新的预留已关闭")
         projected = (
@@ -529,6 +564,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _update_scope(transaction, scope: _Scope, values: Mapping[str, object]) -> _Scope:
+        """以乐观锁更新作用域记录并返回新快照。"""
         updated = transaction.repository("StorageQuotaScope").update(
             RecordKey(scope.id),
             UpdateRecord(dict(values)),
@@ -539,6 +575,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _active_allocations(transaction, identity: StorageIdentity) -> tuple[RecordDTO, ...]:
+        """查询身份下所有 active 状态的存储分配。"""
         page = transaction.repository("StorageAllocation").list(DataQuery(
             filters=(*StorageAccountingRepository._identity_filters(identity), DataFilter("state", "eq", "active")),
             ordering=(DataSort("created_at", "asc"), DataSort("id", "asc")),
@@ -550,6 +587,7 @@ class StorageAccountingRepository:
     @staticmethod
     @staticmethod
     def _current_usage(transaction, identity: StorageIdentity) -> RecordDTO | None:
+        """查询身份的当前用量记录（StorageUsageCurrent）。"""
         return _one(transaction.repository("StorageUsageCurrent"), DataQuery(
             filters=(DataFilter("usage_key", "eq", _usage_key(identity)),),
             page_size=1,
@@ -576,6 +614,7 @@ class StorageAccountingRepository:
         physical_bytes_delta: int = 0,
         **deltas: int,
     ) -> None:
+        """为用户与项目两个作用域各写一条仅追加账本记录（幂等键去重）。"""
         repository = transaction.repository("StorageUsageLedger")
         for scope_kind, scope_value in (("user", identity.user_id), ("project", identity.project_id)):
             scope_key = self._scope_key(scope_kind, scope_value)
@@ -619,6 +658,7 @@ class StorageAccountingRepository:
         *,
         idempotency_key: str,
     ) -> dict[str, object]:
+        """预留存储配额（带并发重试）。"""
         return self._retry(lambda: self._reserve_once(identity, amount, idempotency_key=idempotency_key))
 
     def _reserve_once(
@@ -628,6 +668,7 @@ class StorageAccountingRepository:
         *,
         idempotency_key: str,
     ) -> dict[str, object]:
+        """单次预留：幂等重放、过期释放、额度断言、更新作用域并写账本。"""
         now = self.__now()
         request_hash = _request_hash(identity, amount)
         with self.__data.transaction() as transaction:
@@ -740,6 +781,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _reservation_result(value: RecordDTO, *, replayed: bool) -> dict[str, object]:
+        """将预留记录 DTO 转换为对外结果字典（含是否重放标记）。"""
         return {
             "reservation_id": str(value.key.id),
             "expires_at": _record_datetime(
@@ -758,6 +800,7 @@ class StorageAccountingRepository:
         *,
         idempotency_key: str,
     ) -> dict[str, object]:
+        """提交存储预留为正式分配（带乐观锁冲突重试）。"""
         result = self._retry(lambda: self._commit_once(
             identity, reservation_id, amount, idempotency_key=idempotency_key,
         ))
@@ -773,6 +816,7 @@ class StorageAccountingRepository:
         *,
         idempotency_key: str,
     ) -> dict[str, object]:
+        """单次提交：校验预留归属与用量，过期则释放，否则转正式分配并写账本。"""
         now = self.__now()
         with self.__data.transaction() as transaction:
             from ..services.job_deletion import touch_project_scope
@@ -920,6 +964,7 @@ class StorageAccountingRepository:
         *,
         idempotency_key: str,
     ) -> dict[str, object]:
+        """释放存储预留（带乐观锁冲突重试）。"""
         return self._retry(lambda: self._release_once(
             identity, reservation_id, idempotency_key=idempotency_key,
         ))
@@ -931,6 +976,7 @@ class StorageAccountingRepository:
         *,
         idempotency_key: str,
     ) -> dict[str, object]:
+        """单次释放：校验预留归属，幂等重放或释放额度并写账本。"""
         now = self.__now()
         with self.__data.transaction() as transaction:
             reservations = transaction.repository("StorageReservation")
@@ -1033,6 +1079,7 @@ class StorageAccountingRepository:
             }
 
     def _workspace_deleted_ledger(self, transaction, identity: StorageIdentity):
+        """查询工作区销毁墓碑账本记录（仅培训插件工作区卷，无则返回 None）。"""
         if identity.owner_plugin_id != "training-workspace" or identity.resource_kind != "workspace_volume":
             return None
         return _one(transaction.repository("StorageUsageLedger"), DataQuery(
@@ -1048,7 +1095,7 @@ class StorageAccountingRepository:
 
     def publish_workspace_destroyed(self, identity: StorageIdentity, measurement: UsageMeasurement, *,
                                     reservation_id: str, allocation_id: str, idempotency_key: str) -> dict:
-        """Clear only the exact terminal workspace accounting; retain immutable ledger fencing."""
+        """清除精确终态的工作区存储核算；保留不可变账本围栏。"""
         if (identity.owner_plugin_id != "training-workspace" or identity.resource_kind != "workspace_volume"
                 or measurement.logical_bytes != 0 or measurement.physical_bytes != 0 or measurement.inodes != 0
                 or measurement.accounting_complete is not True or measurement.allocation_id != allocation_id):
@@ -1057,6 +1104,7 @@ class StorageAccountingRepository:
             reservation_id=reservation_id, allocation_id=allocation_id, idempotency_key=idempotency_key))
 
     def _publish_workspace_destroyed_once(self, identity, measurement, *, reservation_id, allocation_id, idempotency_key):
+        """单次工作区销毁结算：校验预留/分配身份一致，清零用量并写销毁账本。"""
         now = self.__now()
         with self.__data.transaction() as transaction:
             reservation = transaction.repository("StorageReservation").get(key=RecordKey(reservation_id), select=_RESERVATION_SELECT)
@@ -1127,6 +1175,7 @@ class StorageAccountingRepository:
         *,
         idempotency_key: str,
     ) -> dict[str, object]:
+        """发布用量测量事实（带乐观锁冲突重试）。"""
         return self._retry(lambda: self._publish_once(
             identity, measurement, idempotency_key=idempotency_key,
         ))
@@ -1138,6 +1187,7 @@ class StorageAccountingRepository:
         *,
         idempotency_key: str,
     ) -> dict[str, object]:
+        """单次发布：在事务内提交用量测量。"""
         now = self.__now()
         with self.__data.transaction() as transaction:
             return self._publish_in_transaction(
@@ -1150,6 +1200,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _combined_quota_state(user_scope: _Scope, project_scope: _Scope) -> str:
+        """合并用户与项目作用域的配额状态（不完整优先，其次超额，否则正常）。"""
         states = {user_scope.quota_state, project_scope.quota_state}
         if "accounting_incomplete" in states:
             return "accounting_incomplete"
@@ -1159,6 +1210,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _same_measurement(current: RecordDTO, measurement: UsageMeasurement) -> bool:
+        """判断当前用量记录与测量事实在全部字段上完全一致。"""
         return (
             int(current.fields["logical_bytes"]) == measurement.logical_bytes
             and str(current.fields["physical_scope"]) == measurement.physical_scope
@@ -1185,6 +1237,7 @@ class StorageAccountingRepository:
         idempotency_key: str,
         now: datetime,
     ) -> dict[str, object]:
+        """在事务内发布用量：墓碑拦截、代次比较、分配抵扣、作用域增量与账本写入。"""
         tombstone = self._workspace_deleted_ledger(transaction, identity)
         if tombstone is not None:
             generation = int(tombstone.fields["generation"])
@@ -1331,6 +1384,7 @@ class StorageAccountingRepository:
         }
 
     def migrate_workspace_allocations(self, payload: object) -> dict[str, int]:
+        """迁移遗留工作区分配到计量核算（分页处理，返回迁移数）。"""
         if type(payload) is not dict or payload:
             raise ValidationError("工作区存储核算任务不接受参数")
         page = self.__data.repository("StorageAllocation").list(DataQuery(
@@ -1355,6 +1409,7 @@ class StorageAccountingRepository:
         return {"migrated": migrated}
 
     def _meter_legacy_volume(self, key: RecordKey) -> int:
+        """将单个遗留工作区卷转为计量核算：清零分配额度并按完整测量重算用量。"""
         with self.__data.transaction() as transaction:
             allocations = transaction.repository("StorageAllocation")
             row = allocations.get(key=key, select=_ALLOCATION_SELECT)
@@ -1408,6 +1463,7 @@ class StorageAccountingRepository:
             return 1
 
     def _summary_snapshot(self, transaction, identity: StorageIdentity) -> tuple:
+        """读取摘要快照：项目、用户/项目资源池、双作用域与当前用量。"""
         project = self._project_snapshot(transaction, identity)
         budget_source = project[1]
         if identity.owner_plugin_id not in _INTERNAL_STORAGE_OWNERS and identity.user_id != budget_source:
@@ -1424,7 +1480,9 @@ class StorageAccountingRepository:
         return project, user_pool, project_pool, user_scope, project_scope, usage
 
     def summary(self, identity: StorageIdentity) -> dict[str, object]:
+        """查询存储配额摘要：作用域、当前用量与新鲜度（带并发冲突重试）。"""
         def read():
+            """单次一致性读取：同事务双读比对检测并发变更。"""
             with self.__data.transaction() as transaction:
                 snapshot = self._summary_snapshot(transaction, identity)
                 # READ COMMITTED can change between statements. Comparing a second
@@ -1442,6 +1500,7 @@ class StorageAccountingRepository:
         return self._retry(read)
 
     def _find_scope(self, transaction, scope_key: str) -> _Scope | None:
+        """按作用域键查询配额作用域快照（不存在返回 None）。"""
         value = _one(transaction.repository("StorageQuotaScope"), DataQuery(
             filters=(DataFilter("scope_key", "eq", scope_key),),
             page_size=1,
@@ -1451,6 +1510,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _scope_summary(scope: _Scope | None) -> dict[str, object] | None:
+        """构造作用域摘要字典（已用/计费/剩余字节与 inode、配额状态）。"""
         if scope is None:
             return None
         used = scope.allocated_logical_bytes + scope.unallocated_logical_bytes
@@ -1476,6 +1536,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _usage_summary(usage: RecordDTO | None) -> dict[str, object] | None:
+        """构造当前用量摘要字典（无记录返回 None）。"""
         if usage is None:
             return None
         return {
@@ -1496,6 +1557,7 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _freshness(current: dict[str, object] | None, *, now: datetime) -> dict[str, object]:
+        """计算用量新鲜度状态（unknown/incomplete/stale/fresh）与年龄秒数。"""
         if current is None:
             return {
                 "state": "unknown",

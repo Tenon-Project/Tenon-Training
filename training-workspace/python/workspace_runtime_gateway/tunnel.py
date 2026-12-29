@@ -367,6 +367,7 @@ class ManagedTunnelStream:
             raise TunnelFlowControlError("tunnel frame size is invalid")
 
         async def wait() -> None:
+            """等待发送额度充足或流关闭，然后扣减本次帧字节。"""
             async with self._condition:
                 await self._condition.wait_for(
                     lambda: self._closed or self.send_credit >= size

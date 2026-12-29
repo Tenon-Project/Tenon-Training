@@ -1,3 +1,4 @@
+"""工作区存储治理仓储：查询候选治理任务并更新任务状态。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -17,12 +18,14 @@ from src.plugin_sdk.time import parse_datetime_value
 
 
 def _version(value: RecordDTO, field: str) -> int:
+    """校验并返回记录版本号（须为正整数）。"""
     if type(value.version) is not int or value.version < 1:
         raise ValueError(f"{field} version invalid")
     return value.version
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
+    """将 RecordDTO 转为字典（含 id 与版本），校验无关联字段。"""
     if type(value) is not RecordDTO or value.relations:
         raise ValueError("workspace storage governance response invalid")
     result = dict(value.fields)
@@ -32,9 +35,12 @@ def _record(value: RecordDTO) -> dict[str, object]:
 
 
 class WorkspaceStorageGovernanceRepository:
+    """工作区存储治理仓储：查询候选治理任务并更新任务状态。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """初始化仓储：校验并注入数据客户端。"""
         if type(data) is not DataClient:
             raise TypeError("data must be an exact DataClient")
         self.__data = data
@@ -42,6 +48,7 @@ class WorkspaceStorageGovernanceRepository:
     def candidates(
         self, *, now: datetime, limit: int
     ) -> tuple[dict[str, object], ...]:
+        """查询可处理的治理任务候选及其关联工作区。"""
         page = self.__data.repository("WorkspaceStorageGovernanceTask").list(
             DataQuery(
                 filters=(
@@ -89,6 +96,7 @@ class WorkspaceStorageGovernanceRepository:
 
     @staticmethod
     def _under_recovery_limits(data, workspace, now):
+        """判断受限会话能否安全释放原卷（按最新计量校验恢复限额）。"""
         target = workspace.get("desired_disk_bytes")
         logical = workspace.get("storage_logical_bytes")
         inodes = workspace.get("storage_inodes")
@@ -124,6 +132,7 @@ class WorkspaceStorageGovernanceRepository:
 
     @staticmethod
     def _probe_identity(tx, workspace):
+        """推导恢复探测身份：校验工作区、绑定、启动操作与预留一致。"""
         workspace_id = workspace["id"]
         if (workspace.get("state") not in {"running", "idle"}
                 or workspace.get("desired_state") != "running"
@@ -165,13 +174,13 @@ class WorkspaceStorageGovernanceRepository:
                 "generation": generation}
 
     def recovery_probe_identity(self, *, workspace_id: str) -> dict[str, object] | None:
-        """Only a committed active recovery start can schedule a targeted probe."""
+        """只有已提交的活跃恢复启动才能安排定向探测。"""
         with self.__data.transaction() as tx:
             row = tx.repository("Workspace").get(key=RecordKey(workspace_id))
             return None if row is None else self._probe_identity(tx, _record(row))
 
     def ready_recovery_for(self, *, probe: dict[str, object], now: datetime) -> dict[str, object] | None:
-        """Check exact trigger lineage and committed sample, then the same periodic limits."""
+        """校验精确触发血缘与已提交样本，再执行相同的周期限额判断。"""
         workspace_id = str(probe["workspace_id"])
         with self.__data.transaction() as tx:
             record = tx.repository("Workspace").get(key=RecordKey(workspace_id))
@@ -203,6 +212,7 @@ class WorkspaceStorageGovernanceRepository:
     def mark_notified(
         self, *, task_id: str, expected_version: int, now: datetime
     ) -> dict[str, object]:
+        """将任务标记为已通知并推迟下次可用时间。"""
         return self._update(
             task_id=task_id,
             expected_version=expected_version,
@@ -217,6 +227,7 @@ class WorkspaceStorageGovernanceRepository:
     def mark_stopping(
         self, *, task_id: str, expected_version: int, now: datetime
     ) -> dict[str, object]:
+        """将任务标记为停止中并记录停止请求时间。"""
         return self._update(
             task_id=task_id,
             expected_version=expected_version,
@@ -230,6 +241,7 @@ class WorkspaceStorageGovernanceRepository:
     def mark_resolved(
         self, *, task_id: str, expected_version: int, now: datetime
     ) -> dict[str, object]:
+        """将任务标记为已解决并记录解决时间。"""
         return self._update(
             task_id=task_id,
             expected_version=expected_version,
@@ -249,6 +261,7 @@ class WorkspaceStorageGovernanceRepository:
         now: datetime,
         error: str,
     ) -> dict[str, object]:
+        """将任务标记为失败，递增尝试数并按指数退避安排重试。"""
         if type(attempts) is not int or attempts < 0:
             raise ValueError("storage governance attempts invalid")
         delay = min(3600, 2 ** min(attempts + 1, 10))
@@ -270,6 +283,7 @@ class WorkspaceStorageGovernanceRepository:
         expected_version: int,
         changes: dict[str, object],
     ) -> dict[str, object]:
+        """以乐观锁更新任务（校验版本一致后写入变更）。"""
         with self.__data.transaction() as transaction:
             repository = transaction.repository("WorkspaceStorageGovernanceTask")
             task = repository.get(key=RecordKey(task_id))

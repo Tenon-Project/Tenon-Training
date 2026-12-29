@@ -36,6 +36,7 @@ class ProjectAuthorizationRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data):
+        """初始化仓储：注入数据 API。"""
         self.__data = data
 
     def _repository(self, name: str):

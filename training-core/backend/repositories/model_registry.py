@@ -147,6 +147,7 @@ class RegisteredModelVersionRecord:
         if not isinstance(fields["lineage_json"], dict):
             raise ValueError("RegisteredModelVersion lineage 无效")
         def nullable(name: str) -> str | None:
+            """读取可空字段并转为字符串（空值返回 None）。"""
             return str(fields[name]) if fields[name] else None
 
         return cls(
@@ -300,6 +301,7 @@ class ModelRegistryRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """初始化仓储：注入数据 API。"""
         self.__data = data
 
     def model(self, model_id: str, project_id: str | None = None):

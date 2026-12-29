@@ -325,6 +325,7 @@ def _resolve_process_argv(
     """
     command = shlex.split(str(entrypoint or ''))
     def resolve(token: str) -> str:
+        """把参数中的数据集引用占位符解析为容器内路径。"""
         return _resolve_dataset_argument(
             token, dataset_version_ids,
             lambda version_id, suffix: f"{DATASET_CONTAINER_PATH}/{version_id}{suffix}",
@@ -470,6 +471,7 @@ def _build_mounts(job) -> Tuple[Tuple[str, str], ...]:
 
 
 def _container_name(job_id: str) -> str:
+    """由任务 id 生成 Docker 容器名（净化字符并截断到 63 位上限）。"""
     # docker 容器名只允许 [a-zA-Z0-9][a-zA-Z0-9_.-]*；job_id 来自 uuid，受控但
     # 加固一道 sanitize 以防意外。
     sanitized = sanitize_workspace_id(job_id)

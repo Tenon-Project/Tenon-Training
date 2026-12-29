@@ -41,6 +41,7 @@ def reconcile_code_snapshots(payload: dict[str, object] | None = None) -> dict[s
     result = {'claimed': 0, 'enqueued': 0, 'failed': 0}
 
     def enqueue(current: CodeSnapshotRecord) -> None:
+        """认领单条代码镜像恢复记录并投递物化任务（幂等键去重）。"""
         result['claimed'] += 1
         try:
             plugin.host_enqueue_task('default', CODE_SNAPSHOT_MATERIALIZE_TASK_TYPE,

@@ -1,3 +1,4 @@
+"""工作区运行时事件服务：处理运行时 Agent 上报的活动、卷用量与动作事件。"""
 from __future__ import annotations
 
 import json
@@ -152,6 +153,7 @@ _MAX_ACTIVITY_COUNT = 1_000_000
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验并返回规范 UUID 字符串，非法或非规范时抛异常。"""
     if not isinstance(value, str):
         raise WorkspaceValidationError(f"{field} must be a UUID")
     try:
@@ -164,18 +166,21 @@ def _uuid(value: object, field: str) -> str:
 
 
 def _positive_integer(value: object, field: str) -> int:
+    """校验并返回正整数（排除 bool）。"""
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise WorkspaceValidationError(f"{field} must be positive")
     return value
 
 
 def _nonnegative_integer(value: object, field: str) -> int:
+    """校验并返回非负整数（排除 bool）。"""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise WorkspaceValidationError(f"{field} must be nonnegative")
     return value
 
 
 def _instant(value: object, field: str) -> datetime:
+    """解析 RFC3339 UTC 时间戳（须以 Z 结尾）。"""
     if not isinstance(value, str) or not value.endswith("Z"):
         raise WorkspaceValidationError(f"{field} must be an RFC3339 UTC timestamp")
     try:
@@ -188,6 +193,7 @@ def _instant(value: object, field: str) -> datetime:
 
 
 def _lease_instant(value: object) -> datetime:
+    """解析租约时间字段为 UTC datetime，无效时抛协议异常。"""
     if not isinstance(value, str) or not value:
         raise WorkspaceProtocolError("Runtime lease expiry is invalid")
     parsed = parse_datetime_value(value)
@@ -197,12 +203,14 @@ def _lease_instant(value: object) -> datetime:
 
 
 def _comparison_clock(value: datetime) -> datetime:
+    """将时钟值规范化为 UTC 带时区 datetime 用于比较。"""
     if not isinstance(value, datetime):
         raise WorkspaceProtocolError("runtime event clock returned an invalid value")
     return ensure_aware_datetime(value).astimezone(timezone.utc)
 
 
 def _activity_status(value: object) -> dict[str, object]:
+    """校验并规范化活动状态字段（脏状态与各项计数一致）。"""
     if not isinstance(value, Mapping) or set(value) != _ACTIVITY_STATUS_FIELDS:
         raise WorkspaceValidationError("runtime activity status fields are invalid")
     status = dict(value)
@@ -232,6 +240,8 @@ def _activity_status(value: object) -> dict[str, object]:
 
 
 class WorkspaceRuntimeEventService:
+    """工作区运行时事件服务：处理运行时 Agent 上报的活动、卷用量与动作事件。"""
+
     def __init__(
         self,
         repository: WorkspaceRuntimeEventRepository,
@@ -256,6 +266,7 @@ class WorkspaceRuntimeEventService:
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         storage_accounting: WorkspaceStorageAccountingService | None = None,
     ) -> None:
+        """初始化服务：校验并注入仓储、租约解析器与各回调。"""
         if not callable(resolve_runtime_lease) or not callable(
             resolve_runtime_usage_lease
         ):
@@ -290,6 +301,7 @@ class WorkspaceRuntimeEventService:
         self._storage_accounting = storage_accounting
 
     def handle(self, value: object) -> dict[str, object]:
+        """处理单个运行时事件：校验截止时间与租约后按事件类型分派。"""
         event = self._event(value)
         current_raw = self._clock()
         current = _comparison_clock(current_raw)
@@ -318,6 +330,7 @@ class WorkspaceRuntimeEventService:
         return self._action(event)
 
     def _event(self, value: object) -> dict[str, object]:
+        """校验并规范化运行时事件字段。"""
         if not isinstance(value, Mapping) or set(value) != _EVENT_FIELDS:
             raise WorkspaceValidationError("runtime event fields are invalid")
         event = dict(value)
@@ -366,6 +379,7 @@ class WorkspaceRuntimeEventService:
         current: datetime,
         lease: Mapping[str, object],
     ) -> dict[str, object]:
+        """处理卷用量事件：校验字段与租约区间，记录用量并可能派发恢复测量。"""
         payload = event["payload"]
         if not isinstance(payload, Mapping) or set(payload) != _VOLUME_USAGE_FIELDS:
             raise WorkspaceValidationError("runtime volume usage fields are invalid")
@@ -423,6 +437,7 @@ class WorkspaceRuntimeEventService:
         }
 
     def _usage_lease(self, workspace_id: str, lease_id: str) -> dict[str, object]:
+        """解析并校验用量租约（身份、状态与时间区间）。"""
         try:
             value = self._resolve_runtime_usage_lease(workspace_id, lease_id)
         except (PluginError, TypeError, ValueError) as error:
@@ -452,6 +467,7 @@ class WorkspaceRuntimeEventService:
         return lease
 
     def _action(self, event: Mapping[str, object]) -> dict[str, object]:
+        """分派动作事件：按动作名路由到对应处理器或训练提交。"""
         action = event["payload"]
         if not isinstance(action, Mapping):
             raise WorkspaceValidationError("runtime action is invalid")
@@ -522,6 +538,7 @@ class WorkspaceRuntimeEventService:
         return self._submit_training(submitted)
 
     def _runtime_context(self, event: Mapping[str, object]) -> dict[str, object]:
+        """读取运行时上下文（actor、项目与存储状态）。"""
         try:
             return self._repository.runtime_context(event=event)
         except (LookupError, PluginError, TypeError, ValueError) as error:
@@ -532,6 +549,7 @@ class WorkspaceRuntimeEventService:
         event: Mapping[str, object],
         value: Mapping[str, object],
     ) -> dict[str, object]:
+        """准备代码快照上传：校验字段与存储配额，返回预签名上传 URL。"""
         if self._prepare_code_upload is None:
             raise WorkspaceProtocolError("code upload preparation is unavailable")
         if set(value) != _PREPARE_UPLOAD_FIELDS:
@@ -623,6 +641,7 @@ class WorkspaceRuntimeEventService:
         event: Mapping[str, object],
         value: Mapping[str, object],
     ) -> dict[str, object]:
+        """完成代码快照上传并校验快照响应身份。"""
         if self._complete_code_upload is None:
             raise WorkspaceProtocolError("code upload completion is unavailable")
         if set(value) != _COMPLETE_UPLOAD_FIELDS:
@@ -658,6 +677,7 @@ class WorkspaceRuntimeEventService:
         return {"snapshot_id": snapshot_id, "status": snapshot["status"]}
 
     def _lease(self, workspace_id: str) -> dict[str, object]:
+        """解析并校验运行时租约（身份、active 状态与字段）。"""
         try:
             raw = self._resolve_runtime_lease(workspace_id)
         except Exception as exc:
@@ -685,6 +705,7 @@ class WorkspaceRuntimeEventService:
         event: Mapping[str, object],
         current: datetime,
     ) -> dict[str, object]:
+        """处理活动事件：校验字段与时间窗，记录活动状态。"""
         payload = event["payload"]
         if not isinstance(payload, Mapping) or set(payload) not in {
             _ACTIVITY_FIELDS,
@@ -713,6 +734,7 @@ class WorkspaceRuntimeEventService:
         self,
         event: Mapping[str, object],
     ) -> dict[str, object]:
+        """提交训练任务：校验脏状态与快照，创建提交任务并派发。"""
         if self._dispatch_training_submission is None:
             raise WorkspaceProtocolError("training submission dispatcher is unavailable")
         payload = event["payload"]
@@ -759,6 +781,7 @@ class WorkspaceRuntimeEventService:
 
     @staticmethod
     def _submission_options(value: object) -> dict[str, object]:
+        """校验并规范化训练提交选项（字段集、UUID、名称、优先级与大小）。"""
         if not isinstance(value, Mapping) or set(value) != _OPTION_FIELDS:
             raise WorkspaceValidationError("training options fields are invalid")
         options = dict(value)
@@ -800,6 +823,7 @@ class WorkspaceRuntimeEventService:
 
     @staticmethod
     def _repository_state(value: object) -> tuple[str, bool]:
+        """校验 Git 脏汇总，返回 (commit, 是否干净且已推送)。"""
         if not isinstance(value, Mapping):
             raise WorkspaceValidationError("Git dirty summary is invalid")
         fields = set(value)

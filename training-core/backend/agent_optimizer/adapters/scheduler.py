@@ -31,7 +31,9 @@ ADMIN_PERMISSION = 'training.scheduler.admin'
 class SchedulerPermissionChecker(Protocol):
     """调度器管理写操作所需的宿主权限校验能力。"""
 
-    def host_check_user_permission(self, user_id: int, permission_code: str) -> bool: ...
+    def host_check_user_permission(self, user_id: int, permission_code: str) -> bool:
+        """校验宿主侧用户是否持有指定权限码。"""
+        ...
 
 
 def _jsonable(value: object) -> object:

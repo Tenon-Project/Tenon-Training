@@ -1,3 +1,4 @@
+"""工作区存储治理服务：周期扫描超额任务、发送通知、请求系统停止并驱动恢复就绪。"""
 from __future__ import annotations
 
 import json
@@ -12,6 +13,8 @@ from .lifecycle import WorkspaceConflict, WorkspaceLifecycleService
 
 
 class WorkspaceStorageGovernanceService:
+    """工作区存储治理服务：扫描超额任务、通知属主、请求系统停止并处理恢复就绪工作区。"""
+
     def __init__(
         self,
         repository: WorkspaceStorageGovernanceRepository,
@@ -21,6 +24,7 @@ class WorkspaceStorageGovernanceService:
         write_audit: Callable[[int, str], object],
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
+        """初始化存储治理服务：校验并注入仓储、生命周期、通知、审计与时钟依赖。"""
         if type(repository) is not WorkspaceStorageGovernanceRepository:
             raise TypeError("repository must be WorkspaceStorageGovernanceRepository")
         if type(lifecycle) is not WorkspaceLifecycleService:
@@ -34,6 +38,17 @@ class WorkspaceStorageGovernanceService:
         self._now = now
 
     def run(self, *, limit: int = 100) -> dict[str, int]:
+        """执行一轮存储治理：标记已解决任务、发送超额通知、对超额工作区请求系统停止。
+
+        Args:
+            limit: 单轮处理的候选数量上限（1 到 500）。
+
+        Returns:
+            含 notified/stopping/resolved/failed 计数的字典。
+
+        Raises:
+            ValueError: limit 非法或任务/工作区结构无效。
+        """
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("storage governance limit invalid")
         now = self._clock()
@@ -112,7 +127,7 @@ class WorkspaceStorageGovernanceService:
         }
 
     def run_recovery_probe(self, *, probe: dict[str, object], resolve_runtime_lease) -> dict[str, int]:
-        """Never scan other workspaces or act on a replaced lease or newer generation."""
+        """绝不扫描其他工作区，也不对已被替换的租约或更新的代次采取行动。"""
         from src.plugin_sdk.errors import PluginError
         now = self._clock()
         workspace = self._repository.ready_recovery_for(probe=probe, now=now)
@@ -137,6 +152,7 @@ class WorkspaceStorageGovernanceService:
         return {"stopping": 1}
 
     def _request_recovery_stop(self, workspace):
+        """为恢复就绪的工作区请求系统停止（幂等键含版本号）。"""
         version = int(workspace["version"])
         self._lifecycle.request_system_stop(
             workspace_id=str(workspace["id"]), project_id=str(workspace["project_id"]),
@@ -148,6 +164,7 @@ class WorkspaceStorageGovernanceService:
     def _notify(
         self, task: Mapping[str, object], workspace: Mapping[str, object]
     ) -> None:
+        """向任务属主发送超额通知并写入审计记录。"""
         task_id = str(task["id"])
         owner_user_id = int(task["owner_user_id"])
         dimensions = task.get("reason_dimensions_json")
@@ -177,6 +194,7 @@ class WorkspaceStorageGovernanceService:
         )
 
     def _clock(self) -> datetime:
+        """读取时钟并规范化为 UTC 带时区 datetime。"""
         value = self._now()
         if not isinstance(value, datetime):
             raise ValueError("storage governance clock invalid")

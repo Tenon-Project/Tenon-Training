@@ -202,6 +202,7 @@ def grid_all(space: dict[str, HparamSpec]) -> list[dict[str, Any]]:
         raise ValidationError(f'网格搜索组合数 {total} 超过上限 {MAX_GRID_TOTAL}')
     result: list[dict[str, Any]] = []
     def _recurse(idx: int, current: dict[str, Any]) -> None:
+        """递归构造网格组合：按轴逐维赋值，到达末尾时记录当前组合。"""
         if idx == len(names):
             result.append(dict(current))
             return

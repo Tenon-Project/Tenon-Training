@@ -1,3 +1,4 @@
+"""工作区生命周期服务：编排工作区的创建、启动、停止与删除操作，并联动中央存储台账。"""
 from __future__ import annotations
 
 import uuid
@@ -13,6 +14,7 @@ from ..exceptions import WorkspaceStorageQuotaExceeded, WorkspaceStorageQuotaUnc
 
 
 class WorkspaceConflict(ValueError):
+    """工作区操作冲突或参数非法异常。"""
     pass
 
 
@@ -60,12 +62,14 @@ _CREATE_FIELDS = {
 
 
 def _positive_limit(value: object, field: str) -> int:
+    """校验限额为 1 到 1000 之间的整数，否则抛出冲突异常。"""
     if type(value) is not int or not 1 <= value <= 1000:
         raise WorkspaceConflict(f"{field} must be between 1 and 1000")
     return value
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验值为规范化的 UUID 字符串，否则抛出冲突异常。"""
     if type(value) is not str:
         raise WorkspaceConflict(f"{field} must be a UUID")
     try:
@@ -78,6 +82,7 @@ def _uuid(value: object, field: str) -> str:
 
 
 def _utc_aware(value: datetime) -> datetime:
+    """将时间转换为带时区的 UTC 时间。"""
     return ensure_aware_datetime(value).astimezone(timezone.utc)
 
 
@@ -88,6 +93,7 @@ def _request_fields(
     operation_id: str,
     idempotency_key: str,
 ) -> None:
+    """校验生命周期操作请求的公共字段（操作者、版本、操作 id、幂等键）。"""
     if type(actor_user_id) is not int or actor_user_id < 1:
         raise WorkspaceConflict("actor_user_id is invalid")
     if type(expected_version) is not int or expected_version < 1:
@@ -98,6 +104,8 @@ def _request_fields(
 
 
 class WorkspaceLifecycleService:
+    """工作区生命周期服务：编排创建、启动、停止、删除及其存储核算与操作派发。"""
+
     def __init__(
         self,
         repository: WorkspaceLifecycleRepository,
@@ -108,6 +116,7 @@ class WorkspaceLifecycleService:
         clock: Callable[[], datetime] | None = None,
         storage_accounting: WorkspaceStorageAccountingService | None = None,
     ) -> None:
+        """初始化生命周期服务：校验仓储、限额、时钟与存储核算依赖。"""
         if type(repository) is not WorkspaceLifecycleRepository:
             raise TypeError("repository 必须是精确 WorkspaceLifecycleRepository")
         self._repository = repository
@@ -130,9 +139,11 @@ class WorkspaceLifecycleService:
 
     @property
     def running_workspace_limit(self) -> int:
+        """返回单用户可同时运行的工作区上限。"""
         return self._max_running_workspaces_per_user
 
     def _now(self) -> datetime:
+        """返回当前 UTC 时间（经时钟回调并校验）。"""
         value = self._clock()
         if not isinstance(value, datetime):
             raise WorkspaceConflict("clock is invalid")
@@ -140,6 +151,7 @@ class WorkspaceLifecycleService:
 
     @staticmethod
     def _translate(call: Callable[[], dict[str, object]]) -> dict[str, object]:
+        """执行仓储调用，将插件错误与类型错误翻译为工作区冲突异常。"""
         try:
             return call()
         except WorkspaceConflict:
@@ -150,6 +162,7 @@ class WorkspaceLifecycleService:
             raise WorkspaceConflict(str(error)) from error
 
     def _dispatch(self, result: dict[str, object]) -> None:
+        """若结果要求派发，则向操作派发回调提交操作负载。"""
         dispatch_required = result.pop("_dispatch_required", False)
         if dispatch_required is not True or self._dispatch_operation is None:
             return
@@ -168,6 +181,7 @@ class WorkspaceLifecycleService:
         self._dispatch_operation(payload)
 
     def create(self, value: object) -> dict[str, object]:
+        """创建工作区：校验字段、预留并绑定中央存储台账，失败时标记操作失败。"""
         accepted_fields = _CREATE_FIELDS - {"idle_timeout_seconds", "repository_source", "repository_default_branch"}
         if (
             not isinstance(value, Mapping)
@@ -340,6 +354,7 @@ class WorkspaceLifecycleService:
         storage_backend_verified_at: int | None = None,
         stop_intent: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
+        """构造并请求一次生命周期操作（启动/停止/删除），含环境校验与停止意图重试。"""
         workspace_id = _uuid(workspace_id, "workspace_id")
         project_id = _uuid(project_id, "project_id")
         if (type(storage_recovery) is not bool or (environment_revision is None) != (desired_disk_bytes is None)
@@ -369,6 +384,7 @@ class WorkspaceLifecycleService:
         if stop_intent is not None and (kind != 'stop' or system_reason):
             raise WorkspaceStopIntentStale()
         def request_once():
+            """调用仓储提交单次操作请求。"""
             return self._repository.request_operation(
             kind=kind,
             target_state=target_state,
@@ -392,6 +408,7 @@ class WorkspaceLifecycleService:
             **({'stop_intent': stop_intent} if stop_intent is not None else {}),
             )
         def request_with_fence():
+            """对停止意图请求做最多三次冲突重试，超限则报停止意图失效。"""
             for attempt in range(3):
                 try:
                     return request_once()
@@ -406,16 +423,19 @@ class WorkspaceLifecycleService:
         return result
 
     def request_start(self, **kwargs) -> dict[str, object]:
+        """请求启动工作区（目标状态 queued，期望状态 running）。"""
         return self._request_operation(
             kind="start", target_state="queued", desired_state="running", **kwargs
         )
 
     def request_stop(self, **kwargs) -> dict[str, object]:
+        """请求停止工作区（目标状态 stopping，期望状态 stopped）。"""
         return self._request_operation(
             kind="stop", target_state="stopping", desired_state="stopped", **kwargs
         )
 
     def request_delete(self, **kwargs) -> dict[str, object]:
+        """请求删除工作区（目标状态 deleting，期望状态 deleted）。"""
         return self._request_operation(
             kind="delete", target_state="deleting", desired_state="deleted", **kwargs
         )
@@ -431,6 +451,7 @@ class WorkspaceLifecycleService:
         reason: str,
         code_access_version: int | None = None,
     ) -> dict[str, object]:
+        """以系统身份（actor=0）按指定原因请求停止工作区。"""
         return self._request_operation(
             kind="stop",
             target_state="stopping",
@@ -449,6 +470,7 @@ class WorkspaceLifecycleService:
     def begin_operation(
         self, *, operation_id: str, workspace_id: str, expected_version: int
     ) -> dict[str, object]:
+        """将操作标记为开始执行（校验版本并写入当前时间）。"""
         operation_id = _uuid(operation_id, "operation_id")
         workspace_id = _uuid(workspace_id, "workspace_id")
         if type(expected_version) is not int or expected_version < 1:
@@ -469,6 +491,7 @@ class WorkspaceLifecycleService:
         expected_version: int,
         result: object,
     ) -> dict[str, object]:
+        """校验操作结果字段并以目标状态完成操作。"""
         operation_id = _uuid(operation_id, "operation_id")
         workspace_id = _uuid(workspace_id, "workspace_id")
         if type(expected_version) is not int or expected_version < 1:
@@ -493,20 +516,25 @@ class WorkspaceLifecycleService:
         ))
 
     def complete_create(self, **kwargs) -> dict[str, object]:
+        """以 create 类型完成操作。"""
         return self._complete_operation(kind="create", **kwargs)
 
     def complete_start(self, **kwargs) -> dict[str, object]:
+        """以 start 类型完成操作。"""
         return self._complete_operation(kind="start", **kwargs)
 
     def complete_stop(self, **kwargs) -> dict[str, object]:
+        """以 stop 类型完成操作。"""
         return self._complete_operation(kind="stop", **kwargs)
 
     def complete_delete(self, **kwargs) -> dict[str, object]:
+        """以 delete 类型完成操作。"""
         return self._complete_operation(kind="delete", **kwargs)
 
     def reject_save_blocked_stop(
         self, *, operation_id: str, workspace_id: str, checkpoint: Mapping[str, object]
     ) -> dict[str, object]:
+        """拒绝被存档阻塞的停止操作并记录检查点。"""
         operation_id = _uuid(operation_id, "operation_id")
         workspace_id = _uuid(workspace_id, "workspace_id")
         return self._translate(lambda: self._repository.reject_save_blocked_stop(
@@ -524,6 +552,7 @@ class WorkspaceLifecycleService:
         storage_reservation_id: object = None,
         error_details: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
+        """将操作标记为失败，校验错误码与信息并可选记录运行失败详情。"""
         operation_id = _uuid(operation_id, "operation_id")
         workspace_id = _uuid(workspace_id, "workspace_id")
         if type(error_code) is not str or not 1 <= len(error_code) <= 64:

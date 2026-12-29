@@ -1,7 +1,7 @@
-"""Builder-only HTTPS CONNECT egress for vetted vendor package hosts.
+"""仅构建期使用的 HTTPS CONNECT 出口：只为经过审查的供应商包主机放行。
 
-Run on a dedicated dual-homed proxy, bound only to its internal execution IP.
-The BuildKit worker has no direct external/production network route.
+运行在专用双网卡代理上，只绑定其内部执行 IP。
+BuildKit worker 没有直达外部/生产网络的路由。
 """
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ _BYTES_PER_SECOND = 4 * 1024 * 1024
 
 
 def public_address(address: str) -> bool:
+    """判断 IP 是否为合法公网地址（排除私网、组播、保留、环回与链路本地等）。"""
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
@@ -52,9 +53,9 @@ def public_address(address: str) -> bool:
 
 
 async def resolve_public(host: str, port: int, resolver=None) -> tuple[tuple[int, str], ...]:
-    """Reject mixed or non-public answers and pin numeric addresses.
+    """拒绝混合或非公网的解析结果，并固定为数字地址。
 
-    Never resolve the hostname again at connection time (DNS rebinding).
+    连接时绝不再次解析主机名（防 DNS 重绑定）。
     """
     if host not in VENDOR_HOSTS | SCANNER_HOSTS or port != 443:
         raise EgressRejected("package destination is outside policy")
@@ -79,6 +80,7 @@ async def resolve_public(host: str, port: int, resolver=None) -> tuple[tuple[int
 
 
 def package_policy(hosts: frozenset[str], profile: str = "packages") -> EgressPolicy:
+    """按运维配置的主机集构造出口策略（须为对应供应商白名单的精确子集）。"""
     allowed = {"packages": VENDOR_HOSTS, "scanner": SCANNER_HOSTS}.get(profile, frozenset())
     if not hosts or not hosts <= allowed:
         raise ValueError("operator package hosts must be an exact vendor subset")
@@ -86,6 +88,7 @@ def package_policy(hosts: frozenset[str], profile: str = "packages") -> EgressPo
 
 
 def parse_package_connect(request: bytes, policy: EgressPolicy):
+    """规范化 CONNECT 请求行的 HTTP/1.0 版本后交由严格解析器处理。"""
     # Python 3.11 CONNECT clients legitimately use HTTP/1.0. Normalize only
     # that exact request-line version before the existing strict parser.
     line, sep, rest = request.partition(b"\r\n")
@@ -95,12 +98,16 @@ def parse_package_connect(request: bytes, policy: EgressPolicy):
 
 
 class PackageProxy:
+    """包出口代理：为白名单供应商包主机处理 HTTPS CONNECT 隧道。"""
+
     def __init__(self, policy: EgressPolicy):
+        """初始化代理：注入出口策略并初始化连接计数与锁。"""
         self.policy = policy
         self.active = 0
         self.lock = asyncio.Lock()
 
     async def _connect(self, candidates: tuple[tuple[int, str], ...]):
+        """按解析出的数字地址依次尝试连接目标主机的 443 端口。"""
         for family, address in candidates[:4]:
             try:
                 return await asyncio.wait_for(
@@ -112,12 +119,14 @@ class PackageProxy:
 
     @staticmethod
     async def _pump(reader, writer):
+        """单向限速转发数据块，直到对端关闭或超时。"""
         while chunk := await asyncio.wait_for(reader.read(64 * 1024), 120):
             writer.write(chunk)
             await writer.drain()
             await asyncio.sleep(len(chunk) / _BYTES_PER_SECOND)
 
     async def handle(self, reader, writer):
+        """处理一次代理连接：解析 CONNECT、建隧道、校验 TLS SNI 并双向限速转发。"""
         upstream = None
         admitted = False
         tunnel = False
@@ -170,6 +179,7 @@ class PackageProxy:
 
 
 async def main():
+    """入口：读取环境变量绑定代理地址并启动 CONNECT 代理服务。"""
     hosts = frozenset(os.environ.get("WORKSPACE_PACKAGE_PROXY_HOSTS", "").split(","))
     bind = ipaddress.ip_address(os.environ["WORKSPACE_PACKAGE_PROXY_BIND"])
     if not bind.is_private or bind.is_loopback or bind.is_link_local or bind.is_unspecified:

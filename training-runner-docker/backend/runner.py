@@ -54,6 +54,7 @@ class TrainingRunnerDocker(PluginService):
     description = "Docker 容器训练任务启动器。"
 
     def on_load(self):
+        """插件加载钩子：注册 monitor tick、cleanup 与制品回收 worker handler。"""
         # 注册 monitor tick 的 worker handler。
         # 这里用闭包 shim：monitor_tick_handler 模块会导入带 dataclass 的子模块，
         # 必须等 sandbox 解除 dataclass 装饰拦截之后再加载。

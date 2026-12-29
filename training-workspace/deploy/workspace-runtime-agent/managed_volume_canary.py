@@ -1,3 +1,4 @@
+"""受管卷金丝雀检测：在隔离容器中验证 Docker 命名卷的标签、布局、持久化、用量、重挂载、崩溃恢复与清理。"""
 from __future__ import annotations
 
 import argparse
@@ -46,11 +47,13 @@ _GEOMETRY = ManagedVolumeGeometry(
 
 
 class ManagedVolumeCanaryError(RuntimeError):
+    """受管卷金丝雀检测失败时抛出。"""
     pass
 
 
 @lru_cache(maxsize=1)
 def _docker_executable() -> str:
+    """定位并校验 Docker 可执行文件的绝对路径（结果缓存）。"""
     candidate = shutil.which("docker")
     if candidate is None:
         raise ManagedVolumeCanaryError("Docker executable is unavailable")
@@ -62,12 +65,14 @@ def _docker_executable() -> str:
 
 @dataclass(frozen=True, slots=True)
 class CanaryIds:
+    """金丝雀身份集合：维护、工作区与卷的 UUID。"""
     maintenance_id: str
     workspace_id: str
     volume_id: str
 
     @classmethod
     def create(cls, maintenance_id: UUID | None = None) -> CanaryIds:
+        """由给定或新生成的维护 id 派生一套金丝雀身份。"""
         owner = maintenance_id or uuid4()
         return cls(
             maintenance_id=str(owner),
@@ -76,9 +81,11 @@ class CanaryIds:
         )
 
     def uuid_factory(self):
+        """返回只允许产出一次固定卷 id 的 UUID 工厂。"""
         yielded = False
 
         def create() -> UUID:
+            """首次调用产出固定卷 UUID，再次调用抛异常。"""
             nonlocal yielded
             if yielded:
                 raise ManagedVolumeCanaryError("canary allocated an unexpected volume")
@@ -89,6 +96,7 @@ class CanaryIds:
 
 
 def _docker(argv: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
+    """校验并执行 Docker 命令，限制参数合法性、超时与输出大小。"""
     if (
         not argv
         or argv[0] != _docker_executable()
@@ -127,6 +135,7 @@ def _run_volume(
     command: str,
     read_only: bool,
 ) -> None:
+    """在挂载指定卷的无网络隔离容器中执行一次探测命令。"""
     mount = f"type=volume,src={volume_name},dst=/workspace,volume-nocopy"
     if read_only:
         mount += ",readonly"
@@ -155,6 +164,7 @@ def run_canary(
     *,
     ids: CanaryIds | None = None,
 ) -> dict[str, object]:
+    """执行受管卷金丝雀全流程检测并返回各项验证结果。"""
     if (
         not data_root.is_absolute()
         or data_root.is_symlink()
@@ -279,6 +289,7 @@ def run_canary(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """命令行入口：解析参数、运行金丝雀检测并以 JSON 输出结果。"""
     parser = argparse.ArgumentParser(description="Probe Workspace Docker named volumes")
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--image", required=True)

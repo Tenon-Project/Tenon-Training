@@ -1,3 +1,4 @@
+"""工作区维护服务：周期清理过期意图、回收恢复点、对账运行时绑定并请求逾期停止。"""
 from __future__ import annotations
 
 import uuid
@@ -13,6 +14,8 @@ from .lifecycle import WorkspaceConflict, WorkspaceLifecycleService
 
 
 class WorkspaceMaintenanceService:
+    """工作区维护服务：清理失败意图、回收恢复点、对账运行时绑定与请求逾期停止。"""
+
     def __init__(
         self,
         repository: WorkspaceMaintenanceRepository,
@@ -26,6 +29,7 @@ class WorkspaceMaintenanceService:
         resolve_runtime_absence: Callable[[str], object] | None = None,
         delete_recovery_point: Callable[[dict[str, object]], object] | None = None,
     ) -> None:
+        """初始化维护服务：校验并注入仓储、生命周期与各派发/解析回调。"""
         if type(repository) is not WorkspaceMaintenanceRepository:
             raise TypeError("repository must be WorkspaceMaintenanceRepository")
         if type(lifecycle) is not WorkspaceLifecycleService:
@@ -58,6 +62,23 @@ class WorkspaceMaintenanceService:
         recovery_keep_versions: int = 3,
         limit: int = 100,
     ) -> dict[str, int]:
+        """执行一轮维护：校验时间窗与限额，清理意图、回收恢复点、对账绑定并请求停止。
+
+        Args:
+            now: 当前时间（须为带时区 datetime）。
+            idle_grace_seconds: 空闲宽限秒数（30 到 3600）。
+            dormant_after_seconds: 休眠判定的秒数阈值。
+            expire_after_seconds: 过期判定的秒数阈值（须大于休眠阈值）。
+            recovery_retention_seconds: 恢复点保留秒数。
+            recovery_keep_versions: 每个工作区保留的恢复点版本数。
+            limit: 单轮处理的候选数量上限（1 到 1000）。
+
+        Returns:
+            含各类计数（归一化、对账、入队、删除等）的字典。
+
+        Raises:
+            ValueError: 时间窗或限额参数非法。
+        """
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be a timezone-aware datetime")
         now = now.astimezone(timezone.utc)
@@ -80,6 +101,7 @@ class WorkspaceMaintenanceService:
             enqueue: Callable[[dict[str, object]], None],
             tasks: tuple[dict[str, object], ...],
         ) -> int:
+            """批量派发任务，记录首个派发错误并返回任务数。"""
             nonlocal dispatch_error
             for task in tasks:
                 try:
@@ -176,6 +198,7 @@ class WorkspaceMaintenanceService:
     def _cleanup_recovery_points(
         self, *, now: datetime, cutoff: datetime, keep_versions: int, limit: int
     ) -> tuple[int, int]:
+        """清理过期恢复点：暂存、调用删除回调并落库结果，返回 (成功, 失败) 数。"""
         if self._delete_recovery_point is None or limit <= 0:
             return 0, 0
         deleted = failed = 0
@@ -214,6 +237,7 @@ class WorkspaceMaintenanceService:
         return deleted, failed
 
     def _reconcile_runtime_bindings(self, *, now: datetime, limit: int) -> int:
+        """对账运行时绑定：解析运行时缺席并释放失活绑定，返回对账数。"""
         if self._resolve_runtime_absence is None or limit <= 0:
             return 0
         reconciled = 0
@@ -238,6 +262,7 @@ class WorkspaceMaintenanceService:
 
     @staticmethod
     def _parse_runtime_absence(value: object, *, workspace_id: str) -> dict[str, object]:
+        """校验运行时缺席响应的字段与身份合法性，返回原字典。"""
         if type(value) is not dict or set(value) != {'workspace_id', 'absent'}:
             raise ValueError('Runtime absence response fields are invalid')
         if value['workspace_id'] != workspace_id or type(value['absent']) is not bool:
@@ -245,6 +270,7 @@ class WorkspaceMaintenanceService:
         return dict(value)
 
     def _request_overdue_stops(self, *, now: datetime, limit: int) -> int:
+        """为逾期候选工作区请求系统停止，返回成功请求数。"""
         requested = 0
         for candidate in self._repository.overdue_stop_candidates(now=now, limit=limit):
             workspace, reason = candidate["workspace"], candidate["reason"]

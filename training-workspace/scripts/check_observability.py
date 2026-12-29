@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""可观测性契约检查脚本：校验工作区运行时网关指标渲染、启动阶段枚举与生产观测源码片段是否符合约定。"""
 from __future__ import annotations
 
 import argparse
@@ -109,6 +110,7 @@ REQUIRED_SOURCE_FRAGMENTS = {
 
 
 def _render_complete_sample() -> str:
+    """渲染覆盖全部启动阶段与模式的完整指标样本。"""
     from workspace_runtime_gateway.metrics import GatewayMetrics
 
     metrics = GatewayMetrics()
@@ -164,6 +166,7 @@ def _render_complete_sample() -> str:
 
 
 def _stop_observations(source: str) -> bool:
+    """静态检查运行时代码是否包含完整的生产停止观测点。"""
     tree = ast.parse(source)
     methods = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
                and node.name == "_stop"]
@@ -180,6 +183,7 @@ def _stop_observations(source: str) -> bool:
 
 
 def check(repository_root: Path) -> list[str]:
+    """执行全部可观测性契约检查，返回失败项列表（空表示通过）。"""
     failures: list[str] = []
     rendered = _render_complete_sample()
     for metric in REQUIRED_METRICS:
@@ -211,6 +215,7 @@ def check(repository_root: Path) -> list[str]:
 
 
 def contract_report(repository_root: Path) -> dict[str, object]:
+    """生成契约检查报告字典（含 R48 发布证据缺口声明）。"""
     failures = check(repository_root)
     return {
         "contract_ok": not failures,
@@ -225,6 +230,7 @@ def contract_report(repository_root: Path) -> dict[str, object]:
 
 
 def main() -> int:
+    """命令行入口：解析参数并运行可观测性契约检查。"""
     parser = argparse.ArgumentParser(
         description=(
             "Validate Workspace Runtime instrumentation contracts. "

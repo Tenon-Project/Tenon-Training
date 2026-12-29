@@ -71,10 +71,12 @@ _LOCAL_PROJECT_LIST_SUBSCRIBERS: dict[int, tuple[float, bool]] = {}
 
 
 def _bucket_key(bucket_index: int) -> CacheKey:
+    """构造指定订阅者分桶的缓存键。"""
     return CacheKey({"scope": f"bucket-{bucket_index}"})
 
 
 def _plugin():
+    """获取 training-core 插件实例，不可用时抛异常。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -84,6 +86,7 @@ def _plugin():
 
 
 def _canonical_uuid(value: object) -> str:
+    """规范化为标准 UUID 字符串，无效时返回空串。"""
     raw = str(value or "").strip()
     if not raw:
         return ""
@@ -94,18 +97,22 @@ def _canonical_uuid(value: object) -> str:
 
 
 def _experiment_stream_id(experiment_id: str) -> str:
+    """生成实验遥测实时流 ID。"""
     return f"experiments/{_canonical_uuid(experiment_id)}/telemetry"
 
 
 def _project_stream_id(project_id: str) -> str:
+    """生成项目遥测实时流 ID。"""
     return f"projects/{_canonical_uuid(project_id)}/telemetry"
 
 
 def _projects_list_stream_id(user_id: int) -> str:
+    """生成用户维度的项目列表遥测实时流 ID。"""
     return f"users/{int(user_id)}/projects-telemetry"
 
 
 def _subscriber_cache(plugin: object):
+    """获取共享订阅者缓存命名空间，不可用时返回 None。"""
     ctx = read_optional_member(plugin, lambda member: member.ctx, None)
     cache = read_optional_member(ctx, lambda member: member.cache, None)
     if cache is None or not has_optional_member(cache, lambda member: member.namespace):
@@ -117,6 +124,7 @@ def _subscriber_cache(plugin: object):
 
 
 def _parse_subscriber_map(raw: object, now: float) -> dict[int, tuple[float, bool]]:
+    """解析订阅者原始映射，过滤过期与非法条目。"""
     result: dict[int, tuple[float, bool]] = {}
     if not isinstance(raw, Mapping):
         return result
@@ -135,6 +143,7 @@ def _parse_subscriber_map(raw: object, now: float) -> dict[int, tuple[float, boo
 
 
 def _register_list_subscriber(user_id: int, *, is_superuser: bool) -> None:
+    """登记项目列表订阅者：优先写共享缓存，失败回退进程内记录。"""
     if user_id <= 0:
         return
     now = time.time()
@@ -174,6 +183,7 @@ def _register_list_subscriber(user_id: int, *, is_superuser: bool) -> None:
 
 
 def _active_list_subscribers() -> list[tuple[int, bool]]:
+    """读取当前活跃的项目列表订阅者列表（共享缓存优先，回退进程内）。"""
     now = time.time()
     try:
         cache = _subscriber_cache(_plugin())
@@ -206,6 +216,7 @@ def _ensure_stream(
     metadata: dict[str, object],
     shared: bool,
 ) -> str:
+    """确保实时流已打开，返回流 ID。"""
     try:
         plugin.host_open_realtime_stream(
             stream_id,
@@ -337,7 +348,7 @@ def issue_projects_list_telemetry_stream_ticket(actor: ActorContext) -> dict[str
 
 
 def authorize_experiment_telemetry_subscription(experiment_id: str) -> dict[str, bool]:
-    """Host-only live ACL recheck for experiment telemetry SSE stream."""
+    """仅宿主可调的实验遥测 SSE 流实时 ACL 复核。"""
     from src.plugin_sdk.runtime import get_actor_user_id
 
     if _current_caller_plugin_id() != "system":
@@ -367,7 +378,7 @@ def authorize_experiment_telemetry_subscription(experiment_id: str) -> dict[str,
 
 
 def authorize_project_telemetry_subscription(project_id: str) -> dict[str, bool]:
-    """Host-only live ACL recheck for project detail telemetry SSE stream."""
+    """仅宿主可调的项目详情遥测 SSE 流实时 ACL 复核。"""
     from src.plugin_sdk.runtime import get_actor_user_id
 
     if _current_caller_plugin_id() != "system":
@@ -397,7 +408,7 @@ def authorize_project_telemetry_subscription(project_id: str) -> dict[str, bool]
 
 
 def authorize_projects_list_telemetry_subscription(user_id: int) -> dict[str, bool]:
-    """Host-only live ACL recheck for user-scoped projects list SSE stream."""
+    """仅宿主可调的用户维度项目列表 SSE 流实时 ACL 复核。"""
     from src.plugin_sdk.runtime import get_actor_user_id
 
     if _current_caller_plugin_id() != "system":

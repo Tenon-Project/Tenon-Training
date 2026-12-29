@@ -472,6 +472,7 @@ def scan_job_stall_alerts_handler(payload: Mapping[str, object]) -> dict:
     """调度任务入口：解析并夹取扫描阈值后执行任务停滞扫描。"""
     raw = dict(payload or {})
     def _bounded_int(key: str, default: int, minimum: int, maximum: int) -> int:
+        """解析整数参数并夹取到 [minimum, maximum] 区间。"""
         try:
             value = int(raw.get(key) or default)
         except (TypeError, ValueError):
@@ -521,6 +522,7 @@ def scan_retry_exhaustion_alerts_handler(payload: Mapping[str, object]) -> dict:
     raw = dict(payload or {})
 
     def _bounded_int(key: str, default: int, minimum: int, maximum: int) -> int:
+        """解析整数参数并夹取到 [minimum, maximum] 区间。"""
         try:
             value = int(raw.get(key) or default)
         except (TypeError, ValueError):

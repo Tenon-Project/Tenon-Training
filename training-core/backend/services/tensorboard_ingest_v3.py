@@ -50,6 +50,7 @@ class TensorBoardIngestDependencies:
     storage_read: object
 
     def __post_init__(self) -> None:
+        """校验存储读取依赖可调用。"""
         if not callable(self.storage_read):
             raise TypeError("TensorBoard storage_read 必须可调用")
 

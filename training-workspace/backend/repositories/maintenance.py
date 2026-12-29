@@ -1,3 +1,4 @@
+"""工作区维护仓储：恢复点清理、运行时绑定对账、任务重试与空闲/过期状态流转。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -22,6 +23,7 @@ from .lifecycle import WorkspaceLifecycleRepository, _stop_fence_matches
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
+    """将 RecordDTO 转为字典（含 id 与版本字段），校验无关联字段。"""
     if type(value) is not RecordDTO or value.relations:
         raise ValueError("workspace maintenance 响应无效")
     result = dict(value.fields)
@@ -32,12 +34,14 @@ def _record(value: RecordDTO) -> dict[str, object]:
 
 
 def _version(value: RecordDTO, field: str, *, minimum: int = 1) -> int:
+    """校验并返回记录版本号（须不小于 minimum）。"""
     if type(value.version) is not int or value.version < minimum:
         raise ValueError(f"{field} version 无效")
     return value.version
 
 
 def _datetime(value: object, field: str) -> datetime:
+    """解析时间字段，无效时抛异常。"""
     parsed = parse_datetime_value(value)
     if parsed is None:
         raise ValueError(f"workspace {field} invalid")
@@ -45,6 +49,7 @@ def _datetime(value: object, field: str) -> datetime:
 
 
 def _one(repository, *filters: DataFilter) -> RecordDTO | None:
+    """查询唯一记录，响应无效抛异常，不存在返回 None。"""
     page = repository.list(DataQuery(
         filters=tuple(filters), ordering=(DataSort("id"),), page=1, page_size=1,
     ))
@@ -54,6 +59,7 @@ def _one(repository, *filters: DataFilter) -> RecordDTO | None:
 
 
 def _bounded_list(repository, *, filters=(), ordering=(DataSort("id"),), limit: int) -> tuple[RecordDTO, ...]:
+    """查询有界限的行列表（最多两页，按 limit 截断）。"""
     if limit <= 0:
         return ()
     page_size = min(limit, 500)
@@ -71,14 +77,18 @@ def _bounded_list(repository, *, filters=(), ordering=(DataSort("id"),), limit: 
 
 
 class WorkspaceMaintenanceRepository:
+    """工作区维护仓储：恢复点清理、运行时绑定对账、任务重试与空闲/过期状态流转。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """初始化仓储：校验并注入数据客户端。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def cleanup_candidates(self, *, cutoff: datetime, keep_versions: int, limit: int) -> tuple[str, ...]:
+        """查询恢复点清理候选（清理中优先，其次超出保留版本数的已应用点）。"""
         repository = self.__data.repository("WorkspaceRecoveryPoint")
         deleting = _bounded_list(
             repository,
@@ -118,6 +128,7 @@ class WorkspaceMaintenanceRepository:
     def begin_cleanup(
         self, *, recovery_id: str, cutoff: datetime, keep_versions: int
     ) -> dict[str, object] | None:
+        """开始清理单个恢复点：校验保留限额并递增尝试数，返回清理请求。"""
         with self.__data.transaction() as transaction:
             repository = transaction.repository("WorkspaceRecoveryPoint")
             row = repository.get(key=RecordKey(recovery_id))
@@ -174,6 +185,7 @@ class WorkspaceMaintenanceRepository:
     def finish_cleanup(
         self, *, recovery_id: str, expected_version: int, now: datetime, succeeded: bool
     ) -> bool:
+        """落定恢复点清理结果：成功标记删除，失败记录错误码。"""
         with self.__data.transaction() as transaction:
             repository = transaction.repository("WorkspaceRecoveryPoint")
             row = repository.get(key=RecordKey(recovery_id))
@@ -193,6 +205,7 @@ class WorkspaceMaintenanceRepository:
             return True
 
     def runtime_binding_candidates(self, *, limit: int) -> tuple[dict[str, object], ...]:
+        """查询持有租约且处于活动状态的运行时绑定。"""
         rows = _bounded_list(
             self.__data.repository("WorkspaceRuntimeBinding"),
             filters=(
@@ -207,6 +220,7 @@ class WorkspaceMaintenanceRepository:
     def deploy_key_migration_tasks(
         self, *, limit: int
     ) -> tuple[dict[str, object], ...]:
+        """查询部署密钥迁移任务（待吊销或收敛中的 Git 绑定）。"""
         bindings = _bounded_list(
             self.__data.repository("WorkspaceGitBinding"),
             filters=(DataFilter('deploy_key_state', 'eq', 'revoking'),),
@@ -255,6 +269,7 @@ class WorkspaceMaintenanceRepository:
         return tuple(tasks)
 
     def normalize_failed_workspace_intents(self, *, limit: int) -> int:
+        """归一化失败工作区的期望状态（按最近失败操作推断），返回变更数。"""
         workspaces = _bounded_list(
             self.__data.repository("Workspace"),
             filters=(DataFilter("state", "eq", "failed"),),
@@ -306,6 +321,7 @@ class WorkspaceMaintenanceRepository:
     def bump_deploy_key_migration_version(
         self, *, workspace_id: str, expected_version: int
     ) -> bool:
+        """将部署密钥状态回置为 pending 以重试迁移（版本匹配时生效）。"""
         with self.__data.transaction() as transaction:
             binding = _one(
                 transaction.repository("WorkspaceGitBinding"),
@@ -332,6 +348,7 @@ class WorkspaceMaintenanceRepository:
         expected_sync_version: int,
         now: datetime,
     ) -> bool:
+        """释放失活运行时绑定：收敛工作区状态、失败操作、释放预留并吊销授权。"""
         with self.__data.transaction() as transaction:
             bindings = transaction.repository("WorkspaceRuntimeBinding")
             binding = _one(bindings, DataFilter("workspace_id", "eq", workspace_id))
@@ -435,6 +452,7 @@ class WorkspaceMaintenanceRepository:
             return True
 
     def image_migration_tasks(self, *, limit: int) -> tuple[dict[str, object], ...]:
+        """查询已停止工作区的镜像迁移任务。"""
         bindings = _bounded_list(
             self.__data.repository("WorkspaceImageBinding"),
             filters=(
@@ -462,6 +480,7 @@ class WorkspaceMaintenanceRepository:
 
     @staticmethod
     def _valid_retry(workspace: RecordDTO, operation: RecordDTO, transaction=None) -> tuple[bool, int]:
+        """判断运行时任务是否可重试（校验状态机与版本），返回 (是否有效, 初始版本)。"""
         initial = int(operation.fields.get("expected_workspace_version")) + 1
         kind = operation.fields.get("kind")
         state = workspace.fields.get("state")
@@ -491,6 +510,7 @@ class WorkspaceMaintenanceRepository:
         return valid, initial
 
     def retry_runtime_tasks(self, *, now: datetime, limit: int) -> tuple[dict[str, object], ...]:
+        """查询可重试的运行时任务并递增尝试数，返回任务列表。"""
         candidates = _bounded_list(
             self.__data.repository("WorkspaceOperation"),
             filters=(
@@ -535,6 +555,7 @@ class WorkspaceMaintenanceRepository:
         return tuple(tasks)
 
     def retry_training_tasks(self, *, now: datetime, limit: int) -> tuple[dict[str, object], ...]:
+        """查询可重试的训练提交任务（请求无效则标记失败），返回任务列表。"""
         operations = _bounded_list(
             self.__data.repository("WorkspaceOperation"),
             filters=(
@@ -581,6 +602,7 @@ class WorkspaceMaintenanceRepository:
 
     @staticmethod
     def _training_request_valid(request: object) -> bool:
+        """校验训练请求含合法的环境预设版本 id。"""
         if not isinstance(request, Mapping):
             return False
         options = request.get("options")
@@ -599,6 +621,7 @@ class WorkspaceMaintenanceRepository:
         return normalized == env_preset_version_id
 
     def overdue_stop_candidates(self, *, now: datetime, limit: int) -> tuple[dict[str, object], ...]:
+        """查询逾期停止候选（超过最大运行时长或空闲超时）。"""
         repository = self.__data.repository("Workspace")
         maximum = _bounded_list(
             repository,
@@ -707,6 +730,7 @@ class WorkspaceMaintenanceRepository:
             return True
 
     def mark_idle(self, *, now: datetime, grace_seconds: int, limit: int) -> int:
+        """将空闲到期的运行中工作区标记为空闲，返回变更数。"""
         rows = _bounded_list(
             self.__data.repository("Workspace"),
             filters=(
@@ -749,6 +773,7 @@ class WorkspaceMaintenanceRepository:
         return changed
 
     def expired_candidates(self, *, now: datetime, cutoff: datetime, limit: int):
+        """查询已过期且超过保留期的工作区。"""
         rows = _bounded_list(
             self.__data.repository("Workspace"),
             filters=(
@@ -765,6 +790,7 @@ class WorkspaceMaintenanceRepository:
     def mark_state(
         self, *, current: str, target: str, timestamp_field: str, now: datetime, cutoff: datetime, limit: int
     ) -> int:
+        """将停止超过一定时间的工作区批量流转到目标状态，返回变更数。"""
         rows = _bounded_list(
             self.__data.repository("Workspace"),
             filters=(

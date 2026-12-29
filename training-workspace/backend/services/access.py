@@ -1,3 +1,4 @@
+"""工作区访问服务模块：编排工作区查询、创建、启停、扩容与私有编辑会话的对外能力。"""
 from __future__ import annotations
 
 import re
@@ -58,10 +59,12 @@ _PRIVATE_EDITOR_VIEW_FIELDS = frozenset({
 
 
 def _utc_aware(value: datetime) -> datetime:
+    """将时间转换为带时区的 UTC 时间。"""
     return ensure_aware_datetime(value).astimezone(timezone.utc)
 
 
 def _uuid(value: object, field: str) -> str:
+    """校验值为规范化的 UUID 字符串，否则抛出校验错误。"""
     if type(value) is not str:
         raise WorkspaceValidationError(f"{field} must be a UUID")
     try:
@@ -74,6 +77,7 @@ def _uuid(value: object, field: str) -> str:
 
 
 def _operation_record(value: Mapping[str, object]) -> dict[str, object]:
+    """将操作记录转为对外视图，过滤结果字段并校验自动停止重试结构。"""
     raw_result = value.get("result_json")
     result_source = raw_result if isinstance(raw_result, Mapping) else {}
     result: dict[str, object] = {}
@@ -125,6 +129,7 @@ def _operation_record(value: Mapping[str, object]) -> dict[str, object]:
 
 
 def _lifecycle_error(error: WorkspaceConflict):
+    """将生命周期冲突异常翻译为对应的领域错误类型。"""
     message = str(error)
     if message == "running workspace limit reached":
         return WorkspaceRunningLimitReached()
@@ -134,6 +139,8 @@ def _lifecycle_error(error: WorkspaceConflict):
 
 
 class WorkspaceAccessService:
+    """工作区访问服务：聚合仓储、生命周期与宿主回调，向调用方提供工作区访问能力。"""
+
     def __init__(
         self,
         repository: WorkspaceAccessRepository | None,
@@ -152,6 +159,7 @@ class WorkspaceAccessService:
         resolve_runtime_placement: Callable[[str], object] | None = None,
         stop_intents=None,
     ) -> None:
+        """初始化工作区访问服务：校验并注入仓储、生命周期、宿主回调、策略与时钟依赖。"""
         if repository is not None and type(repository) is not WorkspaceAccessRepository:
             raise TypeError("repository 必须是精确 WorkspaceAccessRepository")
         if lifecycle is not None and type(lifecycle) is not WorkspaceLifecycleService:
@@ -228,22 +236,26 @@ class WorkspaceAccessService:
         return rows
 
     def _repo(self) -> WorkspaceAccessRepository:
+        """返回工作区访问仓储；未注入时抛出协议错误。"""
         if self._repository is None:
             raise WorkspaceProtocolError("workspace repository is unavailable")
         return self._repository
 
     def _lifecycle_service(self) -> WorkspaceLifecycleService:
+        """返回工作区生命周期服务；未注入时抛出协议错误。"""
         if self._lifecycle is None:
             raise WorkspaceProtocolError("workspace lifecycle is unavailable")
         return self._lifecycle
 
     def _now(self) -> datetime:
+        """返回当前 UTC 时间（经时钟回调并校验）。"""
         value = self._clock()
         if not isinstance(value, datetime):
             raise WorkspaceProtocolError("workspace clock is invalid")
         return _utc_aware(value)
 
     def _role(self, actor: ActorContext, project_id: object) -> tuple[str, str]:
+        """校验操作者对项目归属并返回规范化项目 id 与角色。"""
         if not isinstance(actor, ActorContext) or actor.is_anonymous:
             raise WorkspaceForbidden("authentication required")
         normalized_project_id = _uuid(project_id, "project_id")
@@ -264,12 +276,14 @@ class WorkspaceAccessService:
         project_id: str,
         include_unavailable: bool = False,
     ) -> tuple[dict[str, object], ...]:
+        """校验项目角色后返回操作者可见的可用资源池。"""
         self._role(actor, project_id)
         return self._pools_for_authorized_actor(actor, include_unavailable=include_unavailable)
 
     def _pools_for_authorized_actor(
         self, actor: ActorContext, *, include_unavailable: bool = False,
     ) -> tuple[dict[str, object], ...]:
+        """列出并严格校验操作者可见的运行时资源池字段。"""
         raw_pools = self._list_runtime_pools(actor)
         if not isinstance(raw_pools, (tuple, list)):
             raise WorkspaceProtocolError("pool catalog must be a list")
@@ -304,6 +318,7 @@ class WorkspaceAccessService:
         return tuple(result)
 
     def _configured_private_pool(self, actor: ActorContext, project_id: str) -> dict[str, object]:
+        """返回配置的私有编辑器默认资源池并校验其可用性。"""
         pools = self._available_pools(actor, project_id=project_id, include_unavailable=True)
         pool = next((item for item in pools if item['id'] == self._runtime_pool_policy.default_pool_id), None)
         if pool is None:
@@ -323,6 +338,7 @@ class WorkspaceAccessService:
         *,
         project_id: str,
     ) -> tuple[dict[str, object], ...]:
+        """返回操作者在项目下可见的可用资源池。"""
         return self._available_pools(actor, project_id=project_id)
 
     def pool_catalog(
@@ -331,6 +347,7 @@ class WorkspaceAccessService:
         *,
         project_id: str,
     ) -> dict[str, object]:
+        """返回资源池目录及是否允许项目内选择资源池。"""
         _project_id, role = self._role(actor, project_id)
         pools = self._available_pools(actor, project_id=project_id)
         policy = self._runtime_pool_policy
@@ -345,6 +362,7 @@ class WorkspaceAccessService:
         }
 
     def list_my_running_workspaces(self, actor: ActorContext, *, projects: list[dict[str, object]]) -> dict[str, object]:
+        """返回当前用户占用运行槽位的工作区（跨项目聚合）。"""
         if not isinstance(actor, ActorContext) or actor.is_anonymous:
             raise WorkspaceForbidden("authentication required")
         try:
@@ -373,6 +391,7 @@ class WorkspaceAccessService:
         return {"items": result, "limit": self._lifecycle_service().running_workspace_limit}
 
     def list_workspaces(self, actor: ActorContext, *, project_id: str) -> tuple[dict[str, object], ...]:
+        """返回项目下的工作区列表（管理员看全部，成员看自己）。"""
         project_id, role = self._role(actor, project_id)
         try:
             rows = self._repo().list_workspaces(
@@ -495,6 +514,7 @@ class WorkspaceAccessService:
         *,
         projects: tuple[Mapping[str, object], ...],
     ) -> None:
+        """校验操作者具备工作区管理权限（超管或项目管理员）。"""
         if actor.is_anonymous:
             raise WorkspaceForbidden("workspace administration required")
         if actor.is_superuser:
@@ -576,6 +596,7 @@ class WorkspaceAccessService:
         *,
         project_id: str,
     ) -> dict[str, str]:
+        """解析并校验项目 SCM Web 入口 URL。"""
         project_id, _role = self._role(actor, project_id)
         if self._resolve_project_web_entry is None:
             raise WorkspaceDependencyUnavailable("SCM project entry is unavailable")
@@ -611,6 +632,7 @@ class WorkspaceAccessService:
         return {"url": url}
 
     def list_runtime_templates(self, actor: ActorContext, *, project_id: str) -> tuple[dict[str, object], ...]:
+        """返回可用的运行时模板列表。"""
         self._role(actor, project_id)
         try:
             return self._repo().list_runtime_templates()
@@ -618,6 +640,7 @@ class WorkspaceAccessService:
             raise WorkspaceProtocolError(str(error)) from error
 
     def get_workspace(self, actor: ActorContext, *, project_id: str, workspace_id: str, include_stop_intent: bool = False, owner_only: bool = False) -> dict[str, object]:
+        """返回单个工作区详情：附加存储视图、宿主放置事实与可选停止意图。"""
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         try:
@@ -674,6 +697,7 @@ class WorkspaceAccessService:
     def _storage_view(
         workspace: Mapping[str, object], *, now: datetime
     ) -> dict[str, object]:
+        """为工作区附加存储新鲜度视图（fresh/unknown/stale）。"""
         result = dict(workspace)
         generation = result.get("storage_usage_generation")
         if type(generation) is not int or generation < 0:
@@ -688,6 +712,7 @@ class WorkspaceAccessService:
     def list_operations(
         self, actor: ActorContext, *, project_id: str, workspace_id: str, limit: int = 20
     ) -> tuple[dict[str, object], ...]:
+        """返回工作区的操作记录列表（校验归属与数量上限）。"""
         project_id, _ = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -700,6 +725,7 @@ class WorkspaceAccessService:
         return tuple(_operation_record(row) for row in rows)
 
     def traffic_summary(self, actor: ActorContext, *, project_id: str, workspace_id: str) -> dict[str, object]:
+        """返回工作区的网络流量摘要。"""
         project_id, _ = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
@@ -716,12 +742,10 @@ class WorkspaceAccessService:
         project_id: str,
         workspace_id: str,
     ) -> dict[str, object]:
-        """Return administrator-safe, source-backed facts for one session.
+        """返回单个会话的管理员安全、有出处的诊断事实。
 
-        The diagnostic surface intentionally does not invent request logs,
-        connection counts, throughput, or node telemetry. Those are separate
-        Runtime capabilities and are returned only when the host contract
-        actually provides them.
+        诊断面刻意不虚构请求日志、连接数、吞吐量或节点遥测。
+        这些属于独立的 Runtime 能力，仅当宿主契约真正提供时才返回。
         """
         project_id, role = self._role(actor, project_id)
         if role not in _ADMIN_ROLES:
@@ -797,6 +821,7 @@ class WorkspaceAccessService:
         }
 
     def create_configured_workspace(self, actor, *, project_id, value):
+        """按配置的默认资源池与全局环境创建私有编辑器工作区。"""
         pool_id = value.get("runtime_pool_id") or self._runtime_pool_policy.default_pool_id
         pool = next((p for p in self.list_pools(actor, project_id=project_id) if p["id"] == pool_id), None)
         if pool is None:
@@ -807,6 +832,7 @@ class WorkspaceAccessService:
         })
 
     def _environment_settings(self, actor, project_id, pool):
+        """解析全局环境或兼容模板，返回创建工作区所需的资源与镜像设置。"""
         current = self._repo().environment()
         if current:
             target = next((t for t in current.targets if t.arch in pool["architectures"]), None)
@@ -827,6 +853,7 @@ class WorkspaceAccessService:
                 "idle_timeout_seconds": _DEFAULT_IDLE_TIMEOUT_SECONDS}
 
     def create_workspace(self, actor: ActorContext, *, project_id: str, value: object, repository_binding: EditorRepository | None = None) -> dict[str, object]:
+        """创建工作区：校验字段、资源池与模板，组装载荷并委托生命周期服务。"""
         project_id, role = self._role(actor, project_id)
         if (
             not isinstance(value, Mapping)
@@ -943,6 +970,7 @@ class WorkspaceAccessService:
         project_id: str,
         repository_id: str | None = None,
     ) -> tuple[str, Mapping[str, object] | None]:
+        """定位当前用户的私有编辑器会话（唯一活动或按仓库匹配）。"""
         project_id, _role = self._role(actor, project_id)
         self._check_code_access(project_id, actor.user_id)
         try:
@@ -973,6 +1001,7 @@ class WorkspaceAccessService:
         raise WorkspaceProtocolError("multiple active private editor workspaces found")
 
     def _check_code_access(self, project_id: str, user_id: int) -> None:
+        """校验操作者对项目的代码访问权限并返回访问版本。"""
         if self._require_code_access is None:
             raise WorkspaceDependencyUnavailable('project code access is unavailable')
         version = self._require_code_access(project_id, user_id)
@@ -1002,6 +1031,7 @@ class WorkspaceAccessService:
         return result
 
     def _check_private_repository(self, workspace: Mapping[str, object], project_id: str, repository_id: str | None) -> None:
+        """校验私有编辑器会话绑定的仓库与期望一致。"""
         if repository_id is None:
             return
         expected = _uuid(repository_id, 'repository_id')
@@ -1013,6 +1043,7 @@ class WorkspaceAccessService:
             raise WorkspaceRepositoryMismatch()
 
     def _private_editor_current_failure(self, workspace: Mapping[str, object], project_id: str, owner_user_id: int) -> dict[str, object]:
+        """返回私有编辑器会话的当前启动失败详情（仅 failed 状态）。"""
         if workspace.get('state') != 'failed':
             return {}
         try:
@@ -1061,6 +1092,7 @@ class WorkspaceAccessService:
         raise AssertionError('private editor read did not converge')
 
     def _private_editor_creation_succeeded(self, workspace: Mapping[str, object]) -> bool:
+        """判断私有编辑器会话的创建是否已成功（create 操作成功或存在启动历史）。"""
         try:
             state = self._repo().create_operation_state(str(workspace["id"]))
         except (PluginError, TypeError, ValueError) as error:
@@ -1068,11 +1100,10 @@ class WorkspaceAccessService:
         return state == "succeeded" or (state is None and workspace.get("last_started_at") is not None)
 
     def ensure_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
-        """Return the caller's private editor session, creating its safe default on demand.
+        """返回调用者的私有编辑会话，必要时按需创建其安全默认会话。
 
-        The user-facing editor flow must not expose Runtime Pool, template, or
-        cgroup fields.  Those values remain policy-owned; this method resolves
-        only the configured default pool and a compatible active template.
+        面向用户的编辑流程不得暴露 Runtime Pool、模板或 cgroup 字段。
+        这些值仍归策略所有；本方法只解析配置的默认资源池与兼容的活动模板。
         """
         project_id, existing = self._private_editor_workspace(
             actor,
@@ -1177,6 +1208,7 @@ class WorkspaceAccessService:
 
     def stop_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str,
                             workspace_id: str, expected_version: int) -> dict[str, object]:
+        """停止私有编辑器会话：仓库不匹配时发起停止，否则报冲突。"""
         project_id, current = self._private_editor_workspace(actor, project_id=project_id)
         if not current or current["id"] != workspace_id or type(expected_version) is not int or current["version"] != expected_version:
             raise WorkspaceConflictError("workspace changed")
@@ -1197,6 +1229,7 @@ class WorkspaceAccessService:
 
     def _require_recovery_restart(self, *, workspace_id: str, project_id: str,
                                   owner_user_id: int, expected_version: int) -> None:
+        """校验存储恢复重启确认仍有效，否则抛出冲突。"""
         try:
             confirmed = self._repo().current_recovery_restart_required(
                 workspace_id=workspace_id, project_id=project_id,
@@ -1281,6 +1314,7 @@ class WorkspaceAccessService:
         reason: str,
         environment_revision: str | None = None,
     ) -> dict[str, object]:
+        """扩容工作区磁盘：预留中央存储台账、执行扩容并提交分配，失败时回滚或延迟释放。"""
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         if environment_revision:
@@ -1442,6 +1476,7 @@ class WorkspaceAccessService:
 
     @staticmethod
     def _release_payload(*, facts, reservation_id: str) -> dict[str, object]:
+        """组装中央存储释放事件的载荷字典。"""
         return {
             "owner_plugin_id": "training-workspace",
             "project_id": facts.project_id,
@@ -1464,6 +1499,7 @@ class WorkspaceAccessService:
         max_runtime_minutes: int,
         reason: str,
     ) -> dict[str, object]:
+        """更新工作区运行策略（空闲超时与最大运行时），仅项目管理员可操作。"""
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         if role not in _ADMIN_ROLES:
@@ -1508,6 +1544,7 @@ class WorkspaceAccessService:
     def report_activity(
         self, actor: ActorContext, *, project_id: str, workspace_id: str, now: datetime
     ) -> dict[str, object]:
+        """上报工作区活动以刷新空闲计时。"""
         project_id, _ = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         if not isinstance(now, datetime):
@@ -1527,12 +1564,15 @@ class WorkspaceAccessService:
             raise WorkspaceConflictError(str(error)) from error
 
     def request_start(self, actor: ActorContext, **kwargs) -> dict[str, object]:
+        """请求启动工作区。"""
         return self._request("start", actor, **kwargs)
 
     def request_stop(self, actor: ActorContext, **kwargs) -> dict[str, object]:
+        """请求停止工作区。"""
         return self._request("stop", actor, **kwargs)
 
     def request_delete(self, actor: ActorContext, **kwargs) -> dict[str, object]:
+        """请求删除工作区。"""
         return self._request("delete", actor, **kwargs)
 
     def _request(
@@ -1550,6 +1590,7 @@ class WorkspaceAccessService:
         require_recovery_restart: bool = False,
         owner_only: bool = False,
     ) -> dict[str, object]:
+        """统一的工作区操作请求入口：校验角色与停止意图，处理存储恢复与配额，委托生命周期服务。"""
         if type(require_recovery_restart) is not bool or (require_recovery_restart and kind != "start"):
             raise WorkspaceValidationError("invalid recovery restart")
         project_id, role = self._role(actor, project_id)

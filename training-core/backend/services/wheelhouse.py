@@ -556,6 +556,7 @@ def _run_pip_wheel(
     callback = None
     if sink is not None:
         def callback(stream: str, text: str) -> None:
+            """把构建输出流实时喂给日志 sink。"""
             sink.feed(stream, text)
     result = plugin.host_build_pip_wheelhouse(
         requirements_path=str(requirements_path),
@@ -693,6 +694,7 @@ def _spec_dict(value: Mapping) -> dict:
 
 
 def _normalize_sha(value: str, field_name: str) -> str:
+    """规范化并校验 SHA-256 哈希串（64 位十六进制，转小写）。"""
     text = str(value or '').strip().lower()
     if not _SHA256_RE.fullmatch(text):
         raise ValidationError(f'{field_name} 必须是 64 位 sha256')
@@ -700,6 +702,7 @@ def _normalize_sha(value: str, field_name: str) -> str:
 
 
 def _normalize_dim(value, field_name: str) -> str:
+    """规范化并校验维度/标签串（长度上限与字符白名单）。"""
     text = str(value or '').strip()
     if len(text) > 80 or not _DIM_RE.fullmatch(text):
         raise ValidationError(f'{field_name} 包含非法字符')

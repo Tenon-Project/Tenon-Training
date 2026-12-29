@@ -1,3 +1,4 @@
+"""工作区存储核算仓储：卷用量事实读取与存储 outbox 的认领、交付与失败处理。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -20,12 +21,14 @@ from src.plugin_sdk.errors import PluginConflictError
 
 
 def _version(value: RecordDTO, field: str) -> int:
+    """校验并返回记录版本号（须为正整数）。"""
     if type(value.version) is not int or value.version < 1:
         raise ValueError(f"{field} version 无效")
     return value.version
 
 
 def _one(repository, *filters: DataFilter) -> RecordDTO | None:
+    """查询唯一记录，响应无效抛异常，不存在返回 None。"""
     page = repository.list(DataQuery(
         filters=tuple(filters),
         ordering=(DataSort("id"),),
@@ -39,6 +42,7 @@ def _one(repository, *filters: DataFilter) -> RecordDTO | None:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceStorageVolumeFacts:
+    """工作区卷存储核算事实快照（用量、配额状态与远程标识）。"""
     workspace_id: str
     project_id: str
     owner_user_id: int
@@ -56,6 +60,7 @@ class WorkspaceStorageVolumeFacts:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceStorageOutboxClaim:
+    """存储 outbox 认领记录（id、版本、事件类型与载荷）。"""
     id: str
     version: int
     event_kind: str
@@ -63,9 +68,12 @@ class WorkspaceStorageOutboxClaim:
 
 
 class WorkspaceStorageAccountingRepository:
+    """工作区存储核算仓储：卷用量事实读取与存储 outbox 的认领、交付与失败处理。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """初始化仓储：校验并注入数据客户端。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
@@ -76,6 +84,7 @@ class WorkspaceStorageAccountingRepository:
         workspace_id: str,
         project_id: str | None = None,
     ) -> WorkspaceStorageVolumeFacts | None:
+        """读取工作区卷存储核算事实（校验归属与字段合法性）。"""
         workspace = self.__data.repository("Workspace").get(
             key=RecordKey(workspace_id)
         )
@@ -148,6 +157,7 @@ class WorkspaceStorageAccountingRepository:
         idempotency_key: str,
         now: datetime,
     ) -> None:
+        """入队一条预留释放 outbox 事件（幂等键去重）。"""
         self.__data.repository("WorkspaceStorageAccountingOutbox").create(
             CreateRecord({
                 "workspace_id": workspace_id,
@@ -165,6 +175,7 @@ class WorkspaceStorageAccountingRepository:
         )
 
     def claim(self, *, now: datetime) -> WorkspaceStorageOutboxClaim | None:
+        """认领一条可投递的 outbox 记录（并发冲突时返回 None）。"""
         try:
             return self._claim_next(now=now)
         except PluginConflictError:
@@ -172,6 +183,7 @@ class WorkspaceStorageAccountingRepository:
             return None
 
     def _claim_next(self, *, now: datetime) -> WorkspaceStorageOutboxClaim | None:
+        """认领下一条 outbox：按可用时间排序，已删除工作区优先终态回执。"""
         with self.__data.transaction() as transaction:
             repository = transaction.repository("WorkspaceStorageAccountingOutbox")
             page = repository.list(DataQuery(
@@ -209,7 +221,7 @@ class WorkspaceStorageAccountingRepository:
 
     def claim_generation(self, *, workspace_id: str, generation: int, outbox_id: str,
                          expected_version: int, workspace_version: int, now: datetime) -> WorkspaceStorageOutboxClaim | None:
-        """Claim a single, previously verified current recovery usage receipt, never release/deletion work."""
+        """认领单条先前已校验的当前恢复用量回执，绝不认领释放/删除工作。"""
         try:
             with self.__data.transaction() as transaction:
                 workspace = transaction.repository("Workspace").get(key=RecordKey(workspace_id))
@@ -240,6 +252,7 @@ class WorkspaceStorageAccountingRepository:
 
     @staticmethod
     def _claim_record(repository, record, *, now: datetime) -> WorkspaceStorageOutboxClaim:
+        """认领单条 outbox 记录：校验字段、置 processing 与租约并递增尝试数。"""
         attempts = record.fields.get("attempts")
         payload = record.fields.get("payload_json")
         event_kind = record.fields.get("event_kind")
@@ -275,6 +288,7 @@ class WorkspaceStorageAccountingRepository:
         *,
         now: datetime,
     ) -> bool:
+        """将认领标记为已交付（版本不符或冲突返回 False）。"""
         if type(claim) is not WorkspaceStorageOutboxClaim:
             raise TypeError("claim must be WorkspaceStorageOutboxClaim")
         try:
@@ -306,6 +320,7 @@ class WorkspaceStorageAccountingRepository:
         now: datetime,
         error_message: str,
     ) -> bool:
+        """将认领标记为失败并按指数退避安排重试（版本不符或冲突返回 False）。"""
         if type(claim) is not WorkspaceStorageOutboxClaim:
             raise TypeError("claim must be WorkspaceStorageOutboxClaim")
         message = str(error_message or "storage accounting delivery failed")[:500]

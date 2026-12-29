@@ -236,6 +236,7 @@ def _dispatch_operation(payload: dict[str, object]) -> None:
 def _storage_api(operation: str):
     """构造调用 training-core 存储接口的适配闭包，供存储服务注入。"""
     def invoke(_actor, payload):
+        """以固定 operation 名调用 training-core 插件接口并回传结果。"""
         return plugin_service().call_plugin_api(
             "training-core",
             operation,

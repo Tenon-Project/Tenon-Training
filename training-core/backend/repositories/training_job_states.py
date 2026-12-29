@@ -284,42 +284,52 @@ class SchedulerDispatchBinding(tuple):
 
     @property
     def project_id(self) -> str:
+        """项目 id。"""
         return self[0]
 
     @property
     def job_id(self) -> str:
+        """训练作业 id。"""
         return self[1]
 
     @property
     def node_uuid(self) -> str:
+        """节点 uuid。"""
         return self[2]
 
     @property
     def expected_job_version(self) -> int:
+        """期望的作业版本。"""
         return self[3]
 
     @property
     def dispatch_id(self) -> str:
+        """派发 id。"""
         return self[4]
 
     @property
     def runner_kind(self) -> str:
+        """运行器类型。"""
         return self[5]
 
     @property
     def runner_plugin_id(self) -> str:
+        """运行器插件 id。"""
         return self[6]
 
     @property
     def exec_handle_id(self) -> str:
+        """执行句柄 id（dispatch_id 的确定性派生）。"""
         return self[7]
 
     @property
     def allocation_ids(self) -> tuple[str, ...]:
+        """GPU 分配 id 元组。"""
         return self[8]
 
     @property
     def transitioned_at(self) -> datetime:
+        """状态流转时间。"""
         return self[9]
 
 
@@ -414,54 +424,67 @@ class TrainingJobDispatchProjection(tuple):
 
     @property
     def job_id(self) -> str:
+        """训练作业 id。"""
         return self[0]
 
     @property
     def project_id(self) -> str:
+        """项目 id。"""
         return self[1]
 
     @property
     def experiment_id(self) -> str:
+        """实验 id。"""
         return self[2]
 
     @property
     def state(self) -> str:
+        """作业状态。"""
         return self[3]
 
     @property
     def version(self) -> int:
+        """作业版本。"""
         return self[4]
 
     @property
     def runner_kind(self) -> str:
+        """运行器类型。"""
         return self[5]
 
     @property
     def runner_plugin_id(self) -> str:
+        """运行器插件 id。"""
         return self[6]
 
     @property
     def dispatch_id(self) -> str:
+        """派发 id。"""
         return self[7]
 
     @property
     def exec_handle_id(self) -> str:
+        """执行句柄 id。"""
         return self[8]
 
     @property
     def node_uuid(self) -> str:
+        """节点 uuid。"""
         return self[9]
 
     @property
     def allocation_ids(self) -> tuple[str, ...]:
+        """GPU 分配 id 元组。"""
         return self[10]
 
     @property
     def state_changed_at(self) -> datetime:
+        """状态变更时间。"""
         return self[11]
 
     @property
     def submitted_by_user_id(self) -> int:
+        """提交者用户 id（须为正整数）。"""
         value = self[12]
         if value <= 0:
             raise ValueError("submitted_by_user_id 必须为正整数")
@@ -479,6 +502,7 @@ class SchedulerJobDispatchResult(tuple):
         phase: str,
         replayed: bool,
     ) -> "SchedulerJobDispatchResult":
+        """构造派发结果：校验 phase 与 job state 匹配（prepared→ALLOCATING，committed→DISPATCHING）。"""
         if cls is not SchedulerJobDispatchResult:
             raise TypeError("SchedulerJobDispatchResult 不允许子类")
         rebuilt_job = _rebuild_dispatch_projection(job)
@@ -497,14 +521,17 @@ class SchedulerJobDispatchResult(tuple):
 
     @property
     def job(self) -> TrainingJobDispatchProjection:
+        """派发投影。"""
         return self[0]
 
     @property
     def phase(self) -> str:
+        """派发阶段（prepared/committed）。"""
         return self[1]
 
     @property
     def replayed(self) -> bool:
+        """是否为幂等重放。"""
         return self[2]
 
 
@@ -518,6 +545,7 @@ class _SchedulerJobEnsureDispatchOutcome(tuple):
         job: TrainingJobDispatchProjection,
         mode: str,
     ) -> "_SchedulerJobEnsureDispatchOutcome":
+        """构造内部 ensure 结果：校验 mode 与 job state 匹配。"""
         if cls is not _SchedulerJobEnsureDispatchOutcome:
             raise TypeError("_SchedulerJobEnsureDispatchOutcome 不允许子类")
         rebuilt_job = _rebuild_dispatch_projection(job)
@@ -538,10 +566,12 @@ class _SchedulerJobEnsureDispatchOutcome(tuple):
 
     @property
     def job(self) -> TrainingJobDispatchProjection:
+        """派发投影。"""
         return self[0]
 
     @property
     def mode(self) -> str:
+        """ensure 结果模式。"""
         return self[1]
 
 
@@ -663,6 +693,7 @@ class _TrainingJobRecord(tuple):
         idempotency_key: str | None,
         submitted_by_user_id: int,
     ) -> "_TrainingJobRecord":
+        """构造仅供仓储内部使用的训练作业记录 tuple（不做额外校验）。"""
         if cls is not _TrainingJobRecord:
             raise TypeError("_TrainingJobRecord 不允许子类")
         return tuple.__new__(
@@ -934,6 +965,7 @@ class _TrainingJobAttemptRecord(tuple):
         assigned_gpu_alloc_ids: tuple[str, ...],
         idempotency_key: str | None,
     ) -> "_TrainingJobAttemptRecord":
+        """构造仓储内部使用的当前 Attempt 严格投影 tuple。"""
         if cls is not _TrainingJobAttemptRecord:
             raise TypeError("_TrainingJobAttemptRecord 不允许子类")
         return tuple.__new__(

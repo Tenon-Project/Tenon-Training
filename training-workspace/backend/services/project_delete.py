@@ -1,4 +1,4 @@
-"""Approved project deletion: reserve the exact stopped workspace set and await real cleanup."""
+"""已审批的项目删除：预留精确的已停止工作区集合并等待真实清理。"""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ _STOPPED = {"stopped", "dormant", "expired", "failed"}
 
 
 def _uuid(value: object) -> str:
+    """校验并返回规范 UUID 字符串，非法时抛异常。"""
     if type(value) is not str:
         raise WorkspaceValidationError("project deletion identity is invalid")
     try:
@@ -33,12 +34,14 @@ def _uuid(value: object) -> str:
 
 
 def _positive(value: object) -> int:
+    """校验并返回正整数，非法时抛异常。"""
     if type(value) is not int or value <= 0:
         raise WorkspaceValidationError("project deletion version or actor is invalid")
     return value
 
 
 def _normalized_request(value: object) -> dict[str, object]:
+    """规范化并严格校验工作区回收请求（字段集、UUID、排序与唯一性）。"""
     if type(value) is not dict or set(value) != _RECLAIM_FIELDS:
         raise WorkspaceValidationError("project workspace reclamation request is invalid")
     project_id = _uuid(value["project_id"])
@@ -72,6 +75,7 @@ def _normalized_request(value: object) -> dict[str, object]:
 
 
 def _trusted_caller(project_id: str, *, actor_required: bool) -> int | None:
+    """校验调用方为 training-core 且在项目范围内，可选要求可信用户。"""
     if get_caller_plugin_id() != "training-core":
         raise WorkspaceForbidden("project workspace reclamation requires training-core")
     projects = get_invocation_project_ids()
@@ -84,7 +88,7 @@ def _trusted_caller(project_id: str, *, actor_required: bool) -> int | None:
 
 
 def verify_approved_scope(value: object, *, plugin=None) -> dict[str, object]:
-    """Require current Core-owned approval, not merely a caller-supplied approval id."""
+    """要求当前有效的 Core 侧审批，而非仅调用方传入的审批 id。"""
     request = _normalized_request(value)
     if plugin is None:
         from ..api._helpers import plugin_service
@@ -98,6 +102,7 @@ def verify_approved_scope(value: object, *, plugin=None) -> dict[str, object]:
 
 
 def _complete_rows(repository, *filters, limit: int = _MAX_SCOPE, order=("id",)):
+    """查询完整行集（分页不完整或超出上限时抛协议异常）。"""
     page = repository.list(DataQuery(filters=tuple(filters), ordering=tuple(DataSort(item) for item in order),
                                      page=1, page_size=limit))
     if type(page) is not PageDTO or page.page != 1 or page.total != len(page.records) or page.total > limit:
@@ -106,16 +111,19 @@ def _complete_rows(repository, *filters, limit: int = _MAX_SCOPE, order=("id",))
 
 
 def _one(repo, *filters):
+    """查询唯一行，不存在返回 None。"""
     rows = _complete_rows(repo, *filters, limit=1)
     return rows[0] if rows else None
 
 
 def _all_active(scope, project_id):
+    """查询项目下所有未删除的工作区行。"""
     return _complete_rows(scope.repository("Workspace"), DataFilter("project_id", "eq", project_id),
                           DataFilter("deleted_at", "is_null", True))
 
 
 def _snapshot(row, project_id, scope):
+    """构造工作区快照，校验归属、已停止状态并附带恢复点清单。"""
     if row is None or row.fields.get("project_id") != project_id or row.fields.get("deleted_at") is not None:
         raise WorkspaceConflictError("project workspace identity differs")
     state = row.fields.get("state")
@@ -131,12 +139,14 @@ def _snapshot(row, project_id, scope):
 
 
 def _recovery_rows(scope, workspace_id):
+    """查询工作区下未删除的恢复点行。"""
     return _complete_rows(scope.repository("WorkspaceRecoveryPoint"),
                           DataFilter("workspace_id", "eq", workspace_id),
                           DataFilter("deleted_at", "is_null", True))
 
 
 def _recovery_ref(fields, workspace_id):
+    """推导并校验恢复点引用串（失败创建允许确定性引用）。"""
     # Agent recovery.create uses exactly this workspace + idempotency digest.
     # For a terminal failed create whose native result was never recorded,
     # use that deterministic reference only; the native deletion still validates
@@ -154,6 +164,7 @@ def _recovery_ref(fields, workspace_id):
 
 
 def _image_ready(scope, workspace_id, *, fence=False):
+    """校验镜像绑定与恢复点状态已确认；fence 时串行化绑定版本防并发迁移。"""
     repository = scope.repository("WorkspaceImageBinding")
     binding = _one(repository, DataFilter("workspace_id", "eq", workspace_id))
     if binding is not None and binding.fields.get("state") == "migrating":
@@ -171,6 +182,7 @@ def _image_ready(scope, workspace_id, *, fence=False):
 
 
 def _local_ready(scope, workspace_id: str) -> None:
+    """校验运行资源已清理、无未完成操作且镜像与绑定状态已确认。"""
     if pending_runtime_workspace_ids(scope, (workspace_id,)):
         raise WorkspaceConflictError("工作区运行资源仍在清理，请稍后重试")
     operations = scope.repository("WorkspaceOperation")
@@ -189,6 +201,7 @@ def _local_ready(scope, workspace_id: str) -> None:
 
 
 def _absence(resolve, workspace_id: str) -> None:
+    """解析并校验工作区运行资源确已缺席。"""
     actual = resolve(workspace_id)
     if type(actual) is not dict or set(actual) != {"workspace_id", "absent"} or actual["workspace_id"] != workspace_id or type(actual["absent"]) is not bool:
         raise WorkspaceProtocolError("workspace runtime absence response is invalid")
@@ -197,6 +210,7 @@ def _absence(resolve, workspace_id: str) -> None:
 
 
 def inspect_project(payload: object, *, plugin=None, resolve_absence=None) -> dict[str, object]:
+    """检查项目可删除的工作区集合（需项目管理权限，逐一校验就绪与缺席）。"""
     if type(payload) is not dict or set(payload) not in ({"project_id"}, {"project_id", "include_details"}) or ("include_details" in payload and payload["include_details"] is not True):
         raise WorkspaceValidationError("project workspace inspection request is invalid")
     project_id = _uuid(payload["project_id"])
@@ -233,10 +247,12 @@ def inspect_project(payload: object, *, plugin=None, resolve_absence=None) -> di
 
 
 def _operation_id(request, workspace_id):
+    """由审批与工作区派生确定性的删除操作 id。"""
     return str(uuid5(NAMESPACE_URL, f"training-workspace/project-delete/{request['approval_id']}/{request['project_id']}/{workspace_id}"))
 
 
 def _check_replay(row, operation, request, snapshot):
+    """校验重放操作与原审批范围完全一致，不一致抛冲突。"""
     fields = operation.fields
     if (fields.get("workspace_id") != snapshot["id"] or fields.get("actor_user_id") != request["actor_user_id"]
             or fields.get("kind") != "delete" or fields.get("expected_workspace_version") != snapshot["version"]
@@ -246,6 +262,7 @@ def _check_replay(row, operation, request, snapshot):
 
 
 def _released(scope, workspace_id, project_id, owner_user_id, operation_id):
+    """判断工作区存储是否已完全释放（恢复点、预留与 outbox 均已交付）。"""
     if _recovery_rows(scope, workspace_id):
         return False
     reservation = _one(scope.repository("WorkspaceReservation"), DataFilter("workspace_id", "eq", workspace_id))
@@ -279,12 +296,13 @@ def _released(scope, workspace_id, project_id, owner_user_id, operation_id):
 
 
 def _result(project_id, state, reason=None, *, completed=(), progress=()):
+    """构造项目删除结果字典（含状态、原因、已完成与进度）。"""
     return {"project_id": project_id, "state": state, **({"reason": reason} if reason else {}),
             "completed_workspace_ids": list(completed), "workspace_progress": list(progress)}
 
 
 def _progress_entry(scope, row, snapshot, phase):
-    """Report only exact approved recovery tombstones as completed."""
+    """只把精确已审批的恢复点墓碑报告为已完成。"""
     completed = []
     repository = scope.repository("WorkspaceRecoveryPoint")
     for point in snapshot["recovery_points"]:
@@ -301,6 +319,7 @@ def _progress_entry(scope, row, snapshot, phase):
 
 
 def reclaim_project(value: object, *, plugin=None, resolve_absence=None, dispatch=None) -> dict[str, object]:
+    """回收已审批的项目工作区：校验范围、CAS 认领并派发删除任务。"""
     request = _normalized_request(value)
     project_id = request["project_id"]
     actor = _trusted_caller(project_id, actor_required=False)
@@ -431,7 +450,7 @@ def reclaim_project(value: object, *, plugin=None, resolve_absence=None, dispatc
 
 
 def verify_delete_operation(workspace, operation) -> None:
-    """Standard delete worker rechecks persisted scope before irreversible host action."""
+    """标准删除 worker 在执行不可逆宿主动作前复核持久化范围。"""
     request_json = operation.get("request_json")
     if not isinstance(request_json, Mapping) or "approved_project_delete" not in request_json:
         return
@@ -449,11 +468,10 @@ def verify_delete_operation(workspace, operation) -> None:
 
 
 def reclaim_recovery_points(workspace, operation, *, plugin=None, delete_recovery=None) -> None:
-    """Delete only known recovery assets of this exact approved stopped workspace.
+    """只删除这个精确已审批已停止工作区的已知恢复资产。
 
-    Called by the standard delete worker after renewed approval and native runtime
-    absence, before deletion of the volume. Retain every recovery audit tombstone.
-    Unknown, active or foreign recovery points fail closed.
+    由标准删除 worker 在重新审批与原生运行时缺席确认后、卷删除前调用。
+    保留每个恢复审计墓碑。未知、活动或外部恢复点一律 fail closed。
     """
     if plugin is None:
         from ..api._helpers import plugin_service
@@ -472,6 +490,7 @@ def reclaim_recovery_points(workspace, operation, *, plugin=None, delete_recover
 
 
 def reclaim_private_recovery_points(workspace, *, data, delete_recovery):
+    """回收 deleting 状态工作区的恢复点（校验范围与版本后删除）。"""
     workspace_id = _uuid(workspace["id"])
     if (workspace["state"] != "deleting" or workspace["desired_state"] != "deleted"
             or workspace["volume_ref"] != f"workspace-volume://{workspace_id}"):
@@ -481,6 +500,7 @@ def reclaim_private_recovery_points(workspace, *, data, delete_recovery):
 
 
 def _delete_points(data, workspace, approved, delete):
+    """逐个删除已审批恢复点：暂存、调用删除回调并校验回执。"""
     from ..repositories.maintenance import WorkspaceMaintenanceRepository
     workspace_id = _uuid(workspace["id"])
     for recovery_id, approved_version in approved.items():

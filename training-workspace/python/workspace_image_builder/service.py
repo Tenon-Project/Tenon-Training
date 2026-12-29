@@ -1,3 +1,4 @@
+"""工作区运行时镜像构建服务：提交构建任务、执行构建与扫描、校验产物并提供 HTTP 接口。"""
 from __future__ import annotations
 
 import asyncio
@@ -28,6 +29,7 @@ ASSETS = Path(__file__).resolve().parents[2] / "deploy" / "code-server"
 
 
 def store(path, data):
+    """以临时文件加原子替换方式将数据写入路径（权限 0600）。"""
     temp = path.with_suffix(".tmp")
     temp.write_bytes(canonical(data))
     os.chmod(temp, 0o600)
@@ -35,11 +37,13 @@ def store(path, data):
 
 
 def run(*args, cwd=None, timeout=300):
+    """同步执行命令并捕获 stdout（非零退出抛异常）。"""
     return subprocess.run(args, cwd=cwd, timeout=timeout, check=True, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
 
 def record_event(directory, status, line):
+    """追加一条日志事件（有上限）并持久化构建状态。"""
     path = directory / "events.json"
     events = json.loads(path.read_bytes()) if path.exists() else []
     if len(events) < MAX_LOG_EVENTS:
@@ -50,6 +54,7 @@ def record_event(directory, status, line):
 
 
 def record_stage(directory, status, stage):
+    """更新当前构建阶段并记录阶段事件（终态补记完成时间）。"""
     status["stage"] = STAGES[stage]
     if status["state"] in ("succeeded", "failed"):
         status["finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -57,6 +62,7 @@ def record_stage(directory, status, stage):
 
 
 def persist_failed_log(directory, settings, status):
+    """将失败日志持久化到 S3 作为兜底（S3 不可用时保留本地记录）。"""
     # Dependency failures must still publish their terminal status when S3
     # itself is unavailable; retain the durable local event record as fallback.
     try:
@@ -74,7 +80,7 @@ def persist_failed_log(directory, settings, status):
 
 
 def copy_wheelhouse(settings, context):
-    """Copy a bounded, operator-vetted offline wheel inventory only."""
+    """只复制有界限、经运维审查的离线 wheel 清单。"""
     if settings.get("pip_wheelhouse") is None:
         return
     source = Path(settings["pip_wheelhouse"])
@@ -112,7 +118,7 @@ def copy_wheelhouse(settings, context):
 
 
 def run_build(*args, cwd, timeout, log):
-    """Expose BuildKit step completion only, never arbitrary RUN script text."""
+    """只暴露 BuildKit 步骤完成事件，绝不泄露任意 RUN 脚本文本。"""
     proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     deadline = time.monotonic() + timeout
@@ -148,6 +154,7 @@ def run_build(*args, cwd, timeout, log):
 
 
 def build(directory, settings):
+    """执行一次镜像构建：基础镜像校验、构建、扫描与证据收集，落盘终态。"""
     job = directory.name
     frozen = json.loads((directory / "input.json").read_bytes())
     data, base = frozen["request"], frozen["base"]
@@ -157,6 +164,7 @@ def build(directory, settings):
     stage = "base"
 
     def phase(name):
+        """记录进入某一构建阶段。"""
         nonlocal stage
         stage = name
         record_stage(directory, status, stage)
@@ -271,6 +279,7 @@ def build(directory, settings):
 
 
 def application(settings, secret):
+    """构建并返回 aiohttp 应用（含路由、构建队列与生命周期）。"""
     validate_settings(settings)
     if not isinstance(secret, bytes) or len(secret) < 32 or any(not 32 < byte < 127 for byte in secret):
         raise ValueError("Builder credential missing")
@@ -281,6 +290,7 @@ def application(settings, secret):
     checks = asyncio.Semaphore(4)
 
     async def worker():
+        """后台工作协程：从队列取构建任务并在线程中执行。"""
         while True:
             directory = await queue.get()
             try:
@@ -301,6 +311,7 @@ def application(settings, secret):
                 queue.task_done()
 
     async def lifecycle(app):
+        """应用生命周期钩子：启动与取消 worker 协程。"""
         runners = [asyncio.create_task(worker()) for _ in range(2)]
         try:
             yield
@@ -310,6 +321,7 @@ def application(settings, secret):
             await asyncio.gather(*runners, return_exceptions=True)
 
     def directory_for(request):
+        """校验 Bearer 令牌与任务名，返回任务状态目录。"""
         if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), b"Bearer " + secret):
             raise web.HTTPUnauthorized()
         job = request.match_info["job"]
@@ -320,6 +332,7 @@ def application(settings, secret):
         return root / job
 
     async def handle(request):
+        """处理任务 PUT/GET：提交构建请求或查询构建状态并入队。"""
         directory = directory_for(request)
         job = directory.name
         build_id, arch, number = job_parts(job)
@@ -360,6 +373,7 @@ def application(settings, secret):
         return web.json_response(result, status=202 if result["state"] in ("queued", "building") else 200)
 
     async def logs(request):
+        """分页返回任务日志事件（带游标与完成标记）。"""
         directory = directory_for(request)
         if not (directory / "input.json").exists():
             raise web.HTTPNotFound()
@@ -380,6 +394,7 @@ def application(settings, secret):
                                   "next_cursor": next_cursor, "done": bool(done and next_cursor == len(lines))})
 
     def check_artifact(result):
+        """校验构建产物的仓库、摘要、清单与平台未被篡改。"""
         if (result["registry_repository"] != settings["repository"] or not DIGEST.fullmatch(result["digest"])
                 or result["image_ref"] != settings["repository"] + "@" + result["digest"]):
             raise ValueError("Artifact repository changed")
@@ -394,6 +409,7 @@ def application(settings, secret):
             raise ValueError("Artifact platform changed")
 
     async def verify(request):
+        """校验任务成功状态与产物完整性，返回结果。"""
         directory = directory_for(request)
         if request.query:
             raise web.HTTPBadRequest()
@@ -414,6 +430,7 @@ def application(settings, secret):
     catalog_lock = asyncio.Lock()
 
     def read_catalog():
+        """读取基础镜像版本目录（摘要固定，标签探测失败时容错保留）。"""
         result = {arch: set(settings["bases"].get(arch, {})) for arch in PLATFORMS}
         for arch, repository in settings.get("base_repositories", {}).items():
             try:
@@ -430,6 +447,7 @@ def application(settings, secret):
                                   for arch, values in result.items()}}
 
     async def catalog(request):
+        """对外提供基础镜像版本目录（带鉴权与缓存）。"""
         if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), b"Bearer " + secret):
             raise web.HTTPUnauthorized()
         if request.query:
@@ -441,6 +459,7 @@ def application(settings, secret):
         return web.json_response(catalog_cache["value"])
 
     async def health(_request):
+        """健康检查端点，返回 ok。"""
         return web.Response(text="ok")
 
     app = web.Application(client_max_size=512000)

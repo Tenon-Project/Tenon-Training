@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Apply a checked integration to code-server 4.150.0's shipped VS Code bundle.
+"""将经过校验的集成应用到 code-server 4.150.0 自带的 VS Code 包。
 
-Every upstream artifact and anchor is pinned; a different upstream version must
-be reviewed and receives no partially modified files.
+每个上游产物与锚点都已固定；不同的上游版本必须重新审查，
+不接受部分修改的文件。
 """
 from hashlib import sha256
 from pathlib import Path
@@ -29,6 +29,7 @@ for path, digest in expected.items():
     transformed[path] = path.read_text(encoding='utf8')
 
 def replace(path, old, new, count=1):
+    """在指定产物中把 old 替换为 new，并断言锚点出现次数符合预期。"""
     actual = transformed[path].count(old)
     assert actual == count, f'Unexpected upstream anchors ({actual} != {count}) at {path}: {old[:50]}'
     transformed[path] = transformed[path].replace(old,new)
