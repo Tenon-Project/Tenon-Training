@@ -25,6 +25,8 @@ _ACTOR_CONTEXT_APIS = frozenset({
     'training.experiment.list',
     'training.experiment.delete',
     'training.job.get',
+    'training.queue.metadata',
+    'training.queue.projects',
     'training.job.list',
     'training.job.submit',
     'training.job.cancel',
@@ -43,6 +45,10 @@ _ACTOR_CONTEXT_APIS = frozenset({
 
 #: 缺省 ``actor_context`` 的受信内部身份（无最终用户的 service 调用）。
 _DEFAULT_ACTORS: dict[str, dict[str, object]] = {
+    'training.queue.projects': {
+        'user_id': 0,
+        'service_caller_plugin_id': SCHEDULER_INTERNAL_IDENTITY,
+    },
     'training.job.get': {
         'user_id': 0,
         'service_caller_plugin_id': SCHEDULER_INTERNAL_IDENTITY,
@@ -124,6 +130,8 @@ def call_core_api(
         'training.experiment.delete': write_api.api_experiment_delete,
         'training.job.list': job_query.api_job_list,
         'training.job.get': job_query.api_job_get,
+        'training.queue.metadata': job_query.api_queue_metadata,
+        'training.queue.projects': job_query.api_queue_projects,
         'training.job.submit': job_query.api_job_submit,
         'training.job.cancel': job_query.api_job_cancel,
         'training.job.update_state': job_query.api_job_update_state,

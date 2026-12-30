@@ -105,7 +105,7 @@ class TestDescribeJob:
         assert result["job"]["id"] == 42
         mock_plugin.call_plugin_api.assert_called_once_with(
             "training.job.get",
-            actor_context=identity, job_id=42,
+            actor_context=identity, job_id=42, include_dataset_refs=False,
         )
 
     def test_job_not_found(self, mock_plugin, actor):

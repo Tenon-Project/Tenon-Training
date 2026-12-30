@@ -77,7 +77,7 @@ _PROJECT_LIST_QUEUED_JOB_COUNT_QUERY = "project_list_queued_job_count_by_project
 _PROJECT_LIST_COMPLETED_JOB_COUNT_QUERY = "project_list_completed_job_count_by_project"
 _PROJECT_LIST_ERROR_JOB_COUNT_QUERY = "project_list_error_job_count_by_project"
 _PROJECT_LIST_LATEST_TERMINAL_SUBMISSION_QUERY = "project_list_latest_terminal_submission_by_project"
-_PROJECT_LIST_BATCH_SIZE = 500
+_PROJECT_LIST_BATCH_SIZE = 200
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,8 +151,10 @@ def _all(
     while True:
         page = repository.list(DataQuery(
             filters=tuple(filters), predicate=predicate, ordering=tuple(ordering), page=page_no,
-            page_size=min(200, max_rows - len(rows)), select=tuple(fields),
+            page_size=min(200, max_rows), select=tuple(fields),
         ))
+        if page.total > max_rows or len(page.records) != min(200, page.total - len(rows)):
+            raise ValueError("项目管理查询范围超限或已变化")
         rows.extend(page.records)
         if len(rows) >= page.total:
             return tuple(rows)
@@ -174,6 +176,9 @@ def _delete_rows(
         repository, filters=filters, predicate=predicate, fields=select,
         max_rows=max_rows,
     )
+    if model == "EnvPresetVersion":
+        from .wheelhouses import retire_dependencies
+        retire_dependencies(transaction, tuple(str(value.key.id) for value in values))
     for value in values:
         repository.delete(RecordKey(value.key.id), expected_version=value.version)
     return len(values)
@@ -385,7 +390,7 @@ class ProjectManagementRepository:
         """一次读取当前用户在一页项目中的成员角色。
 
         ``ProjectMember(project_id, user_id)`` 有唯一约束；按页分批既避免逐行
-        查询，也保持声明的 ``in`` 条件和 500 条上限一致。
+        查询，每批最多传入 200 个项目。
         """
         ids = tuple(dict.fromkeys(str(item) for item in project_ids if str(item)))
         if not ids or int(user_id) <= 0:
@@ -758,6 +763,8 @@ class ProjectManagementRepository:
         workspace_usage_scope: tuple = (),
         expected_asset_digest: str = "",
     ) -> None:
+        from .deletion_batches import delete_unversioned, scan_jobs
+
         terminal_states = ("completed", "failed", "cancelled", "preempted")
         from ..exceptions import Conflict
         from ..services.job_deletion import (touch_project_scope, assert_scope_independent_assets,
@@ -804,19 +811,11 @@ class ProjectManagementRepository:
                 retire_project_artifacts(transaction, project.id, frozenset(job_ids))
             assert_scope_no_retained_artifacts(transaction,project_id=project.id)
             if job_ids:
-                _delete_rows(
-                    transaction, "TrainingJobMetric",
-                    filters=(DataFilter("job_id", "in", job_ids),), select=("job_id",),
-                )
-                for job_id in job_ids:
-                    _delete_rows(
-                        transaction, "TrainingJobLogChunk",
-                        filters=(DataFilter("job_id", "eq", job_id),), select=("job_id",),
-                    )
-                _delete_rows(
-                    transaction, "ExperimentArchive",
-                    filters=(DataFilter("job_id", "in", job_ids),), select=("job_id",),
-                )
+                for batch in _batches(job_ids):
+                    filters = (DataFilter("job_id", "in", batch),)
+                    for model in ("TrainingJobMetric", "TrainingJobLogChunk"):
+                        delete_unversioned(transaction.repository(model), filters, ("job_id",))
+                    _delete_rows(transaction, "ExperimentArchive", filters=filters, select=("job_id",))
                 for value in job_values:
                     transaction.repository("TrainingJob").delete(
                         RecordKey(value.key.id), expected_version=versions[str(value.key.id)],
@@ -831,9 +830,9 @@ class ProjectManagementRepository:
                 )
                 version_ids = tuple(str(row.key.id) for row in versions)
                 if version_ids:
-                    from ..services.job_deletion import _rows, _matches
+                    from ..services.job_deletion import _matches
                     references = set(version_ids)
-                    for job in _rows(transaction, "TrainingJob", fields=("dataset_version_ids_json", "repro_bundle_json")):
+                    for job in scan_jobs(transaction, fields=("dataset_version_ids_json", "repro_bundle_json")):
                         if (_matches(job.fields["dataset_version_ids_json"], references)
                                 or _matches(job.fields["repro_bundle_json"], references)):
                             from ..exceptions import Conflict
@@ -842,6 +841,8 @@ class ProjectManagementRepository:
                     # historical CAS bytes remain subject to independent GC proof.
                     for batch in _batches(version_ids):
                         _release_external_blob_references(DatasetRepository(transaction), batch)
+            delete_unversioned(transaction.repository("DatasetBlobGrant"),
+                               (DataFilter("project_id", "eq", project.id),), ("id",))
             for model, select in (
                 ("Experiment", ("id", "version")),
                 ("EnvPresetVersion", ("id", "row_version")),

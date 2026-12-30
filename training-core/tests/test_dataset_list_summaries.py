@@ -44,6 +44,15 @@ def test_dataset_summary_main_branch_queries_are_bounded_batches(monkeypatch):
     assert len(queries) == 2
     assert [len(filters[0].value) for filters in queries] == [200, 25]
     assert all(filters[1].field == 'name' and filters[1].value == 'main' for filters in queries)
+    queries.clear()
+    Dataset.objects.filter(project_id=project.id, name='ds-020').update(archived=True)
+    other = F.make_project(owner_user_id=5211)
+    Dataset.objects.create(id=uuid.uuid4(), project_id=other.id, name='ds-020')
+    page, total = dataset_service.list_dataset_summary_page(F.actor(5210), str(project.id), page=3, page_size=10)
+    assert total == 225
+    assert [row.name for row in page] == [f'ds-{index:03}' for index in range(20, 30)]
+    assert page[0].archived
+    assert len(queries) == 1 and len(queries[0][0].value) == 10
 
 
 @pytest.fixture(autouse=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Mapping
@@ -240,10 +241,12 @@ class DatasetRepository:
         ))
         return int(page.total or 0)
 
-    def active_page(self, project_id: str, *, page: int, page_size: int) -> DatasetRecordPage:
-        """分页列出项目内未归档的数据集，按名称排序。"""
+    def dataset_page(self, project_id: str, *, page: int, page_size: int, active_only=False) -> DatasetRecordPage:
+        filters = (DataFilter("project_id", "eq", project_id),)
+        if active_only:
+            filters += (DataFilter("archived", "eq", False),)
         result = self.data.repository('Dataset').list(DataQuery(
-            filters=(DataFilter('project_id', 'eq', project_id), DataFilter('archived', 'eq', False)),
+            filters=filters,
             ordering=(DataSort('name'), DataSort('id')),
             page=page, page_size=page_size, select=FIELDS['Dataset'],
         ))
@@ -359,6 +362,60 @@ class DatasetRepository:
         )
         return DatasetRecord.from_dto(current.model, value)
 
+    def files(self, version_id: str):
+        repository = self.data.repository('DatasetFile')
+        total = None
+        offset = 0
+        previous = None
+        while True:
+            page = repository.list(DataQuery(
+                filters=(DataFilter('version_id', 'eq', version_id),),
+                ordering=(DataSort('path'), DataSort('id')), page=offset // 500 + 1,
+                page_size=500, select=FIELDS['DatasetFile'],
+            ))
+            if total is None:
+                total = page.total
+            if page.total != total or len(page.records) != min(500, total - offset):
+                raise ValueError("DatasetFile 分页查询结果不完整")
+            for value in page.records:
+                row = DatasetRecord.from_dto('DatasetFile', value)
+                if row.version_id != str(version_id) or row.path == previous:
+                    raise ValueError("DatasetFile 版本或路径不一致")
+                previous = row.path
+                yield row
+            offset += len(page.records)
+            if offset == total:
+                return
+
+    def copy_files(self, version_id, files):
+        repository = self.data.repository('DatasetFile')
+        pending = []
+        counts = Counter()
+        for item in files:
+            if item.blob_hash:
+                counts[item.blob_hash] += 1
+            key = stable_key('dataset-file', version_id, item.path)
+            pending.append((key, CreateRecord({
+                'version_id': version_id, 'path': item.path, 'blob_hash': item.blob_hash,
+                'size_bytes': item.size_bytes, 'mime_type': item.mime_type,
+                'is_symlink': item.is_symlink, 'link_target': item.link_target,
+            })))
+            if len(pending) == 200:
+                repository.create_many(tuple(pending))
+                pending.clear()
+        if pending:
+            repository.create_many(tuple(pending))
+        hashes = tuple(sorted(counts))
+        for start in range(0, len(hashes), 200):
+            references = self.all('DatasetBlobReference', (
+                DataFilter('blob_hash', 'in', hashes[start:start + 200]),
+            ), maximum=200)
+            for reference in references:
+                self.update(reference, {'ref_count': reference.ref_count + counts[reference.blob_hash]})
+
+    def delete_files(self, files: tuple[DatasetRecord, ...]) -> None:
+        self.data.repository('DatasetFile').delete_many(tuple(RecordKey(row.id) for row in files))
+
     def delete(self, current: DatasetRecord) -> None:
         """删除记录；支持并发版本的模型带版本号删除。"""
         expected = current.concurrency_version if current.model in VERSIONED else None
@@ -417,44 +474,17 @@ class DatasetRepository:
                 return True
         return False
 
-    def jobs_for_project(self, project_id: str, *, maximum=10_000):
-        """分页列出项目内任务的数据集版本引用。
-
-        Args:
-            project_id: 项目 ID。
-            maximum: 总量上限。
-
-        Returns:
-            任务引用元组。
-
-        Raises:
-            ValueError: 超过总量上限或数据集版本引用字段类型非法。
-        """
-        records = []
-        page_number = 1
-        while True:
-            page_size = min(500, maximum - len(records))
-            if page_size <= 0:
-                raise ValueError("TrainingJob 声明查询超过上限")
-            page = self.data.repository("TrainingJob").list(DataQuery(
-                filters=(DataFilter("project_id", "eq", project_id),),
-                ordering=(DataSort("submitted_at"), DataSort("id")),
-                page=page_number, page_size=page_size,
-                select=("state", "dataset_version_ids_json"),
-            ))
-            for value in page.records:
-                raw_ids = value.fields["dataset_version_ids_json"]
-                if not isinstance(raw_ids, (list, tuple)):
-                    raise ValueError("TrainingJob dataset_version_ids_json 无效")
-                records.append(DatasetJobReference(
-                    id=str(value.key.id), state=str(value.fields["state"]),
-                    dataset_version_ids=tuple(str(item) for item in raw_ids),
-                ))
-            if len(records) >= page.total:
-                return tuple(records)
-            if len(records) >= maximum:
-                raise ValueError("TrainingJob 声明查询超过上限")
-            page_number += 1
+    def jobs_for_project(self, project_id: str):
+        from .deletion_batches import scan_jobs
+        for value in scan_jobs(self.data, ("state", "dataset_version_ids_json"),
+                               (DataFilter("project_id", "eq", project_id),)):
+            raw_ids = value.fields["dataset_version_ids_json"]
+            if not isinstance(raw_ids, (list, tuple)):
+                raise ValueError("TrainingJob dataset_version_ids_json 无效")
+            yield DatasetJobReference(
+                id=str(value.key.id), state=str(value.fields["state"]),
+                dataset_version_ids=tuple(str(item) for item in raw_ids),
+            )
 
 
 __all__ = ("DatasetJobReference", "DatasetRecord", "DatasetRepository", "stable_key")

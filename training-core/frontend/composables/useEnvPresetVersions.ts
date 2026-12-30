@@ -133,12 +133,12 @@ export function useEnvPresetVersions(options: {
       const result = await apiCall<BuildResponse>(client => client.post(trainingEndpoints.envPresets.buildWheelhouse(preset, row.id), { force: true }), { silent: true })
       if (!current()) return
       if (!result || !result.status || !['pending', 'building', 'ready', 'failed'].includes(result.status)) throw new Error('Wheelhouse response unavailable')
-      showSuccess(t('training_core.envPresetVersions.messages.buildSubmitted', 'wheel 缓存构建已提交'))
+      showSuccess(t('training_core.envPresetVersions.messages.buildSubmitted', '已提交依赖预热任务'))
       // 先回调再刷新列表：load() 会推进 serial，之后 current() 恒为 false。
       if (current()) options.onBuildSubmitted?.(row)
       await load()
     } catch {
-      if (current()) showError(t('training_core.envPresetVersions.messages.buildFailed', '提交 wheel 缓存构建失败，请重试'))
+      if (current()) showError(t('training_core.envPresetVersions.messages.buildFailed', '提交依赖预热失败，请重试'))
     } finally { buildingId.value = '' }
   }
   watch([options.projectId, options.presetId], () => { reset(); void load() }, { immediate: true, flush: 'sync' })

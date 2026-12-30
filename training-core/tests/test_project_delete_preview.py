@@ -15,6 +15,20 @@ from src.apps.plugin.guard_delegation import decide_plugin_operation_approval
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
+def test_reconcile_reaches_review_after_first_hundred(monkeypatch):
+    from types import SimpleNamespace
+    from backend.services import project_deletion_saga as saga
+
+    def read(query):
+        start = (query.page - 1) * query.page_size
+        return SimpleNamespace(total=101, records=list(range(start, min(101, start + query.page_size))))
+
+    data = SimpleNamespace(repository=lambda model: SimpleNamespace(list=read))
+    condition = saga.DataFilter("state", "eq", saga.REVIEW)
+    monkeypatch.setattr(saga, "time", SimpleNamespace(time=lambda: 10))
+    assert saga._reconcile_page(data, condition) == [100]
+
+
 def _configure(monkeypatch):
     from backend import _get_plugin
     plugin = _get_plugin()
@@ -196,10 +210,14 @@ def test_progress_additive_database_default_allows_previous_release_insert():
     pid, aid, rid = uuid4(), uuid4(), uuid4()
     # Simulate the previous release issuing its original INSERT column set.
     table = connection.ops.quote_name(Intent._meta.db_table)
+    rid_value, aid_value, pid_value = (
+        Intent._meta.get_field(name).get_db_prep_value(value, connection)
+        for name, value in (("id", rid), ("approval_id", aid), ("project_id", pid))
+    )
     with connection.cursor() as cursor:
         cursor.execute(f"INSERT INTO {table} (id, version, approval_id, idempotency_key, project_id, actor_user_id, scope_json, state, reason, created_at, updated_at) "
                        "VALUES (%s, 1, %s, %s, %s, 1, %s, 'reclaiming_repo', '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-                       [rid, aid, str(aid), pid, '{"workspaces":[],"repositories":[]}'])
+                       [rid_value, aid_value, str(aid), pid_value, '{"workspaces":[],"repositories":[]}'])
     assert Intent.objects.get(pk=rid).progress_json == {}
 
 

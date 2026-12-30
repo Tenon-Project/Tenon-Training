@@ -345,6 +345,12 @@ def test_queue_http_snapshot_requires_scheduler_read_permission():
     assert body['data']['list'][0]['job_id'] == str(job_id)
     assert body['data']['list'][0]['queue_position'] == 1
     assert body['data']['list'][0]['unscheduled_reason']
+    url = "/api/plugins/training-core/queue"
+    page = _get(Client(), url + "?page=2&page_size=1&state=waiting", token)
+    assert page.status_code == 200 and page.json()["data"]["list"] == []
+    assert page.json()["data"]["total"] == 1
+    for query in ("page=0", "page_size=101", "state=missing", "page=1&page=2"):
+        assert _get(Client(), url + "?" + query, token).status_code == 400
 
 
 def test_queue_http_snapshot_includes_ready_state_count():
@@ -374,11 +380,17 @@ def test_queue_http_snapshot_rejects_user_without_scheduler_permission():
     assert resp.json()['status'] == 0
 
 
-def test_scheduler_route_lazy_loads_enabled_plugin_when_runtime_is_cold():
+def test_scheduler_route_recovers_after_background_runtime_reconciliation():
     token = _token_with_permissions('scheduler-http-cold-runtime', ('plugin.training-core.training.scheduler.read',))
     plugin_manager._loader.unload_plugin('training-core', sandbox_disabled=False)
     PluginModel.objects.filter(name='training-core').update(status='enabled', error_message='')
 
+    cold = _get(Client(), '/api/plugins/training-core/queue', token)
+    assert cold.status_code == 503
+    assert cold.json()['code'] == 'PLUGIN_RUNTIME_UNAVAILABLE'
+    assert cold['Retry-After'] == '5'
+    assert plugin_manager.registry.get_plugin('training-core') is None
+    plugin_manager.reconcile_runtime_state()
     resp = _get(Client(), '/api/plugins/training-core/queue', token)
 
     assert resp.status_code == 200, resp.content

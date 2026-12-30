@@ -73,6 +73,32 @@ async function mountProjects(get: ReturnType<typeof vi.fn>, post = vi.fn(), canW
 }
 
 describe('TrainingProjectsList', () => {
+  it('断线时等待慢列表完成再退避刷新，卸载后停止', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const result = { status: 1, data: { currentPage: 1, pageSize: 200, maxPage: 1, total: 1,
+      list: [{ id: 'active', name: '删除中', deletion_state: 'reclaiming' }] } }
+    let resolve!: (value: typeof result) => void
+    const get = vi.fn().mockResolvedValueOnce(result)
+      .mockImplementationOnce(() => new Promise<typeof result>(done => { resolve = done }))
+      .mockResolvedValue(result)
+    const wrapper = await mountProjects(get)
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(get).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(15000)
+      expect(get).toHaveBeenCalledTimes(2)
+      resolve(result)
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(5999)
+      expect(get).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(get).toHaveBeenCalledTimes(3)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
   it('只显示服务端项目活动三态，历史任务状态不冒充项目状态', async () => {
     const list = [
       {id:'idle-project',name:'空闲项目',project_status:'idle',total_job_count:10},

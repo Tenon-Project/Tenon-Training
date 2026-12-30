@@ -97,6 +97,21 @@ def _make_job_with_run(user_id: int = 1102):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_long_outbox_keys_preserve_distinct_suffixes_and_replay():
+    project = _make_project(1299)
+    record = _timeline_service().record_unified_event
+    event = 'training.observed.runner.cleanup.completed.verified'
+    values = dict(project_id=str(project.id), job_id=str(project.id), source='runner', event_type=event)
+    key = f'outbox:{project.id}:{event}:{uuid4()}'
+    first = record(**values, source_key=key)
+    replay = record(**values, source_key=key)
+    assert first['created'] and not replay['created']
+    assert first['event_id'] == replay['event_id']
+    prefix = key + 'x' * 100
+    assert record(**values, source_key=prefix + 'a')['event_id'] != record(**values, source_key=prefix + 'b')['event_id']
+
+
+@pytest.mark.django_db(transaction=True)
 def test_record_unified_event_creates_row():
     """验证记录统一事件创建时间线行并返回事件 ID。"""
     project = _make_project(1201)

@@ -354,13 +354,10 @@ def dataset_profile_build_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         # 收集文件级元数据
-        files = DatasetRepository(_data()).all(
-            'DatasetFile', (DataFilter('version_id', 'eq', version_id),),
-            ordering=(DataSort('path'), DataSort('id')),
-        )
-        summary = _compute_file_level_summary(files)
-
-        columns, schema_summary = _infer_structured_columns(version_id, files)
+        repository = DatasetRepository(_data())
+        candidates = []
+        summary = _compute_file_level_summary(repository.files(version_id), candidates)
+        columns, schema_summary = _infer_structured_columns(version_id, candidates)
 
         content_hash = _compute_hash(
             _json_dumps(summary),
@@ -404,18 +401,8 @@ def dataset_profile_build_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {'completed': False, 'reason': str(exc)[:500]}
 
 
-def _compute_file_level_summary(files) -> Dict[str, Any]:
+def _compute_file_level_summary(files, candidates=None) -> Dict[str, Any]:
     """计算文件级统计摘要。"""
-    if not files:
-        return {
-            'file_count': 0,
-            'sample_count': None,
-            'total_size_bytes': 0,
-            'mime_type_dist': {},
-            'path_patterns': [],
-            'file_size_stats': {'min': 0, 'max': 0, 'mean': 0, 'median': 0},
-        }
-
     total_size = 0
     mime_dist: Dict[str, int] = {}
     sizes: List[int] = []
@@ -423,6 +410,8 @@ def _compute_file_level_summary(files) -> Dict[str, Any]:
     image_file_count = 0
 
     for f in files:
+        if candidates is not None and not candidates and _structured_type(f):
+            candidates.append(f)
         size = int(f.size_bytes or 0)
         total_size += size
         sizes.append(size)
@@ -435,13 +424,22 @@ def _compute_file_level_summary(files) -> Dict[str, Any]:
         if ext:
             extensions[ext] = extensions.get(ext, 0) + 1
 
+    if not sizes:
+        return {
+            'file_count': 0,
+            'sample_count': None,
+            'total_size_bytes': 0,
+            'mime_type_dist': {},
+            'path_patterns': [],
+            'file_size_stats': {'min': 0, 'max': 0, 'mean': 0, 'median': 0},
+        }
     sizes_sorted = sorted(sizes)
     n = len(sizes_sorted)
     median = sizes_sorted[n // 2] if n > 0 else 0
     mean = total_size // n if n > 0 else 0
 
     return {
-        'file_count': len(files),
+        'file_count': n,
         # 图片数据集的每个已索引图片文件就是一个可证明的样本；混合/非图片
         # 数据在没有结构化画像时不猜测行数，避免把文件数伪装成样本数。
         'sample_count': image_file_count if image_file_count > 0 else None,
@@ -456,6 +454,18 @@ def _compute_file_level_summary(files) -> Dict[str, Any]:
             'median': median,
         },
     }
+
+
+def _structured_type(file):
+    path = str(file.path or '').lower()
+    mime = str(file.mime_type or '')
+    if path.endswith('.csv') or mime == 'text/csv':
+        return 'csv'
+    if path.endswith('.json') or mime == 'application/json':
+        return 'json'
+    if path.endswith('.parquet') or 'parquet' in mime:
+        return 'parquet'
+    return None
 
 
 def _infer_structured_columns(version_id: str, files) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -474,20 +484,9 @@ def _infer_structured_columns(version_id: str, files) -> Tuple[List[Dict[str, An
     structured_file = None
     structured_type = None
     for f in files:
-        path = str(f.path or '')
-        mime = str(f.mime_type or '')
-        lower_path = path.lower()
-        if lower_path.endswith('.csv') or mime == 'text/csv':
+        structured_type = _structured_type(f)
+        if structured_type:
             structured_file = f
-            structured_type = 'csv'
-            break
-        if lower_path.endswith('.json') or mime == 'application/json':
-            structured_file = f
-            structured_type = 'json'
-            break
-        if lower_path.endswith('.parquet') or 'parquet' in mime:
-            structured_file = f
-            structured_type = 'parquet'
             break
 
     if structured_file is None:

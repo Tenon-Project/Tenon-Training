@@ -521,12 +521,13 @@ class ExperimentRepository:
                 project_id=locked.project_id, job_id=str(job.key.id), state=job.fields['state'], version=job.version)
                 for job in job_page.records}
             assert_scope_no_retained_artifacts(transaction, project_id=locked.project_id, experiment_id=locked.id)
+            from .deletion_batches import delete_unversioned
             for job in job_page.records:
                 job_id = str(job.key.id)
-                for model in ("TrainingJobMetric", "TrainingJobLogChunk", "ExperimentArchive"):
-                    self._delete_matching(
-                        transaction.repository(model), (DataFilter("job_id", "eq", job_id),),
-                    )
+                filters = (DataFilter("job_id", "eq", job_id),)
+                for model in ("TrainingJobMetric", "TrainingJobLogChunk"):
+                    delete_unversioned(transaction.repository(model), filters, ("job_id",))
+                self._delete_matching(transaction.repository("ExperimentArchive"), filters)
                 jobs.delete(RecordKey(job_id), expected_version=versions[job_id])
             transaction.repository("JobOutboxEvent").create(CreateRecord({
                 "aggregate_id": locked.id, "project_id": locked.project_id,

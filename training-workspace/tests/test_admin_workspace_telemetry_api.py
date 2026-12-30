@@ -139,16 +139,15 @@ def test_scoped_snapshot_only_queries_catalog_workspaces_and_preserves_zero_vs_u
         def reservation_limits_by_workspace(self, ids):
             assert ids == (known, unknown)
             return {}
-        def traffic_summary(self, *, workspace_id, project_id):
-            calls.append((workspace_id, project_id))
-            if workspace_id == unknown:
-                raise ValueError("fixture unavailable")
-            return {"ingress_bytes": 0, "egress_bytes": 0, "peak_connections": 0, "window_count": 1}
+        def traffic_by_workspace(self, pairs):
+            calls.extend(pairs)
+            return {(known, project): {"ingress_bytes": 0, "egress_bytes": 0, "peak_connections": 0}}
     service = access.WorkspaceAccessService(None, lifecycle=None,
         resolve_project_role=lambda _a, _p: "admin", list_runtime_pools=lambda _a: [],
         require_code_access=lambda _p, _u: 1)
     allowed = ({"id": project, "name": "Scoped project"},)
-    def scoped_catalog(current, *, projects):
+    def scoped_catalog(current, *, projects, telemetry_only):
+        assert telemetry_only
         assert current == actor and projects == allowed
         return {"items": [{"id": known, "project_id": project}, {"id": unknown, "project_id": project}]}
     with patch.object(service, "_repo", return_value=Repo()), patch.object(service, "list_admin_workspaces", side_effect=scoped_catalog):

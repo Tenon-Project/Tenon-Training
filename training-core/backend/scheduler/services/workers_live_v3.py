@@ -52,6 +52,7 @@ def _job(plugin: object, job_id: str) -> dict[str, object] | None:
         "training.job.get",
         actor_context={"user_id": 0, "service_caller_plugin_id": "training-scheduler"},
         job_id=job_id,
+        include_dataset_refs=False,
     )
     if value is None:
         return None

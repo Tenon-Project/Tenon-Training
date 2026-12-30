@@ -59,6 +59,7 @@ def _host(*, git_writable: bool = True) -> FakeHost:
             writable_fields=writable,
             filters={key: tuple(value) for key, value in access.get("filters", {}).items()},
             ordering=tuple(access.get("ordering", ())),
+            named_queries=tuple(access.get("named_queries", ())),
             version_field=concurrency.get("version_field", ""),
             idempotency_field=concurrency.get("idempotency_field", ""),
             defaults={

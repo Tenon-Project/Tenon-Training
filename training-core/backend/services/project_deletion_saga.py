@@ -966,18 +966,38 @@ def _fail_active(data, row, exc):
         _report(data, _finish(data, current, "blocked_partial" if after_reclaim else "failed", reason))
 
 
+def _reconcile_page(data, condition):
+    repository = data.repository(MODEL)
+    def read(number):
+        return repository.list(DataQuery(
+            filters=(condition,), select=FIELDS, ordering=(DataSort("id"),),
+            page=number, page_size=100,
+        ))
+    first = read(1)
+    if first.total <= 100:
+        return first.records
+    number = int(time.time() // 10) % ((first.total + 99) // 100) + 1
+    return first.records if number == 1 else read(number).records
+
+
 def reconcile(plugin, payload):
     """持久化的调度协调：重试瞬时失败且不丢失回收意图。"""
     if payload != {}:
         raise ValueError("项目删除协调任务参数无效")
     data = plugin.ctx.data
-    rows = data.repository(MODEL).list(DataQuery(
-        filters=(DataFilter("state", "in", ACTIVE + TERMINAL),), select=FIELDS,
-        page_size=100)).records
+    rows = _reconcile_page(data, DataFilter("state", "in", ACTIVE + TERMINAL))
+    project_ids = tuple({str(row.fields["project_id"]) for row in rows if row.fields["state"] in ACTIVE})
+    existing = set()
+    if project_ids:
+        page = data.repository("Project").list(DataQuery(
+            filters=(DataFilter("id", "in", project_ids),), select=("id",), page_size=len(project_ids),
+        ))
+        if len(page.records) != page.total:
+            raise Conflict("项目回收范围读取不完整")
+        existing = {str(project.key.id) for project in page.records}
     for row in rows:
         try:
-            if (row.fields["state"] in TERMINAL or
-                    ProjectManagementRepository(data).project(str(row.fields["project_id"])) is None):
+            if row.fields["state"] in TERMINAL or str(row.fields["project_id"]) not in existing:
                 _step(plugin, data, row)
             else:
                 _delegate(plugin, row, PROCESS_API)
@@ -986,8 +1006,7 @@ def reconcile(plugin, payload):
             continue
         except (Conflict, IDORError, ActiveProjectJobs, PluginPermissionError) as exc:
             _fail_active(data, row, exc)
-    reviews = data.repository(MODEL).list(DataQuery(
-        filters=(DataFilter("state", "eq", REVIEW),), select=FIELDS, page_size=100)).records
+    reviews = _reconcile_page(data, DataFilter("state", "eq", REVIEW))
     for row in reviews:
         try:
             source = _approval_state(str(row.fields["approval_id"]))
@@ -1066,6 +1085,9 @@ def project_projections(data, actor, project_ids):
     project_ids = tuple(str(value) for value in project_ids)
     if not project_ids:
         return {}
+    if len(project_ids) > 200:
+        return {pid: value for start in range(0, len(project_ids), 200)
+                for pid, value in project_projections(data, actor, project_ids[start:start + 200]).items()}
     result = {pid: {"deletion_state": None} for pid in project_ids}
     rows = _rows(data, MODEL, filters=(DataFilter("project_id", "in", project_ids),
         DataFilter("state", "in", ACTIVE + PARTIAL + (REVIEW,))),

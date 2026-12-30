@@ -1855,15 +1855,20 @@ class TrainingJobDispatchStateRepository:
             with self.__data.transaction() as transaction:
                 from .dispatch_ledger import active, before_commit, set_phase
                 from ..scheduler.repositories import SchedulerDataRepository
-                ledger = active(transaction,binding.exec_handle_id)
-                if ledger is not None:
-                    SchedulerDataRepository(self.__data)._acquire_job_allocation_guard(transaction,binding.job_id)
-                    ledger=before_commit(transaction,binding)
-                if binding.runner_kind == "venv":
-                    from ..scheduler.repositories import SchedulerDataRepository, CANCEL_CLEANUP_PENDING_MARKER
-                    from .cancellation_fence import pending_fence
-                    scheduler = SchedulerDataRepository(self.__data)
+                ledger = active(transaction, binding.exec_handle_id)
+                scheduler = SchedulerDataRepository(self.__data)
+                if ledger is not None or binding.runner_kind == "venv":
                     scheduler._acquire_job_allocation_guard(transaction, binding.job_id)
+                if ledger is not None:
+                    try:
+                        ledger = before_commit(transaction, binding)
+                    except PluginConflictError:
+                        raise TrainingJobDispatchConflict("派发账本绑定或版本证明冲突") from None
+                    if ledger is None:
+                        raise TrainingJobDispatchConflict("派发账本已失效")
+                if binding.runner_kind == "venv":
+                    from ..scheduler.repositories import CANCEL_CLEANUP_PENDING_MARKER
+                    from .cancellation_fence import pending_fence
                     entry = scheduler._terminal_queue_entry_by_job(
                         transaction.repository("QueueEntry"), binding.job_id,
                     )

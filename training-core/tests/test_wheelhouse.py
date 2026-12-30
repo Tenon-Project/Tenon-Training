@@ -7,9 +7,7 @@
 from __future__ import annotations
 
 import hashlib
-import tarfile
 import uuid
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -71,7 +69,6 @@ class _StoragePlugin:
         self.objects: dict[str, bytes] = {}
         self.enqueued = []
         self.wheelhouse_builds = []
-        self.build_wheelhouse_hook = None
         self.realtime_streams: dict[str, dict] = {}
         self.realtime_events: list[tuple[str, str, dict, int]] = []
         self.closed_streams: list[str] = []
@@ -93,7 +90,7 @@ class _StoragePlugin:
         """返回带过期参数的固定测试预签名地址。"""
         return f'https://s3.test/{key}?exp={expires_seconds}'
 
-    def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None):
+    def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None, *, delay_seconds=0):
         """记录入队任务并返回递增的任务标识。"""
         task_id = f'task-{len(self.enqueued) + 1}'
         self.enqueued.append((queue, task_type, dict(payload), idempotency_key))
@@ -130,23 +127,19 @@ class _StoragePlugin:
         self.realtime_ticket_calls.append((stream_id, dict(requester)))
         return SimpleNamespace(url=f'/api/plugins/training-core/streams/{stream_id}/sse', expires_at=2 ** 31)
 
-    def host_build_pip_wheelhouse(
-        self, *, requirements_path, wheel_dir, python_version, timeout_seconds,
-        on_output=None, target_platform='', target_architecture='',
-    ):
-        """记录构建参数并委派给可注入的构建钩子，未注入时返回失败结果。"""
-        payload = {
-            'requirements_path': requirements_path,
-            'wheel_dir': wheel_dir,
-            'python_version': python_version,
-            'timeout_seconds': timeout_seconds,
-            'target_platform': target_platform,
-            'target_architecture': target_architecture,
-        }
-        self.wheelhouse_builds.append(payload)
-        if self.build_wheelhouse_hook is not None:
-            return self.build_wheelhouse_hook(payload, on_output)
-        return {'ok': False, 'stderr': 'missing test wheelhouse hook', 'stdout': ''}
+    def preheat(self, **kwargs):
+        self.wheelhouse_builds.append(kwargs)
+        return {'job_id': str(uuid.uuid4())}
+
+    def preheat_status(self, job_id):
+        return {'status': 'succeeded', 'items': [
+            {'result': 'skipped', 'filename': 'numpy-1.26.4-py3-none-any.whl'},
+        ]}
+
+    def preheat_files(self, job_id, *, operation):
+        return {'sha256': 'a' * 64, 'size_bytes': 5, 'files': [
+            {'filename': 'numpy-1.26.4-py3-none-any.whl', 'size': 5, 'sha256': 'b' * 64},
+        ]}
 
 
 def _declared_storage_plugin(monkeypatch):
@@ -154,6 +147,7 @@ def _declared_storage_plugin(monkeypatch):
     import backend
 
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
+    plugin.ctx.packages = plugin
     monkeypatch.setattr(backend, '_get_plugin', lambda: plugin)
     return plugin
 
@@ -276,14 +270,6 @@ def test_second_ready_on_same_build_uses_versioned_outbox_key(monkeypatch):
         created_by_id=707,
     )
 
-    def fake_build(payload, on_output=None):
-        """在 wheel 目录内产出一个假 wheel 文件并返回成功结果。"""
-        wheel_dir = Path(payload['wheel_dir'])
-        wheel_dir.mkdir(parents=True, exist_ok=True)
-        (wheel_dir / 'numpy-1.26.4-py3-none-any.whl').write_bytes(b'wheel')
-        return {'ok': True, 'stdout': '', 'stderr': ''}
-
-    plugin.build_wheelhouse_hook = fake_build
     actor = F.actor(707)
     with patch.object(W, '_resolve_plugin', return_value=plugin):
         W.run_wheelhouse_build(str(build.id))
@@ -309,6 +295,11 @@ def test_second_ready_on_same_build_uses_versioned_outbox_key(monkeypatch):
     second_version = int(second_key.rsplit(':', 1)[-1])
     assert second_version > first_version
     assert build.version == second_version
+    releases = F.get_model('JobOutboxEvent').objects.filter(
+        aggregate_id=build.id, event_type='training.env.preheat.release',
+    )
+    assert releases.count() == 1
+    assert releases.get().payload_json['job_id'] != build.wheelhouse_object_key[8:]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -371,9 +362,27 @@ def test_requirements_url_is_not_auto_enqueued_for_wheelhouse_cache(monkeypatch)
         W.ensure_wheelhouse_build(actor, env_preset_version_id=str(dto.id))
 
 
+def test_preheat_progress_formats_measured_transfer():
+    from backend.services import wheelhouse as W
+
+    progress = {'stage': 'fetch_file', 'filename': 'torch.whl',
+                'received_bytes': 32 * 1024**2, 'total_bytes': 768 * 1024**2,
+                'download_bps': 4 * 1024**2, 'download_workers': 4}
+    line = W._preheat_progress_line(progress)
+    assert '32.00 MiB / 768.00 MiB (4.2%)' in line
+    assert '4.00 MiB/s' in line and '最多 4 路并发' in line
+    progress.pop('download_bps')
+    progress.pop('download_workers')
+    progress['received_bytes'] = 0
+    progress['downloaded_bytes'] = 1024
+    line = W._preheat_progress_line(progress)
+    assert '0 B / 768.00 MiB (0.0%)' in line
+    assert '/s' not in line and '并发' not in line
+
+
 @pytest.mark.django_db(transaction=True)
-def test_run_wheelhouse_build_packs_wheels_and_marks_ready(tmp_path, monkeypatch):
-    """验证构建执行后打包 wheel、置为 ready，并推送增量日志与终态事件。"""
+def test_run_wheelhouse_build_locks_central_files_and_marks_ready(monkeypatch):
+    """验证预热完成后锁定 wheel、置为 ready，并推送增量日志与终态事件。"""
     from backend.services import wheelhouse as W
 
     plugin = _declared_storage_plugin(monkeypatch)
@@ -411,27 +420,24 @@ def test_run_wheelhouse_build_packs_wheels_and_marks_ready(tmp_path, monkeypatch
         created_by_id=702,
     )
 
-    def fake_build(payload, on_output=None):
-        """回传两行构建输出并在 wheel 目录内产出假 wheel 文件。"""
-        if on_output is not None:
-            on_output('stdout', 'Collecting numpy==1.26.4\n')
-            on_output('stdout', 'Saved numpy-1.26.4-py3-none-any.whl\n')
-        wheel_dir = Path(payload['wheel_dir'])
-        wheel_dir.mkdir(parents=True, exist_ok=True)
-        (wheel_dir / 'numpy-1.26.4-py3-none-any.whl').write_bytes(b'wheel')
-        return {'ok': True, 'stdout': '', 'stderr': ''}
-
-    plugin.build_wheelhouse_hook = fake_build
     with patch.object(W, '_resolve_plugin', return_value=plugin):
-        result = W.run_wheelhouse_build(str(build.id))
-
+        with patch.object(plugin, 'preheat_status', return_value={
+            'status': 'downloading', 'progress': {'stage': 'fetch_file', 'package': 'numpy',
+                                                  'received_bytes': 2, 'total_bytes': 5},
+        }):
+            assert W.run_wheelhouse_build(str(build.id))['status'] == 'building'
+        payload = plugin.enqueued[-1][2]
+        result = W.build_wheelhouse_handler(payload)
+        assert W.build_wheelhouse_handler(payload)['reason'] == 'superseded'
+        spec = W.enrich_spec_for_runner(env, {}, architecture='x86_64')
+        assert spec['wheel_files'][0]['size'] == 5
+        assert not spec['wheelhouse_url']
     build.refresh_from_db()
     assert build.status == W.WHEELHOUSE_STATUS_READY
-    assert build.wheelhouse_object_key in plugin.objects
+    assert build.wheelhouse_object_key.startswith('preheat:')
+    assert not any(k.startswith('env-wheelhouses/') for k in plugin.objects)
     assert result['wheel_count'] == 1
-    assert plugin.wheelhouse_builds[0]['python_version'] == '3.11'
-    with tarfile.open(fileobj=__import__('io').BytesIO(plugin.objects[build.wheelhouse_object_key]), mode='r:gz') as archive:
-        assert archive.getnames() == ['wheelhouse/numpy-1.26.4-py3-none-any.whl']
+    assert plugin.wheelhouse_builds[0]['target']['python_version'] == '3.11'
 
     # 构建日志：增量推送到实时流，终态事件随后发出，流最终关闭。
     stream_id = f'wheelhouse/{build.id}'
@@ -442,7 +448,7 @@ def test_run_wheelhouse_build_packs_wheels_and_marks_ready(tmp_path, monkeypatch
     ]
     assert log_events, 'expected incremental log events'
     joined = ''.join(str(event.get('text') or '') for event in log_events)
-    assert 'Collecting numpy==1.26.4' in joined
+    assert 'numpy-1.26.4-py3-none-any.whl' in joined
     status_events = [
         data for (sid, event_type, data, _seq) in plugin.realtime_events
         if sid == stream_id and event_type == 'training.wheelhouse.status'
@@ -450,7 +456,15 @@ def test_run_wheelhouse_build_packs_wheels_and_marks_ready(tmp_path, monkeypatch
     assert status_events and status_events[-1]['status'] == 'ready'
     # 快照落盘：刷新页面后仍能回看完整日志。
     snapshot = plugin.objects[f'env-wheelhouse-logs/{build.project_id}/{build.id}.json']
-    assert b'Collecting numpy==1.26.4' in snapshot
+    assert b'numpy 2 B / 5 B (40.0%)' in snapshot
+    assert b'numpy-1.26.4-py3-none-any.whl' in snapshot
+    from backend.repositories.env_presets import EnvPresetRepository
+    versions = EnvPresetRepository(plugin.ctx.data)
+    versions.delete_version(versions.get_version(str(env.id)), approval_id=str(uuid.uuid4()), actor_user_id=702)
+    release = F.get_model('JobOutboxEvent').objects.get(
+        aggregate_id=build.id, event_type='training.env.preheat.release',
+    )
+    assert release.payload_json['job_id'] == build.wheelhouse_object_key[8:]
 
 
 @pytest.mark.django_db(transaction=True)

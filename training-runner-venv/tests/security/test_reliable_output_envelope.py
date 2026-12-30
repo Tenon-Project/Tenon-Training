@@ -22,7 +22,7 @@ def node_seal():
 
 def payload():
     return {"job_id":JOB,"request_id":HANDLE,"seq":0,"stream":"stdout","stream_offset":0,"phase":"launch",
-            "bytes_b64":base64.b64encode(CANARY).decode(),"overlap_b64":"",
+            "bytes_b64":base64.b64encode(CANARY).decode(),"tail_digest":hashlib.sha256(CANARY).hexdigest(),
             "raw_digest":hashlib.sha256(CANARY).hexdigest(),"overlap_digest":hashlib.sha256(b"").hexdigest()}
 
 def test_real_node_panel_crypto_scope_rotation_and_tamper():

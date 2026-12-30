@@ -134,6 +134,38 @@ class WheelhouseClaim:
     claimed: bool
 
 
+def _release_preheat(transaction, build):
+    if not build.wheelhouse_object_key.startswith("preheat:"):
+        return
+    job_id = build.wheelhouse_object_key[8:]
+    transaction.repository("JobOutboxEvent").create(CreateRecord({
+        "aggregate_id": build.id, "project_id": build.project_id,
+        "event_type": "training.env.preheat.release",
+        "payload_json": {"job_id": job_id, "build_id": build.id},
+        "published": False,
+    }), idempotency_key=f"preheat-release:{build.id}:{job_id}")
+
+
+def retire_dependencies(transaction, version_ids):
+    if not version_ids:
+        return
+    builds = transaction.repository("EnvWheelhouseBuild")
+    for start in range(0, len(version_ids), 100):
+        page = builds.list(DataQuery(
+            filters=(DataFilter("env_preset_version_id", "in", tuple(version_ids[start:start+100])),),
+            select=_BUILD_FIELDS, page_size=500,
+        ))
+        if page.total != len(page.records):
+            raise Conflict("环境依赖记录超出单次删除范围")
+        for row in page.records:
+            build = WheelhouseBuildRecord.from_dto(row)
+            if build.status in {"pending", "building"} or build.wheelhouse_object_key.startswith("preheat:"):
+                builds.update(RecordKey(build.id), UpdateRecord({
+                    "status": "failed", "error_message": "环境版本已删除", "wheelhouse_object_key": "",
+                }), expected_version=build.version, select=_BUILD_FIELDS)
+                _release_preheat(transaction, build)
+
+
 class WheelhouseRepository:
     """wheelhouse 构建仓储：请求、认领、完成、失败与状态聚合。"""
 
@@ -277,6 +309,8 @@ class WheelhouseRepository:
                 requested = True
             if not requested:
                 return WheelhouseRequestResult(build, "", False)
+            if existing is not None:
+                _release_preheat(transaction, existing)
             event = transaction.repository("JobOutboxEvent").create(CreateRecord({
                 "aggregate_id": build.id, "project_id": env.project_id,
                 "event_type": "training.env.wheelhouse.requested",
@@ -327,6 +361,13 @@ class WheelhouseRepository:
             )
             return WheelhouseClaim(WheelhouseBuildRecord.from_dto(value), True)
 
+    def bind_preheat(self, build: WheelhouseBuildRecord, key: str) -> WheelhouseBuildRecord:
+        value = self.__data.repository("EnvWheelhouseBuild").update(
+            RecordKey(build.id), UpdateRecord({"wheelhouse_object_key": key}),
+            expected_version=build.version, select=_BUILD_FIELDS,
+        )
+        return WheelhouseBuildRecord.from_dto(value)
+
     def complete(
         self, build: WheelhouseBuildRecord, *, object_key: str, digest: str,
         wheel_count: int, size_bytes: int,
@@ -360,14 +401,14 @@ class WheelhouseRepository:
                 }), idempotency_key=f"wheelhouse-ready:{updated.id}:{updated.version}")
             return updated
 
-    def fail(self, build_id: str, *, message: str) -> WheelhouseBuildRecord | None:
+    def fail(self, build_id: str, *, message: str, expected_version: int | None = None) -> WheelhouseBuildRecord | None:
         """标记构建失败为 failed 并写失败事件；ready 或不存在时不修改。"""
         with self.__data.transaction() as transaction:
             builds = transaction.repository("EnvWheelhouseBuild")
             current = self._get(builds, build_id)
             if current is None:
                 return None
-            if current.status == "ready":
+            if current.status == "ready" or (expected_version is not None and current.version != expected_version):
                 return current
             value = builds.update(
                 RecordKey(current.id), UpdateRecord({

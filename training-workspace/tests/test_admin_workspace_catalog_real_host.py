@@ -131,6 +131,34 @@ def test_batched_project_scope_paginates_and_never_issues_an_empty_or_invalid_qu
     assert gateway.calls.count(("Workspace", "list")) == 2
 
 
+def test_telemetry_batches_scoped_traffic_in_one_query(workspace_database):
+    from backend.repositories import WorkspaceAccessRepository
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    model = workspace_database["WorkspaceTrafficUsage"]
+    now = datetime.now(timezone.utc)
+    pairs = tuple((str(uuid4()), str(uuid4())) for _ in range(25))
+    def usage(pair, amount):
+        return model(id=uuid4(), workspace_id=pair[0], project_id=pair[1], owner_user_id=7,
+                     pool_id=uuid4(), lease_id=uuid4(), fencing_epoch=1, placement_version=1,
+                     protocol="https", window_started_at=now, window_ended_at=now,
+                     ingress_bytes=amount, egress_bytes=4, peak_connections=amount)
+
+    model.objects.bulk_create([usage(pair, 1) for pair in pairs] + [
+        usage(pairs[0], 3), usage((pairs[0][0], pairs[1][1]), 999),
+    ])
+    gateway = _CountingGateway()
+    repository = WorkspaceAccessRepository(DataClient(gateway))
+    with CaptureQueriesContext(connection) as sql:
+        result = repository.traffic_by_workspace(pairs)
+    assert len(sql) == 1
+    assert gateway.calls == [("WorkspaceTrafficUsage", "query_grouped")]
+    assert set(result) == set(pairs)
+    assert result[pairs[0]] == {"ingress_bytes": 4, "egress_bytes": 8, "peak_connections": 3}
+    assert repository.traffic_summary(workspace_id=pairs[0][0], project_id=pairs[0][1])["window_count"] == 2
+
+
 def test_workspace_project_predicate_does_not_add_approval_capability():
     from copy import deepcopy
     from src.apps.plugin.permissions import get_manifest_approval_ids

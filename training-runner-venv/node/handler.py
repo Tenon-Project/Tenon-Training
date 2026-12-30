@@ -25,6 +25,7 @@ _PREPARE_FIELDS = frozenset({
     "requirements_sha256",
     "wheelhouse_url",
     "wheelhouse_sha256",
+    "wheel_files",
     "venv_archive_url",
     "venv_archive_sha256",
     "cache_key",
@@ -393,6 +394,27 @@ def _attempt_binding(data: Mapping[str, object]) -> dict[str, object]:
     return {"attempt_id": attempt, "attempt_generation": generation}
 
 
+def _wheel_files(value, digest):
+    if not isinstance(value, list) or not 1 <= len(value) <= 512:
+        raise ValueError("invalid wheel list")
+    names = set()
+    checksum = hashlib.sha256()
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"filename", "sha256", "size", "presigned_url"}:
+            raise ValueError("invalid wheel entry")
+        name = item["filename"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,250}\.whl", name)
+                or name.lower() in names or not isinstance(item["size"], int) or isinstance(item["size"], bool) or item["size"] <= 0
+                or not isinstance(item["sha256"], str) or not re.fullmatch("[a-f0-9]{64}", item["sha256"])
+                or not isinstance(item["presigned_url"], str) or not _optional_url(item, "presigned_url")):
+            raise ValueError("invalid wheel metadata")
+        names.add(name.lower())
+        checksum.update(f"{name}:{item['sha256']}:{item['size']}\n".encode())
+    if checksum.hexdigest() != digest:
+        raise ValueError("wheel manifest checksum mismatch")
+    return value
+
+
 def parse_prepare_payload(payload: object) -> dict[str, object]:
     """严格解析 prepare payload。
 
@@ -432,7 +454,10 @@ def parse_prepare_payload(payload: object) -> dict[str, object]:
     requirements_hash = _optional_hash(data, "requirements_sha256", required=bool(requirements_url))
     wheelhouse_hash = _optional_hash(data, "wheelhouse_sha256", required=bool(wheelhouse_url))
     archive_hash = _optional_hash(data, "venv_archive_sha256", required=bool(archive_url))
-    if requirements_url and not wheelhouse_url and not archive_url:
+    files = _wheel_files(data["wheel_files"], wheelhouse_hash) if "wheel_files" in data else []
+    if files and (not requirements_url or wheelhouse_url or archive_url):
+        raise ValueError("ambiguous wheel source")
+    if requirements_url and not wheelhouse_url and not archive_url and not files:
         raise ValueError("direct network package installation is not allowed; wheelhouse or archive is required")
     return {
         "request_id": _token(data, "request_id"),
@@ -444,6 +469,7 @@ def parse_prepare_payload(payload: object) -> dict[str, object]:
         "requirements_sha256": requirements_hash,
         "wheelhouse_url": wheelhouse_url,
         "wheelhouse_sha256": wheelhouse_hash,
+        **({"wheel_files": files} if files else {}),
         "venv_archive_url": archive_url,
         "venv_archive_sha256": archive_hash,
         "cache_key": _token(data, "cache_key"),
@@ -1687,22 +1713,33 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             sha256=str(data["requirements_sha256"]),
         )
         await self._preparation_stage(data, "wheelhouse_download")
-        await self.runtime.download(
-            scope="workload",
-            resource_id=job_id,
-            relative_path="wheelhouse.tar",
-            url=str(data["wheelhouse_url"]),
-            sha256=str(data["wheelhouse_sha256"]),
-        )
-        await self._preparation_stage(data, "wheelhouse_extract")
-        self.runtime.extract_tar(
-            source_scope="workload",
-            source_id=job_id,
-            source_relative="wheelhouse.tar",
-            target_scope="workload",
-            target_id=job_id,
-            target_relative="wheelhouse",
-        )
+        if data.get("wheel_files"):
+            directory = "wheelhouse/" + data["wheelhouse_sha256"]
+            self.runtime.ensure_directory("workload", job_id, directory)
+            for item in data["wheel_files"]:
+                self.runtime.assert_workload_open(job_id)
+                await self.runtime.download(
+                    scope="workload", resource_id=job_id,
+                    relative_path=directory + "/" + item["filename"],
+                    url=item["presigned_url"], sha256=item["sha256"],
+                )
+        else:
+            await self.runtime.download(
+                scope="workload",
+                resource_id=job_id,
+                relative_path="wheelhouse.tar",
+                url=str(data["wheelhouse_url"]),
+                sha256=str(data["wheelhouse_sha256"]),
+            )
+            await self._preparation_stage(data, "wheelhouse_extract")
+            self.runtime.extract_tar(
+                source_scope="workload",
+                source_id=job_id,
+                source_relative="wheelhouse.tar",
+                target_scope="workload",
+                target_id=job_id,
+                target_relative="wheelhouse",
+            )
         wheel_directories = self.runtime.find_file_parent_directories(
             "workload", job_id, "wheelhouse", ".whl",
         )

@@ -351,6 +351,7 @@
 <script setup lang="ts">
 import { StateIllustration } from '@tenon/plugin-ui'
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useTrainingPolling } from './composables/useTrainingPolling.ts'
 import { useRouter } from 'vue-router'
 import { PluginStateView } from '@tenon/plugin-ui'
 import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
@@ -489,7 +490,7 @@ const progressTargetId = ref('')
 const progressTarget = computed(() => projects.value.find(item => String(item.id) === progressTargetId.value) || null)
 const progressDetails = ref<ProjectDeletionProgress | null>(null)
 let progressRead: AbortController | null = null
-let progressFallbackTimer: ReturnType<typeof setInterval> | undefined
+let pendingListRefresh = false
 async function refreshDeletionProgress() {
   const target = progressTarget.value
   if (!target?.deletion_approval_id || progressRead) return
@@ -502,7 +503,7 @@ async function refreshDeletionProgress() {
   } catch { /* A list projection remains available when detailed status cannot be read. */ }
   finally { if (progressRead === controller) progressRead = null }
 }
-let deletionFallbackTimer: ReturnType<typeof setInterval> | undefined
+let refreshTimer: ReturnType<typeof setTimeout> | undefined
 const deleteResult = ref<ProjectDeleteResult | null>(null)
 const mobilePage = ref(1)
 const mobilePageSize = 10
@@ -696,7 +697,12 @@ async function load(): Promise<void> {
 }
 
 async function loadProjects(background = false): Promise<void> {
-  if (destroyed || (background && loading.value)) return
+  if (destroyed) return
+  if (background && (listController || document.hidden)) {
+    pendingListRefresh = true
+    return
+  }
+  pendingListRefresh = false
   const request = ++listRequest
   listController?.abort()
   const controller = new AbortController()
@@ -717,7 +723,27 @@ async function loadProjects(background = false): Promise<void> {
   } catch {
     if (request === listRequest && !background) loadError.value = true
   }
-  finally { if (request === listRequest) loading.value = false }
+  finally {
+    if (request === listRequest) {
+      loading.value = false
+      listController = null
+      if (pendingListRefresh) scheduleListRefresh()
+    }
+  }
+}
+
+function scheduleListRefresh() {
+  if (destroyed) return
+  pendingListRefresh = true
+  if (listController || refreshTimer || document.hidden) return
+  refreshTimer = setTimeout(() => {
+    refreshTimer = undefined
+    if (pendingListRefresh) void loadProjects(true)
+  }, 250)
+}
+
+function resumeListRefresh() {
+  if (!document.hidden && pendingListRefresh) scheduleListRefresh()
 }
 
 const projectsListStreamTarget = computed(() => ({
@@ -729,40 +755,48 @@ const projectsStream = useTrainingRealtimeStream<'project' | 'experiments' | 'jo
   active: computed(() => !loadError.value && hasPermission('plugin.training-core.project.read')),
   kinds: ['project', 'experiments', 'jobs', 'members', 'deletion', 'overview'],
   onUpdate: (kind) => {
-    void loadProjects(true)
+    scheduleListRefresh()
     if (kind === 'deletion' && progressTargetId.value) {
       void refreshDeletionProgress()
     }
   },
   onCatchup: () => {
-    void loadProjects(true)
+    scheduleListRefresh()
     if (progressTargetId.value) void refreshDeletionProgress()
   },
 })
 
-// 仅在 SSE 未连通时，对进行中的项目删除启用低频兜底刷新；SSE 正常连接后零轮询。
-watch([progressTargetId, () => projectsStream.status.value === 'open'], ([id, sseOpen]) => {
-  progressRead?.abort(); progressRead = null
-  clearInterval(progressFallbackTimer)
-  if (!id) {
-    progressDetails.value = null
-    return
-  }
-  void refreshDeletionProgress()
-  if (!sseOpen) progressFallbackTimer = setInterval(() => { void refreshDeletionProgress() }, 3000)
-})
-watch([() => projects.value.some(isDeletionActive), () => projectsStream.status.value === 'open'], ([active, sseOpen]) => {
-  clearInterval(deletionFallbackTimer)
-  if (active && !sseOpen) deletionFallbackTimer = setInterval(() => { void loadProjects(true) }, 3000)
+const needsListPolling = computed(() => projects.value.some(isDeletionActive))
+const needsFallback = computed(() => projectsStream.status.value !== 'open' &&
+  Boolean(progressTargetId.value || needsListPolling.value))
+const fallback = useTrainingPolling(async () => {
+  if (!needsFallback.value) return
+  await Promise.all([
+    needsListPolling.value ? loadProjects(true) : undefined,
+    progressTargetId.value ? refreshDeletionProgress() : undefined,
+  ])
+  fallback.schedule(needsFallback.value)
+}, { baseDelayMs: 3000, maxDelayMs: 30000 })
+
+watch(needsFallback, active => {
+  fallback.reset()
+  fallback.schedule(active)
 }, { immediate: true })
+
+watch(progressTargetId, id => {
+  progressRead?.abort()
+  progressRead = null
+  progressDetails.value = null
+  if (id) void refreshDeletionProgress()
+})
 
 onUnmounted(() => {
   quotaPolicyRead?.abort()
   destroyed = true
   listRequest++
   listController?.abort()
-  clearInterval(deletionFallbackTimer)
-  clearInterval(progressFallbackTimer)
+  clearTimeout(refreshTimer)
+  document.removeEventListener('visibilitychange', resumeListRefresh)
   progressRead?.abort()
 })
 
@@ -901,6 +935,7 @@ function goDetail(item: TrainingProjectListItem): void {
 }
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', resumeListRefresh)
   load()
 })
 </script>

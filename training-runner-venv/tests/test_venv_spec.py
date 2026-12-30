@@ -42,6 +42,22 @@ def test_node_payload_includes_wheelhouse_for_offline_install():
     assert payload["requirements_sha256"] == "a" * 64
 
 
+def test_preheat_manifest_reaches_prepare_and_rejects_mixed_sources():
+    from backend.services.venv_spec import build_venv_run_spec
+    from backend.services.lifecycle import _prepare_payload
+
+    env = dict(make_job_spec().env_preset_version_spec)
+    env["wheel_files"] = [{"filename": "demo-1-py3-none-any.whl", "size": 9, "sha256": "c" * 64,
+                           "presigned_url": "https://s3.test/demo.whl"}]
+    with pytest.raises(ValueError):
+        build_venv_run_spec(make_job_spec(env_preset_version_spec=env), make_allocation())
+    env.pop("wheelhouse_url")
+    spec = build_venv_run_spec(make_job_spec(env_preset_version_spec=env), make_allocation())
+    payload = _prepare_payload(spec.to_node_payload())
+    assert payload["wheel_files"] == env["wheel_files"]
+    assert not payload["wheelhouse_url"]
+
+
 def test_legacy_venv_archive_remains_accepted_when_no_wheelhouse():
     """验证仅有旧版 venv 归档、缺少 wheelhouse 时规格仍然可用。"""
     from backend.services.venv_spec import build_venv_run_spec

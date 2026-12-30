@@ -573,11 +573,28 @@ def api_experiment_list(actor, project_id):
     return [_to_plain(e) for e in experiments.records]
 
 
+@actor_required(allow_observer=False)
+def api_queue_metadata(actor, job_states):
+    from .queue_metadata import queue_metadata
+
+    return queue_metadata(_data(), actor, job_states)
+
+
+@actor_required(allow_observer=False)
+def api_queue_projects(actor, job_ids):
+    if not is_scheduler_service_call(actor) or not 1 <= len(job_ids) <= 100:
+        raise IDORError("需要调度服务身份及有效任务范围")
+    rows = JobQueryRepository(_data()).selected_jobs(job_ids, ("project_id",))
+    return {_canonical_uuid_text(row.key.id): str(row.fields["project_id"]) for row in rows}
+
+
 @actor_required()
-def api_job_get(actor, job_id, *, include_dataset_refs=True):
+def api_job_get(actor, job_id, *, include_dataset_refs=True, require_ready_archives=False):
     """plugin_api：获取任务详情；按调用方形态投影名称、引用与调度器字段。"""
-    if type(include_dataset_refs) is not bool:
-        raise ValidationError('include_dataset_refs 必须是布尔值')
+    if type(include_dataset_refs) is not bool or type(require_ready_archives) is not bool:
+        raise ValidationError('include_dataset_refs 和 require_ready_archives 必须是布尔值')
+    if require_ready_archives and not is_scheduler_service_call(actor):
+        raise IDORError('仅调度服务可请求归档准备')
     try:
         dto = get_job(actor, job_id)
     except NotFound:
@@ -638,9 +655,19 @@ def api_job_get(actor, job_id, *, include_dataset_refs=True):
             payload['runner_entrypoint'], bound_args = bind_dataset_command(dto.entrypoint, dto.args, selected)
             payload['runner_args'] = list(bound_args)
         if include_dataset_refs:
-            payload['dataset_version_refs'] = build_runner_dataset_refs(
-                actor, dto.dataset_version_ids, project_id=dto.project_id,
-            )
+            if require_ready_archives:
+                from .dataset_runner_archive import DatasetArchivePending, build_ready_refs
+                try:
+                    payload['dataset_version_refs'] = build_ready_refs(
+                        actor, dto.dataset_version_ids, project_id=dto.project_id,
+                    )
+                except DatasetArchivePending:
+                    payload['dataset_archive_pending'] = True
+                    payload['dataset_version_refs'] = []
+            else:
+                payload['dataset_version_refs'] = build_runner_dataset_refs(
+                    actor, dto.dataset_version_ids, project_id=dto.project_id,
+                )
         payload['code_repo_ref'] = {}
         payload['code_snapshot_pending'] = False
         if dto.code_snapshot_id:
@@ -961,14 +988,14 @@ def api_filter_visible_jobs(actor, job_ids):
     if len(requested) > 5000:
         raise ValidationError('job_ids 最多允许 5000 项')
     repository = JobQueryRepository(_data())
-    existing = repository.visible_existing(tuple(requested))
-    existing_ids = {_canonical_uuid_text(row.id) for row in existing}
+    existing = repository.selected_jobs(tuple(requested), ("project_id",))
+    existing_ids = {_canonical_uuid_text(row.key.id) for row in existing}
     if actor.is_superuser or _is_authorized_service_actor(actor):
         return [j for j in requested if _canonical_uuid_text(j) in existing_ids]
     if actor.is_anonymous:
         return []
     job_project_map = {
-        _canonical_uuid_text(row.id): _canonical_uuid_text(row.project_id)
+        _canonical_uuid_text(row.key.id): _canonical_uuid_text(row.fields["project_id"])
         for row in existing
     }
     if not job_project_map:

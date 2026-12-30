@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import tarfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -16,14 +17,19 @@ from src.plugin_sdk.data import DataClient
 from ..repro_bundle import public_repro_bundle
 from ..exceptions import Conflict
 from ..reliable_log_keys import is_guarded_key, parse_guarded_log_key
-from .guarded_archive import build_archive_plan
+from .guarded_archive import build_archive_plan, restore_archive_bundle
+from ..repositories.reliable_output_retention import _key
 
 from ..repositories.archive_materialization import (
-    ArchiveJobSnapshot, ArchiveMaterializationRepository, ArchiveMetric,
+    ArchiveJobSnapshot, ArchiveMaterializationRepository,
 )
 
 
 ARCHIVE_TASK_TYPE = "training_core.archive_job"
+
+
+class _ContinueArchive(Exception):
+    """归档已保存进度，等待下一次执行。"""
 
 
 def _json_default(value: object) -> str:
@@ -51,7 +57,7 @@ def _summary(job: ArchiveJobSnapshot) -> dict[str, object]:
     }
 
 
-def _metrics(metrics: tuple[ArchiveMetric, ...]) -> bytes:
+def _metrics(metrics) -> bytes:
     """把训练指标序列化为 JSON Lines 字节流（键排序以保证可复现）。"""
     buffer = io.BytesIO()
     for metric in metrics:
@@ -60,6 +66,8 @@ def _metrics(metrics: tuple[ArchiveMetric, ...]) -> bytes:
             "recorded_at": _json_default(metric.recorded_at) if metric.recorded_at else None,
         }
         buffer.write((json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode())
+        if buffer.tell() > 128 * 1024 * 1024:
+            raise Conflict("归档指标超过 128 MiB")
     return buffer.getvalue()
 
 
@@ -121,6 +129,8 @@ class ArchivalDependencies:
     retention_days: object
     immutable_write: object | None = None
     immutable_read: object | None = None
+    immutable_read_many: object | None = None
+    resume: object | None = None
 
     def __post_init__(self) -> None:
         """校验核心依赖必须可调用，保护存储依赖若非空也必须可调用。"""
@@ -128,7 +138,7 @@ class ArchivalDependencies:
             self.upload, self.read, self.delete, self.retention_days,
         )):
             raise TypeError("ArchivalDependencies 必须全部可调用")
-        if any(value is not None and not callable(value) for value in (self.immutable_write,self.immutable_read)):
+        if any(value is not None and not callable(value) for value in (self.immutable_write,self.immutable_read,self.immutable_read_many,self.resume)):
             raise TypeError('保护归档存储依赖必须可调用')
 
 
@@ -151,6 +161,92 @@ class ArchivalV3Service:
             raise TypeError("ArchivalV3Service 依赖无效")
         self.__repository = ArchiveMaterializationRepository(data)
         self.__dependencies = dependencies
+
+    def _write_parts(self, writes):
+        for item, data in writes:
+            result = self.__dependencies.immutable_write(item['key'], data, item['digest'])
+            if (not isinstance(result, Mapping) or result.get('status') not in ('committed', 'exists_same')
+                    or result.get('size_bytes') != item['size'] or result.get('sha256') != item['digest']):
+                raise Conflict('可靠归档保护写入未确认')
+            verified = self.__dependencies.immutable_read(item['key'], item['digest'], item['size'])
+            if verified != data or type(verified) is not bytes:
+                raise Conflict('可靠归档保护写入校验失败')
+
+    def _read_batch(self, claim, specs, checkpoints):
+        deps = self.__dependencies
+        fingerprint = hashlib.sha256(json.dumps(specs, separators=(',', ':')).encode()).hexdigest()
+        identity = _key('archive-checkpoint', claim.job.id, claim.id, fingerprint)
+        previous = checkpoints.get(identity) if checkpoints is not None else None
+        scope = dict(job=claim.job.id, project=str(claim.job.fields['project_id']),
+                     experiment=str(claim.job.fields['experiment_id']))
+        prefix = fingerprint.encode('ascii')
+        if previous:
+            try:
+                packed = restore_archive_bundle(
+                    **scope, key=previous['objects'][-1]['key'], digest=previous['bundle_sha256'],
+                    size=previous['bundle_size'], read=deps.immutable_read,
+                )
+            except Exception:
+                packed = None
+            if packed is not None:
+                if not packed.startswith(prefix) or len(packed) != len(prefix) + sum(size for _, _, size in specs):
+                    raise Conflict('归档检查点不匹配')
+                offset = len(prefix)
+                for _, digest, size in specs:
+                    content = packed[offset:offset + size]
+                    if hashlib.sha256(content).hexdigest() != digest:
+                        raise Conflict('归档检查点摘要不匹配')
+                    yield content
+                    offset += size
+                return
+        parts = []
+        for start in range(0, len(specs), 64):
+            group = specs[start:start + 64]
+            if deps.immutable_read_many is None:
+                values = tuple(deps.immutable_read(*spec) for spec in group)
+            else:
+                values = deps.immutable_read_many(group, 10.0)
+            if type(values) not in (tuple, list) or len(values) != len(group):
+                raise Conflict('归档日志批次不完整')
+            for content, (_, digest, size) in zip(values, group):
+                if type(content) is not bytes or len(content) != size or hashlib.sha256(content).hexdigest() != digest:
+                    raise Conflict('可靠归档日志读取校验失败')
+                parts.append(content)
+        if checkpoints is not None:
+            _, plan, writes = build_archive_plan(
+                **scope, claim_id=claim.id, claim_version=previous['claim_version'] if previous else claim.version,
+                data=prefix + b''.join(parts),
+            )
+            if previous is None:
+                self.__repository.reserve_guarded_write(claim, plan, checkpoint=fingerprint)
+            elif plan != previous:
+                raise Conflict('归档检查点已变化')
+            self._write_parts(writes)
+        yield from parts
+        return True
+
+    def _protected_content(self, claim, chunks):
+        specs = []
+        size = 0
+        for chunk in chunks:
+            if not claim.guarded or chunk.byte_size < 0:
+                raise Conflict('可靠归档输入非法')
+            size += chunk.byte_size
+            if size > 64 * 1024 * 1024:
+                raise Conflict('可靠归档输入超过有界读取上限')
+            if is_guarded_key(chunk.object_key):
+                job, _, _, stream, digest, _ = parse_guarded_log_key(chunk.object_key)
+                if job != claim.job.id or stream != chunk.level:
+                    raise Conflict('可靠归档日志归属不匹配')
+                specs.append((chunk.object_key, digest, chunk.byte_size))
+        checkpoints = self.__repository.checkpoints(claim) if len(specs) > 512 else None
+        deadline = time.monotonic() + 15
+        for start in range(0, len(specs), 512):
+            batch = tuple(specs[start:start + 512])
+            advanced = yield from self._read_batch(claim, batch, checkpoints)
+            if (advanced and self.__dependencies.resume and start + len(batch) < len(specs)
+                    and time.monotonic() >= deadline):
+                raise _ContinueArchive
 
     def archive(
         self, payload: Mapping[str, object], *, now: datetime,
@@ -188,6 +284,7 @@ class ArchivalV3Service:
             stdout_parts: list[bytes] = []
             stderr_parts: list[bytes] = []
             chunks = self.__repository.log_chunks(job_id,guarded=claim.guarded)
+            protected = self._protected_content(claim, chunks)
             late_parts={}
             used=0
             for chunk in chunks:
@@ -196,12 +293,7 @@ class ArchivalV3Service:
                 if is_guarded_key(chunk.object_key):
                     if not claim.guarded or self.__dependencies.immutable_read is None:
                         raise Conflict('可靠归档保护读取不可用')
-                    j,_h,_source,stream,d,_o=parse_guarded_log_key(chunk.object_key)
-                    if j!=job_id or stream!=chunk.level:
-                        raise Conflict('可靠归档日志归属不匹配')
-                    content=self.__dependencies.immutable_read(chunk.object_key,d,chunk.byte_size)
-                    if type(content) is not bytes or len(content)!=chunk.byte_size or hashlib.sha256(content).hexdigest()!=d:
-                        raise Conflict('可靠归档日志读取校验失败')
+                    content = next(protected)
                 else:
                     try:
                         content = bytes(self.__dependencies.read(chunk.object_key) or b"")
@@ -217,6 +309,8 @@ class ArchivalV3Service:
                     late_parts.setdefault((chunk.attempt_handle,chunk.level),[]).append(content)
                 else:
                     (stderr_parts if chunk.level.lower() == "stderr" else stdout_parts).append(content)
+            if claim.guarded and next(protected, None) is not None:
+                raise Conflict("归档日志批次未完全消费")
             summary = _summary(claim.job)
             if claim.guarded:
                 summary["capture_incomplete"] = claim.capture_incomplete
@@ -231,14 +325,7 @@ class ArchivalV3Service:
                 object_key,intent,writes=build_archive_plan(job=job_id,project=str(claim.job.fields['project_id']),
                     experiment=experiment_id,claim_id=claim.id,claim_version=claim.version,data=payload_bytes)
                 self.__repository.reserve_guarded_write(claim,intent)
-                for item,data in writes:
-                    result=self.__dependencies.immutable_write(item['key'],data,item['digest'])
-                    if (not isinstance(result,Mapping) or result.get('status') not in ('committed','exists_same')
-                            or result.get('size_bytes')!=item['size'] or result.get('sha256')!=item['digest']):
-                        raise Conflict('可靠归档保护写入未确认')
-                    verified=self.__dependencies.immutable_read(item['key'],item['digest'],item['size'])
-                    if type(verified) is not bytes or len(verified)!=item['size'] or hashlib.sha256(verified).hexdigest()!=item['digest']:
-                        raise Conflict('可靠归档保护写入校验失败')
+                self._write_parts(writes)
             else:
                 self.__dependencies.upload(object_key, payload_bytes, "application/gzip")
             uploaded = True
@@ -252,13 +339,22 @@ class ArchivalV3Service:
                 else:
                     self.__dependencies.delete(object_key)
                 return {"archived": False, "reason": "superseded", "retryable": True, "job_id": job_id}
-            deleted = self._cleanup_logs(chunks)
+            try:
+                deleted = self._cleanup_logs(chunks)
+                cleanup = {}
+            except Exception as exc:
+                deleted = 0
+                cleanup = {"cleanup_error": _safe_error(exc)}
             return {
                 "archived": True, "idempotent_skip": committed.reused,
                 "archive_id": committed.archive_id, "bundle_object_key": object_key,
                 "bundle_size_bytes": len(payload_bytes), "bundle_sha256": digest,
-                "log_chunks_deleted": deleted,
+                "log_chunks_deleted": deleted, **cleanup,
             }
+        except _ContinueArchive:
+            self.__repository.fail(claim, error_message="等待继续归档")
+            self.__dependencies.resume(job_id, claim.version)
+            return {"archived": False, "reason": "continuing", "retryable": True, "job_id": job_id}
         except Exception as exc:
             if claim.guarded and intent is not None:
                 try:

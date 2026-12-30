@@ -380,7 +380,7 @@ function onBuildLogFinished(_status: string): void {
 }
 
 // 常驻终态监听：弹窗关闭后构建仍可能完成，此时也必须收到推送并刷新
-// 状态 chip，否则用户会一直看到「构建中」。
+// 状态 chip，否则用户会一直看到「预热中」。
 const activeBuildId = computed(() => {
   const status = selectedVersion.value?.wheelhouse?.status
   const id = selectedVersion.value?.wheelhouse?.id
@@ -442,10 +442,10 @@ function imageSourceLabel(source: string): string {
 
 function wheelhouseText(status: string | null | undefined): string {
   if (status === 'ready') return t('training_core.envPresetVersions.wheelhouse.ready', '已缓存')
-  if (status === 'building') return t('training_core.envPresetVersions.wheelhouse.building', '构建中')
+  if (status === 'building') return t('training_core.envPresetVersions.wheelhouse.building', '预热中')
   if (status === 'pending') return t('training_core.envPresetVersions.wheelhouse.pending', '等待中')
   if (status === 'failed') return t('training_core.envPresetVersions.wheelhouse.failed', '失败')
-  return t('training_core.envPresetVersions.wheelhouse.notBuilt', '未构建')
+  return t('training_core.envPresetVersions.wheelhouse.notBuilt', '未预热')
 }
 
 function wheelhouseColor(status: string | null | undefined): string {

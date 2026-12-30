@@ -2087,6 +2087,11 @@ class _M_DatasetUploadOperation:
 
     pass
 
+@model(**DATABASE_MODELS_BY_NAME["DatasetRunnerArchive"])
+class _M_DatasetRunnerArchive:
+    pass
+
+
 @model(**DATABASE_MODELS_BY_NAME["DatasetVersion"])
 class _M_DatasetVersion:
     """注册 DatasetVersion 数据模型（声明体为空，仅承载装饰器）。"""
@@ -2724,6 +2729,13 @@ def _dataset_upload_recovery(payload):
     """调度任务：恢复中断的数据集上传操作。"""
     from .services.dataset_upload_operations import recover
     return recover(payload)
+
+@scheduler_job(schedule={'interval_seconds': 300}, id='dataset-runner-archive-gc',
+    task_type='training_core.dataset_runner_archive_gc_enqueue', payload={}, single_instance=True)
+def _dataset_runner_archive_gc_enqueue(payload):
+    from .services.dataset_runner_archive import enqueue_gc
+    return enqueue_gc(payload)
+
 
 @scheduler_job(schedule={'interval_seconds': 1800}, id='reserved-dataset-reclaim',
     task_type='training_core.reclaim_reserved_datasets', payload={}, single_instance=True)

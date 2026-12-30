@@ -83,3 +83,22 @@ def test_v3_live_workers_reject_coercive_or_unknown_payloads(
     plugin = SimpleNamespace(ctx=host.context())
     with pytest.raises(ValueError):
         getattr(workers, handler_name)(plugin, payload)
+
+
+def test_orphan_scan_reads_only_authoritative_state_not_runner_archive(monkeypatch):
+    from backend import scheduler
+    from backend.scheduler.services.workers_live_v3 import scan_queue_orphans_handler_v3
+    host, repo = _repository()
+    job_id = "00000000-0000-0000-0000-000000000211"
+    repo.enqueue_queue_entry(job_id=job_id, priority=10)
+    calls = []
+    def core(name, **kwargs):
+        assert name == "training.job.get"
+        assert kwargs["include_dataset_refs"] is False
+        calls.append(kwargs)
+        return {"id": job_id, "state": "queued"}
+    monkeypatch.setattr(scheduler, "call_training_core", core)
+    plugin = SimpleNamespace(ctx=host.context(), publish_event=lambda *_: pytest.fail("unexpected recovery"))
+    result = scan_queue_orphans_handler_v3(plugin, {"dry_run": True})
+    assert result == {"scanned": 1, "orphaned": 0, "cleaned": 0, "errors": 0, "dry_run": True}
+    assert len(calls) == 1 and repo.get_queue_entry_by_job(job_id).state == "waiting"

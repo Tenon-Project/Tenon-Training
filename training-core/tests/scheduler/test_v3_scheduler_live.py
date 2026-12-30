@@ -12,8 +12,49 @@ from test_v3_scheduler_host_adapter import _job_payload
 pytestmark = pytest.mark.unit
 
 
+def test_idle_cycle_still_reconciles_dispatches(monkeypatch):
+    from backend.scheduler.services import scheduler_live_v3 as live, dispatch_reconcile
+    from src.plugin_sdk.data import PageDTO
+
+    reads, reconciles = [], []
+    def read(query):
+        reads.append(query)
+        return PageDTO((), 0, 1, query.page_size)
+
+    def reconcile(*args, **kwargs):
+        reconciles.append(True)
+        return 0
+
+    monkeypatch.setattr(dispatch_reconcile, "run_due_dispatch_reconciles", reconcile)
+    data = SimpleNamespace(repository=lambda model: SimpleNamespace(list=read))
+    plugin = SimpleNamespace(ctx=SimpleNamespace(data=data))
+    stats = live.run_scheduler_tick_v3(plugin, {}, call_training_core=lambda *args, **kwargs: None)
+    assert reconciles == [True] and len(reads) == 1
+    assert stats["scanned"] == stats["dispatched"] == stats["gang"]["scanned"] == 0
+
+
+@pytest.mark.parametrize("total", [0, 499, 500, 501, 1001])
+def test_queue_projection_reads_all_pages(total):
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from src.plugin_sdk.data import PageDTO, RecordDTO, RecordKey
+
+    pages = []
+    def read(query):
+        pages.append(query.page)
+        start = (query.page - 1) * query.page_size
+        rows = tuple(RecordDTO(RecordKey(i), {
+            "job_id": str(i), "state": "waiting", "priority": 1, "attempts": 0, "last_error": "",
+        }) for i in range(start, min(start + query.page_size, total)))
+        return PageDTO(rows, total, query.page, query.page_size)
+
+    data = SimpleNamespace(repository=lambda model: SimpleNamespace(list=read))
+    assert len(SchedulerDataRepository(data).queue_display_snapshot()) == total
+    assert pages == list(range(1, max(1, (total + 499) // 500) + 1))
+
+
 @pytest.mark.parametrize("notification_fails", (False, True))
-def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch, notification_fails: bool) -> None:
+@pytest.mark.parametrize("archive_pending", (False, True))
+def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch, notification_fails: bool, archive_pending: bool) -> None:
     from backend.scheduler.services.scheduler_live_v3 import run_scheduler_tick_v3
 
     from backend.repositories.dispatch_ledger import EVENT
@@ -106,6 +147,7 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch, notific
             persisted = data.repository("TrainingJob").get(key=RecordKey(job_id))
             return {
                 **_job_payload(), "id": job_id,
+                **({"dataset_archive_pending": True} if archive_pending and kwargs.get("require_ready_archives") else {}),
                 "submitted_by_user_id": persisted.fields["submitted_by_user_id"],
                 "state": persisted.fields["state"], "version": persisted.version,
             }
@@ -143,6 +185,16 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch, notific
         call_training_core=call_training_core,
     )
 
+    if archive_pending:
+        assert stats["scanned"] == 1 and stats["prepared"] == stats["dispatched"] == 0
+        assert stats["retryable"] == 1
+        entry = repository.get_queue_entry_by_job(job_id)
+        assert entry.state == "waiting" and entry.attempts == 0
+        assert entry.last_error == "preparation:正在准备数据集归档"
+        assert data.repository("TrainingJob").get(key=RecordKey(job_id)).fields["state"] == "queued"
+        assert not plugin_calls and not core_calls
+        assert not data.repository("GpuAllocation").list(DataQuery(page_size=1)).records
+        return
     assert stats["scanned"] == stats["prepared"] == stats["dispatched"] == 1
     assert stats["no_capacity"] == stats["no_runner"] == 0
     # ensure / commit / running 推进走进程内直调（call_training_core），Runner 派发仍经宿主网关。

@@ -691,6 +691,8 @@ class EnvPresetRepository:
                 transaction.repository("TrainingJob"), tuple(item.id for item in versions),
             ):
                 raise Conflict("EnvPreset 仍被任务引用（包括终态任务的 repro_bundle），无法物理删除")
+            from .wheelhouses import retire_dependencies
+            retire_dependencies(transaction, tuple(item.id for item in versions))
             for version in versions:
                 versions_repo.delete(RecordKey(version.id), expected_version=version.row_version)
             transaction.repository("JobOutboxEvent").create(CreateRecord({
@@ -736,6 +738,8 @@ class EnvPresetRepository:
                 },
                 "published": False,
             }), idempotency_key=f"env-version-deleted:{current.id}:{current.row_version}")
+            from .wheelhouses import retire_dependencies
+            retire_dependencies(transaction, (current.id,))
             versions.delete(RecordKey(current.id), expected_version=current.row_version)
 
 

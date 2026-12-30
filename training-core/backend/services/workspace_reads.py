@@ -181,7 +181,7 @@ def workspace_read(actor, *, project_id, workspace_id, query, runtime_binding=No
                                                    max_bytes=log_ingest.MAX_LOG_CHUNK_READ_BYTES)
         return {"state": job.state, "text": "".join(chunk["text"] for chunk in history["chunks"])[-16000:]}
     if kind == "datasets":
-        result = DatasetRepository(plugin.ctx.data).active_page(project, page=page, page_size=_SIZE)
+        result = DatasetRepository(plugin.ctx.data).dataset_page(project, page=page, page_size=_SIZE, active_only=True)
     elif kind == "experiments":
         result = experiment.list_experiments(actor, project, page=page, page_size=_SIZE)
     elif kind == "environments":

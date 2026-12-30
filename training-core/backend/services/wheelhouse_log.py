@@ -1,15 +1,4 @@
-"""Wheelhouse 构建日志汇聚、实时推送与历史读取。
-
-构建在 worker 进程内执行，pip 的 stdout/stderr 经宿主
-``packages.build_wheelhouse`` 的 ``on_output`` 回调逐块送到这里：
-
-- 累积到有界缓冲区（超出上限后停止追加并标记 truncated）；
-- 按时间/大小节流推送到 ``plugin/training-core/wheelhouse/<build_id>`` SSE 流；
-- 定期把完整快照写入对象存储，供页面刷新后或构建结束后回看历史。
-
-日志正文与实时事件都不含凭证：pip 输出本身就是公开的依赖解析结果，
-但对象键仍按 ``project_id`` 隔离，读取前必须复核项目成员身份。
-"""
+"""中央仓库预热进度、实时事件及环境版本日志快照。"""
 from __future__ import annotations
 
 import json
@@ -82,13 +71,15 @@ class WheelhouseBuildLogSink:
         """是否因超过上限丢弃过输出。"""
         return self.__truncated
 
-    def feed(self, _stream: str, text: str) -> None:
-        """接收一段 pip 输出（宿主回调，同步执行）。
+    def resume(self) -> None:
+        snapshot = read_build_log(self.__plugin, self.__build)
+        self.__seq = snapshot["seq"]
+        self.__truncated = snapshot["truncated"]
+        self.__chunks = [snapshot["text"][-MAX_LOG_CHARS:]]
+        self.__length = len(self.__chunks[0])
 
-        缓冲是尾部窗口：超过上限时丢弃最旧的内容而不是截断最新的。
-        pip 的失败原因（``ERROR: ...``、Traceback）总在输出末尾，丢头部
-        才能让用户看到真正原因。
-        """
+    def feed(self, _stream: str, text: str) -> None:
+        """保留最近的进度和预热结果。"""
         if not text:
             return
         self.__chunks.append(text)

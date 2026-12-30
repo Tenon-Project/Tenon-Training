@@ -3290,13 +3290,13 @@
         "publishVersion": "Publish New Version",
         "copy": "Copy This Version",
         "retry": "Retry",
-        "buildWheelhouse": "Build wheel cache",
+        "buildWheelhouse": "Preheat PyPI dependencies",
         "delete": "Delete version",
         "more": "More version actions",
         "loadMore": "Load more versions",
         "copyImageReference": "Copy image reference",
         "latest": "Return to latest versions",
-        "viewBuildLog": "Build log"
+        "viewBuildLog": "Dependency preheat log"
       },
       "kinds": {
         "docker": "Docker Container",
@@ -3315,10 +3315,10 @@
       },
       "wheelhouse": {
         "ready": "Cached",
-        "building": "Building",
+        "building": "Preheating",
         "pending": "Pending",
         "failed": "Failed",
-        "notBuilt": "Not Built"
+        "notBuilt": "Not preheated"
       },
       "confirm": {
         "delete": "Deleting version \"{version}\" requires approval. Submit the request?"
@@ -3326,19 +3326,19 @@
       "messages": {
         "deleted": "Version deleted",
         "deleteSubmitted": "Delete request submitted",
-        "buildSubmitted": "Wheel cache build submitted",
+        "buildSubmitted": "Dependency preheat submitted",
         "deleteFailed": "Failed to submit the delete request. Try again.",
-        "buildFailed": "Failed to submit the wheel cache build. Try again.",
+        "buildFailed": "Could not submit the preheat job. Try again.",
         "imageReferenceCopied": "Image reference copied",
         "imageReferenceCopyFailed": "Failed to copy the image reference. Try again."
       }
     },
     "wheelhouseLog": {
-      "title": "Build log",
+      "title": "Dependency preheat log",
       "truncated": "The log exceeded the size limit; only the most recent part is shown.",
       "status": {
-        "succeeded": "Build complete",
-        "failed": "Build failed",
+        "succeeded": "Preheat complete",
+        "failed": "Preheat failed",
         "unavailable": "Unavailable",
         "streaming": "Streaming live",
         "reconnecting": "Connection lost, reconnecting",
@@ -3353,14 +3353,14 @@
         "copied": "Copied"
       },
       "empty": {
-        "finished": "The build finished without producing log output.",
-        "waiting": "Waiting for build output..."
+        "finished": "The preheat finished without producing log output.",
+        "waiting": "Waiting for preheat output..."
       },
       "errors": {
-        "historyFailed": "Failed to read the build log. Try again.",
-        "buildFailed": "The build failed. Check the log below.",
-        "denied": "You do not have permission to view this build log.",
-        "missing": "This version has no wheel cache build record yet."
+        "historyFailed": "Failed to read the preheat log. Try again.",
+        "buildFailed": "The preheat failed. Check the log below.",
+        "denied": "You do not have permission to view this preheat log.",
+        "missing": "This version has no dependency preheat record yet."
       }
     },
     "projectPool": {

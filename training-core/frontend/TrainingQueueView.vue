@@ -815,8 +815,24 @@ function closeSelection(): void {
 
 async function load() { await refreshQueueSnapshot(false) }
 
+function scheduleQueueRefresh() {
+  if (destroyed || document.hidden || refreshTimer !== null) return
+  if (queueController) {
+    refreshPending = true
+    return
+  }
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    void refreshQueueSnapshot(true)
+  }, 250)
+}
+
+function queueVisibilityChanged() {
+  if (!document.hidden) scheduleQueueRefresh()
+}
+
 async function refreshQueueSnapshot(background = true): Promise<void> {
-  if (destroyed) return
+  if (destroyed || (background && (document.hidden || !hasPermission('plugin.training-core.training.scheduler.read')))) return
   if (queueController || refreshTimer !== null) {
     refreshPending = true
     return
@@ -868,10 +884,7 @@ async function refreshQueueSnapshot(background = true): Promise<void> {
     loading.value = false
     if (refreshPending && !destroyed) {
       refreshPending = false
-      refreshTimer = setTimeout(() => {
-        refreshTimer = null
-        void refreshQueueSnapshot(true)
-      }, 250)
+      scheduleQueueRefresh()
     }
   }
 }
@@ -884,14 +897,13 @@ const queueStream = useTrainingRealtimeStream<'queue'>({
   })),
   active: computed(() => hasPermission('plugin.training-core.training.scheduler.read')),
   kinds: ['queue'],
-  onUpdate: () => { void refreshQueueSnapshot(true) },
-  onCatchup: () => { void refreshQueueSnapshot(true) },
+  onUpdate: scheduleQueueRefresh,
+  onCatchup: scheduleQueueRefresh,
 })
 watch(queueStream.status, status => {
   if (fallbackTimer !== null) { clearInterval(fallbackTimer); fallbackTimer = null }
   if (status === 'open') {
-    // Also catch up the initial subscription window (no history is assumed).
-    void refreshQueueSnapshot(true)
+    scheduleQueueRefresh()
   } else if (status === 'failed') {
     // Only while disconnected, slowly recover the authorized snapshot and retry a fresh ticket.
     fallbackTimer = setInterval(() => {
@@ -1380,6 +1392,7 @@ function updateViewports(): void {
 }
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', queueVisibilityChanged)
   updateViewports()
   if (typeof window !== 'undefined') {
     compactViewportQuery = window.matchMedia('(max-width: 959px)')
@@ -1408,6 +1421,7 @@ watch(expandedEntryKeys, (keys) => {
 watch(detailOpen, open => { if (!open && !mobileViewport.value && !tabletViewport.value && selectedEntry.value) closeSelection() })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', queueVisibilityChanged)
   destroyed = true
   queueController?.abort()
   detailController?.abort()

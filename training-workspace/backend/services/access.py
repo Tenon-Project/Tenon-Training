@@ -361,7 +361,7 @@ class WorkspaceAccessService:
             "allowed_target_kinds": sorted(policy.allowed_target_kinds),
         }
 
-    def list_my_running_workspaces(self, actor: ActorContext, *, projects: list[dict[str, object]]) -> dict[str, object]:
+    def list_my_running_workspaces(self, actor: ActorContext) -> dict[str, object]:
         """返回当前用户占用运行槽位的工作区（跨项目聚合）。"""
         if not isinstance(actor, ActorContext) or actor.is_anonymous:
             raise WorkspaceForbidden("authentication required")
@@ -369,18 +369,23 @@ class WorkspaceAccessService:
             rows = self._repo().list_running_slot_workspaces(owner_user_id=actor.user_id)
         except (PluginError, TypeError, ValueError) as error:
             raise WorkspaceProtocolError("workspace slots unavailable") from error
-        names = {project["id"]: project["name"] for project in projects}
+        if self._list_project_catalog_with_roles is None:
+            raise WorkspaceProtocolError("project catalog is unavailable")
+        names = {}
+        for project in self._list_project_catalog_with_roles(actor):
+            if not isinstance(project, Mapping) or project.get("role") not in _PROJECT_ROLES:
+                raise WorkspaceProtocolError("project catalog role is invalid")
+            project_id = _uuid(project.get("id"), "project.id")
+            name = project.get("name")
+            if not isinstance(name, str) or not name.strip() or project_id in names:
+                raise WorkspaceProtocolError("project catalog is invalid")
+            names[project_id] = name.strip()
         result = []
         for row in rows:
             project_id = row["project_id"]
             # Do not disclose the name or identifier of any project whose
             # membership has been revoked; its pending cleanup still counts.
             allowed = project_id in names
-            if allowed:
-                try:
-                    self._role(actor, project_id)
-                except WorkspaceForbidden:
-                    allowed = False
             result.append({
                 "id": row["id"], "project_id": project_id if allowed else None,
                 "project_name": names[project_id] if allowed else None,
@@ -415,6 +420,7 @@ class WorkspaceAccessService:
         actor: ActorContext,
         *,
         projects: tuple[Mapping[str, object], ...] | None = None,
+        telemetry_only: bool = False,
     ) -> dict[str, object]:
         """返回管理员运行管理页所需的跨项目只读聚合。
 
@@ -473,8 +479,8 @@ class WorkspaceAccessService:
                 roles[project_id] = self._role(actor, project_id)[1]
         repository = self._repo()
         try:
-            templates = repository.list_runtime_templates()
-            managed = repository.environment() is not None
+            templates = [] if telemetry_only else repository.list_runtime_templates()
+            managed = not telemetry_only and repository.environment() is not None
             groups = {}
             admin_ids = tuple(project["id"] for project in normalized_projects if roles[project["id"]] in _ADMIN_ROLES)
             member_ids = tuple(project["id"] for project in normalized_projects if roles[project["id"]] not in _ADMIN_ROLES)
@@ -486,6 +492,8 @@ class WorkspaceAccessService:
                     groups.setdefault(project_id, []).append(row)
         except (PluginError, TypeError, ValueError) as error:
             raise WorkspaceProtocolError(str(error)) from error
+        if telemetry_only:
+            return {"items": [row for project in normalized_projects for row in groups.get(project["id"], ())]}
         runtime_pools = self._pools_for_authorized_actor(actor)
         items: list[dict[str, object]] = []
         now = self._now()
@@ -536,24 +544,23 @@ class WorkspaceAccessService:
         projects: tuple[Mapping[str, object], ...] | None = None,
     ) -> dict[str, object]:
         """返回管理员卡片视图所需的各工作区真实资源遥测快照（存储 + 流量 + 预留配额）。"""
-        catalog = self.list_admin_workspaces(actor, projects=projects)
+        catalog = self.list_admin_workspaces(actor, projects=projects, telemetry_only=True)
         sampled_at = self._now().astimezone(timezone.utc).isoformat()
         workspace_ids = tuple(str(workspace["id"]) for workspace in catalog["items"])
         try:
             reservation_limits = self._repo().reservation_limits_by_workspace(workspace_ids)
         except (PluginError, TypeError, ValueError):
             reservation_limits = {}
+        pairs = tuple((str(row["id"]), str(row["project_id"])) for row in catalog["items"])
+        try:
+            traffic_totals = self._repo().traffic_by_workspace(pairs)
+        except (PluginError, TypeError, ValueError):
+            traffic_totals = {}
         telemetry_items: list[dict[str, object]] = []
         for workspace in catalog["items"]:
             workspace_id = str(workspace["id"])
             project_id = str(workspace["project_id"])
-            try:
-                traffic = self._repo().traffic_summary(
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                )
-            except (PluginError, TypeError, ValueError):
-                traffic = {}
+            traffic = traffic_totals.get((workspace_id, project_id), {})
             storage_used = int(workspace.get("storage_logical_bytes") or 0)
             storage_quota = int(workspace.get("disk_quota_bytes") or 0)
             storage_percent = (

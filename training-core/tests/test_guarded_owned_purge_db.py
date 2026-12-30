@@ -477,6 +477,137 @@ def test_project_deletion_retires_only_own_dataset_file_references():
     assert type(other_version).objects.filter(pk=other_version.pk).exists()
 
 
+def test_quiescence_checks_one_thousand_jobs_in_batches():
+    from django.test.utils import CaptureQueriesContext
+    from backend.services.job_deletion import assert_project_quiescent
+
+    project, _, job = _facts("completed")
+    Job = type(job)
+    attrs = {field.attname: field.value_from_object(job) for field in Job._meta.concrete_fields
+             if not field.primary_key and field.name not in {"idempotency_key", "runner_exec_handle"}}
+    Job.objects.bulk_create([
+        Job(**attrs, id=uuid4(), idempotency_key=str(uuid4()), runner_exec_handle=str(uuid4()))
+        for _ in range(999)
+    ], batch_size=100)
+    data = _client()
+    with CaptureQueriesContext(connection) as queries:
+        assert_project_quiescent(data, str(project.id))
+    print("quiescence_sql_count", len(queries))
+    assert len(queries) <= 100
+
+
+def test_job_lookup_batches_uuid_spellings_and_keeps_exact_scope():
+    from backend.repositories.job_queries import JobQueryRepository
+
+    _, _, job = _facts("completed")
+    ids = tuple(str(uuid4()) for _ in range(501))
+    repo = JobQueryRepository(_client())
+    found = repo.visible_existing((*ids, str(job.id), job.id.hex))
+    assert [str(row.id) for row in found] == [str(job.id)]
+
+
+def test_project_deletion_large_dataset_releases_every_file():
+    project, exp, _ = _facts("completed")
+    version = F.make_dataset_version(project_id=project.id)
+    blob = "a" * 64
+    ref = F.get_model("DatasetBlobReference").objects.create(
+        blob_hash=blob, size_bytes=16, ref_count=10001)
+    File = F.get_model("DatasetFile")
+    File.objects.bulk_create([
+        File(id=uuid4(), version_id=version.id, path=f"{i}.png", blob_hash=blob, size_bytes=16)
+        for i in range(10001)
+    ], batch_size=500)
+    _delete("project", project, exp)
+    ref.refresh_from_db()
+    assert ref.ref_count == 0
+    assert not File.objects.filter(version_id=version.id).exists()
+
+
+def test_archive_large_verified_log_resume_and_metric_paging(monkeypatch):
+    from types import SimpleNamespace
+    from dataclasses import replace
+    from backend.services import archival_v3
+    from backend.services.archival_v3 import ArchivalV3Service, ArchivalDependencies
+    from backend.reliable_log_keys import reliable_log_key
+
+    project, exp, job = _facts()
+    ports = Ports()
+    store = _store(job, ports)
+    store.open(_scope(job))
+    store.seal(_scope(job), -1, False, ack_sequence=-1)
+    _complete(job)
+    Chunk = F.get_model("TrainingJobLogChunk")
+    Metric = F.get_model("TrainingJobMetric")
+    digest = sha256(b"a").hexdigest()
+    chunks = []
+    for seq in range(5001):
+        key = reliable_log_key(str(job.id), "execution-1", "stdout", digest, seq)
+        ports.objects[key] = b"a"
+        chunks.append(Chunk(job_id=job.id, project_id=project.id, seq=seq,
+                            object_key=key, level="stdout", byte_size=1))
+    Chunk.objects.bulk_create(chunks, batch_size=500)
+    Metric.objects.bulk_create([
+        Metric(job_id=job.id, project_id=project.id, step=n, name="loss", value=1)
+        for n in range(10001)
+    ], batch_size=500)
+    calls = []
+
+    def read_many(specs, timeout):
+        assert 0 < len(specs) <= 64
+        calls.append(specs[0][0])
+        if len(calls) == 9:
+            raise RuntimeError("storage unavailable")
+        return tuple(ports.immutable_read(*spec) for spec in specs)
+
+    deps = ArchivalDependencies(upload=ports.write, read=ports.objects.get, delete=ports.objects.pop,
+        retention_days=lambda: 30, immutable_write=ports.immutable_write,
+        immutable_read=ports.immutable_read, immutable_read_many=read_many)
+    payload = {"job_id": str(job.id)}
+    first = ArchivalV3Service(_client(), deps).archive(payload, now=timezone.now())
+    assert not first["archived"] and len(calls) == 9, first
+    resumed = []
+    with monkeypatch.context() as patch:
+        clock = iter((0, 16))
+        patch.setattr(archival_v3, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+        sliced = replace(deps, resume=lambda key, version: resumed.append(key))
+        partial = ArchivalV3Service(_client(), sliced).archive(payload, now=timezone.now())
+        assert partial["reason"] == "continuing", partial
+        assert resumed == [str(job.id)]
+        assert len(calls) == 17
+    result = ArchivalV3Service(_client(), deps).archive(payload, now=timezone.now())
+    assert result["archived"], result
+    assert calls[9] == chunks[512].object_key
+    assert calls[17] == chunks[1024].object_key
+    bundle = restore_archive_bundle(key=result["bundle_object_key"], job=str(job.id),
+        project=str(project.id), experiment=str(exp.id), digest=result["bundle_sha256"],
+        size=result["bundle_size_bytes"], read=ports.immutable_read)
+    with tarfile.open(fileobj=BytesIO(bundle)) as archive:
+        assert archive.extractfile("stdout.log").read() == b"a" * 5001
+        assert len(archive.extractfile("metrics.jsonl").readlines()) == 10001
+    assert F.get_model('JobOutboxEvent').objects.filter(
+        aggregate_id=job.id, event_type=GUARDED_PURGE_EVENT).exists()
+
+
+def test_project_deletion_retires_grants_in_scope_only(monkeypatch):
+    from backend.services import dataset
+    monkeypatch.setattr(dataset, "_data", _client)
+    project, exp, _ = _facts("completed")
+    other = F.make_project(owner_user_id=8)
+    Grant = F.get_model("DatasetBlobGrant")
+    Grant.objects.bulk_create([
+        Grant(id=uuid4(), project_id=project.id, blob_hash=f"{i:064x}", size_bytes=16,
+              idempotency_key=str(uuid4())) for i in range(501)
+    ])
+    kept = Grant.objects.create(id=uuid4(), project_id=other.id, blob_hash="0" * 64,
+                                size_bytes=16, idempotency_key=str(uuid4()))
+    _delete("project", project, exp)
+    from backend.services.job_deletion import Conflict as ProjectConflict
+    with pytest.raises(ProjectConflict, match="项目不存在"):
+        dataset._record_verified_blob(str(project.id), 'f' * 64, 16)
+    assert not Grant.objects.filter(project_id=project.id).exists()
+    assert Grant.objects.filter(pk=kept.pk).exists()
+
+
 def test_project_asset_cleanup_failure_rolls_back_all_prior_deletes(monkeypatch):
     from backend.services import dataset as dataset_service
 

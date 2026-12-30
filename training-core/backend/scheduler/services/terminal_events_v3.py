@@ -339,7 +339,7 @@ def _handle_gang_runner_state(
     if (job_id != gang.root_job_id or plan is None or data.get('runner_kind') != plan.runner_kind
             or data.get('node_uuid') != plan.node_uuid):
         raise ValueError('Gang 成员回执与冻结派发计划不匹配')
-    current = _core_call(plugin, 'training.job.get', job_id=job_id, actor_context=_actor(data))
+    current = _core_call(plugin, 'training.job.get', job_id=job_id, actor_context=_actor(data), include_dataset_refs=False)
     from .gang_live_v3 import gang_root_handle
     root_handle = gang_root_handle(gang_id)
     if (type(current) is not dict or current.get('id') != job_id

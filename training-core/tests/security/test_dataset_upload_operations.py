@@ -457,7 +457,9 @@ def test_packed_transport_scopes_credentials_to_completed_prepare(upload, monkey
     assert ticket['transport'] == 'packed-v1' and len(ticket['packs']) == 1
     pack = ticket['packs'][0]
     params = dict(project_id=upload.project_id, dataset_id=upload.dataset_id, version='v1', session_id=ticket['session_id'])
-    signed_pack = operations.prepare_pack(upload.actor, pack_id=pack['id'], **params)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(operations, "_prepared_pack_session", lambda *_: pytest.fail("签名加载完整清单"))
+        signed_pack = operations.prepare_pack(upload.actor, pack_id=pack['id'], **params)
     assert signed_pack['size_bytes'] == 129 * 8
     assert signed[0]['max_size_bytes'] == 129 * 8
     assert signed[0]['key'].endswith('/packs/' + pack['id'] + '.bin')
@@ -516,7 +518,12 @@ def bind_batch_storage(monkeypatch, storage, grant):
     storage.write_verified_many = write_many
     monkeypatch.setattr(ds, '_sdk_storage', lambda _: storage)
     repo = SimpleNamespace(create_many=lambda entries: [grant(key, record) for key, record in entries])
-    monkeypatch.setattr(ds, '_data', lambda: SimpleNamespace(repository=lambda _: repo))
+    from contextlib import nullcontext
+    from backend.services import job_deletion
+    gateway = SimpleNamespace(repository=lambda _: repo)
+    gateway.transaction = lambda: nullcontext(gateway)
+    monkeypatch.setattr(job_deletion, 'touch_project_scope', lambda *args, **kwargs: None)
+    monkeypatch.setattr(ds, '_data', lambda: gateway)
 
 
 def test_packed_transport_12005_files_integrity_and_storage_request_counts(monkeypatch):

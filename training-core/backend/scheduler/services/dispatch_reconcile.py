@@ -160,6 +160,22 @@ def _retire_issued_venv_cancel(data,row,p):
         return True
 
 
+def _verify_venv_attempt(data, request, receipt):
+    page = data.repository("TrainingJobAttempt").list(DataQuery(
+        filters=(DataFilter("job_id", "eq", request["job_id"]),
+                 DataFilter("runner_exec_handle", "eq", request["exec_handle_id"])),
+        page_size=2, select=("project_id", "runner_kind", "state",
+                             "runner_resource_id", "assigned_node_uuids_json"),
+    ))
+    if page.total != 1 or len(page.records) != 1:
+        raise PluginConflictError("Venv 执行记录缺失或不唯一")
+    fields = page.records[0].fields
+    if (str(fields["project_id"]) != request["project_id"] or fields["runner_kind"] != "venv"
+            or fields["state"] != "running" or fields["runner_resource_id"] != receipt.resource_id
+            or list(fields["assigned_node_uuids_json"]) != [receipt.node_uuid]):
+        raise PluginConflictError("Venv 进程回执与执行记录不一致")
+
+
 def run_due_dispatch_reconciles(plugin,adapter,repository,*,now=None,limit=5):
     """扫描到期的派发台账并逐条精确恢复，返回本轮成功恢复的条数。
 
@@ -191,9 +207,14 @@ def run_due_dispatch_reconciles(plugin,adapter,repository,*,now=None,limit=5):
                     ledger_handle=request['exec_handle_id'],error_type_override=p['compensation_type']):recovered+=1
                 continue
             if p['phase']=='issued':
-                if intent.runner_kind!='docker':
-                    if _retire_issued_venv_cancel(data,row,p):recovered+=1
-                    continue # 不做不安全的重放
+                if intent.runner_kind == "venv":
+                    from ...repositories.cancellation_fence import pending_fence
+                    if pending_fence(data, intent.job_id) is not None:
+                        if _retire_issued_venv_cancel(data, row, p):
+                            recovered += 1
+                        continue
+                elif intent.runner_kind != "docker":
+                    continue
                 ledger._assert_bound(data,p)
                 envelope,payload=_envelope_payload(adapter.build_envelope(intent),intent=intent)
                 if _core_request(intent=intent,envelope=envelope)!=request:raise PluginConflictError('original immutable envelope no longer matches')
@@ -201,7 +222,9 @@ def run_due_dispatch_reconciles(plugin,adapter,repository,*,now=None,limit=5):
                     api_name=API,final_user_id=p['actor_user_id'],project_ids=(intent.project_id,),purpose=f"training-dispatch:{request['dispatch_id']}",
                     expires_at=int(system_now().timestamp())+300)
                 result=adapter.deliver_runner(intent.runner_plugin_id,API,lease.reference,payload)
-                _receipt_from_runner_result(result,envelope=envelope,intent=intent)
+                receipt = _receipt_from_runner_result(result, envelope=envelope, intent=intent)
+                if intent.runner_kind == "venv":
+                    _verify_venv_attempt(data, request, receipt)
                 adjusted=repository.rebase_dispatch_commit(request);callback={**adjusted,'allocation_ids':list(adjusted['allocation_ids'])}
                 committed=adapter.deliver_core('training.job.dispatch.commit.v3',callback)
                 _validate_core_result(committed,request=adjusted,callback_request=callback,operation='commit')

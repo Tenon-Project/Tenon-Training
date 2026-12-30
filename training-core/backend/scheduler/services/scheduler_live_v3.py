@@ -228,9 +228,9 @@ def promote_dispatched_job_running(
 
 def _queue_display_snapshot(repository):
     try:
-        return {entry.job_id: (entry.state, entry.priority, entry.attempts, entry.last_error)
-                for entry in repository.list_management_queue_entries()}
-    except Exception:
+        return repository.queue_display_snapshot()
+    except Exception as exc:
+        Log.warning(f"调度队列快照读取失败: {type(exc).__name__}")
         return None
 
 
@@ -256,6 +256,18 @@ def run_scheduler_tick_v3(
     )
     from .dispatch_reconcile import run_due_dispatch_reconciles
     recovered = run_due_dispatch_reconciles(plugin,adapter,repository,now=current_time)
+    if queue_before == {} and not recovered:
+        return {
+            "gang": {"scanned": 0, "gangs": 0, "dispatched": 0, "no_capacity": 0,
+                     "no_runner": 0, "errors": 0, "last_error": ""},
+            "scanned": 0, "prepared": 0, "replayed": 0, "no_capacity": 0, "no_runner": 0,
+            "retryable": 0, "preparation_failed": 0, "dispatched": 0,
+            "delivery": {"skipped": 0, "build_failed": 0, "core_ensure_retryable": 0,
+                         "in_progress": 0, "compensated": 0, "uncertain": 0,
+                         "core_commit_retryable": 0, "ack_retryable": 0},
+            "aging": {"aged": 0, "skipped": 0, "capped": 0},
+            "fair_share": {"active_allocations": 0, "unresolved_jobs": 0},
+        }
     gang = dispatch_waiting_gangs_v3(
         plugin,
         repository,

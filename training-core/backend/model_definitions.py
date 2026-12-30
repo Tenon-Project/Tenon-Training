@@ -1952,6 +1952,40 @@ DATABASE_MODELS.append({
     'unique_together': [['project_id', 'blob_hash', 'size_bytes']],
 })
 
+# Runner archive state is intentionally separate from immutable DatasetVersion.
+# Claim generations publish only a private validated index before the fenced
+# row transitions to ready; the scheduler reads this small durable proof.
+DATABASE_MODELS.append({
+    "name": "DatasetRunnerArchive", "table": "dataset_runner_archive",
+    "fields": {
+        "id": {"type": "uuid", "primary_key": True},
+        "version": {"type": "int", "default": 0},
+        "idempotency_key": {"type": "str", "max_length": 128, "null": True, "unique": True},
+        "project_id": {"type": "uuid", "index": True},
+        "dataset_id": {"type": "uuid", "index": True},
+        "dataset_version_id": {"type": "uuid", "index": True},
+        "dataset_row_version": {"type": "int", "default": 0},
+        "content_hash": {"type": "str", "max_length": 64},
+        "state": {"type": "str", "max_length": 16, "default": "queued", "index": True},
+        "claim_until": {"type": "bigint", "default": 0},
+        "claim_token": {"type": "str", "max_length": 32, "default": ""},
+        "attempts": {"type": "int", "default": 0},
+        "index_key": {"type": "str", "max_length": 500, "default": ""},
+        "file_count": {"type": "bigint", "default": 0},
+        "logical_size": {"type": "bigint", "default": 0},
+        "manifest_sha256": {"type": "str", "max_length": 64, "default": ""},
+        "index_sha256": {"type": "str", "max_length": 64, "default": ""},
+        "orphan_tokens_json": {"type": "json", "default": "[]"},
+        "published_tokens_json": {"type": "json", "default": "[]"},
+        "gc_due_at": {"type": "bigint", "default": 0, "index": True},
+        "error_code": {"type": "str", "max_length": 64, "default": ""},
+        "created_at": {"type": "datetime", "auto_now_add": True},
+        "updated_at": {"type": "datetime", "auto_now": True},
+    },
+    "unique_together": [["dataset_version_id", "dataset_row_version", "content_hash"]],
+    "indexes": [{"fields": ["state", "claim_until"], "name": "dataset_runner_archive_claim_idx"}],
+})
+
 DATABASE_MODELS_BY_NAME = {item["name"]: item for item in DATABASE_MODELS}
 
 
@@ -2586,6 +2620,20 @@ DATABASE_MODELS_BY_NAME["PipelineConditional"]["access"] = _plugin_access(
     }, ordering=("priority", "created_at", "id"), max_page_size=500,
     version_field="row_version", idempotency_field="idempotency_key",
 )
+DATABASE_MODELS_BY_NAME["DatasetRunnerArchive"]["access"] = _plugin_access(
+    operations=("get", "list", "create", "update"),
+    readable_fields=tuple(DATABASE_MODELS_BY_NAME["DatasetRunnerArchive"]["fields"]),
+    writable_fields=("project_id", "dataset_id", "dataset_version_id", "dataset_row_version",
+                     "content_hash", "state", "claim_until", "claim_token", "attempts",
+                     "index_key", "file_count", "logical_size", "manifest_sha256", "index_sha256", "orphan_tokens_json", "published_tokens_json", "gc_due_at", "error_code"),
+    filters={"id": ["eq"], "project_id": ["eq"], "dataset_id": ["eq"],
+             "dataset_version_id": ["eq"], "dataset_row_version": ["eq"],
+             "content_hash": ["eq"], "state": ["eq", "in"], "claim_until": ["lte"],
+             "gc_due_at": ["gt", "lte"],
+             "idempotency_key": ["eq"]},
+    ordering=("gc_due_at", "created_at", "id"), max_page_size=100, version_field="version",
+    idempotency_field="idempotency_key",
+)
 DATABASE_MODELS_BY_NAME["DatasetVersion"]["access"] = _plugin_access(
     operations=("get", "list", "create", "delete"), readable_fields=(
         "id", "dataset_id", "project_id", "version", "content_hash",
@@ -2599,7 +2647,7 @@ DATABASE_MODELS_BY_NAME["DatasetVersion"]["access"] = _plugin_access(
         "created_by_id",
     ),
     filters={
-        "id": ["eq", "in"], "project_id": ["eq"], "dataset_id": ["eq"],
+        "id": ["eq", "in"], "project_id": ["eq"], "dataset_id": ["eq", "in"],
         "version": ["eq"], "source_uri": ["eq"], "content_hash": ["eq"], "branch_id": ["eq"],
     }, ordering=("created_at", "version", "id"), max_page_size=500, version_field="row_version",
     idempotency_field="idempotency_key",
@@ -2649,7 +2697,7 @@ DATABASE_MODELS_BY_NAME['DatasetFile']['relations'] = [{
     'ordering': [], 'max_page_size': 1,
 }]
 DATABASE_MODELS_BY_NAME['DatasetBlobGrant']['access'] = _plugin_access(
-    operations=('list', 'create', 'create_many'),
+    operations=('list', 'create', 'create_many', 'delete'),
     readable_fields=('id', 'project_id', 'blob_hash', 'size_bytes'),
     writable_fields=('project_id', 'blob_hash', 'size_bytes'),
     filters={'project_id': ['eq'], 'blob_hash': ['in']},
@@ -2727,7 +2775,7 @@ DATABASE_MODELS_BY_NAME["DatasetSchema"]["access"] = _plugin_access(
         "source_profile_id", "created_by_id",
     ),
     filters={
-        "id": ["eq"], "dataset_version_id": ["eq"], "project_id": ["eq"],
+        "id": ["eq"], "dataset_version_id": ["eq", "in"], "project_id": ["eq"],
         "schema_hash": ["eq"], "idempotency_key": ["eq"],
     }, ordering=("created_at", "id"), max_page_size=500,
     version_field="version", idempotency_field="idempotency_key",
@@ -2744,7 +2792,7 @@ DATABASE_MODELS_BY_NAME["DatasetQualityRule"]["access"] = _plugin_access(
         "severity", "enabled", "created_by_id",
     ),
     filters={
-        "id": ["eq"], "dataset_id": ["eq"], "project_id": ["eq"],
+        "id": ["eq"], "dataset_id": ["eq", "in"], "project_id": ["eq"],
         "name": ["eq"], "enabled": ["eq"], "idempotency_key": ["eq"],
     }, ordering=("created_at", "name", "id"), max_page_size=500,
     version_field="version", idempotency_field="idempotency_key",
@@ -2761,7 +2809,7 @@ DATABASE_MODELS_BY_NAME["DatasetQualityResult"]["access"] = _plugin_access(
         "expected_value", "message", "check_hash",
     ),
     filters={
-        "rule_id": ["eq"], "dataset_version_id": ["eq"], "project_id": ["eq"],
+        "rule_id": ["eq"], "dataset_version_id": ["eq", "in"], "project_id": ["eq"],
         "check_hash": ["eq"], "idempotency_key": ["eq"],
     }, ordering=("checked_at", "id"), max_page_size=500,
     version_field="version", idempotency_field="idempotency_key",
@@ -3139,7 +3187,7 @@ DATABASE_MODELS_BY_NAME["TrainingJobAttempt"]["access"] = _plugin_access(
         "assigned_gpu_alloc_ids_json", "artifact_delivery_json", "artifact_cleanup_pending",
     ),
     filters={
-        "id": ["eq"], "job_id": ["eq"], "project_id": ["eq"],
+        "id": ["eq"], "job_id": ["eq", "in"], "project_id": ["eq"],
         "experiment_id": ["eq"], "attempt_no": ["eq"],
         "runner_exec_handle": ["eq"], "runner_kind": ["eq"], "state": ["eq", "in"],
         "artifact_cleanup_pending": ["eq"],

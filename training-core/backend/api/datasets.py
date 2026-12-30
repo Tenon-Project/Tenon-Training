@@ -69,9 +69,9 @@ def list_datasets(request: HttpRequest, project_id) -> JsonResponse:
         if any(len(request.GET.getlist(field)) > 1 for field in ('page', 'pageSize')):
             raise ValidationError('分页参数只能出现一次')
         page, page_size = H.parse_pagination(request)
-        datasets = dataset_service.list_dataset_summaries(actor, str(project_id))
-        total = len(datasets)
-        rows = datasets[(page - 1) * page_size:page * page_size]
+        rows, total = dataset_service.list_dataset_summary_page(
+            actor, str(project_id), page=page, page_size=page_size,
+        )
         return H.paginated_response(
             [
                 {

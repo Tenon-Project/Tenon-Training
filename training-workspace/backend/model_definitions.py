@@ -1142,7 +1142,7 @@ DATABASE_MODELS_BY_NAME["Workspace"]["access"] = {
     ],
     "filters": {
         "id": ["eq"],
-        "project_id": ["eq"],
+        "project_id": ["eq", "in"],
         "owner_user_id": ["eq"],
         "state": ["eq", "in"],
         "desired_state": ["eq"],
@@ -1396,6 +1396,20 @@ DATABASE_MODELS_BY_NAME["WorkspaceTrafficUsage"]["access"] = {
         "workspace_id": ["eq"], "project_id": ["eq"], "idempotency_key": ["eq"],
     },
     "ordering": ["window_started_at", "id"],
+    "named_queries": [
+        {
+            "name": "traffic_" + name, "result": "scalar",
+            "aggregate": "count" if name == "window_count" else "max" if name == "peak_connections" else "sum",
+            "field": "id" if name == "window_count" else name,
+            "group_fields": ["workspace_id", "project_id"], "max_groups": 25,
+            "filters": {"workspace_id": ["eq"], "project_id": ["eq"]},
+        }
+        for name in (
+            "ingress_bytes", "egress_bytes", "peak_connections", "window_count",
+            "active_milliseconds", "rate_limit_events", "backpressure_milliseconds",
+            "abnormal_disconnects", "estimated_cost_microunits",
+        )
+    ],
     "max_page_size": 500,
     "scope": {"kind": "plugin"},
     "concurrency": {"idempotency_field": "idempotency_key"},

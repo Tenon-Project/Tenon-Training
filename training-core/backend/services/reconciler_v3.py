@@ -37,6 +37,8 @@ def _time(value: object) -> datetime | None:
 def _gpu_count(candidate: ReconcileCandidate) -> int:
     """从候选任务的 GPU 申请与节点约束中提取 GPU 数量，合法范围 0-1024，否则返回 0。"""
     gpu = _mapping(candidate.gpu_request)
+    if gpu.get("kind") == "cpu":
+        return 0
     constraint = _mapping(candidate.node_constraint)
     for key in ("count", "gpu_count", "gpus"):
         value = gpu.get(key, constraint.get(key))

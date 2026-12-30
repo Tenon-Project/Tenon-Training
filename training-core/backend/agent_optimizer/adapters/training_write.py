@@ -369,6 +369,7 @@ def _kill_job(plugin: Any, args: dict, actor: dict) -> dict:
         "training.job.get",
         actor_context=_identity_payload(actor),
         job_id=job_id,
+        include_dataset_refs=False,
     )
     if job is None:
         return {"success": False, "error": "job_not_found"}
@@ -751,6 +752,7 @@ def execute_approved_operation(
                 "training.job.get",
                 actor_context=_identity_payload(actor),
                 job_id=args["job_id"],
+                include_dataset_refs=False,
             )
             if job is None:
                 return {"success": False, "error": "job_not_found"}

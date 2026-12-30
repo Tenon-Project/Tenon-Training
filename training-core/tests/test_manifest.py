@@ -13,14 +13,15 @@ from training_core_manifest_utils import effective_manifest, raw_manifest
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 
 
-def test_wheelhouse_workspace_declares_plugin_data_permissions():
+def test_preheat_needs_no_plugin_workspace_access():
     permissions = {
         item['permission']
         for item in raw_manifest().get('permissions', [])
         if isinstance(item, dict) and isinstance(item.get('permission'), str)
     }
 
-    assert {'file.read', 'file.write'} <= permissions
+    assert 'package.install' in permissions
+    assert not {'file.read', 'file.write'} & permissions
 
 
 def test_managed_repository_contracts_match_registered_routes_and_reject_expanded_payloads():

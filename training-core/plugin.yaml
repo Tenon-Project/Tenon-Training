@@ -250,6 +250,14 @@ system_services:
       zh-CN: 读取全集群节点聚合数量以判断 CPU 任务是否还有可调度节点
       en: Read aggregate cluster node counts to decide CPU dispatch availability
 permissions:
+- permission: plugin.api:training-runner-venv.training.runner.dispatch.reconcile.v3
+  required: true
+  purpose:
+    zh-CN: 核验同一次 Venv 派发的进程回执
+    en: Verify the existing Venv process receipt
+  effect:
+    zh-CN: 仅核验原用户委托和原执行尝试，不启动进程
+    en: Verify the original actor and attempt without launching a process
 - permission: plugin.api:training-runner-docker.training.runner.dispatch.reconcile.v3
   required: true
   purpose:
@@ -460,27 +468,11 @@ permissions:
 - permission: package.install
   required: false
   purpose:
-    zh-CN: 在宿主受控端口中为 venv 环境构建 pip wheel 缓存
-    en: Build pip wheelhouse caches for venv environments through the host package port
+    zh-CN: 通过中央 PyPI 仓库预热并锁定 venv 环境依赖
+    en: Preheat and lock venv dependencies in the central PyPI repository
   effect:
-    zh-CN: 可触发受控的 pip wheel 子进程，输出仅写入训练环境 wheel 缓存
-    en: Can trigger controlled pip wheel subprocesses whose output is stored as training env wheelhouse cache
-- permission: file.read
-  required: false
-  purpose:
-    zh-CN: 读取本插件受控临时工作区中的 requirements 与 wheel 文件
-    en: Read requirements and wheel files from this plugin's controlled temporary workspace
-  effect:
-    zh-CN: 仅允许读取 training-core/data 下由 workspace Port 创建的临时文件
-    en: Can only read temporary files created by the workspace port under training-core/data
-- permission: file.write
-  required: false
-  purpose:
-    zh-CN: 在本插件受控临时工作区生成 wheelhouse 归档
-    en: Build wheelhouse archives in this plugin's controlled temporary workspace
-  effect:
-    zh-CN: 仅允许写入 training-core/data，完成上传后由临时目录上下文清理
-    en: Can only write under training-core/data and temporary files are cleaned after upload
+    zh-CN: 锁定的文件不会被自动清理，节点使用短时下载地址离线安装
+    en: Locked files are protected from eviction and installed offline using short-lived download URLs
 - permission: plugin.local_service.manage
   required: true
   purpose:
@@ -1719,8 +1711,6 @@ cache_namespaces:
   sensitive: false
 storage:
   bucket_quota_bytes: 10737418240
-  # wheelhouse 为 torch+CUDA 全量轮子缓存（实测约 2.7GiB），单对象上限须覆盖其规模，
-  # 否则含 nvidia-*/triton 子依赖的完整 wheelhouse 会因「单对象大小超出插件限制」构建失败。
   max_object_bytes: 4294967296
   allowed_content_types:
   - application/gzip

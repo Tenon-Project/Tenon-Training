@@ -93,6 +93,16 @@ def dispatch_runner_v3(payload: object) -> dict[str, str]:
     ).to_payload()
 
 
+@plugin_api(name="training.runner.dispatch.reconcile.v3", description="核验已有 Venv 进程回执")
+def reconcile_runner_v3(payload: object) -> dict[str, str]:
+    from .services.dispatch_v3 import dispatch_runner_envelope_v3
+
+    return dispatch_runner_envelope_v3(
+        _plugin(), payload, trusted_caller_plugin_id=get_caller_plugin_id(),
+        invocation_actor_user_id=get_actor_user_id(default=None), reconcile_only=True,
+    ).to_payload()
+
+
 @node_action(
     name="state_changed",
     needs_signature=True,

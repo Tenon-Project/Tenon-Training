@@ -1,7 +1,7 @@
 id: training-runner-venv
 group: training
 name: Training Runner — Venv
-version: 0.1.27
+version: 0.1.28
 api_version: 2
 sdk_version: "^3.0"
 author: Tenon
@@ -585,6 +585,18 @@ cache_namespaces:
     loss_tolerance: acceptable
     recovery: recollect_from_node_when_available
     sensitive: true
+  - name: schedule_demand
+    operations: [get, set, delete]
+    key_fields:
+      - name: scope
+        type: enum
+        enum_values: [wake, idle]
+    default_ttl_seconds: 5
+    max_ttl_seconds: 86400
+    max_value_bytes: 512
+    loss_tolerance: acceptable
+    recovery: force_authoritative_monitor_scan
+    sensitive: false
   - name: active_execs
     operations: [get, set, delete]
     key_fields:

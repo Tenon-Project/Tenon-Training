@@ -1,21 +1,9 @@
-"""venv 环境依赖的 wheel 缓存构建与分发服务。
-
-venv 运行时在节点上没有直连网络安装能力，依赖必须先经宿主 ``pip wheel``
-预构建为 tar.gz 缓存包并存入对象存储。本模块负责：
-
-- 由 requirements 内容派生缓存键（依赖哈希 + Python/平台/架构/CUDA 维度），
-  幂等复用已就绪的构建；
-- 经 worker 任务异步执行构建，产出物按项目与版本隔离存储；
-- 为 Runner 签发预签名下载 URL，并按目标节点架构挑选匹配的缓存，
-  避免把面板架构构建的二进制包下发给异构节点。
-"""
+"""通过中央 PyPI 仓库预热、锁定并分发 venv 依赖。"""
 from __future__ import annotations
 
 import hashlib
 import re
-import tarfile
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Mapping, Optional
 
 from ..dtos import ActorContext
@@ -65,12 +53,9 @@ def _require_member(actor: ActorContext, project_id: str) -> None:
         raise IDORError('不是项目成员') from exc
 
 
-def _sdk_facades(plugin):
-    """从插件上下文取临时存储与对象存储门面；上下文缺失时返回 None。"""
+def _storage(plugin):
     ctx = plugin.ctx or plugin.context
-    temp_storage = ctx.temp_storage if ctx is not None else None
-    storage = ctx.object_storage if ctx is not None else None
-    return temp_storage, storage
+    return ctx.object_storage if ctx is not None else None
 
 
 def maybe_prepare_wheelhouse_for_version(actor: ActorContext, version) -> Optional[dict]:
@@ -374,6 +359,7 @@ def enrich_spec_for_runner(
     """
 
     spec = _spec_dict(spec_json)
+    spec.pop('wheel_files', None)
     if version.kind != 'venv' or _has_legacy_venv_archive(spec) or spec.get('venv_archive_object_key'):
         return spec
     architecture = str(architecture or spec.get('architecture') or spec.get('arch') or '').strip().lower()
@@ -402,6 +388,7 @@ def enrich_spec_for_runner(
         return enriched
     return {
         **enriched,
+        **({'wheel_files': urls['wheel_files']} if 'wheel_files' in urls else {}),
         'wheelhouse_url': urls.get('wheelhouse_url', ''),
         'wheelhouse_presigned_url': urls.get('wheelhouse_url', ''),
         'wheelhouse_object_key': ready.wheelhouse_object_key,
@@ -416,7 +403,7 @@ def presign_wheelhouse(build: WheelhouseBuildRecord, *, absolute: bool = False) 
     urls = {'requirements_url': '', 'wheelhouse_url': ''}
     if plugin is None:
         return urls
-    _workspace, storage = _sdk_facades(plugin)
+    storage = _storage(plugin)
     if storage is None:
         return urls
     address_options = {'absolute': True} if absolute else {}
@@ -429,6 +416,15 @@ def presign_wheelhouse(build: WheelhouseBuildRecord, *, absolute: bool = False) 
             )
         except Exception:
             urls['requirements_url'] = ''
+    if build.status == WHEELHOUSE_STATUS_READY and build.wheelhouse_object_key.startswith('preheat:'):
+        if absolute:
+            manifest = plugin.ctx.packages.preheat_files(build.wheelhouse_object_key[8:], operation='sign')
+            if manifest.get('status') == 'restoring':
+                raise ValidationError('中央仓库正在恢复缺失的依赖文件，请稍后重试')
+            if not urls['requirements_url'] or manifest['sha256'] != build.wheelhouse_sha256:
+                raise ValidationError('中央依赖清单或安装文件不可用')
+            urls['wheel_files'] = manifest['files']
+        return urls
     if build.status == WHEELHOUSE_STATUS_READY and build.wheelhouse_object_key:
         try:
             urls['wheelhouse_url'] = storage.presigned_get(
@@ -448,15 +444,18 @@ def build_wheelhouse_handler(payload: Mapping[str, object]) -> dict:
     build_id = str(payload.get('build_id') or '')
     if not build_id:
         return {'built': False, 'reason': 'missing_build_id'}
-    return run_wheelhouse_build(build_id)
+    if set(payload) == {'build_id'}:
+        return run_wheelhouse_build(build_id)
+    if (set(payload) != {'build_id', 'version', 'poll'} or type(payload['version']) is not int
+            or type(payload['poll']) is not int or not 1 <= payload['poll'] <= 720):
+        raise ValidationError('预热查询参数无效')
+    build = _repository().get(build_id)
+    if not build or build.version != payload['version'] or build.status != 'building':
+        return {'reason': 'superseded'}
+    return _sync_preheat(_resolve_plugin(), build, payload['poll'])
 
 
 def run_wheelhouse_build(build_id: str) -> dict:
-    """执行一次 wheel 缓存构建：claim 记录 → pip wheel → 打包上传 → 落终态。
-
-    并发安全由仓储 claim 保证（30 分钟过期可被接管）；已就绪时直接返回。
-    任何失败都会标记 failed 并推送终态事件。
-    """
     repository = _repository()
     build = repository.get(build_id)
     if build is None:
@@ -472,6 +471,8 @@ def run_wheelhouse_build(build_id: str) -> dict:
         _push_failed_terminal(plugin, build, 'training-core plugin instance not available')
         return {'built': False, 'reason': 'plugin_unavailable', 'build_id': str(build_id)}
 
+    if build.status == 'building' and build.wheelhouse_object_key.startswith('preheat:'):
+        return _sync_preheat(plugin, build, 1)
     claim = repository.claim(
         build.id, stale_before=datetime.now().astimezone() - timedelta(minutes=30),
     )
@@ -485,102 +486,142 @@ def run_wheelhouse_build(build_id: str) -> dict:
             'build_id': build.id,
         }
 
-    temp_storage, storage = _sdk_facades(plugin)
-    if temp_storage is None or storage is None:
-        _mark_failed(build, 'training-core plugin context missing temp_storage/object_storage')
-        _push_failed_terminal(plugin, build, 'training-core plugin context missing temp_storage/object_storage')
-        return {'built': False, 'reason': 'plugin_context_unavailable', 'build_id': str(build_id)}
+    try:
+        storage = _storage(plugin)
+        raw = bytes(storage.read(build.requirements_object_key, max_bytes=_MAX_REQUIREMENTS_BYTES))
+        if hashlib.sha256(raw).hexdigest() != build.requirements_sha256:
+            raise ValidationError('依赖文件摘要不匹配')
+        job = plugin.ctx.packages.preheat(
+            requirements_text=raw.decode('utf-8-sig'),
+            idempotency_key=f'env:{build.id}:{build.version}',
+            target={'python_version': build.python_version, 'platform': build.platform,
+                    'architecture': build.architecture, 'accelerator': build.cuda_version},
+        )
+        build = repository.bind_preheat(build, 'preheat:' + job['job_id'])
+    except Exception as exc:
+        message = f'依赖预热提交失败（{type(exc).__name__}）'
+        _mark_failed(build, message)
+        _push_failed_terminal(plugin, build, message)
+        return {'built': False, 'reason': 'build_failed', 'error': message}
+    return _sync_preheat(plugin, build, 0)
 
+
+_STAGES = {
+    'resolve_requirements': '解析依赖', 'resolver': '选择软件源', 'resolve_index': '查询版本',
+    'fetch_file': '下载', 'read_cache': '读取中央缓存', 'verify_file': '校验文件',
+    'capacity_check': '检查容量', 'publish_file': '写入中央仓库',
+}
+
+
+def _sync_preheat(plugin, build, poll):
+    try:
+        return _advance_preheat(plugin, build, poll)
+    except Exception as exc:
+        current = _repository().get(build.id)
+        if not current or current.version != build.version or current.status != 'building':
+            return {'reason': 'superseded'}
+        message = f'读取中央预热任务或锁定依赖失败（{type(exc).__name__}）'
+        _mark_failed(current, message)
+        _push_failed_terminal(plugin, current, message)
+        return {'built': False, 'reason': 'build_failed', 'error': message}
+
+
+def _format_transfer_bytes(value: int | float) -> str:
+    """使用二进制大小单位显示下载量或每秒速率。"""
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if value < 1024 or unit == 'TiB':
+            return f'{value:.0f} {unit}' if unit == 'B' else f'{value:.2f} {unit}'
+        value /= 1024
+
+
+def _preheat_progress_line(progress: Mapping[str, object]) -> str:
+    stage = _STAGES.get(progress.get('stage'), '等待中央仓库预热')
+    name = progress.get('filename') or progress.get('package') or ''
+    line = f'{stage} {name}'.strip()
+    total = progress.get('total_bytes')
+    received = progress.get('received_bytes', progress.get('downloaded_bytes', 0))
+    if type(received) is not int or received < 0:
+        received = 0
+    if type(total) is int and total > 0:
+        received = min(received, total)
+        line += f' {_format_transfer_bytes(received)} / {_format_transfer_bytes(total)} ({received / total:.1%})'
+    elif received > 0:
+        line += f' {_format_transfer_bytes(received)}'
+    if progress.get('stage') == 'fetch_file':
+        speed = progress.get('download_bps')
+        workers = progress.get('download_workers')
+        if type(speed) in (int, float) and 0 <= speed < 2**40:
+            line += f' · {_format_transfer_bytes(speed)}/s'
+        if type(workers) is int and 2 <= workers <= 32:
+            line += f' · 最多 {workers} 路并发'
+    return line + '\n'
+
+
+def _advance_preheat(plugin, build, poll):
+    packages = plugin.ctx.packages
+    job_id = build.wheelhouse_object_key.removeprefix('preheat:')
     sink = WheelhouseBuildLogSink(plugin, build)
-    with temp_storage.tempdir(prefix='sm-wheelhouse-') as tmp:
-        tmp_path = Path(tmp)
-        req_path = tmp_path / 'requirements.txt'
-        wheel_dir = tmp_path / 'wheelhouse'
-        archive_path = tmp_path / 'wheelhouse.tar.gz'
-        wheel_dir.mkdir(parents=True, exist_ok=True)
+    if poll:
+        sink.resume()
+    state = packages.preheat_status(job_id)
+    status = state.get('status')
+    progress = state.get('progress', {})
+    if status in {'queued', 'resolving', 'downloading', 'cancel_requested'} and poll < 720:
+        line = _preheat_progress_line(progress)
+        if not sink.text.endswith(line):
+            sink.feed('stdout', line)
+            sink.flush_push()
+        plugin.host_enqueue_task(
+            'default', WHEELHOUSE_TASK_TYPE,
+            {'build_id': build.id, 'version': build.version, 'poll': poll + 1},
+            delay_seconds=5, idempotency_key=f'preheat:{build.id}:{build.version}:{poll+1}',
+        )
+        return {'build_id': build.id, 'status': 'building'}
+    if status == 'succeeded':
+        manifest = packages.preheat_files(job_id, operation='lock')
+        if manifest.get('status') == 'restoring':
+            if poll >= 720:
+                raise ValidationError('依赖恢复超时')
+            plugin.host_enqueue_task('default', WHEELHOUSE_TASK_TYPE,
+                {'build_id': build.id, 'version': build.version, 'poll': poll + 1},
+                delay_seconds=5, idempotency_key=f'preheat:{build.id}:{build.version}:{poll+1}')
+            return {'build_id': build.id, 'status': 'building'}
         try:
-            req_bytes = storage.read(build.requirements_object_key, max_bytes=_MAX_REQUIREMENTS_BYTES)
-            req_path.write_bytes(bytes(req_bytes))
-            digest = hashlib.sha256(req_path.read_bytes()).hexdigest()
-            if digest != build.requirements_sha256:
-                raise RuntimeError('requirements sha256 mismatch')
-
-            _run_pip_wheel(
-                plugin,
-                req_path,
-                wheel_dir,
-                build.python_version,
-                platform=str(build.platform or ''),
-                architecture=str(build.architecture or ''),
-                sink=sink,
+            updated = _repository().complete(
+                build, object_key=build.wheelhouse_object_key, digest=manifest['sha256'],
+                wheel_count=len(manifest['files']), size_bytes=manifest['size_bytes'],
             )
-            wheel_count = len([p for p in wheel_dir.iterdir() if p.is_file() and p.name.endswith('.whl')])
-            if wheel_count <= 0:
-                raise RuntimeError('pip wheel 未生成任何 wheel 文件')
-
-            digest_archive, size_bytes = _pack_wheelhouse(wheel_dir, archive_path)
-            object_key = (
-                f"env-wheelhouses/{build.project_id}/"
-                f"{build.env_preset_version_id}/{build.cache_key}.tar.gz"
-            )
-            storage.upload_file(str(archive_path), object_key, content_type='application/gzip')
-            build = repository.complete(
-                build, object_key=object_key, digest=digest_archive,
-                wheel_count=wheel_count, size_bytes=size_bytes,
-            )
-            sink.finish(status=build.status)
-            return build_to_response(build)
-        except Exception as exc:
-            _mark_failed(build, str(exc))
-            sink.finish(status=WHEELHOUSE_STATUS_FAILED, error_message=str(exc))
-            return {'built': False, 'reason': 'build_failed', 'build_id': str(build_id), 'error': str(exc)}
-
-
-def _run_pip_wheel(
-    plugin: object,
-    requirements_path: Path,
-    wheel_dir: Path,
-    python_version: str,
-    *,
-    platform: str = '',
-    architecture: str = '',
-    sink: WheelhouseBuildLogSink | None = None,
-) -> None:
-    """执行 pip wheel 构建；有 sink 时把输出实时汇聚为构建日志。
-
-    ``architecture`` 非空时按目标节点架构下载二进制轮子：面板与节点可能是
-    不同架构（例如面板 aarch64、GPU 节点 x86_64），沿用宿主架构会让节点安装
-    阶段以 ``package install failed`` 失败。
-    """
-
-    callback = None
-    if sink is not None:
-        def callback(stream: str, text: str) -> None:
-            """把构建输出流实时喂给日志 sink。"""
-            sink.feed(stream, text)
-    result = plugin.host_build_pip_wheelhouse(
-        requirements_path=str(requirements_path),
-        wheel_dir=str(wheel_dir),
-        python_version=str(python_version),
-        timeout_seconds=3600,
-        on_output=callback,
-        target_platform=str(platform or ''),
-        target_architecture=str(architecture or ''),
-    )
-    if not result.get('ok'):
-        stderr = (result.get('stderr') or result.get('stdout') or '').strip()
-        raise RuntimeError(f"pip wheel failed: {stderr[:1000]}")
-
-
-def _pack_wheelhouse(wheel_dir: Path, archive_path: Path) -> tuple[str, int]:
-    """把 wheel 目录按名排序打包为 tar.gz；返回 (SHA-256, 字节数)。"""
-    with tarfile.open(archive_path, 'w:gz') as archive:
-        for path in sorted(wheel_dir.iterdir(), key=lambda p: p.name):
-            if not path.is_file():
-                continue
-            archive.add(path, arcname=f'wheelhouse/{path.name}')
-    data = archive_path.read_bytes()
-    return hashlib.sha256(data).hexdigest(), len(data)
+        except Exception:
+            current = _repository().get(build.id)
+            if current and current.status == 'ready' and current.wheelhouse_object_key == build.wheelhouse_object_key:
+                return build_to_response(current)
+            if not current or current.wheelhouse_object_key != build.wheelhouse_object_key:
+                packages.preheat_files(job_id, operation='release')
+            raise
+        sink.feed('stdout', ''.join(
+            ('复用 ' if item['result'] == 'skipped' else '已预热 ') + item['filename'] + '\n'
+            for item in state['items']
+        ))
+        sink.finish(status='ready')
+        return build_to_response(updated)
+    reason = state.get('failure_code') or ('timeout' if poll >= 720 else status or 'missing')
+    message = {
+        'capacity': '中央仓库可用空间不足',
+        'dependency_conflict': '依赖版本冲突',
+        'missing_distribution': '没有适用于目标环境的安装包',
+        'dependency_resolution': '无法解析目标环境依赖',
+        'source_unavailable': '软件源不可用',
+        'storage_unavailable': '中央仓库存储不可用',
+        'timeout': '依赖预热超时',
+        'cancelled': '预热已取消',
+    }.get(state.get('failure_kind') or reason, f'中央仓库预热失败（{reason}）')
+    details = [message, state.get('failure_detail', '')]
+    details.extend(f"{item['filename']} {item['failure_code']}" for item in state.get('items', ())
+                   if item.get('failure_code'))
+    sink.feed('stderr', '\n'.join(filter(None, details)) + '\n')
+    _mark_failed(build, message)
+    sink.finish(status='failed', error_message=message)
+    return {'built': False, 'reason': 'build_failed', 'error': message}
 
 
 def _materialize_requirements(actor: ActorContext, version, spec: dict) -> tuple[str, str, str]:
@@ -608,7 +649,7 @@ def _materialize_requirements(actor: ActorContext, version, spec: dict) -> tuple
         plugin = _resolve_plugin()
         if plugin is None:
             raise RuntimeError('training-core plugin instance not available')
-        _, storage = _sdk_facades(plugin)
+        storage = _storage(plugin)
         if storage is None:
             raise RuntimeError('training-core plugin context missing object_storage')
         storage.write(object_key, data, content_type='text/plain')
@@ -644,14 +685,14 @@ def _enqueue_if_needed(
             f'wheelhouse:{build.id}:{build.cache_key}:{request_event_id}'
         ),
     )
-    if task_id and task_id != (build.build_task_id or ''):
+    if task_id and task_id != (build.build_task_id or '') and build.status == 'pending':
         build = _repository().set_task_id(build, str(task_id))
     return build
 
 
 def _mark_failed(build: WheelhouseBuildRecord, message: str) -> None:
     """把构建记录标记为失败并记录原因。"""
-    _repository().fail(build.id, message=message)
+    _repository().fail(build.id, message=message, expected_version=build.version)
 
 
 def _push_failed_terminal(plugin, build: WheelhouseBuildRecord, message: str) -> None:

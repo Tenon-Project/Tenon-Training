@@ -258,6 +258,8 @@ def add_active_exec(handle_id: str) -> None:
     if handle_id not in current:
         current.append(handle_id)
         namespace.set(key=_active_key(), value=_encode_active(current), ttl_seconds=ACTIVE_EXECS_TTL_SECONDS)
+    from src.plugin_sdk.schedule_demand import wake_schedule_demand
+    wake_schedule_demand()
 
 
 def remove_active_exec(handle_id: str) -> None:

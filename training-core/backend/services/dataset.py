@@ -15,6 +15,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Iterable, List, Optional, Tuple
@@ -136,20 +137,23 @@ def _release_external_blob_references(
     normalized_ids = tuple(version_ids or ())
     if not normalized_ids:
         return ()
-    files = repository.all(
-        'DatasetFile', (DataFilter('version_id', 'in', normalized_ids),),
-        ordering=(DataSort('path'), DataSort('id')),
-    )
-    hashes = [row.blob_hash for row in files if row.blob_hash]
-    for row in files:
-        repository.delete(row)
-    for blob_hash in hashes:
-        reference = repository.first(
-            'DatasetBlobReference', (DataFilter('blob_hash', 'eq', blob_hash),),
+    hashes = Counter()
+    for start in range(0, len(normalized_ids), 200):
+        filters = (DataFilter('version_id', 'in', normalized_ids[start:start + 200]),)
+        while files := repository.top('DatasetFile', filters, limit=500):
+            repository.delete_files(files)
+            hashes.update(row.blob_hash for row in files if row.blob_hash)
+    released = tuple(sorted(hashes))
+    for start in range(0, len(released), 200):
+        references = repository.all(
+            'DatasetBlobReference', (DataFilter('blob_hash', 'in', released[start:start + 200]),),
+            maximum=200,
         )
-        if reference is not None and reference.ref_count > 0:
-            repository.update(reference, {'ref_count': reference.ref_count - 1})
-    return tuple(sorted(set(str(value) for value in hashes if value)))
+        for reference in references:
+            if reference.ref_count > 0:
+                remaining = max(0, reference.ref_count - hashes[reference.blob_hash])
+                repository.update(reference, {'ref_count': remaining})
+    return released
 
 
 def _enqueue_external_import_gc(blob_hashes) -> None:
@@ -158,18 +162,11 @@ def _enqueue_external_import_gc(blob_hashes) -> None:
     if not hashes:
         return
     from .. import _get_plugin
-    from .external_tree_import import DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE
+    from .external_tree_import import enqueue_hash_batches
 
     plugin = _get_plugin()
-    if plugin is None:
-        return
-    digest = hashlib.sha256(':'.join(hashes).encode('utf-8')).hexdigest()
-    plugin.host_enqueue_task(
-        'default',
-        DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE,
-        {'blob_hashes': list(hashes)},
-        idempotency_key=f'training-core:dataset-blob-gc:{digest}',
-    )
+    if plugin is not None:
+        enqueue_hash_batches(plugin, hashes)
 
 
 def _cas_object_key(blob_hash: str) -> str:
@@ -779,17 +776,32 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
     版本、文件、分支、治理和任务引用均来自已持久化记录，所有聚合先绑定
     到 project_id，不创建或猜测视觉稿中的字段。
     """
-    datasets = tuple(list_datasets(actor, project_id))
+    return _summarize_datasets(tuple(list_datasets(actor, project_id)), project_id)
+
+
+def list_dataset_summary_page(actor: ActorContext, project_id: str, *, page: int, page_size: int):
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    _require_project(actor, project_id)
+    result = _repository().dataset_page(project_id, page=page, page_size=page_size)
+    return _summarize_datasets(result.records, project_id), result.total
+
+
+def _summarize_datasets(datasets, project_id: str) -> tuple[DatasetListSummaryDTO, ...]:
     if not datasets:
         return ()
 
     repository = _repository()
     dataset_ids = tuple(str(row.id) for row in datasets)
-    versions = repository.all(
-        'DatasetVersion', (DataFilter('project_id', 'eq', project_id),),
-        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    versions = tuple(
+        version
+        for offset in range(0, len(dataset_ids), 200)
+        for version in repository.all(
+            'DatasetVersion',
+            (DataFilter('project_id', 'eq', project_id), DataFilter('dataset_id', 'in', dataset_ids[offset:offset + 200])),
+            ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+        )
     )
-    version_ids = tuple(str(row.id) for row in versions)
     branches = tuple(
         branch
         for offset in range(0, len(dataset_ids), 200)
@@ -799,27 +811,6 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
         )
     )
     jobs = repository.jobs_for_project(project_id)
-
-    profiles = _all_selected_rows(
-        'DatasetProfile',
-        (DataFilter('project_id', 'eq', project_id),),
-        ('dataset_version_id', 'status', 'created_at'),
-    ) if version_ids else []
-    schemas = _all_selected_rows(
-        'DatasetSchema',
-        (DataFilter('project_id', 'eq', project_id),),
-        ('dataset_version_id', 'created_at'),
-    ) if version_ids else []
-    rules = _all_selected_rows(
-        'DatasetQualityRule',
-        (DataFilter('project_id', 'eq', project_id),),
-        ('dataset_id', 'enabled'),
-    )
-    quality_results = _all_selected_rows(
-        'DatasetQualityResult',
-        (DataFilter('project_id', 'eq', project_id),),
-        ('dataset_version_id', 'passed', 'checked_at'),
-    ) if version_ids else []
 
     versions_by_dataset: dict[str, list] = {dataset_id: [] for dataset_id in dataset_ids}
     version_to_dataset: dict[str, str] = {}
@@ -852,7 +843,24 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
             latest = dataset_versions[0]
         if latest is not None:
             latest_by_dataset[dataset_id] = latest
-    files_by_version = _dataset_file_counts(tuple(str(version.id) for version in latest_by_dataset.values()))
+    heads = tuple(str(version.id) for version in latest_by_dataset.values())
+    files_by_version = _dataset_file_counts(heads)
+
+    def selected(model, field, ids, *fields):
+        return [
+            row
+            for offset in range(0, len(ids), 200)
+            for row in _all_selected_rows(
+                model,
+                (DataFilter('project_id', 'eq', project_id), DataFilter(field, 'in', ids[offset:offset + 200])),
+                (field, *fields),
+            )
+        ]
+
+    profiles = selected('DatasetProfile', 'dataset_version_id', heads, 'status', 'created_at')
+    schemas = selected('DatasetSchema', 'dataset_version_id', heads, 'created_at')
+    rules = selected('DatasetQualityRule', 'dataset_id', dataset_ids, 'enabled')
+    quality_results = selected('DatasetQualityResult', 'dataset_version_id', heads, 'passed', 'checked_at')
 
     job_ids_by_dataset: dict[str, set[str]] = {dataset_id: set() for dataset_id in dataset_ids}
     for job in jobs:
@@ -1481,10 +1489,13 @@ def _authorized_cas_hashes(project_id: str, files: Iterable[DatasetUploadFileSpe
 
 def _record_verified_blob(project_id: str, blob_hash: str, size_bytes: int) -> None:
     """幂等记录已校验 blob 的项目授权（DatasetBlobGrant）。"""
-    _data().repository('DatasetBlobGrant').create(CreateRecord({
-        'project_id': project_id, 'blob_hash': blob_hash, 'size_bytes': size_bytes,
-    }), idempotency_key=stable_key('dataset-blob-grant', project_id, blob_hash, size_bytes),
-        select=('blob_hash', 'size_bytes'))
+    from .job_deletion import touch_project_scope
+    with _data().transaction() as transaction_data:
+        touch_project_scope(transaction_data, project_id=str(project_id))
+        transaction_data.repository('DatasetBlobGrant').create(CreateRecord({
+            'project_id': project_id, 'blob_hash': blob_hash, 'size_bytes': size_bytes,
+        }), idempotency_key=stable_key('dataset-blob-grant', project_id, blob_hash, size_bytes),
+            select=('blob_hash', 'size_bytes'))
 
 
 def _assert_storage_quota(
@@ -1831,19 +1842,24 @@ def _flush_packed_files(plugin, project_id, pending, *, authorized_hashes=frozen
     _sdk_storage(plugin).write_verified_many(tuple(
         (_cas_object_key(item.sha256), data, item.sha256) for item, data in pending))
     repository = _data().repository('DatasetBlobGrant')
-    rebuilding = {item.sha256 for item, _ in pending if item.sha256 in authorized_hashes}
+    rebuilding = tuple(sorted({item.sha256 for item, _ in pending if item.sha256 in authorized_hashes}))
     existing = set()
-    if rebuilding:
+    for start in range(0, len(rebuilding), 200):
         page = repository.list(DataQuery(filters=(DataFilter('project_id', 'eq', project_id),
-            DataFilter('blob_hash', 'in', tuple(sorted(rebuilding)))), page=1, page_size=500,
+            DataFilter('blob_hash', 'in', rebuilding[start:start + 200])), page=1, page_size=500,
             select=('blob_hash', 'size_bytes')))
-        existing = {(row.fields['blob_hash'], row.fields['size_bytes']) for row in page.records}
+        existing.update((row.fields['blob_hash'], row.fields['size_bytes']) for row in page.records)
     entries = tuple(
         (stable_key('dataset-blob-grant', project_id, item.sha256, item.size_bytes),
          CreateRecord({'project_id': project_id, 'blob_hash': item.sha256, 'size_bytes': item.size_bytes}))
         for item, _ in pending if (item.sha256, item.size_bytes) not in existing)
     if entries:
-        repository.create_many(entries)
+        from .job_deletion import touch_project_scope
+        with _data().transaction() as transaction_data:
+            touch_project_scope(transaction_data, project_id=str(project_id))
+            grants = transaction_data.repository('DatasetBlobGrant')
+            for start in range(0, len(entries), 200):
+                grants.create_many(entries[start:start + 200])
 
 
 def _materialize_packed_file(plugin, item, *, project_id, data=None, cached=False, pending=None):
@@ -2488,6 +2504,7 @@ def build_runner_dataset_refs(
     *,
     project_id: str | None = None,
     expires_seconds: int = 600,
+    allow_tar_materialization: bool = True,
 ) -> list[dict[str, object]]:
     """Build a bounded complete dispatch plan; sign only the authorized version."""
     from ._auth import _assert_actor_authorized
@@ -2549,6 +2566,8 @@ def build_runner_dataset_refs(
     delivered_bytes = 0
     for version, rows, manifest_digest in selected:
         if len(rows) > _RUNNER_TAR_FILE_THRESHOLD:
+            if not allow_tar_materialization:
+                raise RunnerDatasetIntegrityError('Dataset 文件索引在下发期间变化')
             try:
                 ref = _tar_dataset_ref(storage, version, rows, expires_seconds=expires_seconds,
                     manifest_digest=manifest_digest)
@@ -2686,7 +2705,7 @@ def discard_tar_archive(storage, version) -> int:
     return removed
 
 
-def _read_tar_volume_index(storage, archive_key: str, *, expected=None) -> list[dict] | None:
+def _read_tar_volume_index(storage, archive_key: str, *, expected=None, expected_index_digest=None) -> list[dict] | None:
     """读取已存在的分卷索引，命中则直接复用。
 
     Args:
@@ -2701,6 +2720,8 @@ def _read_tar_volume_index(storage, archive_key: str, *, expected=None) -> list[
     except Exception:
         return None
     try:
+        if expected_index_digest is not None and hashlib.sha256(payload).hexdigest() != expected_index_digest:
+            return None
         data = json.loads(payload.decode('utf-8'))
     except Exception:
         return None
@@ -2815,7 +2836,7 @@ class _TarSegmentWriter:
             self.cleanup()
 
 
-def _build_tar_volumes(storage, version, rows, archive_key: str, manifest_digest: str) -> list[dict]:
+def _build_tar_volumes(storage, version, rows, archive_key: str, manifest_digest: str, *, progress=None) -> list[dict]:
     """将版本文件索引流式打包为 tar 分卷并写入归档索引。
 
     每个成员从 CAS 区间读取并校验摘要；卷数或总大小超限时抛出限额错误。
@@ -2830,6 +2851,7 @@ def _build_tar_volumes(storage, version, rows, archive_key: str, manifest_digest
     base = archive_key.rsplit('/index.json', 1)[0]
     volumes = []
     build_id = uuid.uuid4().hex
+    verified_small_blobs: dict[str, bytes] = {}
     writer = _TarSegmentWriter(storage, base, build_id, 0)
     tar = tarfile.open(fileobj=writer, mode='w|', format=tarfile.PAX_FORMAT)
     members = 0
@@ -2848,6 +2870,8 @@ def _build_tar_volumes(storage, version, rows, archive_key: str, manifest_digest
 
     try:
         for row in rows:
+            if progress is not None:
+                progress()
             info = tarfile.TarInfo(name=str(row.path))
             info.size = int(row.size_bytes)
             info.mtime = 0
@@ -2861,12 +2885,26 @@ def _build_tar_volumes(storage, version, rows, archive_key: str, manifest_digest
                 logical_size = 0
             blob_hash = str(row.blob_hash)
             key = _cas_object_key(blob_hash)
-            head = storage.head(key)
-            if head is None or _metadata_size_value(head) != info.size:
-                raise RunnerDatasetIntegrityError('Dataset 原始文件缺失或大小不匹配')
-            reader = _BlobStreamReader(storage, key, info.size)
-            tar.addfile(info, reader)
-            reader.verify(blob_hash)
+            cached = verified_small_blobs.get(blob_hash)
+            if cached is not None:
+                if len(cached) != info.size:
+                    raise RunnerDatasetIntegrityError('Dataset 原始文件大小不匹配')
+                tar.addfile(info, io.BytesIO(cached))
+            else:
+                head = storage.head(key)
+                if head is None or _metadata_size_value(head) != info.size:
+                    raise RunnerDatasetIntegrityError('Dataset 原始文件缺失或大小不匹配')
+                reader = _BlobStreamReader(storage, key, info.size)
+                if info.size <= 32 * 1024:
+                    payload = reader.read(info.size)
+                    reader.verify(blob_hash)
+                    if len(verified_small_blobs) >= 256:
+                        verified_small_blobs.clear()
+                    verified_small_blobs[blob_hash] = payload
+                    tar.addfile(info, io.BytesIO(payload))
+                else:
+                    tar.addfile(info, reader)
+                    reader.verify(blob_hash)
             members += 1
             logical_size += member_size
         if not members:
@@ -3007,6 +3045,8 @@ def _delete_dataset_approved(actor: ActorContext, dataset_id: str, approval_id: 
         ds = repository.get('Dataset', dataset_id)
         if ds is None:
             raise NotFound('Dataset 不存在')
+        from .job_deletion import touch_project_scope
+        touch_project_scope(transaction_data, project_id=ds.project_id)
         versions = repository.all(
             'DatasetVersion', (DataFilter('dataset_id', 'eq', dataset_id),),
             ordering=(DataSort('created_at'), DataSort('id')),
@@ -3046,6 +3086,8 @@ def _delete_dataset_version_approved(actor: ActorContext, version_id: str, appro
         version = repository.get('DatasetVersion', version_id)
         if version is None:
             raise NotFound('Dataset 版本不存在')
+        from .job_deletion import touch_project_scope
+        touch_project_scope(transaction_data, project_id=version.project_id)
         vid_str = str(version_id)
         if any(
             vid_str in job.dataset_version_ids
@@ -3317,8 +3359,16 @@ def _batch_upsert_files(version_id, entries: list) -> int:
     paths = tuple(by_path)
     unchanged = set()
     with _data().transaction() as transaction_data:
+        from .job_deletion import touch_project_scope
         repository = _repository(transaction_data)
+        version = repository.get('DatasetVersion', str(version_id))
+        if version is None:
+            raise NotFound('Dataset 版本不存在')
+        touch_project_scope(transaction_data, project_id=version.project_id)
+        if repository.get('DatasetVersion', str(version_id)) is None:
+            raise NotFound('Dataset 版本不存在')
         for offset in range(0, len(paths), 200):
+            replacements = []
             existing = repository.all('DatasetFile', (
                 DataFilter('version_id', 'eq', str(version_id)),
                 DataFilter('path', 'in', paths[offset:offset + 200]),
@@ -3330,7 +3380,9 @@ def _batch_upsert_files(version_id, entries: list) -> int:
                         and row.link_target == values['link_target']):
                     unchanged.add(row.path)
                 else:
-                    repository.delete(row)
+                    replacements.append(row)
+            if replacements:
+                repository.delete_files(tuple(replacements))
         target = transaction_data.repository('DatasetFile')
         pending = tuple((stable_key('dataset-file', version_id, path), CreateRecord(by_path[path]))
                         for path in paths if path not in unchanged)
@@ -3817,14 +3869,8 @@ def diff_versions(actor: ActorContext, dataset_id: str, *, from_version_id: str,
         raise ValidationError('两个版本不属于同一项目')
     _require_project(actor, v_from.project_id)
 
-    files_from = {f.path: f for f in repository.all(
-        'DatasetFile', (DataFilter('version_id', 'eq', from_version_id),),
-        ordering=(DataSort('path'), DataSort('id')),
-    )}
-    files_to = {f.path: f for f in repository.all(
-        'DatasetFile', (DataFilter('version_id', 'eq', to_version_id),),
-        ordering=(DataSort('path'), DataSort('id')),
-    )}
+    files_from = {f.path: f for f in repository.files(from_version_id)}
+    files_to = {f.path: f for f in repository.files(to_version_id)}
 
     paths = sorted(set(files_from.keys()) | set(files_to.keys()))
     added: List[dict] = []
@@ -3891,12 +3937,14 @@ def diff_blob(actor: ActorContext, dataset_id: str, *, from_hash: str, to_hash: 
     version_ids = tuple(version.id for version in repository.all(
         'DatasetVersion', (DataFilter('dataset_id', 'eq', dataset_id),),
     ))
-    valid_hashes = {
-        row.blob_hash for row in repository.all('DatasetFile', (
-            DataFilter('version_id', 'in', version_ids),
-            DataFilter('blob_hash', 'in', (from_hash, to_hash)),
-        ))
-    } if version_ids else set()
+    valid_hashes = set()
+    for offset in range(0, len(version_ids), 200):
+        for digest in {from_hash, to_hash} - valid_hashes:
+            if repository.first('DatasetFile', (
+                DataFilter('version_id', 'in', version_ids[offset:offset + 200]),
+                DataFilter('blob_hash', 'eq', digest),
+            )):
+                valid_hashes.add(digest)
     if from_hash not in valid_hashes or to_hash not in valid_hashes:
         raise NotFound('blob hash 不属于该 Dataset')
 
@@ -4117,26 +4165,29 @@ def _delete_branch_approved(actor: ActorContext, branch_id: str) -> dict:
         ds = repository.get('Dataset', branch.dataset_id)
         if ds is None:
             raise NotFound('Dataset 不存在')
+        from .job_deletion import touch_project_scope
+        touch_project_scope(transaction_data, project_id=ds.project_id)
         versions = repository.all(
             'DatasetVersion', (DataFilter('branch_id', 'eq', branch_id),),
             ordering=(DataSort('created_at'), DataSort('id')),
         )
         version_ids = tuple(version.id for version in versions)
-        if version_ids:
-            tags = repository.all(
-                'DatasetTag', (DataFilter('version_id', 'in', version_ids),),
-                ordering=(DataSort('created_at'), DataSort('id')), maximum=500,
+        for offset in range(0, len(version_ids), 200):
+            batch = version_ids[offset:offset + 200]
+            tags = repository.top(
+                'DatasetTag', (DataFilter('version_id', 'in', batch),),
+                ordering=(DataSort('created_at'), DataSort('id')), limit=5,
             )
             if tags:
                 raise Conflict(
                     '分支上的版本被标签引用，无法删除。涉及标签: '
                     + ', '.join(tag.name for tag in tags[:5])
                 )
-            other_branches = repository.all(
+            other_branches = repository.top(
                 'DatasetBranch', (
                     DataFilter('dataset_id', 'eq', branch.dataset_id),
-                    DataFilter('parent_version_id', 'in', version_ids),
-                ), maximum=500,
+                    DataFilter('parent_version_id', 'in', batch),
+                ), limit=5,
             )
             other_branches = tuple(item for item in other_branches if item.id != branch.id)
             if other_branches:
@@ -4144,6 +4195,7 @@ def _delete_branch_approved(actor: ActorContext, branch_id: str) -> dict:
                     '分支上的版本被其它分支引用为 parent，无法删除。涉及分支: '
                     + ', '.join(item.name for item in other_branches[:5])
                 )
+        if version_ids:
             for job in repository.jobs_for_project(ds.project_id):
                 if job.state not in JobState.TERMINAL and set(version_ids).intersection(
                     job.dataset_version_ids,
@@ -4356,6 +4408,8 @@ def merge_branch(
     try:
         with _data().transaction() as transaction_data:
             repository = _repository(transaction_data)
+            from .job_deletion import touch_project_scope
+            touch_project_scope(transaction_data, project_id=ds.project_id)
             source_branch = repository.get('DatasetBranch', source_branch_id)
             if source_branch is None or source_branch.dataset_id != dataset_id:
                 raise NotFound('源分支不存在或不属于该 Dataset')
@@ -4372,14 +4426,8 @@ def merge_branch(
                 raise ValidationError('源分支无 head 版本，无法合并')
             if not target_head_id:
                 raise ValidationError('目标分支无 head 版本，无法合并')
-            target_files = {item.path: item for item in repository.all(
-                'DatasetFile', (DataFilter('version_id', 'eq', target_head_id),),
-                ordering=(DataSort('path'), DataSort('id')),
-            )}
-            source_files = {item.path: item for item in repository.all(
-                'DatasetFile', (DataFilter('version_id', 'eq', source_head_id),),
-                ordering=(DataSort('path'), DataSort('id')),
-            )}
+            target_files = {item.path: item for item in repository.files(target_head_id)}
+            source_files = {item.path: item for item in repository.files(source_head_id)}
             target_paths = set(target_files)
             source_paths = set(source_files)
             added_paths = source_paths - target_paths
@@ -4422,13 +4470,7 @@ def merge_branch(
             }, write_key=stable_key('dataset-version', dataset_id, norm_version))
             if not merged_version.created:
                 raise Conflict('合并版本号或 content_hash 已存在')
-            for path, item in merged_files.items():
-                repository.create('DatasetFile', {
-                    'version_id': merged_version.id, 'path': path,
-                    'blob_hash': item.blob_hash, 'size_bytes': item.size_bytes,
-                    'mime_type': item.mime_type, 'is_symlink': item.is_symlink,
-                    'link_target': item.link_target,
-                }, write_key=stable_key('dataset-file', merged_version.id, path))
+            repository.copy_files(merged_version.id, merged_files.values())
             repository.update(target_branch, {'head_version_id': merged_version.id})
             repository.emit_event(
                 event_type='training.dataset.version.merged',
@@ -4491,6 +4533,10 @@ def _sample_counts_for_versions(
     if not normalized_ids:
         return {}
 
+    if len(normalized_ids) > 200:
+        return {key: count for offset in range(0, len(normalized_ids), 200)
+                for key, count in _sample_counts_for_versions(
+                    repository, normalized_ids[offset:offset + 200], file_counts=file_counts).items()}
     counts: dict[str, int] = {}
     # DatasetRepository 只维护数据集/版本等主领域模型的字段映射；画像属于
     # 治理子域，使用显式字段查询避免把它伪装成主仓储模型，也避免读取无关字段。

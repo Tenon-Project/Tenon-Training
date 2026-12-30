@@ -43,7 +43,10 @@ def current_exit(data, job):
     if (job is None or job.runner_kind != "venv" or len(job.assigned_node_uuids) != 1
             or not re.fullmatch(r"dispatch-[a-f0-9]{64}", job.runner_exec_handle or "")):
         return None
-    attempt = _attempt(data, job)
+    return exit_from_attempt(job, _attempt(data, job))
+
+
+def exit_from_attempt(job, attempt):
     if (attempt is not None and job.state in ("running", "dispatching", "allocating")
             and attempt.fields["state"] not in ("running", "dispatching")):
         # 新分配的重试在新执行句柄尚未绑定时，

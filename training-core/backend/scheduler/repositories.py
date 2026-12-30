@@ -4725,7 +4725,7 @@ class SchedulerDataRepository:
         """
         if candidate.state != "waiting" or candidate.attempts or candidate.last_error == reason:
             return
-        if candidate.last_error and not candidate.last_error.startswith("capacity:"):
+        if candidate.last_error and not candidate.last_error.startswith(("capacity:", "preparation:")):
             return
         try:
             self._repository("QueueEntry").update(
@@ -5505,28 +5505,44 @@ class SchedulerDataRepository:
             limit=limit,
         )
 
-    def list_management_queue_entries(self) -> tuple[QueueEntryRecord, ...]:
-        """单页读取管理面四种可见状态，并严格绑定分页与身份顺序。"""
-
-        page = self._strict_single_page(
-            self._repository("QueueEntry").list(DataQuery(
-                filters=(DataFilter(
-                    "state",
-                    "in",
-                    ("waiting", "allocating", "ready", "dispatched"),
-                ),),
+    def _management_queue_rows(self, select=()):
+        repository = self._repository("QueueEntry")
+        number = 1
+        total = None
+        while True:
+            page = repository.list(DataQuery(
+                filters=(DataFilter("state", "in", ("waiting", "allocating", "ready", "dispatched")),),
                 ordering=(DataSort("priority", "desc"), DataSort("submitted_at"), DataSort("id")),
-                page=1,
-                page_size=500,
-            )),
-            page_size=500,
-            maximum_total=500,
-            error_message="队列管理快照分页无效",
-        )
+                page=number, page_size=500, select=select,
+            ))
+            offset = (number - 1) * 500
+            if (type(page) is not PageDTO or type(page.page) is not int or page.page != number
+                    or page.page_size != 500 or type(page.total) is not int or page.total < offset
+                    or total is not None and page.total != total
+                    or type(page.records) is not tuple or len(page.records) != min(500, page.total - offset)):
+                raise ValueError("队列管理快照分页无效")
+            total = page.total
+            yield from page.records
+            if offset + len(page.records) == total:
+                return
+            number += 1
+
+    def queue_display_snapshot(self):
+        result = {}
+        fields = ("job_id", "state", "priority", "attempts", "last_error")
+        for row in self._management_queue_rows(fields):
+            job = str(row.fields["job_id"])
+            if job in result or row.fields["state"] not in {"waiting", "allocating", "ready", "dispatched"}:
+                raise ValueError("队列管理快照身份或状态无效")
+            result[job] = tuple(row.fields[field] for field in fields[1:])
+        return result
+
+    def list_management_queue_entries(self) -> tuple[QueueEntryRecord, ...]:
+        """按优先级分页读取可见队列，并验证任务归属唯一性。"""
         entries: list[QueueEntryRecord] = []
         seen_entry_ids: set[str] = set()
         seen_job_ids: set[str] = set()
-        for record in page.records:
+        for record in self._management_queue_rows():
             try:
                 entry = _strict_terminal_queue_record(
                     record,

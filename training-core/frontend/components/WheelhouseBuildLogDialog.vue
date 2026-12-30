@@ -9,19 +9,9 @@
       <v-card-title class="wheelhouse-log-dialog__header">
         <v-icon class="wheelhouse-log-dialog__header-icon" icon="mdi-console-line" />
         <div class="wheelhouse-log-dialog__title">
-          <h3>{{ t('training_core.wheelhouseLog.title', '构建日志') }}</h3>
+          <h3>{{ t('training_core.wheelhouseLog.title', '预热日志') }}</h3>
           <p>{{ versionLabel }}</p>
         </div>
-        <v-chip
-          size="small"
-          variant="tonal"
-          :color="statusColor"
-          class="wheelhouse-log-dialog__status"
-          data-test="wheelhouse-log-status"
-        >
-          <v-icon start size="x-small">{{ statusIcon }}</v-icon>
-          {{ statusText }}
-        </v-chip>
         <v-btn
           icon="mdi-close"
           variant="text"
@@ -53,7 +43,7 @@
           class="mb-3"
           data-test="wheelhouse-log-history-error"
         >
-          {{ t('training_core.wheelhouseLog.errors.historyFailed', '读取构建日志失败，请重试。') }}
+          {{ t('training_core.wheelhouseLog.errors.historyFailed', '读取预热日志失败，请重试。') }}
           <template #append>
             <v-btn variant="text" :loading="loading" :disabled="loading" @click="retry">
               {{ t('training_core.common.actions.retry', '重试') }}
@@ -68,11 +58,26 @@
           class="mb-3"
           data-test="wheelhouse-log-failed"
         >
-          {{ terminal.errorMessage || t('training_core.wheelhouseLog.errors.buildFailed', '构建失败，请检查下方日志。') }}
+          {{ terminal.errorMessage || t('training_core.wheelhouseLog.errors.buildFailed', '预热失败，请检查下方日志。') }}
+        </v-alert>
+
+        <v-alert
+          v-else-if="status === 'failed' && !terminal"
+          type="warning"
+          variant="tonal"
+          density="compact"
+          class="mb-3"
+        >
+          {{ t('training_core.wheelhouseLog.status.disconnected', '实时连接已断开') }}
+          <template #append>
+            <v-btn variant="text" :disabled="loading" @click="retry">
+              {{ t('training_core.common.actions.retry', '重试') }}
+            </v-btn>
+          </template>
         </v-alert>
 
         <v-progress-linear
-          v-if="loading || status === 'connecting'"
+          v-if="loading || status === 'connecting' || status === 'reconnecting'"
           indeterminate
           color="primary"
           class="mb-2"
@@ -170,47 +175,15 @@ const versionLabel = computed(() => props.versionNumber > 0
 
 const effectiveTerminal = computed<WheelhouseTerminalState | null>(() => terminal.value)
 
-const statusText = computed(() => {
-  if (effectiveTerminal.value) {
-    return effectiveTerminal.value.status === 'ready'
-      ? t('training_core.wheelhouseLog.status.succeeded', '构建完成')
-      : t('training_core.wheelhouseLog.status.failed', '构建失败')
-  }
-  if (accessError.value) return t('training_core.wheelhouseLog.status.unavailable', '不可用')
-  if (status.value === 'open') return t('training_core.wheelhouseLog.status.streaming', '实时接收中')
-  if (status.value === 'reconnecting') return t('training_core.wheelhouseLog.status.reconnecting', '连接中断，正在重连')
-  if (status.value === 'closed') return t('training_core.wheelhouseLog.status.closed', '已结束')
-  if (status.value === 'failed') return t('training_core.wheelhouseLog.status.disconnected', '实时连接已断开')
-  if (loading.value || status.value === 'connecting') return t('training_core.wheelhouseLog.status.connecting', '连接中')
-  return t('training_core.wheelhouseLog.status.idle', '等待日志')
-})
-
-const statusColor = computed(() => {
-  if (effectiveTerminal.value) return effectiveTerminal.value.status === 'ready' ? 'success' : 'error'
-  if (accessError.value) return 'warning'
-  if (status.value === 'open') return 'success'
-  if (status.value === 'reconnecting') return 'warning'
-  if (status.value === 'failed') return 'error'
-  return 'info'
-})
-
-const statusIcon = computed(() => {
-  if (effectiveTerminal.value) return effectiveTerminal.value.status === 'ready' ? 'mdi-check-circle' : 'mdi-alert-circle'
-  if (accessError.value) return 'mdi-shield-alert-outline'
-  if (status.value === 'open') return 'mdi-circle'
-  if (status.value === 'reconnecting' || status.value === 'failed') return 'mdi-alert-circle-outline'
-  return 'mdi-progress-clock'
-})
-
 const accessErrorText = computed(() => accessError.value === 'denied'
-  ? t('training_core.wheelhouseLog.errors.denied', '你没有查看该构建日志的权限。')
-  : t('training_core.wheelhouseLog.errors.missing', '该版本还没有 wheel 缓存构建记录。'))
+  ? t('training_core.wheelhouseLog.errors.denied', '你没有查看该预热日志的权限。')
+  : t('training_core.wheelhouseLog.errors.missing', '该版本还没有 依赖预热记录。'))
 
 const emptyText = computed(() => {
   if (status.value === 'closed' || effectiveTerminal.value) {
-    return t('training_core.wheelhouseLog.empty.finished', '构建已结束，没有产生日志输出。')
+    return t('training_core.wheelhouseLog.empty.finished', '预热已结束，没有产生日志输出。')
   }
-  return t('training_core.wheelhouseLog.empty.waiting', '等待构建输出...')
+  return t('training_core.wheelhouseLog.empty.waiting', '等待预热输出...')
 })
 
 function scrollToLatest(): void {
@@ -288,10 +261,6 @@ onBeforeUnmount(() => { copyState.value = 'idle' })
   font-size: 0.8rem;
 }
 
-.wheelhouse-log-dialog__status {
-  flex: 0 0 auto;
-}
-
 .wheelhouse-log-dialog__body {
   display: flex;
   min-width: 0;
@@ -354,10 +323,6 @@ onBeforeUnmount(() => { copyState.value = 'idle' })
   .wheelhouse-log-dialog__title {
     flex: 1 1 100%;
     order: 2;
-  }
-
-  .wheelhouse-log-dialog__status {
-    order: 3;
   }
 
   .wheelhouse-log-dialog__content {

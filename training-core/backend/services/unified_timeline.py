@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 from datetime import datetime, timezone as dt_tz
 from typing import Mapping
@@ -206,8 +207,8 @@ def record_unified_event(
             f'{source}:{event_type}:{scope}:{int(step or 0)}:'
             f'{safe_node_uuid}:{safe_rank if safe_rank is not None else ""}:{final_wall_time.isoformat()}'
         )
-    if len(final_source_key) > 200:
-        final_source_key = final_source_key[:200]
+    if len(final_source_key) > 128:
+        final_source_key = 'sha256:' + hashlib.sha256(final_source_key.encode('utf-8')).hexdigest()
 
     payload_json = dict(payload or {}) if isinstance(payload, Mapping) else {}
 

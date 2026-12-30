@@ -381,13 +381,13 @@ def test_v3_access_admin_workspace_aggregate_and_diagnostics_reject_member() -> 
         )
 
 
-def test_v3_access_traffic_summary_uses_bounded_pages() -> None:
+def test_v3_access_traffic_summary_groups_scoped_windows() -> None:
     from backend.repositories import WorkspaceAccessRepository
 
     host = _host()
     project_id, workspace_id, pool_id, lease_id = (str(uuid4()) for _ in range(4))
     model = host.gateway.declared_v3_models["WorkspaceTrafficUsage"]
-    for index in range(501):
+    for index in range(10001):
         model.rows.append({
             "id": str(uuid4()), "workspace_id": workspace_id, "project_id": project_id,
             "owner_user_id": 7, "pool_id": pool_id, "lease_id": lease_id,
@@ -407,11 +407,15 @@ def test_v3_access_traffic_summary_uses_bounded_pages() -> None:
         workspace_id=workspace_id, project_id=project_id
     )
 
-    assert summary["window_count"] == 501
-    assert summary["ingress_bytes"] == 1002
-    assert summary["egress_bytes"] == 1503
+    assert summary["window_count"] == 10001
+    assert summary["ingress_bytes"] == 20002
+    assert summary["egress_bytes"] == 30003
     assert summary["peak_connections"] == 3
-    assert summary["estimated_cost_microunits"] == 3507
+    assert summary["estimated_cost_microunits"] == 70007
+    pairs = ((workspace_id, project_id), (workspace_id, str(uuid4())))
+    totals = WorkspaceAccessRepository(host.context().data).traffic_by_workspace(pairs)
+    assert totals[pairs[0]]["ingress_bytes"] == 20002
+    assert totals[pairs[1]]["ingress_bytes"] == 0
 
 
 def test_v3_access_resize_activity_and_operation_history_are_role_scoped() -> None:

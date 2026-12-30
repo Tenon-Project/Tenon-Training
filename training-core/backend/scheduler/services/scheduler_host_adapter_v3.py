@@ -115,6 +115,8 @@ class SchedulerHostAdapterV3:
         kwargs = {"job_id": job_text}
         if not include_dataset_refs:
             kwargs["include_dataset_refs"] = False
+        else:
+            kwargs["require_ready_archives"] = True
         value = self._call_training_core("training.job.get", **kwargs)
         if value is None:
             return None
@@ -409,6 +411,9 @@ class SchedulerHostAdapterV3:
         payload = self._job_payload(job_id)
         if payload is None:
             return None
+        if payload.get("dataset_archive_pending") is True:
+            from .scheduler_preparation_v3 import DatasetPreparationPendingError
+            raise DatasetPreparationPendingError("正在准备数据集归档")
         from ...repositories.dispatch_ledger import block_ordinary_replay
         current_handle=payload.get('runner_exec_handle')
         if payload.get('state')=='allocating' and block_ordinary_replay(self._plugin.ctx.data,current_handle):
@@ -571,6 +576,9 @@ class SchedulerHostAdapterV3:
         payload = self._job_payload(intent.job_id)
         if payload is None:
             raise LookupError("构建 Runner 信封时任务不存在")
+        if payload.get("dataset_archive_pending") is True:
+            from .scheduler_preparation_v3 import DatasetPreparationPendingError
+            raise DatasetPreparationPendingError("正在准备数据集归档")
         env_spec = self._env_spec(payload)
         compute = self._compute_request(payload)
         reserved = self._repository.reserved_compute(intent.job_id).get(intent.node_uuid)

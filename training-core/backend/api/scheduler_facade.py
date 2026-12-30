@@ -269,7 +269,14 @@ def list_queue(request: HttpRequest) -> JsonResponse:
     """列出调度队列详细快照；按任务读权限决定观察项脱敏。"""
     def run():
         """执行队列快照查询与观察项脱敏。"""
-        _check_query(request, frozenset())
+        _check_query(request, frozenset({"page", "page_size", "state"}))
+        page = _parse_int(_query_value(request, "page"), "page", default=1, minimum=1)
+        page_size = None
+        if "page_size" in request.GET or "page" in request.GET:
+            page_size = _parse_int(_query_value(request, "page_size"), "page_size", default=20, minimum=1, maximum=100)
+        state = _query_value(request, "state")
+        if state not in (None, "waiting", "allocating", "ready", "dispatched"):
+            raise SchedulerFacadeError("队列状态无效", code="training.scheduler.invalid_param")
         actor = _actor_context(request)
         # Resolve the exact detail-route permission with the authenticated host
         # principal, including wildcards and explicit denies. Do not interpret
@@ -278,7 +285,8 @@ def list_queue(request: HttpRequest) -> JsonResponse:
         can_read_jobs = has_permission(request, job_read_permission)
         permissions = tuple(code for code in actor["permissions"] if code != job_read_permission)
         actor["permissions"] = permissions + ((job_read_permission,) if can_read_jobs else ())
-        snapshot = _call_scheduler("scheduler.queue.detailed_snapshot", actor)
+        snapshot = _call_scheduler("scheduler.queue.detailed_snapshot", actor,
+                                   page=page, page_size=page_size, state=state)
         from ..scheduler.services.plugin_apis_v3 import redact_queue_observer_item
         items = [
             {**item, "can_open_job_detail": True} if can_read_jobs and item.get("can_open_job_detail") is True
@@ -287,8 +295,8 @@ def list_queue(request: HttpRequest) -> JsonResponse:
         ]
         return json_response(_list_payload(
             items,
-            total=snapshot.get("total"),
-            extra={"counts_by_state": snapshot.get("counts_by_state", {})},
+            total=snapshot.get("total"), page=page, page_size=page_size,
+            extra={"counts_by_state": snapshot.get("counts_by_state", {}), "total": snapshot.get("total", len(items))},
         ))
 
     return _handle(run)

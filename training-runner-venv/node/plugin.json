@@ -1,7 +1,7 @@
 {
   "id": "training-runner-venv",
   "name": "Training Runner Venv Node Runtime",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "description": "由 Panel 插件打包下发的 Venv Runner 节点运行时。",
   "permissions": [
     "node.action",

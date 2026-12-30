@@ -55,6 +55,7 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
     calls: list[tuple[str, str, dict[str, object]]] = []
     job_state = _job(job_id)
     launches = []
+    dataset_ref_reads = []
 
     def call_plugin_api(plugin_id: str, api_name: str, payload: dict[str, object] | None = None, **kwargs):
         if api_name == "training.job.gang.network.record":
@@ -125,6 +126,7 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
 
     def call_training_core(api_name: str, payload=None, **kwargs):
         if api_name == "training.job.get":
+            dataset_ref_reads.append(kwargs.get("include_dataset_refs", True))
             return dict(job_state)
         if api_name == "training.job.dispatch.ensure.v3":
             job_state.update(state="allocating", version=8)
@@ -168,6 +170,7 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
             scheduler_package.call_training_core = previous
 
     stats = dispatch()
+    assert dataset_ref_reads[:2] == [False, True]
     if scenario == "unreachable":
         assert stats["dispatched"] == 0
         assert not launches
@@ -208,3 +211,44 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
     assert repository.list_active_gpu_allocations() and len(repository.list_active_gpu_allocations()) == 2
     from backend.scheduler.compute_resources import ComputeResources
     assert repository.reserved_compute(job_id) == {node: ComputeResources(4, 8 * 1024**3) for node in ("node-a", "node-b")}
+
+
+def test_gang_discovery_of_single_node_never_resolves_runner_dataset_refs():
+    from backend.scheduler.services.gang_live_v3 import dispatch_waiting_gangs_v3
+    host, repository = _repository()
+    job_id = "00000000-0000-0000-0000-000000000211"
+    repository.enqueue_queue_entry(job_id=job_id, priority=10)
+    reads = []
+    def core(api_name, payload=None, **kwargs):
+        assert api_name == "training.job.get"
+        assert kwargs["include_dataset_refs"] is False
+        reads.append(kwargs)
+        return {**_job(job_id), "node_constraint_json": {"compute": {"cpu_cores": 4}}}
+    report = dispatch_waiting_gangs_v3(SimpleNamespace(ctx=host.context()), repository,
+        call_training_core=core, now=datetime(2030, 1, 1, tzinfo=timezone.utc))
+    assert report["scanned"] == 1 and report["gangs"] == 0 and report["dispatched"] == 0
+    assert len(reads) == 1
+    assert repository.get_queue_entry_by_job(job_id).state == "waiting"
+    assert not repository.list_active_gpu_allocations()
+
+
+def test_gang_archive_pending_never_claims_gpu_or_rendezvous():
+    from backend.scheduler.services.gang_live_v3 import dispatch_waiting_gangs_v3
+    host, repository = _repository()
+    job_id = "00000000-0000-0000-0000-000000000212"
+    repository.enqueue_queue_entry(job_id=job_id, priority=10)
+    reads = []
+    def core(api_name, payload=None, **kwargs):
+        assert api_name == "training.job.get"
+        reads.append(kwargs)
+        return {**_job(job_id), "dataset_archive_pending": kwargs.get("include_dataset_refs", True)}
+    report = dispatch_waiting_gangs_v3(SimpleNamespace(ctx=host.context()), repository,
+        call_training_core=core, now=datetime(2030, 1, 1, tzinfo=timezone.utc))
+    assert report["scanned"] == 1 and report["gangs"] == 0 and report["dispatched"] == 0
+    assert [read.get("include_dataset_refs", True) for read in reads] == [False, True]
+    assert reads[1]["require_ready_archives"] is True
+    entry = repository.get_queue_entry_by_job(job_id)
+    assert entry.state == "waiting" and entry.attempts == 0
+    assert entry.last_error == "preparation:正在准备数据集归档"
+    assert not repository.list_active_gpu_allocations()
+    assert repository.reserved_compute(job_id) == {}

@@ -99,6 +99,9 @@ def handle_training_job_submitted(value: object) -> dict[str, object]:
     )
     if result.entry is None:
         return {"created": False, "reason": result.ignored_reason}
+    if result.created and result.entry.state == "waiting":
+        from .scheduler_wakeup import wake_execution_cycle
+        wake_execution_cycle()
     return {
         "created": result.created,
         "entry_id": result.entry.id,

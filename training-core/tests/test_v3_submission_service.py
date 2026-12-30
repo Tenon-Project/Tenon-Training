@@ -114,7 +114,7 @@ def _host() -> FakeHost:
             "pool_reserved_gpu_hours": "decimal", "archived": "bool",
             "over_committed": "bool", "version": "int", "idempotency_key": "str",
         },
-        operations=("list", "create", "update"),
+        operations=("get", "list", "create", "update"),
         readable_fields=(
             "owner_user_id", "budget_source_user_id", "pool_total_gpu_hours",
             "pool_used_gpu_hours", "pool_reserved_gpu_hours", "archived",

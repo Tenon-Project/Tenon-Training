@@ -261,6 +261,9 @@ def outbox_publisher_service_v3(
                 module,
                 _outbox_audit_content(record),
             )
+        if record.event_type == 'training.env.preheat.release':
+            plugin.ctx.packages.preheat_files(str(record.payload['job_id']), operation='release')
+            return
         if record.event_type in WHEELHOUSE_EVENT_TYPES:
             # 构建终态的兜底推送：worker 内正常路径已推过一次，这里覆盖
             # worker 崩溃 / 构建记录被新的缓存维度取代等异常路径。
@@ -624,10 +627,16 @@ def archive_job_handler_v3(plugin: object, value: object) -> dict[str, object]:
             read=lambda key: bytes(plugin.host_storage_read(key) or b""),
             delete=lambda key: plugin.host_storage_delete(key),
             retention_days=retention_days,
+            resume=lambda job_id, version: plugin.host_enqueue_task(
+                'default', 'training_core.archive_job', {'job_id': job_id},
+                idempotency_key=f'archive:resume:{job_id}:{version}',
+            ),
             immutable_write=lambda key,data,digest: plugin.ctx.object_storage.write_immutable(
                 key,data,expected_sha256=digest,content_type='application/octet-stream'),
             immutable_read=lambda key,digest,size: plugin.ctx.object_storage.read_immutable(
                 key,expected_sha256=digest,expected_size=size),
+            immutable_read_many=lambda specs, timeout: plugin.ctx.object_storage.read_immutable_many(
+                specs, timeout_seconds=timeout),
         ),
     )
     return service.archive(payload, now=system_now())

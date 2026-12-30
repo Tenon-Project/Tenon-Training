@@ -3290,13 +3290,13 @@
         "publishVersion": "发布新版本",
         "copy": "复制此版本",
         "retry": "重试",
-        "buildWheelhouse": "构建 wheel 缓存",
+        "buildWheelhouse": "预热 PyPI 依赖",
         "delete": "删除版本",
         "more": "更多版本操作",
         "loadMore": "加载更多版本",
         "copyImageReference": "复制镜像引用",
         "latest": "返回最新版本",
-        "viewBuildLog": "构建日志"
+        "viewBuildLog": "依赖预热日志"
       },
       "kinds": {
         "docker": "Docker 容器",
@@ -3315,10 +3315,10 @@
       },
       "wheelhouse": {
         "ready": "已缓存",
-        "building": "构建中",
+        "building": "预热中",
         "pending": "等待中",
         "failed": "失败",
-        "notBuilt": "未构建"
+        "notBuilt": "未预热"
       },
       "confirm": {
         "delete": "删除版本 \"{version}\" 需要审批，确认提交？"
@@ -3326,19 +3326,19 @@
       "messages": {
         "deleted": "版本已删除",
         "deleteSubmitted": "删除请求已提交",
-        "buildSubmitted": "wheel 缓存构建已提交",
+        "buildSubmitted": "已提交依赖预热任务",
         "deleteFailed": "提交删除请求失败，请重试",
-        "buildFailed": "提交 wheel 缓存构建失败，请重试",
+        "buildFailed": "提交依赖预热失败，请重试",
         "imageReferenceCopied": "镜像引用已复制",
         "imageReferenceCopyFailed": "复制镜像引用失败，请重试"
       }
     },
     "wheelhouseLog": {
-      "title": "构建日志",
+      "title": "依赖预热日志",
       "truncated": "日志超出上限，仅显示最新部分。",
       "status": {
-        "succeeded": "构建完成",
-        "failed": "构建失败",
+        "succeeded": "预热完成",
+        "failed": "预热失败",
         "unavailable": "不可用",
         "streaming": "实时接收中",
         "reconnecting": "连接中断，正在重连",
@@ -3353,14 +3353,14 @@
         "copied": "已复制"
       },
       "empty": {
-        "finished": "构建已结束，没有产生日志输出。",
-        "waiting": "等待构建输出..."
+        "finished": "预热已结束，没有产生日志输出。",
+        "waiting": "等待预热输出..."
       },
       "errors": {
-        "historyFailed": "读取构建日志失败，请重试。",
-        "buildFailed": "构建失败，请检查下方日志。",
-        "denied": "你没有查看该构建日志的权限。",
-        "missing": "该版本还没有 wheel 缓存构建记录。"
+        "historyFailed": "读取预热日志失败，请重试。",
+        "buildFailed": "预热失败，请检查下方日志。",
+        "denied": "你没有查看该预热日志的权限。",
+        "missing": "该版本还没有 依赖预热记录。"
       }
     },
     "projectPool": {

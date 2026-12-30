@@ -138,6 +138,8 @@ def _unscheduled_reason(entry: QueueEntryRecord) -> str:
         return "资源已就绪，等待派发"
     if entry.state == "waiting" and entry.last_error.startswith("capacity:"):
         return entry.last_error.removeprefix("capacity:")
+    if entry.state == "waiting" and entry.last_error.startswith("preparation:"):
+        return entry.last_error.removeprefix("preparation:")
     if entry.attempts > 0 and entry.last_error:
         return f"重试中（第 {entry.attempts} 次）：{entry.last_error[:120]}"
     return "排队等待资源（按优先级 + 提交顺序）"
@@ -234,14 +236,18 @@ def _visible_job_ids(
 ) -> frozenset[str]:
     """校验权威可见任务集合，读取或协议失败时返回类型化服务错误。"""
     try:
-        visible = resolver(actor, job_ids)
-        if type(visible) is not tuple:
-            raise ValueError("可见任务解析结果必须是元组")
-        if any(type(job_id) is not str for job_id in visible):
-            raise ValueError("可见任务解析结果类型无效")
-        if len(visible) != len(set(visible)) or set(visible) - set(job_ids):
-            raise ValueError("可见任务解析结果身份无效")
-        return frozenset(visible)
+        result = set()
+        for start in range(0, len(job_ids), 500):
+            batch = job_ids[start:start + 500]
+            visible = resolver(actor, batch)
+            if type(visible) is not tuple:
+                raise ValueError("可见任务解析结果必须是元组")
+            if any(type(job_id) is not str for job_id in visible):
+                raise ValueError("可见任务解析结果类型无效")
+            if len(visible) != len(set(visible)) or set(visible) - set(batch):
+                raise ValueError("可见任务解析结果身份无效")
+            result.update(visible)
+        return frozenset(result)
     except Exception as exc:
         Log.warning(
             "解析队列可见任务失败",
@@ -483,6 +489,7 @@ class SchedulerPluginApiV3:
     def list_queue(
         self,
         actor_context: Mapping[str, Any] | None,
+        *, page=1, page_size=None, state=None,
     ) -> dict[str, object]:
         """列出队列明细（按可见任务过滤）。"""
 
@@ -504,8 +511,18 @@ class SchedulerPluginApiV3:
                 start=1,
             )
         }
+        counts = dict.fromkeys(("waiting", "allocating", "ready", "dispatched"), 0)
+        selected = []
+        for entry in entries:
+            if entry.job_id in visible_job_ids:
+                counts[entry.state] += 1
+                if state is None or state == entry.state:
+                    selected.append(entry)
+        total = len(selected)
+        if page_size is not None:
+            selected = selected[(page - 1) * page_size:page * page_size]
         job_metadata = self._queue_job_metadata(
-            tuple(entry.job_id for entry in entries if entry.job_id in visible_job_ids),
+            {entry.job_id: entry.state for entry in selected},
             actor_context=actor,
         )
         items = [
@@ -516,43 +533,28 @@ class SchedulerPluginApiV3:
                 estimated_wait=estimated_wait,
                 job_metadata=job_metadata.get(entry.job_id),
             )
-            for entry in entries
-            if entry.job_id in visible_job_ids
+            for entry in selected
         ]
-        return {
-            "items": items,
-            "counts_by_state": {
-                state: sum(1 for item in items if item["state"] == state)
-                for state in ("waiting", "allocating", "ready", "dispatched")
-            },
-            "total": len(items),
-        }
+        return {"items": items, "counts_by_state": counts, "total": total}
 
-    def _queue_job_metadata(
-        self,
-        job_ids: tuple[str, ...],
-        *,
-        actor_context: Mapping[str, object],
-    ) -> dict[str, dict[str, object]]:
-        """读取任务可展示字段，保持队列投影与 TrainingJob 的真实契约一致。
-
-        队列仓储只保存调度投影和任务 ID；任务入口点及项目/实验展示名称归
-        training-core 所有。这里只通过已声明的 ``training.job.get`` 读取非敏感
-        展示字段，失败时保留队列行，让调度管理面不会因为辅助字段暂时不可用
-        而整体失败。
-        """
-
-        metadata: dict[str, dict[str, object]] = {}
-        for job_id in job_ids:
+    def _queue_job_metadata(self, job_states, *, actor_context):
+        metadata = {}
+        job_ids = tuple(job_states)
+        rows = {}
+        for start in range(0, len(job_ids), 100):
+            batch = job_ids[start:start + 100]
             try:
-                raw_job = self._call_training_core(
-                    "training.job.get",
-                    actor_context=_identity_payload(actor_context),
-                    job_id=job_id,
+                result = self._call_training_core(
+                    "training.queue.metadata", actor_context=_identity_payload(actor_context),
+                    job_states={key: job_states[key] for key in batch},
                 )
-            except Exception:
+            except Exception as exc:
+                Log.warning(f"队列任务摘要读取失败: {type(exc).__name__}")
                 continue
-            if not isinstance(raw_job, Mapping):
+            if isinstance(result, Mapping):
+                rows.update({key: result.get(key) for key in batch})
+        for job_id, raw_job in rows.items():
+            if not isinstance(raw_job, Mapping) or raw_job.get("id") != job_id:
                 continue
             item: dict[str, object] = {}
             # Only the current actor's successful Core read for this exact job
@@ -780,6 +782,7 @@ class SchedulerPluginApiV3:
                 try:
                     raw_job = self._call_training_core(
                         "training.job.get",
+                        include_dataset_refs=False,
                         actor_context={"user_id": 0, "service_caller_plugin_id": "training-scheduler"},
                         job_id=job_text,
                     )
@@ -1733,17 +1736,19 @@ class SchedulerPluginApiV3:
             state=state,
         )
         scope = "device" if accelerator_text is not None else "node"
+        active = tuple(dict.fromkeys(key for change in batch.changes for key in change.active_job_ids))
+        projects = {}
+        for start in range(0, len(active), 100):
+            try:
+                result = self._call_training_core("training.queue.projects", job_ids=active[start:start + 100])
+                if isinstance(result, Mapping):
+                    projects.update(result)
+            except Exception as exc:
+                Log.warning(f"设备事件项目读取失败: {type(exc).__name__}")
         for change in batch.changes:
             job_ids = change.active_job_ids or ("",)
             for job_id in job_ids:
-                project_id = ""
-                if job_id:
-                    try:
-                        job = self._call_training_core("training.job.get", job_id=job_id)
-                        if type(job) is dict and type(job.get("project_id")) is str:
-                            project_id = job["project_id"]
-                    except Exception:
-                        project_id = ""
+                project_id = projects.get(job_id, "")
                 payload = {
                     "node_uuid": node_text,
                     "accelerator_id": change.device.accelerator_id,
@@ -2108,10 +2113,10 @@ def api_queue_snapshot(actor_context=None):
     return _live_service().queue_snapshot(actor_context)
 
 
-def api_queue_detailed_snapshot(actor_context=None):
+def api_queue_detailed_snapshot(actor_context=None, *, page=1, page_size=None, state=None):
     """队列明细快照 API 入口。"""
 
-    return _live_service().list_queue(actor_context)
+    return _live_service().list_queue(actor_context, page=page, page_size=page_size, state=state)
 
 
 def api_queue_adjust_priority(actor_context=None, *, job_id, priority, execution=None):

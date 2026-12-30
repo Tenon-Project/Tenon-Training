@@ -371,11 +371,12 @@ class SubmissionUnitOfWork:
             return replay
 
         projects = transaction.repository("Project")
-        project_dto = self._single(projects, DataQuery(
-            filters=(DataFilter("id", "eq", write.project_id),),
-            page_size=1,
-            select=tuple(sorted(_PROJECT_FIELDS)),
-        ), label="Project")
+        project_dto = projects.get_for_update(
+            key=RecordKey(str(write.project_id)), select=tuple(sorted(_PROJECT_FIELDS)),
+        )
+        replay = self._replay(write, jobs)
+        if replay is not None:
+            return replay
         if project_dto is None:
             raise NotFound("项目不存在")
         project = ProjectBudgetRecord.from_dto(project_dto)

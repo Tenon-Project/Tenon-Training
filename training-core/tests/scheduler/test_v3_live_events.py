@@ -14,7 +14,7 @@ from test_v3_submission_bridge import _host as submission_host
 pytestmark = pytest.mark.unit
 
 
-def test_v3_live_submission_adapter_projects_full_authoritative_event() -> None:
+def test_v3_live_submission_adapter_projects_full_authoritative_event(monkeypatch) -> None:
     """完整提交事件被投影入队，重复投递只回放不新建。"""
     from backend.scheduler.services.live_events_v3 import handle_training_job_submitted
 
@@ -45,6 +45,9 @@ def test_v3_live_submission_adapter_projects_full_authoritative_event() -> None:
         "priority": 10,
         "state": "queued",
     }
+    from backend.scheduler.services import scheduler_wakeup
+    calls = []
+    monkeypatch.setattr(scheduler_wakeup, "wake_execution_cycle", lambda: calls.append("wake"))
     with bind_context(submission_host().context()):
         created = handle_training_job_submitted(
             PluginEvent(name="training.job.submitted", data=payload),
@@ -53,6 +56,7 @@ def test_v3_live_submission_adapter_projects_full_authoritative_event() -> None:
 
     assert created["created"] is True
     assert replayed == {**created, "created": False}
+    assert calls == ["wake"]
 
 
 def test_v3_live_submission_adapter_rejects_unknown_field_before_data_access() -> None:

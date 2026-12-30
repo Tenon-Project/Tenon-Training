@@ -69,7 +69,11 @@ def local_inventory(data, project_id: str):
     project = DataFilter("project_id", "eq", project_id)
     for group, model, fields, parent in _CATALOG:
         filters = (project, DataFilter("deleted", "eq", False)) if model == "TrainingArtifact" else (project,)
-        values = _rows(data, model, filters=filters, fields=fields, page_size=100)
+        if model == "TrainingJob":
+            from ..repositories.deletion_batches import scan_jobs
+            values = scan_jobs(data, fields, filters)
+        else:
+            values = _rows(data, model, filters=filters, fields=fields, page_size=100)
         for row in values:
             identity = str(row.key.id)
             label = _name(row.fields[fields[0]], identity[:8])
@@ -175,7 +179,8 @@ def _cross_dataset_blocker(data, project_id, dataset_ids):
         Conflict: 存在跨项目引用时抛出。
     """
     if not dataset_ids: return
-    for row in _rows(data, "TrainingJob", fields=("project_id", "dataset_version_ids_json", "repro_bundle_json"), page_size=100):
+    from ..repositories.deletion_batches import scan_jobs
+    for row in scan_jobs(data, ("project_id", "dataset_version_ids_json", "repro_bundle_json")):
         if str(row.fields["project_id"]) == project_id: continue
         if (_matches(row.fields["dataset_version_ids_json"], dataset_ids)
                 or _matches(row.fields["repro_bundle_json"], dataset_ids)):

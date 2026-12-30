@@ -33,9 +33,17 @@ function validList(data:unknown): data is {items:Slot[];limit:number} {
         : !!workspaceUuid(r.project_id) && typeof r.project_name === 'string' && typeof r.name === 'string')) &&
       new Set(data.items.map((r:Slot)=>r.id)).size === data.items.length
 }
+let failures = 0
 function schedule() {
   clearTimeout(timer)
-  if (!destroyed) timer=setTimeout(()=>void refresh(),3000)
+  if (destroyed || document.hidden) return
+  const interval = pending.value ? 3000 : 15000
+  const delay = failures ? Math.min(60000, 3000 * 2 ** failures) : interval
+  timer = setTimeout(() => void refresh(), delay + (pending.value ? 0 : Math.random() * 1000))
+}
+function visibilityChanged() {
+  clearTimeout(timer)
+  if (!document.hidden) void refresh()
 }
 async function refresh() {
   if (destroyed || loading.value) return
@@ -44,6 +52,7 @@ async function refresh() {
     const data = await apiCall<unknown>(c=>c.get(workspaceEndpoints.myRunningWorkspaces(), {signal:ctl.signal}),true)
     if (destroyed) return
     if (!validList(data)) throw new Error('invalid workspace slots')
+    failures = 0
     rows.value=data.items
     limit.value=data.limit
     loaded.value=true
@@ -57,7 +66,8 @@ async function refresh() {
       error.value=tr('stopNotReleased','工作区仍占用额度，请检查状态后重新确认结束。')
     }
   } catch {
-    if (!destroyed) { loaded.value=false; error.value=tr('loadFailed','无法读取当前运行的工作区，请刷新后重试。') }
+    failures = Math.min(5, failures + 1)
+    if (!destroyed) { rows.value=[]; selected.value=null; loaded.value=false; error.value=tr('loadFailed','无法读取当前运行的工作区，请刷新后重试。') }
   } finally {
     loading.value=false
     schedule()
@@ -109,8 +119,16 @@ function stateLabel(row:Slot) {
   const labels:Record<string,string>={queued:'已排队',starting:'正在启动',running:'运行中',idle:'空闲',stopping:'正在结束',deleting:'正在回收',failed:'未完成释放'}
   return tr('state.'+row.state, labels[row.state] || row.state)
 }
-onMounted(()=>void refresh())
-onUnmounted(()=>{destroyed=true;clearTimeout(timer);ctl.abort()})
+onMounted(() => {
+  document.addEventListener('visibilitychange', visibilityChanged)
+  void refresh()
+})
+onUnmounted(() => {
+  destroyed = true
+  document.removeEventListener('visibilitychange', visibilityChanged)
+  clearTimeout(timer)
+  ctl.abort()
+})
 </script>
 <template>
   <section class="workspace-running-limit" :aria-label="tr('title','当前占用运行额度的工作区')">

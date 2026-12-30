@@ -308,6 +308,37 @@ def _service_actor(*, user_id: int = 7, username: str = ""):
     return SchedulerServiceActor(user_id=user_id, username=username)
 
 
+@pytest.mark.parametrize("size", [10, 50, 300, 1000])
+def test_queue_metadata_is_batched(size):
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+
+    repository = SchedulerDataRepository(_host().context().data)
+    for index in range(size):
+        repository.enqueue_queue_entry(job_id=f"00000000-1111-4111-8111-{index:012d}", priority=10)
+    calls = []
+
+    def read(name, **kwargs):
+        calls.append(name)
+        return {}
+
+    api = SchedulerPluginApiV3(repository, call_training_core=read,
+                               filter_visible_job_ids=lambda actor, ids: ids)
+    assert api.list_queue(_reader())["total"] == size
+    assert calls.count("training.job.get") == 0
+    assert 0 < len(calls) <= (size + 99) // 100
+    for page_size in (20, 50):
+        calls.clear()
+        page = api.list_queue(_reader(), page=2, page_size=page_size, state="waiting")
+        assert page["total"] == page["counts_by_state"]["waiting"] == size
+        assert len(page["items"]) == max(0, min(size - page_size, page_size))
+        if page["items"]:
+            assert page["items"][0]["queue_position"] == page_size + 1
+            assert calls == ["training.queue.metadata"]
+        else:
+            assert not calls
+
+
 def test_v3_api_filters_queue_by_trusted_visible_job_ids() -> None:
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
@@ -343,9 +374,10 @@ def test_v3_queue_snapshot_includes_job_display_name() -> None:
     repository.enqueue_queue_entry(job_id="66a00000-1111-4111-8111-111111111111", priority=10)
 
     def call_training_core(name: str, **kwargs: object) -> dict[str, object]:
-        assert name == "training.job.get"
-        assert kwargs.get("job_id") == "66a00000-1111-4111-8111-111111111111"
-        return {"id": "66a00000-1111-4111-8111-111111111111", "name": "行人车辆目标检测训练任务", "entrypoint": "python train.py"}
+        assert name == "training.queue.metadata"
+        key = "66a00000-1111-4111-8111-111111111111"
+        assert kwargs["job_states"] == {key: "waiting"}
+        return {key: {"id": key, "name": "行人车辆目标检测训练任务", "entrypoint": "python train.py"}}
 
     api = SchedulerPluginApiV3(
         repository,
@@ -406,8 +438,8 @@ def test_v3_api_includes_non_sensitive_job_context_from_training_core() -> None:
 
     def call_training_core(name: str, **kwargs: object) -> dict[str, object] | None:
         calls.append((name, dict(kwargs)))
-        if name == "training.job.get":
-            return {
+        if name == "training.queue.metadata":
+            return {"66a00000-2222-4222-8222-222222222222": {
                 "id": "66a00000-2222-4222-8222-222222222222",
                 "entrypoint": "  train.py  ",
                 "project_id": "project-visible",
@@ -415,7 +447,7 @@ def test_v3_api_includes_non_sensitive_job_context_from_training_core() -> None:
                 "experiment_id": "experiment-visible",
                 "experiment_name": "baseline-v2",
                 "gpu_request_json": {"count": 2, "vendor": "nvidia", "model": "Tesla V100", "min_memory_gb": 40, "secret": "drop"},
-            }
+            }}
         return None
 
     api = SchedulerPluginApiV3(
@@ -430,7 +462,7 @@ def test_v3_api_includes_non_sensitive_job_context_from_training_core() -> None:
     assert snapshot["items"][0]["project_name"] == "图像分类平台"
     assert snapshot["items"][0]["experiment_name"] == "baseline-v2"
     assert snapshot["items"][0]["gpu_request"] == {"count": 2, "vendor": "nvidia", "model": "Tesla V100", "min_memory_gb": 40}
-    assert [name for name, _kwargs in calls] == ["training.job.get"]
+    assert [name for name, _kwargs in calls] == ["training.queue.metadata"]
     # 身份载荷在下游边界上被收敛为纯身份字段（不含本地 permissions）。
     assert all(
         kwargs["actor_context"] == {
@@ -1569,10 +1601,10 @@ def test_v3_api_gpu_state_change_publishes_frozen_post_commit_projection() -> No
     events: list[tuple[str, dict[str, object]]] = []
 
     def call_training_core(name: str, **kwargs: object) -> dict[str, object]:
-        assert name == "training.job.get"
+        assert name == "training.queue.projects"
         callback_states.append(repository.get_gpu_device(device.id).state)
-        assert kwargs == {"job_id": "job-running"}
-        return {"project_id": "project-a"}
+        assert kwargs == {"job_ids": ("job-running",)}
+        return {"job-running": "project-a"}
 
     api = SchedulerPluginApiV3(
         repository,
@@ -1721,11 +1753,12 @@ def test_queue_preserves_reliable_exit_finalizing_without_rewriting_protocol_sta
     repository.claim_queue_entry(next_job.id)
 
     def current_job(_name, **kwargs):
-        if kwargs['job_id'] == 'cifar-process-exited':
-            return {'execution_phase': 'finalizing', 'compute_released': released,
+        assert set(kwargs["job_states"]) == {"cifar-process-exited", "banking-next"}
+        return {"cifar-process-exited": {"id": "cifar-process-exited",
+                    'execution_phase': 'finalizing', 'compute_released': released,
                     'gpu_request_json': {'kind': 'gpu', 'count': 1, 'vendor': 'nvidia', 'model': 'Tesla P4', 'min_memory_gb': 0},
-                    'artifact_internal': 'not exposed'}
-        return {'execution_phase': 'initializing'}
+                    'artifact_internal': 'not exposed'},
+                "banking-next": {"id": "banking-next", 'execution_phase': 'initializing'}}
 
     api = SchedulerPluginApiV3(repository, call_training_core=current_job,
         filter_visible_job_ids=lambda _actor, job_ids: job_ids)
@@ -1765,8 +1798,8 @@ def test_queue_job_detail_capability_requires_matching_authorized_job(role, memb
         actor['permissions'] = (*actor['permissions'], 'plugin.training-core.job.read')
     calls = []
     def core_read(name, **kwargs):
-        calls.append(kwargs['job_id'])
-        return None if returned_id == 'missing' else {'id': job_id if returned_id == 'same' else str(uuid4()), 'name': 'job'}
+        calls.extend(kwargs['job_states'])
+        return {} if returned_id == 'missing' else {job_id: {'id': job_id if returned_id == 'same' else str(uuid4()), 'name': 'job'}}
     api = SchedulerPluginApiV3(repository, call_training_core=core_read,
         filter_visible_job_ids=lambda _actor, ids: ids if member else ())
     snapshot = api.list_queue(actor)

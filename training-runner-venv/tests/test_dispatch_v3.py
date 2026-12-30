@@ -350,6 +350,29 @@ def test_v3_hook_default_executor_happy_path_replays_without_second_process(
     ]
 
 
+@pytest.mark.parametrize("field", [None, "attempt_id", "attempt_generation", "project_id", "request_digest", "process_id"])
+def test_reconcile_verifies_preparing_process_without_relaunch(in_memory_cache, field):
+    from backend.hooks import dispatch_runner_v3, reconcile_runner_v3
+    from backend.services import state_cache
+    from src.plugin_sdk.runtime import bind_plugin
+    from src.plugin_sdk.runner_dispatch import RunnerDispatchUncertainError
+
+    plugin = _DefaultExecutorPlugin()
+    with bind_plugin(plugin):
+        first = dispatch_runner_v3(_default_executor_payload())
+        actions = list(plugin.dispatch_calls)
+        handle = first["exec_handle_id"]
+        if field:
+            cached = state_cache.load_exec_state(handle)
+            cached[field] = 8 if field == "attempt_generation" else "mismatch"
+            state_cache.save_exec_state(handle, cached)
+            with pytest.raises(RunnerDispatchUncertainError):
+                reconcile_runner_v3(_default_executor_payload())
+        else:
+            assert reconcile_runner_v3(_default_executor_payload()) == first
+        assert actions == plugin.dispatch_calls
+
+
 def test_old_node_rejects_matching_outputs_before_venv_prepare(in_memory_cache):
     """旧节点不支持展开规则时，在准备venv之前就拒绝并提示升级。"""
     from backend.hooks import dispatch_runner_v3

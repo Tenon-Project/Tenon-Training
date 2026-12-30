@@ -14,7 +14,9 @@ def test_my_running_workspace_slots_are_owner_scoped_even_for_admin():
     life = WorkspaceLifecycleService(WorkspaceLifecycleRepository(host.context().data), max_workspaces_per_user=20, max_running_workspaces_per_user=2)
     repo = WorkspaceAccessRepository(host.context().data)
     access = WorkspaceAccessService(repo, lifecycle=life, resolve_project_role=lambda a,p:"admin",
-        list_runtime_pools=lambda a: [], require_code_access=lambda p,u:1)
+        list_project_catalog_with_roles=lambda actor: [
+            {"id": p, "name": "project " + p, "role": "admin"} for p in projects[:2]
+        ], list_runtime_pools=lambda a: [], require_code_access=lambda p,u:1)
     projects = [str(uuid4()) for _ in range(3)]
     def add(owner, state, project, desired='running'):
         payload = _create_payload(now)
@@ -29,7 +31,7 @@ def test_my_running_workspace_slots_are_owner_scoped_even_for_admin():
     pending=add(7,'failed',projects[0])
     operation = next(x for x in host.gateway.declared_v3_models['WorkspaceOperation'].rows if str(x['workspace_id'])==pending['id'])
     operation.update(kind='start', state='failed', runtime_start_cleanup_state='pending')
-    rows=access.list_my_running_workspaces(_actor(7,superuser=True), projects=[{'id':p,'name':'project '+p} for p in projects[:2]])
+    rows=access.list_my_running_workspaces(_actor(7,superuser=True))
     assert rows['limit']==2
     by_id = {x['id']:x for x in rows['items']}
     assert set(by_id)=={a['id'],b['id'],c['id'],hidden['id'],pending['id']}

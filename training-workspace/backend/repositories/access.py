@@ -8,6 +8,8 @@ from src.plugin_sdk.data import (
     CreateRecord,
     DataClient,
     DataFilter,
+    DataPredicate,
+    NamedQueryRequest,
     DataQuery,
     DataSort,
     PageDTO,
@@ -694,51 +696,50 @@ class WorkspaceAccessRepository:
         )
         return str(operation.fields["state"]) if operation is not None else None
 
-    def traffic_summary(self, *, workspace_id: str, project_id: str) -> dict[str, int]:
+    def traffic_by_workspace(
+        self, pairs: tuple[tuple[str, str], ...], *, detailed: bool = False,
+    ) -> dict[tuple[str, str], dict[str, int]]:
+        names = ("ingress_bytes", "egress_bytes", "peak_connections")
+        if detailed:
+            names += (
+                "window_count", "active_milliseconds", "rate_limit_events",
+                "backpressure_milliseconds", "abnormal_disconnects", "estimated_cost_microunits",
+            )
         repository = self.__data.repository("WorkspaceTrafficUsage")
-        page_number = 1
-        rows: list[RecordDTO] = []
-        while True:
-            page = repository.list(DataQuery(
-                filters=(
+        result = {}
+        for offset in range(0, len(pairs), 25):
+            batch = pairs[offset:offset + 25]
+            totals = {pair: dict.fromkeys(names, 0) for pair in batch}
+            predicate = DataPredicate.any_of(*(
+                DataPredicate.all_of(
                     DataFilter("workspace_id", "eq", workspace_id),
                     DataFilter("project_id", "eq", project_id),
-                ),
-                ordering=(DataSort("window_started_at"), DataSort("id")),
-                page=page_number,
-                page_size=500,
+                )
+                for workspace_id, project_id in batch
             ))
-            page_rows = _records(page, maximum=10_000)
-            rows.extend(page_rows)
-            if len(rows) > 10_000:
-                raise ValueError("traffic summary window exceeds hard limit")
-            if len(rows) >= page.total:
-                break
-            if not page_rows:
-                raise ValueError("traffic summary pagination 无进展")
-            page_number += 1
-        names = (
-            "ingress_bytes", "egress_bytes", "active_milliseconds",
-            "rate_limit_events", "backpressure_milliseconds",
-            "abnormal_disconnects", "estimated_cost_microunits",
-        )
-        totals = {name: 0 for name in names}
-        peak_connections = 0
-        for row in rows:
-            for name in names:
-                value = row.fields.get(name)
-                if type(value) is not int or value < 0:
-                    raise ValueError("traffic summary 数值无效")
-                totals[name] += value
-            peak = row.fields.get("peak_connections")
-            if type(peak) is not int or peak < 0:
-                raise ValueError("traffic summary peak 无效")
-            peak_connections = max(peak_connections, peak)
-        return {
-            "window_count": len(rows),
-            **totals,
-            "peak_connections": peak_connections,
-        }
+            page = repository.query_grouped(tuple(
+                NamedQueryRequest("traffic_" + name, filters=predicate) for name in names
+            ))
+            rows = _records(page, maximum=len(totals))
+            if page.total != len(rows):
+                raise ValueError("traffic summary 分组不完整")
+            seen = set()
+            for row in rows:
+                pair = (row.fields.get("workspace_id"), row.fields.get("project_id"))
+                if pair not in totals or pair in seen:
+                    raise ValueError("traffic summary 分组无效")
+                seen.add(pair)
+                for name in names:
+                    value = row.fields.get("traffic_" + name)
+                    if type(value) is not int or value < 0:
+                        raise ValueError("traffic summary 数值无效")
+                    totals[pair][name] = value
+            result.update(totals)
+        return result
+
+    def traffic_summary(self, *, workspace_id: str, project_id: str) -> dict[str, int]:
+        pair = (workspace_id, project_id)
+        return self.traffic_by_workspace((pair,), detailed=True)[pair]
 
     def resize(
         self,

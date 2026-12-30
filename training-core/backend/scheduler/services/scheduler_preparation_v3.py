@@ -42,6 +42,9 @@ class JobNotDispatchableError(ValueError):
     """
 
 
+class DatasetPreparationPendingError(JobNotDispatchableError):
+    """Dataset archive worker is not ready; no resource reservation is allowed."""
+
 def _copy_exact_utc_datetime(value: object, *, field_name: str) -> datetime:
     """校验时间为精确 UTC datetime，并重建为规范 UTC 实例保留 fold 语义。"""
     if (
@@ -629,6 +632,8 @@ def prepare_planned_single_entries(
                 candidate=candidate,
             )
         except JobNotDispatchableError as exc:
+            if isinstance(exc, DatasetPreparationPendingError):
+                repository.record_capacity_wait(candidate, "preparation:正在准备数据集归档")
             # 权威任务处于不可派发态（节点离线、型号过滤为空、blocked_no_runner
             # 等）是可恢复中间态：条件恢复后任务自然重新可派发。这类原因每个 tick
             # 都会复现，所以不能走失败写入——那会累计 attempts（UI 显示

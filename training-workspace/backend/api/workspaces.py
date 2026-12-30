@@ -59,7 +59,7 @@ def list_my_running_workspaces(request: HttpRequest) -> JsonResponse:
         actor = H.require_actor(request)
         if set(request.GET):
             raise WorkspaceValidationError("workspace slot query fields are invalid")
-        response = H.success(H.access_service().list_my_running_workspaces(actor, projects=H.list_visible_projects(actor)))
+        response = H.success(H.access_service().list_my_running_workspaces(actor))
         response["Cache-Control"] = "no-store, max-age=0"
         return response
     except TrainingWorkspaceError as error:

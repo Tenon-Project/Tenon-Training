@@ -533,6 +533,29 @@ def test_finalize_rolls_back_rows_and_retains_gc_candidates_on_file_conflict(mon
 
 
 @pytest.mark.django_db(transaction=True)
+def test_gc_retries_only_failed_keys(monkeypatch, _declared_plugin):
+    hashes = [f'{i:064x}' for i in range(130)]
+    queued, deleted = [], []
+
+    def delete(key):
+        if key.endswith(hashes[1]) and len(deleted) == 1:
+            raise OSError()
+        deleted.append(key.split('/')[-1])
+
+    monkeypatch.setattr(_declared_plugin, 'host_storage_delete', delete, raising=False)
+    monkeypatch.setattr(_declared_plugin, 'host_enqueue_task',
+                        lambda queue, kind, payload, **kwargs: queued.append(payload), raising=False)
+    service.dataset_external_import_gc_handler({'blob_hashes': hashes})
+    assert [len(item['blob_hashes']) for item in queued] == [64, 2, 1]
+    assert queued[-1] == {'blob_hashes': [hashes[1]], 'retry': 1}
+    for item in tuple(queued):
+        service.dataset_external_import_gc_handler(item)
+    assert sorted(deleted) == hashes
+    with pytest.raises(service.ValidationError):
+        service.dataset_external_import_gc_handler({'blob_hashes': hashes, 'retry': True})
+
+
+@pytest.mark.django_db(transaction=True)
 def test_gc_never_deletes_blob_still_referenced_by_dataset_file(monkeypatch, _declared_plugin):
     """GC 不删除仍被 DatasetFile 引用的 blob，仅计为保留。"""
     DatasetFile = F.get_model("DatasetFile")
@@ -609,6 +632,27 @@ def test_gc_deletes_unreferenced_aborted_lease_candidates(monkeypatch, _declared
     assert result == {"deleted": 1, "retained": 0}
     assert deleted == [f"cas/{blob_hash[:2]}/{blob_hash}"]
     assert lease.candidate_blob_hashes_json == []
+
+    candidates = [f'{n:064x}' for n in range(65)]
+    Lease.objects.filter(pk=lease.pk).update(candidate_blob_hashes_json=candidates)
+    queued, attempts = [], []
+
+    def unavailable(key):
+        attempts.append(key)
+        raise OSError()
+
+    monkeypatch.setattr(_declared_plugin, 'host_storage_delete', unavailable)
+    monkeypatch.setattr(_declared_plugin, 'host_enqueue_task',
+                        lambda queue, kind, payload, **kwargs: queued.append(payload), raising=False)
+    task = {'lease_id': str(lease.pk)}
+    for _ in range(7):
+        service.dataset_external_import_gc_handler(task)
+        task = queued.pop()
+    with pytest.raises(service.Conflict, match='回收失败'):
+        service.dataset_external_import_gc_handler(task)
+    lease.refresh_from_db()
+    assert not queued and len(attempts) == 65 * 4
+    assert lease.candidate_blob_hashes_json == candidates
 
 
 @pytest.mark.django_db(transaction=True)

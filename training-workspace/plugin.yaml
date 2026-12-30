@@ -2577,6 +2577,70 @@ database_models:
     ordering:
     - window_started_at
     - id
+    named_queries:
+    - name: traffic_ingress_bytes
+      result: scalar
+      aggregate: sum
+      field: ingress_bytes
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
+    - name: traffic_egress_bytes
+      result: scalar
+      aggregate: sum
+      field: egress_bytes
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
+    - name: traffic_peak_connections
+      result: scalar
+      aggregate: max
+      field: peak_connections
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
+    - name: traffic_window_count
+      result: scalar
+      aggregate: count
+      field: id
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
+    - name: traffic_active_milliseconds
+      result: scalar
+      aggregate: sum
+      field: active_milliseconds
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
+    - name: traffic_rate_limit_events
+      result: scalar
+      aggregate: sum
+      field: rate_limit_events
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
+    - name: traffic_backpressure_milliseconds
+      result: scalar
+      aggregate: sum
+      field: backpressure_milliseconds
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
+    - name: traffic_abnormal_disconnects
+      result: scalar
+      aggregate: sum
+      field: abnormal_disconnects
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
+    - name: traffic_estimated_cost_microunits
+      result: scalar
+      aggregate: sum
+      field: estimated_cost_microunits
+      group_fields: [workspace_id, project_id]
+      max_groups: 25
+      filters: {workspace_id: [eq], project_id: [eq]}
     max_page_size: 500
     scope:
       kind: plugin

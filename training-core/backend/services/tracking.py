@@ -1977,6 +1977,13 @@ def api_list_active_runner_executions(
             raise Forbidden('当前 Runner 不支持分布式任务')
         from .gang_executions import list_active
         return list_active(_data(), page=page, page_size=page_size)
+    if page == 1:
+        active = _data().repository('TrainingJob').list(DataQuery(
+            filters=(DataFilter('state', 'in', ('allocating', 'dispatching', 'running')),),
+            select=('id',), page_size=1,
+        ))
+        if type(active.total) is int and active.total == 0 and not active.records:
+            return {'items': [], 'total': 0, 'next_page': None}
     rows, total = _repo().page(
         'TrainingJobAttempt',
         (
@@ -2040,7 +2047,7 @@ def _runner_job_projection(run: object):
 
 
 def _legacy_runner_metric_points(run: object, job: object, *, name: str | None = None):
-    """分页遍历旧 TrainingJobMetric 镜像，产出合法指标点；超限或不完整抛 ValueError。"""
+    """分页遍历旧 TrainingJobMetric 镜像，产出合法指标点，分页不完整时拒绝返回。"""
     filters = [DataFilter('job_id', 'eq', job.id)]
     if name:
         filters.append(DataFilter('name', 'eq', name))
@@ -2054,8 +2061,10 @@ def _legacy_runner_metric_points(run: object, job: object, *, name: str | None =
             page=page_number, page_size=500,
             select=('name', 'step', 'value', 'recorded_at'),
         ))
-        if page.total > 10_000:
-            raise ValueError('TrainingJobMetric 声明查询超过 10000 条上限')
+        if page_number == 1:
+            expected = page.total
+        if page.total != expected or len(page.records) != min(500, expected - count):
+            raise ValueError('TrainingJobMetric 查询结果不完整')
         for row in page.records:
             fields = row.fields
             try:

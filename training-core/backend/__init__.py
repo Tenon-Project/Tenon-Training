@@ -418,6 +418,15 @@ class TrainingCore(PluginService):
                     timeout_seconds=3600,
                 )
                 _reg(DATASET_INDEX_TASK_TYPE, dataset_index_handler)
+                from .services.dataset_runner_archive import (
+                    TASK_TYPE as DATASET_ARCHIVE_TASK, QUEUE as DATASET_ARCHIVE_QUEUE,
+                    GC_TASK_TYPE as DATASET_ARCHIVE_GC_TASK, GC_QUEUE as DATASET_ARCHIVE_GC_QUEUE,
+                    worker as dataset_archive_worker, sweep_gc as dataset_archive_gc,
+                    enqueue_gc as dataset_archive_enqueue_gc,
+                )
+                _reg(DATASET_ARCHIVE_TASK, dataset_archive_worker, timeout_seconds=3600, lane=DATASET_ARCHIVE_QUEUE)
+                _reg(DATASET_ARCHIVE_GC_TASK, dataset_archive_gc, timeout_seconds=300, lane=DATASET_ARCHIVE_GC_QUEUE)
+                _reg("training_core.dataset_runner_archive_gc_enqueue", dataset_archive_enqueue_gc)
                 _reg(
                     RESERVED_DATASET_RECLAIM_TASK_TYPE,
                     reserved_dataset_reclaim_handler,

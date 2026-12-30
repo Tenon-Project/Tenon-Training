@@ -11,6 +11,7 @@ PREFIX_BYTES = 65536
 FRAME_BYTES = 8192
 FIELDS = frozenset({"request_id","job_id","phase","seq","stream","stream_offset",
                     "bytes_b64","overlap_b64","raw_digest","overlap_digest"})
+DELTA_FIELDS = (FIELDS - {"overlap_b64"}) | {"tail_digest"}
 
 def _digest(value):
     """计算字节的 SHA-256 十六进制摘要。"""
@@ -48,7 +49,7 @@ def parse_frame(payload):
     Raises:
         ValueError: 字段集合、身份格式、位置范围、长度或摘要任一校验失败时抛出。
     """
-    if not isinstance(payload,Mapping) or set(payload)!=FIELDS or payload["phase"]!="launch":
+    if not isinstance(payload,Mapping) or set(payload) not in (FIELDS, DELTA_FIELDS) or payload["phase"]!="launch":
         raise ValueError("invalid Venv output frame")
     job,handle,stream=payload["job_id"],payload["request_id"],payload["stream"]
     if not isinstance(job,str) or str(UUID(job))!=job:
@@ -61,12 +62,24 @@ def parse_frame(payload):
     if (type(seq) is not int or type(offset) is not int or
             not 0<=seq<=2**53-1 or not 0<=offset<=2**53-1):
         raise ValueError("invalid frame position")
-    raw,overlap=_decode(payload["bytes_b64"],FRAME_BYTES),_decode(payload["overlap_b64"],PREFIX_BYTES)
-    if not raw or len(overlap)!=min(offset,PREFIX_BYTES):
-        raise ValueError("missing source bytes or prior overlap")
-    if (_digest(raw)!=payload["raw_digest"] or _digest(overlap)!=payload["overlap_digest"]):
+    raw = _decode(payload["bytes_b64"], FRAME_BYTES)
+    if not raw or _digest(raw) != payload["raw_digest"]:
         raise ValueError("source frame digest mismatch")
-    return job,handle,stream,seq,offset,raw,overlap
+    prefix_length = min(offset, PREFIX_BYTES)
+    if "overlap_b64" in payload:
+        overlap = _decode(payload["overlap_b64"], PREFIX_BYTES)
+        if len(overlap) != prefix_length or _digest(overlap) != payload["overlap_digest"]:
+            raise ValueError("invalid source prefix")
+        tail_digest = _digest((overlap + raw)[-PREFIX_BYTES:])
+    else:
+        overlap = b""
+        tail_digest = payload["tail_digest"]
+        for value in (tail_digest, payload["overlap_digest"]):
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError("invalid stream digest")
+        if offset == 0 and (payload["overlap_digest"] != _digest(b"") or tail_digest != _digest(raw)):
+            raise ValueError("invalid initial stream digest")
+    return job, handle, stream, seq, offset, raw, overlap, tail_digest
 
 def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
     """处理单帧可靠日志：校验来源与执行域，脱敏后提交 Core，再向节点回 ACK。
@@ -88,7 +101,7 @@ def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
     if not isinstance(origin,tuple) or len(origin)!=2 or origin[1]!="plugin:training-runner-venv:output_frame":
         raise PermissionError("authenticated Venv log action required")
     node_uuid=origin[0]
-    job,handle,stream,seq,offset,raw,overlap=parse_frame(payload)
+    job,handle,stream,seq,offset,raw,overlap,tail_digest=parse_frame(payload)
     execution=load_execution(handle,job,node_uuid)
     if (not isinstance(execution,Mapping) or execution.get("job_id")!=job or
             execution.get("node_uuid")!=node_uuid or execution.get("handle_id")!=handle
@@ -101,13 +114,13 @@ def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
     redactor=load_redactor(handle)
     if redactor is None or redactor.overlap>PREFIX_BYTES:
         raise RuntimeError("bounded deterministic log redaction unavailable")
-    redacted=redactor.redact(overlap+raw,skip=len(overlap))
+    redacted = redactor.redact(overlap + raw, skip=len(overlap)) if redactor.needles else raw
     if len(redacted)!=len(raw):
         raise RuntimeError("redaction changed byte positions")
     receipt=plugin.call_plugin_api("training-core","training.logs.commit_frame",job,
         exec_handle_id=handle,sequence=seq,stream=stream,stream_offset=offset,
-        prefix_length=len(overlap),prefix_digest=_digest(overlap),
-        tail_digest=_digest((overlap+raw)[-PREFIX_BYTES:]),raw_digest=_digest(raw),
+        prefix_length=min(offset, PREFIX_BYTES),prefix_digest=payload["overlap_digest"],
+        tail_digest=tail_digest,raw_digest=_digest(raw),
         data_base64=base64.b64encode(redacted).decode("ascii"))
     if (not isinstance(receipt,Mapping) or type(receipt.get("ack_global_seq")) is not int or
             receipt["ack_global_seq"]<seq):

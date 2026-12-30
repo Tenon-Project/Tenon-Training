@@ -269,6 +269,49 @@ def _prepared_pack_session(actor, project_id, dataset_id, version, session_id):
     return row
 
 
+def _pack_index_key(operation_id):
+    key = stable_key("dataset-pack-index", str(operation_id))
+    return key, RecordKey(str(uuid.uuid5(uuid.NAMESPACE_URL, key)))
+
+
+def _save_pack_index(repository, operation_id, fields, result):
+    key, record_key = _pack_index_key(operation_id)
+    packs = {item["id"]: {"size_bytes": item["size_bytes"], "upload_required": item["upload_required"]}
+             for item in result["packs"]}
+    repository.create(CreateRecord({
+        "project_id": fields["project_id"], "dataset_id": fields["dataset_id"],
+        "actor_user_id": fields["actor_user_id"], "actor_was_superuser": fields["actor_was_superuser"],
+        "phase": "pack_index", "state": "completed",
+        "request_json": {"version": fields["request_json"]["version"], "session_id": result["session_id"]},
+        "result_json": packs, "processed_files": 0, "claim_until": 0, "attempts": 0, "error_message": "",
+    }), key=record_key, idempotency_key=key, select=("id",))
+
+
+def _pack_info(actor, project_id, dataset_id, version, session_id, pack_id):
+    ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    if not re.fullmatch(r"[a-f0-9]{32}", session_id or "") or not re.fullmatch(r"[a-f0-9]{64}", pack_id or ""):
+        raise ValidationError("上传文件包无效")
+    key = stable_key("dataset-upload", actor.user_id, project_id, dataset_id, version, session_id, "prepare")
+    operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+    repository = _repo()
+    scope = ("project_id", "dataset_id", "actor_user_id", "state", "phase")
+    parent = repository.get(key=RecordKey(operation_id), select=scope)
+    if (parent is None or parent.fields["state"] != "completed" or parent.fields["phase"] != "prepare"
+            or parent.fields["actor_user_id"] != actor.user_id or str(parent.fields["project_id"]) != project_id
+            or str(parent.fields["dataset_id"]) != dataset_id):
+        raise ValidationError("上传会话无效")
+    _, index_key = _pack_index_key(operation_id)
+    index = repository.get(key=index_key, select=scope + ("request_json", "result_json"))
+    if index is None:
+        row = _prepared_pack_session(actor, project_id, dataset_id, version, session_id)
+        return next((item for item in row.fields["result_json"].get("packs", []) if item["id"] == pack_id), None)
+    if (index.fields["phase"] != "pack_index" or index.fields["state"] != "completed"
+            or any(index.fields[field] != parent.fields[field] for field in scope[:3])
+            or index.fields["request_json"] != {"version": version, "session_id": session_id}):
+        raise ValidationError("上传会话无效")
+    return index.fields["result_json"].get(pack_id)
+
+
 def prepare_pack(actor, *, project_id, dataset_id, version, session_id, pack_id):
     """为已完成的 prepare 会话签发单个文件包的预签名上传地址。
 
@@ -286,14 +329,12 @@ def prepare_pack(actor, *, project_id, dataset_id, version, session_id, pack_id)
     Returns:
         含预签名 PUT 地址或 skip_upload 标记的字典。
     """
-    row = _prepared_pack_session(actor, project_id, dataset_id, version, session_id)
-    packs = row.fields['result_json'].get('packs', [])
-    pack = next((item for item in packs if item['id'] == pack_id), None)
+    pack = _pack_info(actor, project_id, dataset_id, version, session_id, pack_id)
     if pack is None or not pack['upload_required']:
         raise ValidationError('上传文件包无效')
     complete_key = stable_key('dataset-upload-packed', actor.user_id, project_id, dataset_id,
         version, session_id, 'complete', ds._PACK_TRANSPORT)
-    completed = _repo().get(key=RecordKey(str(uuid.uuid5(uuid.NAMESPACE_URL, complete_key))), select=_FIELDS)
+    completed = _repo().get(key=RecordKey(str(uuid.uuid5(uuid.NAMESPACE_URL, complete_key))), select=("state",))
     if completed is not None and completed.fields['state'] == 'completed':
         # A replay after a durable manifest completion needs neither staging data nor a new PUT.
         return {'id': pack_id, 'size_bytes': pack['size_bytes'], 'skip_upload': True}
@@ -304,6 +345,7 @@ def prepare_pack(actor, *, project_id, dataset_id, version, session_id, pack_id)
     try:
         existing = storage.head(key)
         if existing is not None and ds._metadata_size_value(existing) == pack['size_bytes']:
+            row = _prepared_pack_session(actor, project_id, dataset_id, version, session_id)
             files = _files(row.fields['request_json']['files'])
             members = next((group for identity, group in ds._directory_pack_plan(files) if identity == pack_id), None)
             if members is None:
@@ -334,7 +376,7 @@ def read(actor: ActorContext, *, project_id: str, dataset_id: str, operation_id:
     ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
     row = _get(operation_id)
     if (str(row.fields['project_id']) != project_id or str(row.fields['dataset_id']) != dataset_id
-        or row.fields['actor_user_id'] != actor.user_id):
+        or row.fields['actor_user_id'] != actor.user_id or row.fields['phase'] == 'pack_index'):
         raise IDORError('无权读取该上传操作')
     return _public(row)
 
@@ -748,6 +790,9 @@ def process(payload: object) -> dict:
     try:
         with ds._data().transaction() as transaction:
             changed = _repo(transaction).update(row.key, UpdateRecord(updates), expected_version=row.version)
+            if (fields["phase"] == "prepare" and updates["state"] == "completed"
+                    and updates["result_json"].get("packs")):
+                _save_pack_index(_repo(transaction), operation_id, fields, updates["result_json"])
     except PluginConflictError:
         return {'state': 'superseded'}
     if (changed.fields['state'] == 'completed' and fields['phase'] == 'complete'

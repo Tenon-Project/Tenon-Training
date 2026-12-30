@@ -12,6 +12,7 @@ import tarfile
 import time
 from uuid import uuid4
 import zipfile
+import pytest
 
 from src.tests.plugin_modules import REPOSITORY_ROOT, plugin_paths_for
 
@@ -74,7 +75,8 @@ def _actual_bundle():
     return version, out.getvalue()
 
 
-def test_signed_venv_prepare_failure_preserves_pip_error_and_releases_cache(tmp_path, monkeypatch):
+@pytest.mark.parametrize("central", [True, False])
+def test_signed_venv_prepare_failure_preserves_pip_error_and_releases_cache(tmp_path, monkeypatch, central):
     # The source is executed under the actual restricted builtin set, not an
     # ordinary import that would conceal unavailable exception names.
     builtins = NodePluginSandbox.execution_globals(OWNER)["__builtins__"]
@@ -110,6 +112,10 @@ def test_signed_venv_prepare_failure_preserves_pip_error_and_releases_cache(tmp_
         artifacts = {"good": b"fixture-offline==1.0\n" + official_requirement, "bad": b"fixture-offline==99.0\n",
                      "cancel": b"# independently keyed environment\nfixture-offline==1.0\n",
                      "wheelhouse": _wheelhouse(public_setuptools), "code": code.getvalue()}
+        if central:
+            with tarfile.open(fileobj=io.BytesIO(artifacts.pop("wheelhouse"))) as archive:
+                for member in archive:
+                    artifacts[member.name] = archive.extractfile(member).read()
         cancel_started = asyncio.Event()
         cancel_continue = asyncio.Event()
         app = web.Application()
@@ -168,10 +174,18 @@ def test_signed_venv_prepare_failure_preserves_pip_error_and_releases_cache(tmp_
                     "attempt_generation": generation, "cache_key": name, "progress_token": "b" * 32,
                     "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
                     "requirements_url": links[name], "requirements_sha256": digest[name],
-                    "wheelhouse_url": links["wheelhouse"], "wheelhouse_sha256": digest["wheelhouse"],
                     "code_repo_ref": {"snapshot_id": str(uuid4()), "presigned_url": links["code"],
                         "content_hash": digest["code"], "archive_format": "zip"},
                 }
+                if central:
+                    wheels = [{"filename": key, "size": len(artifacts[key]), "sha256": digest[key],
+                               "presigned_url": links[key]} for key in sorted(artifacts) if key.endswith(".whl")]
+                    payload["wheel_files"] = wheels
+                    payload["wheelhouse_sha256"] = hashlib.sha256("".join(
+                        f"{f['filename']}:{f['sha256']}:{f['size']}\n" for f in wheels
+                    ).encode()).hexdigest()
+                else:
+                    payload.update(wheelhouse_url=links["wheelhouse"], wheelhouse_sha256=digest["wheelhouse"])
                 result = await invoke("prepare", payload, 120)
                 return job, handle, result
 

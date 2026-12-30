@@ -32,6 +32,12 @@ def _runner_cache_host() -> FakeHost:
             recovery="rescan_from_start", enum_values={"stream": ("stdout", "stderr")},
         )
         .declare_cache_namespace(
+            "schedule_demand", operations=("get", "set", "delete"),
+            key_fields=(("scope", "enum"),), default_ttl_seconds=5,
+            max_ttl_seconds=86400, max_value_bytes=512,
+            recovery="force_authoritative_monitor_scan", enum_values={"scope": ("wake", "idle")},
+        )
+        .declare_cache_namespace(
             "active_execs", operations=("get", "set", "delete"),
             key_fields=(("scope", "enum"),), default_ttl_seconds=604800,
             max_ttl_seconds=604800, max_value_bytes=262144,
@@ -59,6 +65,7 @@ def test_runner_state_uses_bound_declared_namespaces_without_physical_key_access
     operations = [name for name, _args, _kwargs in host.gateway.calls]
     assert operations == [
         "cache:prep_state:set", "cache:exec_state:set", "cache:log_offset:set",
-        "cache:active_execs:get", "cache:active_execs:set", "cache:prep_state:get",
+        "cache:active_execs:get", "cache:active_execs:set",
+        "cache:schedule_demand:set", "cache:schedule_demand:delete", "cache:prep_state:get",
         "cache:exec_state:get", "cache:log_offset:get", "cache:active_execs:get",
     ]

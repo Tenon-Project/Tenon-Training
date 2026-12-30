@@ -16,6 +16,7 @@ from src.plugin_sdk.data import CreateRecord
 from src.plugin_sdk.testing import FakeHost
 from src.plugin_sdk.testing.fake_host import FakeHostGateway
 
+pytestmark = pytest.mark.unit
 
 NOW = datetime(2026, 7, 17, 15, 0, tzinfo=timezone.utc)
 
@@ -233,8 +234,12 @@ def test_v3_reconciler_never_reverts_jobs_that_already_have_a_dispatch_binding()
     assert states == ["allocating", "queued"]
 
 
-def test_v3_reconciler_calculates_unsettled_gpu_hours_once() -> None:
-    """验证终态任务一次性结算实际 GPU 小时（2 卡 2 小时 = 3.666667）。"""
+@pytest.mark.parametrize(("request_data", "expected"), [
+    ({"count": 2}, Decimal("3.666667")),
+    ({"kind": "cpu", "vendor": "cpu", "count": 1}, Decimal("0")),
+])
+def test_v3_reconciler_calculates_unsettled_gpu_hours_once(request_data, expected) -> None:
+    """验证终态任务按实际资源类型一次性结算 GPU 小时。"""
     from backend.services.reconciler_v3 import JobReconcilerV3Service
 
     host = _host()
@@ -242,7 +247,7 @@ def test_v3_reconciler_calculates_unsettled_gpu_hours_once() -> None:
     job_id = _job(
         host, env_id, state="completed", key="terminal",
         started_at=NOW - timedelta(hours=2), finished_at=NOW - timedelta(minutes=10),
-        gpu_request_json={"count": 2},
+        gpu_request_json=request_data,
     )
     settlements = []
     result = JobReconcilerV3Service(
@@ -250,7 +255,7 @@ def test_v3_reconciler_calculates_unsettled_gpu_hours_once() -> None:
         settle=lambda candidate, actual: settlements.append((candidate.id, actual)),
     ).reconcile({}, now=NOW)
     assert result["settled"] == 1
-    assert settlements == [(job_id, Decimal("3.666667"))]
+    assert settlements == [(job_id, expected)]
 
 
 def test_v3_reconciler_outbox_failure_rolls_back_state() -> None:

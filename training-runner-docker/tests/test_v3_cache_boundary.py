@@ -79,6 +79,17 @@ def test_manifest_declares_only_bounded_v3_cache_namespaces():
             "sensitive": False,
         },
         {
+            "name": "schedule_demand",
+            "operations": ["get", "set", "delete"],
+            "key_fields": [{"name": "scope", "type": "enum", "enum_values": ["wake", "idle"]}],
+            "default_ttl_seconds": 5,
+            "max_ttl_seconds": 86400,
+            "max_value_bytes": 512,
+            "loss_tolerance": "acceptable",
+            "recovery": "force_authoritative_monitor_scan",
+            "sensitive": False,
+        },
+        {
             "name": "active_execs",
             "operations": ["get", "set", "delete"],
             "key_fields": [

@@ -230,6 +230,7 @@ describe('WheelhouseBuildLogDialog', () => {
     const content = wrapper.find('[data-test="wheelhouse-log-content"]').text()
     expect(content).toContain('CHUNK-A')
     expect(content).toContain('CHUNK-B')
+    expect(wrapper.find('[data-test="wheelhouse-log-status"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

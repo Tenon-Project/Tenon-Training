@@ -79,7 +79,7 @@ def _reliable_output_enabled(plugin,job,handle,node):
         RuntimeError: 任务快照不可用或派发绑定不匹配时。
     """
     snapshot=plugin.call_plugin_api("training-core","training.job.get",
-        actor_context={"user_id":0,"service_caller_plugin_id":"training-runner-venv"},job_id=job)
+        actor_context={"user_id":0,"service_caller_plugin_id":"training-runner-venv"},job_id=job,include_dataset_refs=False)
     if type(snapshot) is not dict or str(snapshot.get("id") or "")!=job:
         raise RuntimeError("reliable output dispatch identity unavailable")
     assigned=tuple(str(value) for value in (snapshot.get("assigned_node_uuids") or snapshot.get("assigned_node_uuids_json") or ()))
@@ -114,7 +114,7 @@ def _check_dispatch_cancellation(plugin, job_id: str, handle_id: str, generation
     snapshot = plugin.call_plugin_api(
         "training-core", "training.job.get",
         actor_context={"user_id": 0, "service_caller_plugin_id": "training-runner-venv"},
-        job_id=job_id,
+        job_id=job_id, include_dataset_refs=False,
     )
     if type(snapshot) is not dict or str(snapshot.get("id") or "") != job_id or type(snapshot.get("cancel_requested")) is not bool:
         raise RuntimeError("durable job cancellation projection unavailable")
@@ -373,7 +373,9 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         validate_resource_probe_envelope,
     )
 
-    recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="venv")
+    from src.plugin_sdk.schedule_demand import begin_observation
+    idle_epoch = begin_observation()
+    recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="venv", idle_epoch=idle_epoch)
     stats = {
         "scanned": len(handles), "polled": 0, "terminated": 0,
         "errors": 0, "recovered": recovered, "runtime_limit_enforced": 0,
@@ -662,7 +664,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
     return stats
 
 
-def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int, list[str]]:
+def _recover_active_execs(plugin, state_cache, *, runner_kind: str, idle_epoch=None) -> tuple[int, list[str]]:
     """从 training-core 持久投影重建 Redis 活动索引。"""
 
     page_size = ACTIVE_RECOVERY_PAGE_SIZE
@@ -762,6 +764,9 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
             f"[{plugin.plugin_id}] active execution cache rebuild failed: {type(exc).__name__}"
         )
         return 0, state_cache.list_active_execs()
+    if expected_total == 0 and not items and not handles:
+        from src.plugin_sdk.schedule_demand import record_verified_idle
+        record_verified_idle(idle_epoch, job_id="runner-venv-monitor-tick", index="active_execs")
     return recovered, handles
 
 

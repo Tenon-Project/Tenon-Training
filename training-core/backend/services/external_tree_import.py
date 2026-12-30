@@ -89,13 +89,12 @@ def _normalize_hashes(values) -> tuple[str, ...]:
         return ()
     if not isinstance(values, (list, tuple)):
         raise ValidationError('created_blob_hashes 必须是数组')
-    result = []
+    result = {}
     for value in values:
         normalized = str(value or '').strip().lower()
         if len(normalized) != 64 or any(char not in '0123456789abcdef' for char in normalized):
             raise ValidationError('created_blob_hashes 包含非法 SHA-256')
-        if normalized not in result:
-            result.append(normalized)
+        result[normalized] = None
     return tuple(result)
 
 
@@ -360,6 +359,20 @@ def _write_import_manifest(
     return key
 
 
+_GC_BATCH = 64
+
+
+def enqueue_hash_batches(plugin, hashes, *, retry=0):
+    for start in range(0, len(hashes), _GC_BATCH):
+        batch = hashes[start:start + _GC_BATCH]
+        digest = hashlib.sha256(':'.join(batch).encode('ascii')).hexdigest()
+        plugin.host_enqueue_task(
+            'default', DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE, {'blob_hashes': list(batch), 'retry': retry},
+            idempotency_key=f'training-core:dataset-blob-gc:{digest}:{retry}',
+            delay_seconds=5 * retry,
+        )
+
+
 def _enqueue_gc(lease_id: str, blob_hashes: Iterable[str] = ()) -> None:
     """投递外部导入 CAS 垃圾回收任务；投递失败只记日志。"""
     from .. import _get_plugin
@@ -368,12 +381,14 @@ def _enqueue_gc(lease_id: str, blob_hashes: Iterable[str] = ()) -> None:
     if plugin is None:
         return
     try:
-        plugin.host_enqueue_task(
-            'default',
-            DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE,
-            {'lease_id': str(lease_id), 'blob_hashes': list(_normalize_hashes(tuple(blob_hashes)))},
-            idempotency_key=f'training-core:dataset-external-import-gc:{lease_id}',
-        )
+        hashes = _normalize_hashes(tuple(blob_hashes))
+        if hashes:
+            enqueue_hash_batches(plugin, hashes)
+        else:
+            plugin.host_enqueue_task(
+                'default', DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE, {'lease_id': str(lease_id)},
+                idempotency_key=f'training-core:dataset-external-import-gc:{lease_id}',
+            )
     except Exception as exc:
         from src.plugin_sdk import Log
 
@@ -656,41 +671,74 @@ def abort_external_tree_import(
 
 def dataset_external_import_gc_handler(payload=None) -> dict[str, int]:
     """worker 任务入口：回收未被引用的外部导入 CAS 对象。"""
-    payload = dict(payload or {})
-    lease_id = str(payload.get('lease_id') or '').strip()
-    direct_hashes = _normalize_hashes(payload.get('blob_hashes') or ())
-    now = _utcnow()
-    repository = _repository()
-    leases = repository.gc_leases(lease_id=lease_id, now=now)
-    deleted = 0
-    retained = 0
     from .. import _get_plugin
+
+    payload = _strict_payload(payload or {}, required=set(), optional={'lease_id', 'blob_hashes', 'retry', 'pass_remaining'})
+    pass_remaining = payload.get('pass_remaining')
+    if 'pass_remaining' in payload and (
+        type(pass_remaining) is not int or pass_remaining < 1 or not payload.get('lease_id')
+    ):
+        raise ValidationError('回收批次范围无效')
+    retry = payload.get('retry', 0)
+    if type(retry) is not int or not 0 <= retry <= 3:
+        raise ValidationError('回收重试次数无效')
+    direct = _normalize_hashes(payload.get('blob_hashes'))
     plugin = _get_plugin()
-    for blob_hash in direct_hashes:
-        referenced = repository.blob_referenced(blob_hash)
-        if referenced or plugin is None:
-            retained += 1
-            continue
-        try:
-            plugin.host_storage_delete(f'cas/{blob_hash[:2]}/{blob_hash}')
-            deleted += 1
-        except Exception:
-            retained += 1
-    for lease in leases:
-        remaining = []
-        for blob_hash in _normalize_hashes(lease.candidate_blob_hashes):
-            referenced = repository.blob_referenced(blob_hash)
-            if referenced or plugin is None:
-                remaining.append(blob_hash)
+    if plugin is None:
+        raise Conflict('回收服务不可用')
+    repository = _repository()
+    deleted = retained = 0
+
+    def collect(batch):
+        nonlocal deleted, retained
+        referenced = repository.referenced_hashes(batch)
+        failed = []
+        for digest in batch:
+            if digest in referenced:
                 retained += 1
                 continue
             try:
-                plugin.host_storage_delete(f'cas/{blob_hash[:2]}/{blob_hash}')
+                plugin.host_storage_delete(f'cas/{digest[:2]}/{digest}')
                 deleted += 1
             except Exception:
-                remaining.append(blob_hash)
+                failed.append(digest)
                 retained += 1
-        repository.update_lease(lease, {'candidate_blob_hashes_json': remaining})
+        return failed
+
+    if direct:
+        enqueue_hash_batches(plugin, direct[_GC_BATCH:], retry=retry)
+        failed = collect(direct[:_GC_BATCH])
+        if failed and retry < 3:
+            enqueue_hash_batches(plugin, failed, retry=retry + 1)
+        elif failed:
+            raise Conflict('部分文件回收失败，请重试')
+    lease_id = str(payload.get('lease_id') or '').strip()
+    if lease_id or not direct:
+        budget = _GC_BATCH
+        for lease in repository.gc_leases(lease_id=lease_id, now=_utcnow()):
+            candidates = _normalize_hashes(lease.candidate_blob_hashes)
+            pending = min(len(candidates), pass_remaining or len(candidates))
+            if not pending:
+                continue
+            size = min(budget, pending)
+            batch, tail = candidates[:size], candidates[size:]
+            failed = collect(batch)
+            remaining = [*tail, *failed]
+            saved = repository.update_lease(lease, {'candidate_blob_hashes_json': remaining})
+            unvisited = pending - size
+            if unvisited or (remaining and retry < 3):
+                next_retry = retry if unvisited else retry + 1
+                plugin.host_enqueue_task(
+                    'default', DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE,
+                    {'lease_id': lease.id, 'retry': next_retry,
+                     'pass_remaining': unvisited or len(remaining)}, delay_seconds=5 * next_retry,
+                    idempotency_key=f'training-core:dataset-external-import-gc:{lease.id}:{saved.version}',
+                )
+            elif remaining:
+                raise Conflict('部分文件回收失败，请重试')
+            budget -= len(batch)
+            if not budget:
+                break
     return {'deleted': deleted, 'retained': retained}
 
 

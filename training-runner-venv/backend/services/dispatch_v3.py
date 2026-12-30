@@ -307,6 +307,7 @@ def _recover_receipt_from_exec_state(
     request: dict,
     dispatch_id: str,
     request_digest: str,
+    reconcile: bool = False,
 ) -> RunnerDispatchReceipt | None:
     """从确定性 exec state 恢复派发回执；身份不完整时判不确定。
 
@@ -326,6 +327,13 @@ def _recover_receipt_from_exec_state(
     if state is None:
         return None
     valid_states = {"running", "paused", "completed", "failed", "killed"}
+    if reconcile:
+        valid_states.add("preparing")
+        if (type(state) is not dict or state.get("project_id") != request["job_spec"]["project_id"]
+                or state.get("attempt_id") != exec_handle_id
+                or type(state.get("attempt_generation")) is not int
+                or state["attempt_generation"] != request["queue_entry_version"]):
+            raise RunnerDispatchUncertainError("Venv 执行尝试与派发身份不一致")
     if (
         type(state) is not dict
         or type(state.get("handle_id")) is not str
@@ -432,6 +440,7 @@ def dispatch_runner_envelope_v3(
     *,
     trusted_caller_plugin_id: object | None = None,
     invocation_actor_user_id: object | None = None,
+    reconcile_only: bool = False,
 ) -> RunnerDispatchReceipt:
     """Scheduler V3 派发入口：幂等信封校验、执行与 Core 登记。
 
@@ -463,6 +472,10 @@ def dispatch_runner_envelope_v3(
     if invocation_actor_user_id is None:
         invocation_actor_user_id = get_actor_user_id(default=None)
 
+    from src.plugin_sdk.schedule_demand import wake_schedule_demand
+    if trusted_caller_plugin_id == "training-core":
+        wake_schedule_demand()
+
     receipt = dispatch_exact_envelope(
         plugin,
         payload,
@@ -478,7 +491,14 @@ def dispatch_runner_envelope_v3(
         delete_state=state_cache.delete_dispatch_state,
         executor=_dispatch_executor,
         recover_receipt=_recover_receipt_from_exec_state,
+        reconcile_only=reconcile_only,
+        recover_uncertain_receipt=(
+            (lambda **kwargs: _recover_receipt_from_exec_state(reconcile=True, **kwargs))
+            if reconcile_only else None
+        ),
     )
+    if reconcile_only:
+        return receipt
     try:
         cached = state_cache.load_exec_state(receipt.exec_handle_id)
         started = (cached or {}).get("started_at_ms")
@@ -506,6 +526,8 @@ def dispatch_runner_envelope_v3(
                 "Venv execution 登记失败，进程已补偿清理"
             ) from None
         raise RunnerDispatchUncertainError("Venv execution 登记与补偿状态不确定") from None
+    finally:
+        wake_schedule_demand()
     if type(registered) is not dict or registered.get("runner_resource_id") != receipt.resource_id:
         confirmed = _confirm_registered_execution(plugin, receipt)
         if confirmed is True:

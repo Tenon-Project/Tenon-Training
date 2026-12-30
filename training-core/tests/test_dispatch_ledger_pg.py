@@ -108,13 +108,17 @@ def test_real_pg_unknown_cas_blocks_commit():
     job.refresh_from_db();assert job.state=='allocating' and repo.get_queue_entry_by_job(str(job.id)).state=='allocating'
 
 
-def test_real_pg_lost_response_restart_docker_readonly_reconcile():
-    data,repo,job,batch,build,core=_prepare();launch=[]
+@pytest.mark.parametrize("kind", ["docker", "venv"])
+def test_real_pg_lost_response_restart_readonly_reconcile(kind):
+    data,repo,job,batch,build,core=_prepare(kind);launch=[]
     def runner(plugin,api,ref,payload):
-        launch.append(api);return _runner(job,'docker',payload,lose=True)
+        launch.append(api);return _runner(job,kind,payload,lose=True)
     result=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=core,deliver_runner=runner,durable_dispatch=True)
     assert result.counts.uncertain==1 and launch==['training.runner.dispatch.v3']
     job.refresh_from_db();handle=job.runner_exec_handle
+    if kind == "venv":
+        F.get_model("TrainingJobAttempt").objects.filter(job_id=job.id, runner_exec_handle=handle).update(
+            runner_resource_id="verified-runner-resource", state="running")
     grants=[];probes=[]
     class Plugin:
         ctx=SimpleNamespace(data=data)
@@ -127,7 +131,7 @@ def test_real_pg_lost_response_restart_docker_readonly_reconcile():
             probes.append((api,ref,payload['dispatch_id']))
             assert api==API and ref=='fresh-exact-reconcile'
             if not self.available:raise RunnerDispatchUncertainError('node unavailable')
-            return _receipt(payload,'docker')
+            return _receipt(payload,kind)
     def due():F.get_model('JobOutboxEvent').objects.filter(aggregate_id=job.id,event_type=ledger.EVENT).update(publish_claimed_at=timezone.now()-timedelta(seconds=1))
     due();assert run_due_dispatch_reconciles(Plugin(),Adapter(False),repo)==0
     job.refresh_from_db();assert job.state=='allocating' and repo.get_queue_entry_by_job(str(job.id)).state=='allocating'

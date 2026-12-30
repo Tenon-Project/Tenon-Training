@@ -1555,6 +1555,7 @@ def _prepare_payload(spec_payload: dict) -> dict:
     )
     return {
         **({"attempt_id": spec_payload["attempt_id"], "attempt_generation": spec_payload["attempt_generation"]} if spec_payload.get("attempt_id") else {}),
+        **({"wheel_files": spec_payload["wheel_files"]} if spec_payload.get("wheel_files") else {}),
         **({"input_file_refs": spec_payload["input_file_refs"]} if spec_payload.get("input_file_refs") else {}),
         **({"code_repo_ref": spec_payload["code_repo_ref"]} if spec_payload.get("code_repo_ref") else {}),
         **{field: spec_payload.get(field, [] if field == "dataset_version_refs" else "") for field in fields},

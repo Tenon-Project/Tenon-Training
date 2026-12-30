@@ -3290,13 +3290,13 @@
         "publishVersion": "新バージョンを公開",
         "copy": "このバージョンを複製",
         "retry": "再試行",
-        "buildWheelhouse": "wheel キャッシュをビルド",
+        "buildWheelhouse": "PyPI 依存関係を事前取得",
         "delete": "バージョンを削除",
         "more": "その他のバージョン操作",
         "loadMore": "さらにバージョンを読み込む",
         "copyImageReference": "イメージ参照をコピー",
         "latest": "最新バージョンに戻る",
-        "viewBuildLog": "ビルドログ"
+        "viewBuildLog": "事前取得ログ"
       },
       "kinds": {
         "docker": "Docker コンテナ",
@@ -3315,10 +3315,10 @@
       },
       "wheelhouse": {
         "ready": "キャッシュ済み",
-        "building": "ビルド中",
+        "building": "事前取得中",
         "pending": "保留中",
         "failed": "失敗",
-        "notBuilt": "未ビルド"
+        "notBuilt": "未取得"
       },
       "confirm": {
         "delete": "バージョン \"{version}\" の削除には承認が必要です。リクエストを送信しますか？"
@@ -3326,19 +3326,19 @@
       "messages": {
         "deleted": "バージョンを削除しました",
         "deleteSubmitted": "削除リクエストを送信しました",
-        "buildSubmitted": "wheel キャッシュのビルドを送信しました",
+        "buildSubmitted": "依存関係の事前取得を開始しました",
         "deleteFailed": "削除リクエストの送信に失敗しました。再試行してください。",
-        "buildFailed": "wheel キャッシュのビルド送信に失敗しました。再試行してください。",
+        "buildFailed": "事前取得を開始できませんでした。再試行してください。",
         "imageReferenceCopied": "イメージ参照をコピーしました",
         "imageReferenceCopyFailed": "イメージ参照のコピーに失敗しました。再試行してください。"
       }
     },
     "wheelhouseLog": {
-      "title": "ビルドログ",
+      "title": "事前取得ログ",
       "truncated": "ログが上限サイズを超えたため、最新の部分のみ表示しています。",
       "status": {
-        "succeeded": "ビルド完了",
-        "failed": "ビルド失敗",
+        "succeeded": "事前取得完了",
+        "failed": "事前取得失敗",
         "unavailable": "利用不可",
         "streaming": "リアルタイム受信中",
         "reconnecting": "接続が切断されました。再接続中",
@@ -3353,14 +3353,14 @@
         "copied": "コピー済み"
       },
       "empty": {
-        "finished": "ビルドは終了しましたが、ログ出力はありませんでした。",
-        "waiting": "ビルド出力を待機中..."
+        "finished": "事前取得は終了しましたが、ログ出力はありませんでした。",
+        "waiting": "事前取得出力を待機中..."
       },
       "errors": {
-        "historyFailed": "ビルドログの読み取りに失敗しました。再試行してください。",
-        "buildFailed": "ビルドに失敗しました。下のログを確認してください。",
-        "denied": "このビルドログを閲覧する権限がありません。",
-        "missing": "このバージョンにはまだ wheel キャッシュのビルド記録がありません。"
+        "historyFailed": "事前取得ログの読み取りに失敗しました。再試行してください。",
+        "buildFailed": "事前取得に失敗しました。下のログを確認してください。",
+        "denied": "この事前取得ログを閲覧する権限がありません。",
+        "missing": "このバージョンにはまだ wheel キャッシュの事前取得記録がありません。"
       }
     },
     "projectPool": {

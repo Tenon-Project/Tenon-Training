@@ -155,6 +155,9 @@ def _job_request(
     payload = adapter._job_payload(candidate.job_id)
     if payload is None:
         raise LookupError("gang authoritative job 不存在")
+    if payload.get("dataset_archive_pending") is True:
+        from .scheduler_preparation_v3 import DatasetPreparationPendingError
+        raise DatasetPreparationPendingError("正在准备数据集归档")
     if payload.get("state") not in {"queued", "allocating", "dispatching"}:
         raise ValueError("分布式任务状态无法派发")
     gpu = adapter._gpu_request(payload)
@@ -243,7 +246,9 @@ def dispatch_waiting_gangs_v3(
         "last_error": "",
     }
     for candidate in candidates:
-        raw_payload = adapter._job_payload(candidate.job_id)
+        # A gang discovery pass must never materialize dataset refs for an
+        # ordinary single-node candidate.
+        raw_payload = adapter._job_payload(candidate.job_id, include_dataset_refs=False)
         if raw_payload is None:
             continue
         try:
@@ -256,6 +261,18 @@ def dispatch_waiting_gangs_v3(
             stats["errors"] += 1
             continue
         if len(constrained) < 2:
+            continue
+        try:
+            raw_payload = adapter._job_payload(candidate.job_id)
+        except Exception as exc:
+            Log.error(f"[training-scheduler/gang-v3] archive resolution failed job_id={candidate.job_id}: {safe_error(exc)}")
+            stats["errors"] += 1
+            continue
+        if raw_payload is None:
+            continue
+        if raw_payload.get("dataset_archive_pending") is True:
+            if candidate.state == "waiting":
+                repository.record_capacity_wait(candidate, "preparation:正在准备数据集归档")
             continue
         stats["gangs"] = int(stats["gangs"]) + 1
         limits = (

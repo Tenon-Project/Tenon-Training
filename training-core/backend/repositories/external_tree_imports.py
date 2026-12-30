@@ -498,9 +498,10 @@ class ExternalTreeImportRepository:
     def gc_leases(self, *, lease_id: str, now: datetime) -> tuple[ExternalImportLeaseRecord, ...]:
         """GC 入口：先到期未决 lease，再返回 aborted/expired 供上层清理。"""
         repository = self.__data.repository("DatasetExternalImportLease")
+        scope = (DataFilter("id", "eq", lease_id),) if lease_id else ()
         for status in ("issuing", "issued"):
             page = repository.list(DataQuery(
-                filters=(DataFilter("status", "eq", status), DataFilter("expires_at", "lte", now)),
+                filters=(*scope, DataFilter("status", "eq", status), DataFilter("expires_at", "lte", now)),
                 page_size=200, select=_LEASE_FIELDS,
             ))
             for value in page.records:
@@ -515,18 +516,27 @@ class ExternalTreeImportRepository:
         ))
         return tuple(ExternalImportLeaseRecord.from_dto(item) for item in page.records)
 
-    def blob_referenced(self, blob_hash: str) -> bool:
-        """判断 blob 是否仍被引用：引用计数大于 0 或存在文件记录。"""
-        blob = self.__data.repository("DatasetBlobReference").get(
-            key=RecordKey(blob_hash), select=_BLOB_FIELDS,
-        )
-        if blob is not None and int(blob.fields["ref_count"] or 0) > 0:
-            return True
-        files = self.__data.repository("DatasetFile").list(DataQuery(
-            filters=(DataFilter("blob_hash", "eq", blob_hash),), page_size=1,
-            select=("blob_hash",),
-        ))
-        return bool(files.records)
+    def referenced_hashes(self, hashes):
+        if not hashes:
+            return set()
+        referenced = set()
+        for model in ("DatasetBlobReference", "DatasetFile", "DatasetBlobGrant"):
+            pending = tuple(digest for digest in hashes if digest not in referenced)
+            while pending:
+                filters = (DataFilter("blob_hash", "in", pending),)
+                if model == "DatasetBlobReference":
+                    filters += (DataFilter("ref_count", "gt", 0),)
+                page = self.__data.repository(model).list(DataQuery(
+                    filters=filters, select=("blob_hash",), page_size=200,
+                ))
+                found = {row.fields["blob_hash"] for row in page.records}
+                if len(page.records) != min(200, page.total) or not found.issubset(pending):
+                    raise Conflict("文件引用检查结果不完整")
+                referenced.update(found)
+                if len(page.records) == page.total:
+                    break
+                pending = tuple(value for value in pending if value not in found)
+        return referenced
 
 
 __all__ = ("ExternalImportLeaseRecord", "ExternalTreeImportRepository", "version_dto")

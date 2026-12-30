@@ -278,7 +278,9 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         remove_active_exec,
     )
 
-    recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="docker")
+    from src.plugin_sdk.schedule_demand import begin_observation
+    idle_epoch = begin_observation()
+    recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="docker", idle_epoch=idle_epoch)
     stats = {
         "scanned": len(handles), "polled": 0, "terminated": 0,
         "errors": 0, "recovered": recovered, "runtime_limit_enforced": 0,
@@ -575,7 +577,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
     return stats
 
 
-def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int, list[str]]:
+def _recover_active_execs(plugin, state_cache, *, runner_kind: str, idle_epoch=None) -> tuple[int, list[str]]:
     """从 training-core 持久投影重建 Redis 活动索引。"""
 
     page_size = ACTIVE_RECOVERY_PAGE_SIZE
@@ -635,7 +637,7 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
 
     recovered = 0
     handles: list[str] = []
-    gang_items = _recover_gang_items(plugin, page_size)
+    gang_items, gang_idle = _recover_gang_items(plugin, page_size)
     items.extend(gang_items or [])
     try:
         for item in items:
@@ -674,11 +676,14 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
             f"[{plugin.plugin_id}] active execution cache rebuild failed: {type(exc).__name__}"
         )
         return 0, state_cache.list_active_execs()
+    if expected_total == 0 and not items and not handles and gang_idle:
+        from src.plugin_sdk.schedule_demand import record_verified_idle
+        record_verified_idle(idle_epoch, job_id="runner-docker-monitor-tick", index="active_execs")
     return recovered, handles
 
 
-def _recover_gang_items(plugin, page_size):
-    """分页拉取 Gang 兼容执行投影；任何异常返回 None 表示本次不可用。"""
+def _recover_gang_items(plugin, page_size) -> tuple[list[dict] | None, bool]:
+    """分页读取 Gang 执行记录和空闲状态。"""
     required = {
         "job_id", "project_id", "exec_handle_id", "resource_id", "node_uuid", "gang_id",
         "runner_kind", "runner_plugin_id", "started_at_ms", "actor_context",
@@ -697,12 +702,17 @@ def _recover_gang_items(plugin, page_size):
                 raise ValueError("invalid gang recovery page")
             items.extend(rows)
             if result["next_page"] is None:
-                return items
+                idle = (
+                    page == 1 and not items and type(result) is dict
+                    and set(result) == {"items", "total", "next_page"}
+                    and type(result["total"]) is int and result["total"] == 0
+                )
+                return items, idle
             if result["next_page"] != page + 1:
                 raise ValueError("invalid gang recovery cursor")
     except Exception as exc:
         Log.warning(f"[{plugin.plugin_id}] gang execution recovery failed: {type(exc).__name__}")
-    return None
+    return None, False
 
 
 def _enqueue_cleanup_task(plugin, exec_handle_id: str) -> bool:

@@ -66,6 +66,8 @@ class TrainingRunnerVenv(PluginService):
 
     def on_enable(self):
         """启用事件订阅；调度器通过 KIND/manifest 自动发现本 Runner。"""
+        from src.plugin_sdk.schedule_demand import wake_schedule_demand
+        wake_schedule_demand()
         Log.info(f"[{self.plugin_id}] 已启用（监听 training.scheduler.job.dispatched）")
 
     def on_disable(self):

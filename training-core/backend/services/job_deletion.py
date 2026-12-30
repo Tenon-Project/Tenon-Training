@@ -28,6 +28,7 @@ from src.plugin_sdk.errors import PluginNotFoundError
 
 from ..exceptions import Conflict, Forbidden, NotFound
 from ..repositories.project_authorization import ProjectAuthorizationRepository
+from ..repositories.deletion_batches import scan_jobs, scan_rows
 from ..dtos import ActorContext
 
 GC_EVENT = "training.job.storage_cleanup_requested"
@@ -88,8 +89,10 @@ def _rows(data, model: str, *, filters=(), fields=(), page_size=500, limit=_MAX_
         if page.total > limit:
             # 删除调用方不得把被截断的引用扫描当作独占所有权的证明。
             raise Conflict("关联资源数量超过安全删除检查上限")
+        if len(page.records) != min(page_size, page.total - len(result)):
+            raise Conflict("关联资源检查无法完成")
         result.extend(page.records)
-        if not page.records or len(result) >= page.total:
+        if len(result) == page.total:
             return tuple(result)
     raise Conflict("关联资源检查无法完成")
 
@@ -714,8 +717,8 @@ def protected_reference(
             raise Conflict("独立 profiler 引用检查未完成")
         if count.value:
             return True
-    for row in _rows(
-        data, "TrainingJob", fields=("project_id", "resume_checkpoint_id", "repro_bundle_json")
+    for row in scan_jobs(
+        data, fields=("project_id", "resume_checkpoint_id", "repro_bundle_json")
     ):
         if (str(row.fields["project_id"]) == project_id and str(row.key.id) in deleting_job_ids):
             continue
@@ -821,10 +824,9 @@ def assert_project_quiescent(data, project_id: str, *, approved_workspace_scope:
     if _exists(data, "DatasetExternalImportLease", project,
                DataFilter("status", "in", ("issuing", "issued", "finalizing")), select=("status",)):
         raise Conflict("请先取消或等待项目中的外部数据集导入")
-    jobs = _rows(data, "TrainingJob", filters=(project,),
-                 fields=("state", "actual_gpu_hours", "reserved_gpu_hours"))
+    jobs = scan_jobs(data, ("state", "actual_gpu_hours", "reserved_gpu_hours"), (project,))
     job_map = {str(job.key.id): job for job in jobs}
-    for attempt in _rows(data, "TrainingJobAttempt", filters=(project,),
+    for attempt in scan_rows(data, "TrainingJobAttempt", filters=(project,),
                          fields=("state", "artifact_cleanup_pending", "job_id",
                                  "runner_exec_handle", "runner_resource_id",
                                  "assigned_node_uuids_json", "assigned_gpu_alloc_ids_json",
@@ -846,9 +848,10 @@ def assert_project_quiescent(data, project_id: str, *, approved_workspace_scope:
                     and fields["assigned_gpu_alloc_ids_json"] == []
                     and fields["artifact_delivery_json"] == {}):
                 raise Conflict("项目训练执行或产物清理尚未完成，请等待任务回收")
-    for job in jobs:
-        job_id = str(job.key.id)
-        for attempt in _rows(data, "TrainingJobAttempt", filters=(DataFilter("job_id", "eq", job_id),),
+    job_ids = tuple(job_map)
+    for start in range(0, len(job_ids), 200):
+        batch = job_ids[start:start + 200]
+        for attempt in scan_rows(data, "TrainingJobAttempt", filters=(DataFilter("job_id", "in", batch),),
                              fields=("project_id",)):
             if str(attempt.fields["project_id"]) != project_id:
                 raise Conflict("项目训练尝试归属不一致")
@@ -858,7 +861,7 @@ def assert_project_quiescent(data, project_id: str, *, approved_workspace_scope:
             ("NodeComputeReservation", "job_id", DataFilter("active", "eq", True), "active"),
             ("GangRendezvousPortLease", "owner_job_id", DataFilter("state", "eq", "active"), "state"),
         ):
-            if _exists(data, model, DataFilter(owner, "eq", job_id), conditions, select=(field,)):
+            if _exists(data, model, DataFilter(owner, "in", batch), conditions, select=(field,)):
                 raise Conflict("项目训练资源尚未释放，请等待任务回收")
 
 
@@ -1243,7 +1246,7 @@ def assert_no_unverified_job_owned_legacy(data, job_id, project_id):
         ("TrainingJobLogChunk", "object_key"),
         ("ExperimentArchive", "bundle_object_key"),
     ):
-        for row in _rows(
+        for row in scan_rows(
             data,
             model,
             filters=(DataFilter("job_id", "eq", job_id),),
@@ -1295,15 +1298,10 @@ def delete_job_rows(
         state=job.fields["state"],
         version=version,
     )
-    for item in _rows(
-        transaction,
-        "TrainingJobMetric",
-        filters=(DataFilter("job_id", "eq", job_id),),
-        fields=("job_id",),
-    ):
-        transaction.repository("TrainingJobMetric").delete(
-            item.key, expected_version=item.version
-        )
+    from ..repositories.deletion_batches import delete_unversioned
+    for model in ("TrainingJobMetric", "TrainingJobLogChunk"):
+        delete_unversioned(transaction.repository(model),
+                           (DataFilter("job_id", "eq", job_id),), ("job_id",))
     retained = _rows(
         transaction,
         "TrackingRun",

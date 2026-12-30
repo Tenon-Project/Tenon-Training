@@ -484,6 +484,24 @@ def test_runner_execution_registry_is_idempotent_and_caller_scoped():
         ) is None
 
 
+def test_no_active_jobs_skips_stale_attempts(monkeypatch):
+    tracking = _tracking_service()
+    def empty(query):
+        assert query.select == ('id',) and query.page_size == 1
+        assert query.filters == (tracking.DataFilter('state', 'in', ('allocating', 'dispatching', 'running')),)
+        return SimpleNamespace(total=0, records=())
+
+    def repository(name):
+        assert name == 'TrainingJob'
+        return SimpleNamespace(list=empty)
+
+    monkeypatch.setattr(tracking, '_data', lambda: SimpleNamespace(repository=repository))
+    for kind in ('docker', 'venv'):
+        with F.sdk_call_context(caller_plugin_id='training-runner-' + kind,
+                                callable_name='training.runner.execution.list_active'):
+            assert tracking.api_list_active_runner_executions() == {'items': [], 'total': 0, 'next_page': None}
+
+
 def test_active_runner_execution_api_pages_beyond_500(monkeypatch):
     """验证活跃 Runner 执行列表 API 在超过 500 条时正确分页并返回真实 total。"""
     tracking = _tracking_service()
@@ -529,7 +547,8 @@ def test_active_runner_execution_api_pages_beyond_500(monkeypatch):
             }
 
     monkeypatch.setattr(tracking, '_repo', lambda source=None: _Repository())
-    monkeypatch.setattr(tracking, '_data', lambda: object())
+    active = SimpleNamespace(list=lambda query: SimpleNamespace(total=501, records=(object(),)))
+    monkeypatch.setattr(tracking, '_data', lambda: SimpleNamespace(repository=lambda name: active))
     monkeypatch.setattr(tracking, 'JobQueryRepository', _JobQueries)
     with F.sdk_call_context(
         caller_plugin_id='training-runner-docker',

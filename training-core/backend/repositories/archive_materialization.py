@@ -340,63 +340,35 @@ class ArchiveMaterializationRepository:
             updated = _record(updated, _CLAIM_FIELDS, label="ExperimentArchiveClaim reclaim", versioned=True)
             return ArchiveMaterializationClaim(str(updated.key.id), job, updated.version, "running", False, guarded, incomplete)
 
-    def _paged(self, repository_name: str, job_id: str, fields: frozenset[str], *,
-               ordering: tuple[DataSort, ...], maximum: int, extra_filters=(),require_complete=False) -> tuple[RecordDTO, ...]:
-        """分页读取指定仓储的记录，受最大行数上限约束。
-
-        Args:
-            repository_name: 目标仓储名。
-            job_id: 任务 ID。
-            fields: 允许的字段集合。
-            ordering: 排序声明。
-            maximum: 最大读取行数。
-            extra_filters: 附加过滤条件。
-            require_complete: 为真时要求总量不超过 ``maximum``，否则报冲突。
-
-        Returns:
-            记录元组。
-
-        Raises:
-            ValueError: 分页响应形状非法或超过行数上限。
-            Conflict: 要求完整读取但总量超出上限。
-        """
-        records: list[RecordDTO] = []
-        page_number = 1
-        while len(records) < maximum:
-            page = self.__data.repository(repository_name).list(DataQuery(
-                filters=(DataFilter("job_id", "eq", job_id),*extra_filters), ordering=ordering,
-                page=page_number, page_size=min(500, maximum - len(records)),
-                select=tuple(sorted(fields)),
+    def _paged(self, repository_name, job_id, fields, *, ordering, extra_filters=()):
+        repository = self.__data.repository(repository_name)
+        offset = 0
+        total = None
+        while True:
+            number = offset // 500 + 1
+            page = repository.list(DataQuery(
+                filters=(DataFilter("job_id", "eq", job_id), *extra_filters),
+                ordering=ordering, page=number, page_size=500, select=tuple(sorted(fields)),
             ))
-            if type(page) is not PageDTO or page.page != page_number or len(page.records) > page.page_size:
+            if type(page) is not PageDTO or page.page != number or page.page_size != 500:
                 raise ValueError(f"{repository_name} archive 分页响应无效")
-            if require_complete and page.total>maximum:
-                raise Conflict("可靠归档日志数量超过有界读取上限")
-            records.extend(page.records)
-            if len(records) >= page.total:
-                break
-            page_number += 1
-        if len(records) < page.total:
-            raise ValueError(f"{repository_name} archive 超过 {maximum} 行上限")
-        return tuple(_record(item, fields, label=f"{repository_name} archive") for item in records)
+            if total is None:
+                total = page.total
+            if page.total != total or len(page.records) != min(500, total - offset):
+                raise Conflict("归档记录范围变化或分页不完整")
+            for item in page.records:
+                yield _record(item, fields, label=f"{repository_name} archive")
+            offset += len(page.records)
+            if offset == total:
+                return
 
-    def metrics(self, job_id: str) -> tuple[ArchiveMetric, ...]:
-        """读取任务的训练指标点用于归档。
-
-        Returns:
-            指标元组，最多 10000 条。
-
-        Raises:
-            ValueError: 分页响应形状非法或超过上限。
-        """
-        records = self._paged(
-            "TrainingJobMetric", job_id, _METRIC_FIELDS,
-            ordering=(DataSort("recorded_at"), DataSort("id")), maximum=10_000,
-        )
-        return tuple(ArchiveMetric(
-            step=int(item.fields["step"]), name=str(item.fields["name"]),
-            value=item.fields["value"], recorded_at=item.fields["recorded_at"],
-        ) for item in records)
+    def metrics(self, job_id: str):
+        for item in self._paged("TrainingJobMetric", job_id, _METRIC_FIELDS,
+                                ordering=(DataSort("recorded_at"), DataSort("id"))):
+            yield ArchiveMetric(
+                step=int(item.fields["step"]), name=str(item.fields["name"]),
+                value=item.fields["value"], recorded_at=item.fields["recorded_at"],
+            )
 
     def log_chunks(self, job_id: str, *, guarded=False) -> tuple[ArchiveLogChunk, ...]:
         """读取归档所需日志分块，受保护路径额外并入历史迟到回执。
@@ -413,7 +385,7 @@ class ArchiveMaterializationRepository:
             Conflict: 受保护路径日志数量超出有界读取上限。
         """
         records = self._paged("TrainingJobLogChunk",job_id,_LOG_FIELDS,
-            ordering=(DataSort("seq"),DataSort("id")),maximum=5000,require_complete=guarded)
+            ordering=(DataSort("seq"),DataSort("id")))
         result=[ArchiveLogChunk(id=str(item.key.id),object_key=str(item.fields['object_key']),
             seq=int(item.fields['seq']),level=str(item.fields['level'] or 'info'),byte_size=int(item.fields['byte_size']))
             for item in records]
@@ -422,7 +394,7 @@ class ArchiveMaterializationRepository:
             # 归入独立的归档文件，绝不把迟到的旧字节拼接进当前 stdout/stderr。
             receipts=self._paged('TrainingReliableOutputReceipt',job_id,
                 frozenset(('cursor_id','object_key','sequence','stream','byte_size')),
-                ordering=(DataSort('sequence'),DataSort('id')),maximum=5000,require_complete=True,
+                ordering=(DataSort('sequence'),DataSort('id')),
                 extra_filters=(DataFilter('history_only','eq',True),DataFilter('state','eq','committed')))
             per_cursor={}
             for row in receipts:
@@ -440,7 +412,28 @@ class ArchiveMaterializationRepository:
                     int(row.fields['byte_size']),handle))
         return tuple(result)
 
-    def reserve_guarded_write(self,claim,payload):
+    @staticmethod
+    def _checkpoints(data, claim):
+        job = claim.job.id
+        rows = _rows(data.repository('JobOutboxEvent'), (
+            DataFilter('aggregate_id', 'eq', job), DataFilter('event_type', 'eq', ARCHIVE_INTENT_EVENT),
+        ), ('idempotency_key', 'payload_json', 'project_id'))
+        for row in rows:
+            identity = row.fields['idempotency_key'] or ''
+            if not identity.startswith('archive-checkpoint:'):
+                continue
+            payload = row.fields['payload_json']
+            project = str(claim.job.fields['project_id'])
+            validate_archive_intent(payload, job=job, project=project,
+                                    experiment=str(claim.job.fields['experiment_id']))
+            if str(row.fields['project_id']) != project or payload['claim_id'] != claim.id:
+                raise IDORError('归档检查点归属不匹配')
+            yield identity, row.key.id, payload
+
+    def checkpoints(self, claim):
+        return {key: payload for key, _, payload in self._checkpoints(self.__data, claim)}
+
+    def reserve_guarded_write(self, claim, payload, *, checkpoint=None):
         """校验并持久化受保护归档的写入凭证。
 
         Args:
@@ -462,10 +455,13 @@ class ArchiveMaterializationRepository:
             current=self._claim(transaction.repository('ExperimentArchiveClaim'),job)
             if current is None or current.version!=claim.version or current.fields['state']!='running':
                 raise Conflict('可靠归档声明已被替换')
+            identity = _key('guarded-archive-intent', job, claim.id, claim.version)
+            if checkpoint is not None:
+                identity = _key('archive-checkpoint', job, claim.id, checkpoint)
             transaction.repository('JobOutboxEvent').create(CreateRecord({
                 'aggregate_id':job,'project_id':project,'event_type':ARCHIVE_INTENT_EVENT,
                 'payload_json':payload,'published':True,
-            }),idempotency_key=_key('guarded-archive-intent',job,claim.id,claim.version),select=('event_type',))
+            }),idempotency_key=identity,select=('event_type',))
 
     def abandon_guarded_write(self,claim,payload):
         """为被替换或失败的受保护归档写入精确墓碑。
@@ -544,6 +540,11 @@ class ArchiveMaterializationRepository:
                 return ArchiveCommitResult(str(existing.key.id), "completed", True, False)
             if current is None or current.version != claim.version or current.fields["state"] != "running":
                 return ArchiveCommitResult("", str(current.fields["state"]) if current else "missing", False, True)
+            if claim.guarded:
+                for _, source, checkpoint in self._checkpoints(transaction, claim):
+                    for item in checkpoint['objects']:
+                        _enqueue_tombstone(transaction, project=str(claim.job.fields['project_id']),
+                                           job=claim.job.id, item={**item, 'kind': 'archive', 'source_id': str(source)})
             archive = archives.create(CreateRecord({
                 "experiment_id": str(claim.job.fields["experiment_id"]),
                 "project_id": str(claim.job.fields["project_id"]), "job_id": claim.job.id,
@@ -585,8 +586,8 @@ class ArchiveMaterializationRepository:
         """在单事务内删除已归档的日志分块元数据行。"""
         with self.__data.transaction() as transaction:
             repository = transaction.repository("TrainingJobLogChunk")
-            for chunk in chunks:
-                repository.delete(RecordKey(chunk.id))
+            for start in range(0, len(chunks), 500):
+                repository.delete_many(tuple(RecordKey(chunk.id) for chunk in chunks[start:start + 500]))
 
 
 __all__ = (

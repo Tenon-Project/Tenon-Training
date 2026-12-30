@@ -309,14 +309,16 @@ def edit_dataset_file(
                 raise Conflict('目标数据集已有分支，请刷新后选择最新版本')
 
     def after_write(data, created):
-        repository = ds._repository(data)
         hashes = {}
+        for start in range(0, len(entries), 200):
+            data.repository('DatasetFile').create_many(tuple(
+                (stable_key('dataset-file', created.id, entry['path']), CreateRecord({
+                    'version_id': created.id, 'path': entry['path'], 'blob_hash': entry['blob_hash'],
+                    'size_bytes': entry['size_bytes'], 'mime_type': entry['mime_type'],
+                    'is_symlink': False, 'link_target': '',
+                })) for entry in entries[start:start + 200]
+            ))
         for entry in entries:
-            repository.create('DatasetFile', {
-                'version_id': created.id, 'path': entry['path'], 'blob_hash': entry['blob_hash'],
-                'size_bytes': entry['size_bytes'], 'mime_type': entry['mime_type'],
-                'is_symlink': False, 'link_target': '',
-            }, write_key=stable_key('dataset-file', created.id, entry['path']))
             digest = entry['blob_hash']
             size, count = hashes.get(digest, (entry['size_bytes'], 0))
             if size != entry['size_bytes']:

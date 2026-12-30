@@ -165,6 +165,23 @@ def test_manifest_keeps_sandbox_enabled() -> None:
     }.issubset(set(manifest["permissions"]))
 
 
+def test_prepare_central_wheels_validate_manifest_and_paths():
+    module = _load_handler_module()
+    filename = "demo-1-py3-none-any.whl"
+    digest = "a" * 64
+    item = {"filename": filename, "sha256": digest, "size": 5, "presigned_url": "https://s3.test/demo"}
+    payload = {
+        "request_id": "req", "job_id": "job", "cache_key": "env", "python_version": "3.11",
+        "requirements_url": "https://s3.test/requirements", "requirements_sha256": "b" * 64,
+        "wheel_files": [item], "wheelhouse_sha256": hashlib.sha256(f"{filename}:{digest}:5\n".encode()).hexdigest(),
+    }
+    assert module.parse_prepare_payload(payload)["wheel_files"] == [item]
+    for change in ({"filename": "../bad.whl"}, {"sha256": "c" * 64}, {"size": True},
+                   {"presigned_url": "file:///tmp/demo"}, {"unknown": "bad"}):
+        with pytest.raises(ValueError):
+            module.parse_prepare_payload({**payload, "wheel_files": [{**item, **change}]})
+
+
 def test_prepare_parser_rejects_unknown_fields() -> None:
     """插件业务 payload 必须在插件内严格拒绝未知字段。"""
     module = _load_handler_module()

@@ -113,6 +113,7 @@ class VenvRunSpec:
     isolation: VenvIsolationSpec
     dataset_version_refs: Tuple[Mapping[str, object], ...]
     input_file_refs: tuple = ()
+    wheel_files: tuple = ()
     collect_artifacts: bool = False
     #: 节点侧持久用户身份（``panel-user-<uid>-<hash8>``）。空表示回退到旧的
     #: per-job HOME 行为（旧调度器未携带提交人、或 EnvPreset 显式关闭）。
@@ -129,6 +130,7 @@ class VenvRunSpec:
             "requirements_sha256": self.requirements_sha256,
             "wheelhouse_url": self.wheelhouse_url,
             "wheelhouse_sha256": self.wheelhouse_sha256,
+            **({"wheel_files": [dict(item) for item in self.wheel_files]} if self.wheel_files else {}),
             "venv_archive_url": self.venv_archive_url,
             "venv_archive_sha256": self.venv_archive_sha256,
             "cache_key": self.cache_key,
@@ -178,6 +180,11 @@ def build_venv_run_spec(job, allocation, *, requirements_url: str | None = None)
     wheelhouse_hash = _resolve_wheelhouse_sha256(env_spec)
     archive_url = _resolve_venv_archive_url(env_spec)
     archive_hash = _resolve_venv_archive_sha256(env_spec)
+    files = env_spec.get("wheel_files", ())
+    if (not isinstance(files, (tuple, list)) or len(files) > 512
+            or any(not isinstance(item, Mapping) for item in files)
+            or files and (not req_url or not wheelhouse_hash or archive_url or wheelhouse_url)):
+        raise ValueError("中央依赖清单无效")
     cache_hash = wheelhouse_hash or archive_hash or req_hash
 
     return VenvRunSpec(
@@ -189,6 +196,7 @@ def build_venv_run_spec(job, allocation, *, requirements_url: str | None = None)
         requirements_sha256=req_hash,
         wheelhouse_url=wheelhouse_url,
         wheelhouse_sha256=wheelhouse_hash,
+        wheel_files=tuple(dict(item) for item in files),
         venv_archive_url=archive_url,
         venv_archive_sha256=archive_hash,
         cache_key=_cache_key(python_version, cache_hash),

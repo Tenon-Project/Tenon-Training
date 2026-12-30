@@ -250,20 +250,7 @@ class JobQueryRepository:
             return {}
         if len(normalized) > 500:
             raise ValueError("TrainingJob 批量读取不得超过 500 条")
-        lookup_ids = tuple(dict.fromkeys(
-            candidate
-            for item in normalized
-            for candidate in _record_key_candidates(item)
-        ))
-        result = self.__data.repository("TrainingJob").list(DataQuery(
-            filters=(DataFilter("id", "in", lookup_ids),),
-            page_size=len(normalized),
-            select=_JOB_FIELDS,
-        ))
-        return {
-            _canonical_record_id(value.key.id): job_dto(value)
-            for value in result.records
-        }
+        return {_canonical_record_id(job.id): job for job in self.visible_existing(normalized)}
 
     def member_project_ids(self, user_id: int) -> tuple[str, ...]:
         """分页扫描项目成员表，返回用户作为成员的全部项目 ID。"""
@@ -508,25 +495,31 @@ class JobQueryRepository:
             return updated
 
     def visible_existing(self, job_ids: tuple[str, ...]) -> tuple[TrainingJobDTO, ...]:
-        """按 ID 集合批量读取已存在的任务（每批最多 500 条）。"""
+        return tuple(job_dto(row) for row in self.selected_jobs(job_ids, _JOB_FIELDS))
+
+    def selected_jobs(self, job_ids, fields):
+        """按 SDK 过滤条件上限读取存在的任务，合并同一 UUID 的不同拼写。"""
         if not job_ids:
             return ()
-        output: list[TrainingJobDTO] = []
         repository = self.__data.repository("TrainingJob")
-        unique_ids = tuple(dict.fromkeys(job_ids))
-        for offset in range(0, len(unique_ids), 500):
-            chunk = unique_ids[offset:offset + 500]
-            lookup_ids = tuple(dict.fromkeys(
-                candidate
-                for item in chunk
-                for candidate in _record_key_candidates(item)
-            ))
+        lookup_ids = tuple(dict.fromkeys(
+            candidate for item in job_ids for candidate in _record_key_candidates(item)
+        ))
+        output = {}
+        for start in range(0, len(lookup_ids), 200):
+            batch = lookup_ids[start:start + 200]
             result = repository.list(DataQuery(
-                filters=(DataFilter("id", "in", lookup_ids),), page_size=len(chunk),
-                select=_JOB_FIELDS,
+                filters=(DataFilter("id", "in", batch),), page_size=len(batch), select=fields,
             ))
-            output.extend(job_dto(item) for item in result.records)
-        return tuple(output)
+            allowed = {_canonical_record_id(item) for item in batch}
+            if len(result.records) != result.total:
+                raise ValueError("任务批量读取不完整")
+            for item in result.records:
+                identity = _canonical_record_id(item.key.id)
+                if identity not in allowed:
+                    raise ValueError("任务批量读取范围不一致")
+                output[identity] = item
+        return tuple(output.values())
 
     def metrics(self, job_id: str, *, name: str | None = None, last_n: int | None = None) -> tuple[dict[str, object], ...]:
         """读取任务指标序列；提供 last_n 时倒序取最近 N 条。"""

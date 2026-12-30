@@ -15,6 +15,17 @@ import pytest
 import training_core_test_factories as F
 
 
+@pytest.mark.django_db(transaction=True)
+def test_missing_version_cannot_leave_file_index():
+    import uuid
+    from backend.services import dataset
+
+    version_id = uuid.uuid4()
+    with pytest.raises(dataset.NotFound):
+        dataset._batch_upsert_files(version_id, [{'path': 'removed.txt'}])
+    assert not F.get_model('DatasetFile').objects.filter(version_id=version_id).exists()
+
+
 @pytest.fixture(autouse=True)
 def _declared_governance_plugin(monkeypatch):
     """绑定已声明的 worker 插件。"""
@@ -85,6 +96,39 @@ class TestProfile:
         profile = _gov().get_latest_profile(F.actor(3001), str(version.id))
         assert profile['status'] == 'completed'
         assert profile['summary_json']['file_count'] >= 0
+
+    @pytest.mark.django_db(transaction=True)
+    def test_profile_and_diff_large_version(self):
+        from uuid import uuid4
+        from backend.services import dataset
+
+        project = _make_project()
+        version = _make_dataset_version(project.id)
+        File = F.get_model('DatasetFile')
+        File.objects.bulk_create([
+            File(id=uuid4(), version_id=version.id, path=f'{n}.png', blob_hash='b' * 64,
+                 size_bytes=10, mime_type='image/png') for n in range(10001)
+        ], batch_size=500)
+        actor = F.actor(3001)
+        result = _gov().build_profile(actor, str(version.id))
+        profile = _gov().dataset_profile_build_handler({
+            'version_id': str(version.id), 'profile_id': result['profile_id'],
+        })
+        assert profile['file_count'] == 10001
+        other = type(version).objects.create(id=uuid4(), version='v2', project_id=project.id,
+            dataset_id=version.dataset_id, content_hash='c' * 64, created_by_id=3001)
+        dataset_id = str(version.dataset_id)
+        source = dataset.create_branch(actor, dataset_id, 'main', str(version.id))
+        target = dataset.create_branch(actor, dataset_id, 'other', str(other.id))
+        ref = F.get_model('DatasetBlobReference').objects.create(
+            blob_hash='b' * 64, size_bytes=10, ref_count=10001)
+        merged = dataset.merge_branch(actor, dataset_id, source['id'], target['id'], 'v3')
+        assert merged['files_added'] == 10001
+        ref.refresh_from_db()
+        assert ref.ref_count == 20002
+        diff = dataset.diff_versions(actor, str(version.dataset_id),
+            from_version_id=str(version.id), to_version_id=merged['merged_version_id'])
+        assert diff['summary']['unchanged'] == 10001
 
     @pytest.mark.django_db(transaction=True)
     def test_profile_summary_only_derives_samples_from_indexed_images(self):

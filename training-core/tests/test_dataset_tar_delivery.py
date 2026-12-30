@@ -176,6 +176,17 @@ def test_tar_ref_rejects_symlink_and_bad_hash():
         )
 
 
+def test_reused_digest_rejects_inconsistent_file_size():
+    storage = _MemoryStorage()
+    digest = hashlib.sha256(b'abc').hexdigest()
+    storage.objects[ds._cas_object_key(digest)] = b'abc'
+    version = _Version('dataset-conflict', 'c' * 64)
+    rows = [_Row('a', digest, 3), _Row('b', digest, 2)]
+    with pytest.raises(ds.RunnerDatasetIntegrityError):
+        ds._build_tar_volumes(storage, version, rows, 'test/index.json', 'f' * 64)
+    assert 'test/index.json' not in storage.objects
+
+
 def test_blob_stream_reader_reads_in_chunks():
     """流读取器必须按需回源，不把整文件读进内存。"""
     storage = _MemoryStorage()
