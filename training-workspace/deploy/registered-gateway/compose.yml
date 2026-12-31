@@ -1,0 +1,12 @@
+services:
+  nginx:
+    entrypoint: ["/bin/sh", "/opt/tenon/registered-workspace/start.sh"]
+    command: ["nginx", "-g", "daemon off;"]
+    environment:
+      GATEWAY_SERVICE_PROXY_ENABLED: "1"
+      WORKSPACE_GATEWAY_WORKSPACE_URL_STYLE: base_path
+    volumes:
+      - ./src/plugins/training/training-workspace/deploy/registered-gateway:/opt/tenon/registered-workspace:ro
+  node_gateway:
+    environment:
+      GATEWAY_SERVICE_PROXY_ADDR: ":8095"

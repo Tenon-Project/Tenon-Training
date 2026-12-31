@@ -1,0 +1,3 @@
+"""训练单对象签发上限。"""
+
+MAX_SIGNED_SINGLE_OBJECT_BYTES = 4 * 1024 * 1024 * 1024
