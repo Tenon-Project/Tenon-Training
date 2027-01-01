@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import re
 from unicodedata import category as unicode_category
 
 from src.plugin_sdk.events import PluginEvent
@@ -352,8 +353,53 @@ def handle_accelerator_inventory_updated(
         TypeError: 事件 data 或 accelerators/slices 类型不符。
     """
     data = _event_payload(event_or_data, event_name=_ACCELERATOR_EVENT_NAME)
-    node_uuid, items = _inventory_items(data)
-    result = repository.sync_gpu_inventory(node_uuid=node_uuid, items=items)
+    mode=data.get("static_mode")
+    if mode is not None:
+        if (mode not in {"legacy_partial","current_partial"} or not isinstance(event_or_data,PluginEvent)
+                or event_or_data.source_plugin!="system" or set(data)!={"node_uuid","accelerators","static_mode"}):
+            raise ValueError("静态GPU清单来源无效")
+        raw=data["accelerators"]
+        if type(raw) is not list or len(raw)>_MAX_ACCELERATORS:
+            raise ValueError("静态GPU清单格式无效")
+        # 仅宿主已认证的静态字段建立条目，拒绝 NVIDIA 索引别名、
+        # Hygon/AMD 索引占位和未知 MIG 模式。RKNPU 为节点唯一逻辑设备。
+        checked=[]
+        for card in raw:
+            if type(card) is not dict:
+                raise ValueError("静态GPU清单格式无效")
+            identifier=card.get("gpu_uuid","")
+            vendor=card.get("vendor","")
+            mig_mode=card.get("mig_mode")
+            slices=card.get("slices")
+            if type(identifier) is not str or type(vendor) is not str:
+                raise ValueError("静态GPU标识非法")
+            if re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",identifier) and vendor.casefold() in {"","nvidia"}:
+                if mig_mode not in {"enabled","disabled"} or type(slices) is not list:
+                    continue
+                if mig_mode=="disabled" and slices:
+                    continue
+                if mig_mode=="enabled" and (not slices or any(
+                    type(part) is not dict or type(part.get("slice_uuid")) is not str
+                    or not (re.fullmatch(r"MIG-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",part["slice_uuid"])
+                            or re.fullmatch(r"MIG-"+re.escape(identifier)+r"/[0-9]+/[0-9]+",part["slice_uuid"]))
+                    for part in slices)):
+                    continue
+                checked.append(card)
+            elif vendor.casefold() in {"hygon","amd"} and identifier and not re.fullmatch(
+                    r"(?i)(?:hygon-dcu|amd-gpu|rocm|gpu|index)[_-]?\d+",identifier):
+                if mig_mode=="" and slices==[]:
+                    checked.append(card)
+            elif vendor.casefold()=="rockchip" and re.fullmatch(r"rockchip-npu-(?:rk[0-9]{4}[a-z]?|soc)-0",identifier):
+                if mig_mode=="" and slices==[]:
+                    checked.append(card)
+        node_uuid,items=_inventory_items({"node_uuid":data["node_uuid"],"accelerators":checked})
+        result=repository.sync_gpu_inventory(node_uuid=node_uuid,items=items,static_mode=mode)
+    else:
+        # 旧 SDK 内部调用保留原始完整清单契约；不得将宿主旧信封当作完整证据。
+        if isinstance(event_or_data,PluginEvent) and event_or_data.source_plugin:
+            raise ValueError("宿主静态GPU清单缺少可信模式")
+        node_uuid, items = _inventory_items(data)
+        result = repository.sync_gpu_inventory(node_uuid=node_uuid, items=items)
     expected_identities = tuple(
         (item.node_uuid, item.accelerator_id)
         for item in items
@@ -466,9 +512,11 @@ def refresh_inventory(
     stale_nodes_offlined = repository.mark_devices_outside_online_nodes(online_nodes)
     created = updated = offlined = 0
     for node_uuid in online_nodes:
+        if node_uuid not in snapshots:
+            continue
         result = repository.sync_gpu_inventory(
             node_uuid=node_uuid,
-            items=tuple(snapshots.get(node_uuid, ())),
+            items=tuple(snapshots[node_uuid]),
         )
         created += result.created
         updated += result.updated

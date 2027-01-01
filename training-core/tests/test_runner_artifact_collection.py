@@ -33,9 +33,23 @@ def _declared_submission_plugin(monkeypatch):
     from backend.services.log_ingest_v3 import LogIngestV3Service, LogIngestDependencies
     from test_reliable_logs import Ports
 
+    from types import SimpleNamespace
+    from src.apps.core.business_logs.routing import ensure_default_routing, invalidate_routing_cache
+    from src.apps.plugin.core.sdk_adapter import PluginCapabilityGateway
+    from src.plugin_sdk.business_logs import BusinessLogsClient
+
     ports = Ports()
+    ensure_default_routing()
+    invalidate_routing_cache()
+    client = BusinessLogsClient(PluginCapabilityGateway(SimpleNamespace(plugin_id="training-core", context=None), {}))
+    def commit_collection(intent_id, body):
+        with F.sdk_call_context(caller_plugin_id="training-runner-venv", target_plugin_id="training-core",
+                                capability="plugin.api", callable_name="training.artifacts.finish"):
+            return client.execution_commit_platform(intent_id=intent_id, body=body)
+    deps = dc_replace(ports.deps(dependency_type=LogIngestDependencies),
+                      business_commit_platform=commit_collection)
     monkeypatch.setattr(workers_live_v3, "log_ingest_service_v3", lambda active:
-        LogIngestV3Service(active.ctx.data, ports.deps(dependency_type=LogIngestDependencies)))
+        LogIngestV3Service(active.ctx.data, deps))
     return plugin
 
 
@@ -275,6 +289,13 @@ def test_required_missing_is_reported_on_replay(monkeypatch):
         )
         assert result['failed_required'] == ['best']
         assert result['failed_paths'] == [plan['files'][0]['path']]
+    from src.apps.core.business_logs.models import DjangoLogRecord
+    from src.apps.core.business_logs.adapters.django_db import _decompress_block
+    row, = DjangoLogRecord.objects.filter(owner="training-core", resource_id=str(job.id)).select_related("block")
+    raw = _decompress_block(row.block)[row.block_start:row.block_start + row.byte_len]
+    assert raw.decode() == "[产物收集] 必需产物文件不存在：weights/best.pt\n"
+    assert F.get_model("TrainingJobLogChunk").objects.filter(job_id=job.id, object_key__startswith="business-log:platform:").count() == 1
+
 
 
 def test_finish_is_idempotent_on_replay(monkeypatch) -> None:
@@ -427,3 +448,24 @@ def test_successful_process_capture_failure_without_outputs_settles_failed(monke
              "logs_incomplete": True, "failure_type": "logs_incomplete"}
     decision = delivery.stage_process_terminal(dto, event, data=delivery._data())
     assert decision["state"] == "failed" and decision["failure_type"] == "logs_incomplete"
+
+def test_contradictory_success_and_unproven_capture_never_settle_success(monkeypatch):
+    from backend.exceptions import Conflict
+    from backend.repositories.job_queries import JobQueryRepository
+    from backend.services import reliable_exit
+    job, handle, node = _runner_job(outputs=[], state="running")
+    delivery = _wire(monkeypatch, _Storage())
+    dto = JobQueryRepository(delivery._data()).get(str(job.id))
+    event = dict(job_id=str(job.id), handle_id=handle, runner_kind="venv", node_uuid=node,
+                 state="completed", exit_code=0, finished_at=123, logs_incomplete=True)
+    facts = dict(handle=handle, node_uuid=node, released=False,
+                 process=dict(status="failed", exit_code=0, finished_at=123, quiescence_receipt=None))
+    monkeypatch.setattr(reliable_exit, "current_exit", lambda *_: facts)
+    monkeypatch.setattr(reliable_exit, "delivery_complete", lambda *_: True)
+    for status, code in [("failed", 0), ("completed", 7), ("killed", 143)]:
+        facts["process"].update(status=status, exit_code=code)
+        with pytest.raises(Conflict, match="进程退出结果"):
+            delivery.stage_process_terminal(dto, event, data=delivery._data())
+    facts["process"].update(status="completed", exit_code=0)
+    result = delivery.stage_process_terminal(dto, event, data=delivery._data())
+    assert result["state"] == "failed" and result["failure_type"] == "logs_incomplete"

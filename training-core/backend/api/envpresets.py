@@ -106,7 +106,7 @@ def list_presets(request: HttpRequest, project_id) -> JsonResponse:
             [
                 _preset_row_to_response(
                     row, result.latest_versions, result.version_counts, result.job_counts,
-                    result.statuses,
+                    result.statuses, result.other_version_status_counts,
                 )
                 for row in result.records
             ],
@@ -164,7 +164,7 @@ def _latest_spec_display(latest) -> dict[str, object]:
     }
 
 
-def _preset_row_to_response(row, latest_versions, version_counts, job_counts, statuses=None) -> dict:
+def _preset_row_to_response(row, latest_versions, version_counts, job_counts, statuses=None, other_version_status_counts=None) -> dict:
     """把预设记录与其最新版本、版本数、任务数和状态合并为列表行。"""
     latest = (latest_versions or {}).get(str(row.id))
     display = _latest_spec_display(latest)
@@ -175,6 +175,7 @@ def _preset_row_to_response(row, latest_versions, version_counts, job_counts, st
         'name': row.name,
         'archived': bool(row.archived),
         'status': (statuses or {}).get(str(row.id), fallback_status),
+        'other_version_status_counts': (other_version_status_counts or {}).get(str(row.id), {}),
         'kind': latest.kind if latest is not None else None,
         'latest_version': latest.version if latest is not None else None,
         'latest_version_at': (

@@ -144,3 +144,16 @@ def test_agent_submit_forwards_priority_and_idempotency_key(
     spec = captured_spec["spec"]
     assert spec.priority == -1000
     assert spec.idempotency_key == "agent-sub:7001:abc"
+
+
+def test_agent_cpu_legacy_zero_count_preserves_bounded_runtime(captured_spec):
+    with F.sdk_call_context(
+        caller_plugin_id="agent-core", callable_name="training.job.submit", actor_user_id=7001,
+    ):
+        job_query.api_job_submit(
+            {"user_id": 7001}, project_id=str(uuid.uuid4()), experiment_id=str(uuid.uuid4()),
+            name="cpu", config={"gpu_count": 0, "max_runtime_seconds": 0, "entrypoint": "train.py"},
+        )
+    spec = captured_spec["spec"]
+    assert spec.gpu_request == {"count": 1, "kind": "cpu", "vendor": "cpu", "min_memory_gb": 0}
+    assert spec.max_runtime_seconds == 3600

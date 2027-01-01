@@ -685,6 +685,33 @@ class TestApprovalCallback:
         assert result["success"] is False
         assert result["error"] == "budget_exhausted"
 
+    @pytest.mark.parametrize('config', [
+        {"gpu_request": {"kind": "cpu", "count": 1, "vendor": "cpu", "min_memory_gb": 0}},
+        {"gpu_count": 0},
+    ])
+    def test_cpu_approval_replay_ignores_negative_gpu_budget_only(self, mock_plugin, actor, config):
+        mock_plugin.call_plugin_api.side_effect = [
+            {"pool_remaining_gpu_hours": "-0.000278"},
+            {"id": "cpu-job"},
+        ]
+        result = execute_approved_operation(
+            mock_plugin, "training.submit_job",
+            {"project_id": "proj-10", "name": "cpu", "estimated_gpu_hours": 0,
+             "experiment_id": "exp-1", "config": config}, actor,
+        )
+        assert result["success"] is True
+        assert result["job"]["id"] == "cpu-job"
+
+    def test_zero_claimed_estimate_is_not_cpu_budget_exemption(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.return_value = {"pool_remaining_gpu_hours": "-0.000278"}
+        result = execute_approved_operation(
+            mock_plugin, "training.submit_job",
+            {"project_id": "proj-10", "name": "gpu", "estimated_gpu_hours": 0,
+             "experiment_id": "exp-1", "config": {"gpu_request": {"kind": "gpu", "count": 1}}}, actor,
+        )
+        assert result["success"] is False
+        assert result["error"] == "budget_exhausted"
+
     def test_execute_approved_kill(self, mock_plugin, actor):
         """审批通过后重放 kill_job — 需校验项目访问权限。"""
         mock_plugin.call_plugin_api.side_effect = [

@@ -128,7 +128,7 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle(monkeypatch, notific
     plugin = SimpleNamespace(
         ctx=host.context(),
         get_inventory_nodes=lambda: (
-            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
         ),
         host_resolve_runner=lambda kind: (
             "training-runner-docker" if kind == "docker" else None

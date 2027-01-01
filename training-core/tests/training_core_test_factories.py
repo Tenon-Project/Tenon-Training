@@ -345,6 +345,8 @@ def bind_sdk_context(plugin):
         temp_storage=_TempStorageAdapter(),
         users=SimpleNamespace(get_current_profile=current_profile),
     )
+    if hasattr(plugin, "enqueue_historical_metrics"):
+        ctx.telemetry = SimpleNamespace(enqueue_metrics=plugin.enqueue_historical_metrics)
     plugin.ctx = ctx
     plugin.context = ctx
     return plugin
@@ -395,6 +397,11 @@ class DeclaredWorkerPlugin:
         self.enqueued_tasks: list[tuple[str, str, dict[str, object], str]] = []
         self._secrets: dict[tuple[str, str], dict[str, object]] = {}
         self._local_services: set[str] = set()
+        self.enqueued_history: list[tuple[str, tuple[object, ...], str]] = []
+
+    def enqueue_historical_metrics(self, stream, samples, *, project_id):
+        self.enqueued_history.append((stream, tuple(samples), str(project_id)))
+        return len(samples)
 
     def host_enqueue_task(self, queue, task_type, payload, *, idempotency_key):
         self.enqueued_tasks.append((
@@ -450,7 +457,7 @@ class DeclaredWorkerPlugin:
     def host_get_user_summary(self, user_id):
         return {"id": int(user_id), "username": f"user-{user_id}", "is_active": True}
 
-    def host_get_user_summaries(self, user_ids):
+    def host_get_user_summaries(self, user_ids, *, presentation_only=False):
         return {
             int(user_id): self.host_get_user_summary(int(user_id))
             for user_id in user_ids

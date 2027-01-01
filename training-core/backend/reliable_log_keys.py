@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 import re
-from uuid import UUID
+from uuid import UUID, uuid5, NAMESPACE_URL
 
 GUARDED_ROOT = 'guarded/jobs/'
 HASH = re.compile(r'[0-9a-f]{64}')
@@ -165,6 +165,13 @@ def platform_log_key(job,handle,source,stream,digest,offset):
             f'{digest_text(digest)}/{bounded_int(offset):020d}.bin')
 
 
+def platform_business_reference(project,job,handle,source,stream,digest,offset):
+    """Stable platform identity, distinct from every formal runner frame."""
+    uuid_text(project)
+    platform_log_key(job,handle,source,stream,digest,offset)
+    return 'business-log:platform:'+str(uuid5(NAMESPACE_URL,f'tenon:training_platform:{project}:{job}:{handle}:{source}:{stream}:{offset}'))
+
+
 def parse_platform_log_key(key):
     """解析平台日志对象键并复验其规范性。
 
@@ -208,13 +215,16 @@ def validate_platform_intent(payload,*,job,project):
     Raises:
         ValueError: 字段集不符、作用域越界、偏移非法或状态机取值不合法。
     """
-    if (type(payload) is not dict or set(payload)!={'job_id','project_id','handle','runner_kind','source','stream','offset',
-            'digest','size','key','state','log_sequence','chunk_id'} or payload['job_id']!=job or payload['project_id']!=project
+    fields={'job_id','project_id','handle','runner_kind','source','stream','offset','digest','size','key','state','log_sequence','chunk_id'}
+    if (type(payload) is not dict or set(payload) not in (fields,fields|{'legacy_key'}) or payload['job_id']!=job or payload['project_id']!=project
             or payload['runner_kind'] not in ('venv','docker')):
         raise ValueError('invalid platform log write intent scope')
     handle,source,stream,digest,offset=payload['handle'],payload['source'],payload['stream'],payload['digest'],payload['offset']
     size=bounded_int(payload['size'],lower=1,upper=PLATFORM_LOG_LIMIT)
-    if payload['key'] != platform_log_key(job,handle,source,stream,digest,offset):
+    legacy=platform_log_key(job,handle,source,stream,digest,offset)
+    current=platform_business_reference(project,job,handle,source,stream,digest,offset)
+    if payload['key'] not in (legacy,current) or ('legacy_key' in payload and
+            (payload['key']!=current or payload['legacy_key']!=legacy)):
         raise ValueError('platform log intent key mismatch')
     if source=='prep':
         if size>2048 or offset>100_000_000 or (

@@ -208,6 +208,15 @@ class LogIngestDependencies:
     publish_reliable_event: object | None = None
     publish_reliable_event_inline: object | None = None
     immutable_read_many: object | None = None
+    business_commit_frame: object | None = None
+    business_commit_batch: object | None = None
+    business_commit_platform: object | None = None
+    enqueue_metric_reconcile: object | None = None
+    business_read_frame: object | None = None
+    business_read_history: object | None = None
+    business_read_export_range: object | None = None
+    business_export_fence: object | None = None
+    push_reliable_log: object | None = None
 
     def __post_init__(self) -> None:
         """校验全部必需依赖可调用；可选依赖非 None 时也必须可调用。"""
@@ -218,7 +227,7 @@ class LogIngestDependencies:
             raise TypeError("LogIngestDependencies 必须全部可调用")
         if self.push_preparation_log is not None and not callable(self.push_preparation_log):
             raise TypeError("准备日志推送依赖必须可调用")
-        if any(value is not None and not callable(value) for value in (self.immutable_write,self.immutable_read,self.publish_reliable_event,self.publish_reliable_event_inline,self.immutable_read_many)):
+        if any(value is not None and not callable(value) for value in (self.immutable_write,self.immutable_read,self.publish_reliable_event,self.publish_reliable_event_inline,self.immutable_read_many,self.business_commit_frame,self.business_commit_batch,self.business_commit_platform,self.enqueue_metric_reconcile,self.business_read_frame,self.business_read_history,self.business_read_export_range,self.business_export_fence,self.push_reliable_log)):
             raise TypeError("可靠日志保护存储依赖必须可调用")
 
 
@@ -240,6 +249,15 @@ class LogIngestV3Service:
         """转发可靠日志帧到 ReliableLogStore 存储。"""
         from .reliable_logs import ReliableLogStore
         return ReliableLogStore(self.__data, self.__repository, self.__dependencies).store(frame)
+
+    def store_reliable_batch(self, frames) -> dict:
+        from .reliable_logs import ReliableLogStore
+        return ReliableLogStore(self.__data,self.__repository,self.__dependencies).store_batch(frames)
+
+    def push_reliable_batch(self,record,*,inline_payloads=None):
+        from .reliable_batches import push_committed_batch
+        from .reliable_logs import ReliableLogStore
+        return push_committed_batch(ReliableLogStore(self.__data,self.__repository,self.__dependencies),record,inline_payloads)
 
     def open_reliable_output(self, scope) -> dict:
         """打开（或创建）可靠输出采集作用域。"""
@@ -332,8 +350,19 @@ class LogIngestV3Service:
             "log_chunk_id": result.chunk_id, "seq": result.seq,
         }
 
-    def _read_log_chunk(self, row) -> bytes:
+    def _read_log_chunk(self, row, *, job_id: str | None = None) -> bytes:
         """读取日志分块字节：受保护键走不可变存储并校验摘要，其余走对象存储。"""
+        if row.object_key.startswith('business-log:'):
+            if self.__dependencies.business_read_frame is None:
+                raise Conflict('业务日志存储不可用')
+            if not job_id:
+                raise Conflict('业务日志读取缺少已授权任务身份')
+            info=self.__dependencies.business_read_frame(job_id,row.object_key)
+            data=info.get('body')
+            if (type(data) is not bytes or len(data)!=row.byte_size or info.get('stream')!=row.level
+                    or hashlib.sha256(data).hexdigest()!=info.get('digest')):
+                raise Conflict('业务日志引用校验失败')
+            return data
         if is_guarded_key(row.object_key):
             if self.__dependencies.immutable_read is None:
                 raise Conflict('可靠日志保护存储不可用')
@@ -414,7 +443,7 @@ class LogIngestV3Service:
               preparation: bool = False) -> dict[str, object]:
         """存储 runner 日志分块：校验流/偏移/Base64，写对象存储并持久化索引。
 
-        准备日志走受保护平台日志存储；正式日志写受保护或旧版对象键并派生框架指标。
+        准备日志通过持久意图写入统一业务日志存储；正式日志由独立可靠帧协议处理。
         """
         if type(preparation) is not bool:
             raise ValidationError("preparation 必须为布尔值")
@@ -430,7 +459,23 @@ class LogIngestV3Service:
             raise ValidationError("data_base64 不是合法 Base64") from exc
         if not data or len(data) > MAX_LOG_CHUNK_READ_BYTES:
             raise ValidationError("日志分块为空或超过 2MiB")
-        _project_id, owner_user_id = self.__repository.runner_identity(job_id, runner_kind=runner_kind, exec_handle_id=exec_handle_id)
+        try:
+            _project_id, owner_user_id = self.__repository.runner_identity(job_id, runner_kind=runner_kind, exec_handle_id=exec_handle_id)
+        except IDORError:
+            if (preparation and runner_kind == 'venv' and type(exec_handle_id) is str
+                    and re.fullmatch(r'dispatch-[0-9a-f]{64}', exec_handle_id) is not None
+                    and len(data) <= 2048 and offset <= 100_000_000):
+                from src.plugin_sdk.runtime import get_caller_plugin_id, get_invocation_project_ids, get_node_action_origin
+                origin = get_node_action_origin()
+                if (get_caller_plugin_id() == 'training-runner-venv' and origin is not None
+                        and origin[1] == 'plugin:training-runner-venv:output'):
+                    from ..repositories.dispatch_ledger import is_compensated_preparation_origin
+                    if is_compensated_preparation_origin(
+                        self.__data, job_id=job_id, handle=exec_handle_id, runner_kind=runner_kind,
+                        node_uuid=origin[0], project_ids=get_invocation_project_ids(),
+                    ):
+                        return {'stored': False, 'status': 'stale_compensated'}
+            raise
         if type(exec_handle_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', exec_handle_id) is None:
             raise ValidationError("执行句柄非法")
         storage_handle = exec_handle_id
@@ -549,21 +594,41 @@ class LogIngestV3Service:
             raise ValidationError('执行句柄非法')
         cursors=self.__data.repository('TrainingReliableOutputCursor').list(DataQuery(filters=(
             DataFilter('job_id','eq',job_id),DataFilter('project_id','eq',project_id),DataFilter('exec_handle_id','eq',handle)),
-            page_size=2,select=('job_id','project_id','node_uuid','runner_kind')))
+            page_size=2,select=('job_id','project_id','node_uuid','runner_kind','old_last_seq','next_sequence')))
         if cursors.total!=1 or len(cursors.records)!=1:
             raise IDORError('指定执行的可靠日志不存在或身份不唯一')
         cursor=cursors.records[0]
         binding=ReliableLogStore(self.__data,self.__repository,self.__dependencies).output_scope(
             ReliableOutputScope(job_id,handle,cursor.fields['node_uuid'],cursor.fields['runner_kind']))
+        new_items=[];new_total=0;new_exact=True;new_truncated=False;coverage="complete";new_used=0
+        boundary=cursor.fields.get('old_last_seq')
+        if boundary is not None and cursor.fields['next_sequence']>boundary+1:
+            try:
+                if self.__dependencies.business_read_history is None:
+                    raise Conflict("已确认批次历史读取不可用")
+                found=self.__dependencies.business_read_history(job_id,handle,stream,limit,max_bytes)
+                new_total=found['total'];new_exact=found['total_exact'];new_truncated=found['truncated'];coverage=found['coverage']
+                for item in found['items']:
+                    data=item['body']
+                    new_used+=len(data)
+                    new_items.append({'seq':item['seq'],'execution_seq':item['seq'],'offset':item['offset'],'stream':item['stream'],
+                        'text':data.decode('utf-8','replace'),'byte_size':len(data),'preparation':False,
+                        'preparation_kind':None,'available':True,'created_at':item['created_at'],
+                        'history_only':item['history_only'],'exec_handle_id':handle,
+                        **({'record_type':'gap','gap_size':item['gap_size']} if item['record_type']=='gap' else {})})
+            except Exception as exc:
+                raise TrainingCoreError('历史日志暂不可用，请稍后重试', code='training.log_storage_unavailable', http_status=503) from exc
         filters=(DataFilter('cursor_id','eq',str(cursor.key.id)),DataFilter('state','eq','committed'))
+        if boundary is not None: filters+=(DataFilter('sequence','lt',boundary+1),)
         if stream!='all': filters+=(DataFilter('stream','eq',stream),)
         max_db_page = 500
         receipt_records = []
         seen_ids: set[str] = set()
         total_receipts = 0
         cursor_seq: int | None = None
-        while len(receipt_records) < limit:
-            page_size = min(limit - len(receipt_records), max_db_page)
+        old_limit=0 if new_truncated else max(0,limit-len(new_items))
+        while len(receipt_records) < old_limit or cursor_seq is None:
+            page_size = min(max(1,old_limit-len(receipt_records)), max_db_page)
             scoped_filters = filters if cursor_seq is None else filters + (DataFilter('sequence', 'lt', cursor_seq),)
             page = self.__data.repository('TrainingReliableOutputReceipt').list(DataQuery(
                 filters=scoped_filters,
@@ -573,6 +638,7 @@ class LogIngestV3Service:
             ))
             if cursor_seq is None:
                 total_receipts = int(page.total)
+            if not old_limit:break
             for row in page.records:
                 row_id = str(row.key.id)
                 sequence = int(row.fields['sequence'])
@@ -586,14 +652,20 @@ class LogIngestV3Service:
 
         planned = []
         protected_specs: list[tuple[str, str, int]] = []
-        planned_bytes = 0
+        planned_bytes = new_used
         byte_truncated = False
-        for row in receipt_records[:limit]:
+        for row in receipt_records[:old_limit]:
             facts=row.fields
             if str(facts['job_id'])!=job_id or str(facts['project_id'])!=project_id:
                 raise IDORError('可靠日志历史回执归属不匹配')
             try:
-                j,h,l,d,o=parse_reliable_log_key(facts['object_key'])
+                if facts['object_key'].startswith('business-log:'):
+                    from .reliable_logs import business_reference
+                    if facts['object_key']!=business_reference(project_id,job_id,handle,facts['sequence']):
+                        raise ValueError('business log reference mismatch')
+                    j,h,l,d,o=(job_id,handle,facts['stream'],facts['redacted_digest'],facts['stream_offset'])
+                else:
+                    j,h,l,d,o=parse_reliable_log_key(facts['object_key'])
             except ValueError as exc:
                 raise TrainingCoreError('历史日志对象身份无效', code='training.log_storage_unavailable', http_status=503) from exc
             if (j,h,l,d,o)!=(job_id,handle,facts['stream'],facts['redacted_digest'],facts['stream_offset']):
@@ -601,7 +673,7 @@ class LogIngestV3Service:
             size=facts['byte_size']
             if type(size) is not int or not 0 <= size <= MAX_LOG_CHUNK_READ_BYTES:
                 raise TrainingCoreError('历史日志分块超过读取上限', code='training.log_storage_unavailable', http_status=503)
-            if planned and planned_bytes+size>max_bytes:
+            if (planned or new_items) and planned_bytes+size>max_bytes:
                 byte_truncated=True;break
             if size>max_bytes:
                 raise TrainingCoreError('历史日志分块超过读取上限', code='training.log_storage_unavailable', http_status=503)
@@ -610,7 +682,7 @@ class LogIngestV3Service:
             # storage state so a missing/tombstoned object never returns 200.
             # Empty receipts deliberately have no object.
             hot_bytes = b'' if size == 0 else None
-            needs_batch = hot_bytes is None and self.__dependencies.immutable_read_many is not None
+            needs_batch = hot_bytes is None and not facts["object_key"].startswith("business-log:") and self.__dependencies.immutable_read_many is not None
             if needs_batch:
                 protected_specs.append((facts['object_key'], d, size))
             planned_bytes += size
@@ -625,6 +697,9 @@ class LogIngestV3Service:
                 elif needs_batch:
                     data = batch_payloads[batch_index]
                     batch_index += 1
+                elif facts['object_key'].startswith('business-log:'):
+                    info=self.__dependencies.business_read_frame(job_id,facts['object_key'])
+                    data=info.get('body')
                 else:
                     if self.__dependencies.immutable_read is None:
                         raise Conflict('可靠日志保护存储不可用')
@@ -635,13 +710,16 @@ class LogIngestV3Service:
                 raise TrainingCoreError('历史日志暂不可用，请稍后重试', code='training.log_storage_unavailable', http_status=503) from exc
             used+=len(data)
             stamp=facts['created_at']
-            selected.append({'seq':facts['sequence'],'offset':o,'stream':l,'text':data.decode('utf-8','replace'),
+            selected.append({'seq':facts['sequence'],'execution_seq':facts['sequence'],'offset':o,'stream':l,'text':data.decode('utf-8','replace'),
                 'byte_size':len(data),'preparation':False,'preparation_kind':None,'available':True,
-                'created_at':stamp.isoformat() if isinstance(stamp,datetime) else str(stamp),'history_only':facts['history_only']})
+                'created_at':stamp.isoformat() if isinstance(stamp,datetime) else str(stamp),'history_only':facts['history_only'],'exec_handle_id':handle})
         selected.reverse()
+        selected.extend(reversed(new_items))
+        total=total_receipts+new_total
         return {'job_id':job_id,'stream':stream,'exec_handle_id':handle,'history_only':binding['history_only'],
-                'chunks':selected,'total_chunks':total_receipts,'returned_chunks':len(selected),'returned_bytes':used,
-                'truncated':byte_truncated or total_receipts>len(selected)}
+                'chunks':selected,'total_chunks':total,'total_chunks_exact':new_exact,'returned_chunks':len(selected),
+                'returned_bytes':used+new_used,'coverage':coverage,
+                'truncated':new_truncated or byte_truncated or total>len(selected)}
 
     def history(
         self, actor: ActorContext, job_id: str, *, stream: str = "stdout",
@@ -681,7 +759,9 @@ class LogIngestV3Service:
                 raise TrainingCoreError('历史日志分块超过读取上限', code='training.log_storage_unavailable', http_status=503)
             legacy_digest = None
             guarded_digest = None
-            if is_guarded_key(row.object_key):
+            if row.object_key.startswith('business-log:'):
+                preparation=False
+            elif is_guarded_key(row.object_key):
                 try:
                     stored_job, _handle, source, stored_stream, guarded_digest, _offset_value = parse_guarded_log_key(row.object_key)
                 except ValueError as exc:
@@ -694,7 +774,7 @@ class LogIngestV3Service:
                 legacy_digest = _legacy_digest(row.object_key, job_id, row.level)
                 preparation = bool(re.fullmatch(r"jobs/[^/]+/executions/prep-dispatch-[0-9a-f]{64}/logs/(?:stdout|stderr)/[0-9a-f]{64}/[0-9]{20}\.bin", row.object_key))
             expected_digest = guarded_digest if guarded_digest is not None else legacy_digest
-            hot_bytes = b'' if expected == 0 else _verified_hot_log_bytes(
+            hot_bytes = None if row.object_key.startswith('business-log:') else b'' if expected == 0 else _verified_hot_log_bytes(
                 row.content_text, expected_size=expected, expected_digest=expected_digest,
             )
             needs_batch = (
@@ -711,8 +791,34 @@ class LogIngestV3Service:
 
         selected, used, batch_index = [], 0, 0
         for row, expected, preparation, guarded_digest, legacy_digest, hot_bytes, needs_batch in planned:
+            exec_handle_id=None
+            execution_seq=None
+            gap_size=None
+            reference_offset=None
+            if guarded_digest is not None:
+                _, handle, source, _, _, _ = parse_guarded_log_key(row.object_key)
+                if source=='formal':
+                    exec_handle_id=handle
             try:
-                if hot_bytes is not None:
+                if row.object_key.startswith('business-log:'):
+                    info=self.__dependencies.business_read_frame(job_id,row.object_key)
+                    data=info.get('body')
+                    if (type(data) is not bytes or len(data)!=expected or info.get('stream')!=row.level
+                            or hashlib.sha256(data).hexdigest()!=info.get('digest')):
+                        raise Conflict('业务日志引用校验失败')
+                    exec_handle_id=info.get('exec_handle_id'); reference_offset=info.get('offset')
+                    raw_execution_seq=info.get('sequence')
+                    if exec_handle_id and type(raw_execution_seq) is int and 0<=raw_execution_seq<=2**53-1:
+                        execution_seq=raw_execution_seq
+                    if info.get('record_type')=='gap':
+                        gap_size=info.get('gap_size')
+                        if type(gap_size) is not int or gap_size<=0 or data:
+                            raise Conflict('业务日志缺口校验失败')
+                    if info.get('platform_source'):
+                        preparation=info['platform_source']=='prep'
+                        exec_handle_id=None  # platform stages are not formal executions
+                        execution_seq=None
+                elif hot_bytes is not None:
                     data = hot_bytes
                 elif needs_batch:
                     data = batch_payloads[batch_index]
@@ -732,9 +838,12 @@ class LogIngestV3Service:
                 # A bounded cursor must not silently skip bytes inside one row.
                 raise TrainingCoreError('历史日志分块超过读取上限', code='training.log_storage_unavailable', http_status=503)
             used += len(data)
-            offset = _offset(row.object_key, row.seq)
+            offset = reference_offset if reference_offset is not None else _offset(row.object_key, row.seq)
             selected.append({
                 "seq": row.seq, "offset": offset, "stream": row.level,
+                **({"exec_handle_id": exec_handle_id} if exec_handle_id else {}),
+                **({"execution_seq": execution_seq} if execution_seq is not None else {}),
+                **({"record_type":"gap","gap_size":gap_size} if gap_size is not None else {}),
                 "text": data.decode("utf-8", errors="replace"), "byte_size": len(data),
                 # Derive trustworthy source from existing prep storage identity;
                 # do not infer from text or expose private object key.

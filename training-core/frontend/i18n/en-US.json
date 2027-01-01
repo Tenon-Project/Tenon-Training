@@ -1,5 +1,14 @@
 {
   "training_core": {
+    "storageLabel": "Storage (GiB)",
+    "storageHint": "Default 20 GiB, excluding datasets",
+    "storageInvalid": "Enter a whole number from 1 to 1048576",
+    "poolCpu": "CPU only",
+    "poolPure": "CPU only",
+    "poolConflict": "Incompatible architecture",
+    "poolTaken": "Already assigned",
+    "poolMemory": "Memory",
+    "poolStorage": "Storage",
     "personalQuota": {
       "title": "Personal quota",
       "period": "Current monthly GPU-hour usage",
@@ -45,7 +54,7 @@
       "refresh": "Refresh code snapshots",
       "upload": "Upload code archive",
       "readyCount": "{count} verified code snapshots",
-      "archive": "Choose a .tar.gz, .tgz or .zip file (up to 10 GiB)",
+      "archive": "Choose a .tar.gz, .tgz or .zip file (up to 4 GiB)",
       "startUpload": "Upload and verify",
       "cancel": "Cancel waiting",
       "uploadInProgress": "Code archive is uploading or verifying. Please wait.",
@@ -56,7 +65,7 @@
       "failed": "Verification failed",
       "verifying": "Awaiting verification",
       "cancelled": "Stopped waiting. Completed snapshots will be retained; refresh to see them.",
-      "invalidArchive": "Choose a non-empty .tar.gz, .tgz or .zip file up to 10 GiB.",
+      "invalidArchive": "Choose a non-empty .tar.gz, .tgz or .zip file up to 4 GiB.",
       "preparing": "Preparing upload address…",
       "uploading": "Uploading code archive…",
       "checking": "Upload complete. Verifying and creating an immutable snapshot…",
@@ -161,6 +170,11 @@
       "fallback": "Unknown user"
     },
     "log": {
+      "gapBytes": "[{count} bytes of logs not collected]",
+      "captureGap": "Some training logs could not be collected",
+      "attemptLabel": "Execution #{attempt}",
+      "executionScope": "Execution",
+      "allExecutions": "All executions",
       "preparation": {
         "prefix": "Preparation",
         "invalid": "Unrecognized preparation message",
@@ -2343,6 +2357,7 @@
         "filteredCount": "{visible}/{total}",
         "search": "Search jobs",
         "searchPlaceholder": "Entrypoint, state, or submitter",
+        "contactSearchFailed": "Email search failed. Try again.",
         "fallbackName": "Unnamed training job",
         "empty": "No training jobs yet",
         "headers": {
@@ -3085,7 +3100,8 @@
         "available": "Available",
         "building": "Building",
         "failed": "Build Failed",
-        "notBuilt": "Not Built"
+        "notBuilt": "Not Built",
+        "otherVersions": "{count} version(s) · {status}"
       },
       "filters": {
         "searchLabel": "Search environment presets",
@@ -3632,6 +3648,10 @@
         "resetFilters": "Reset"
       },
       "filters": {
+        "allProjects": "All projects",
+        "allStatus": "All statuses",
+        "allLevel": "All levels",
+        "allType": "All types",
         "project": "Project",
         "status": "Status",
         "level": "Level",
@@ -3669,6 +3689,7 @@
         "filtered": "No alerts match the current filters."
       },
       "detail": {
+        "job": "Training job",
         "aria": "Alert details",
         "emptyTitle": "Select an alert to view its details",
         "emptyDescription": "Select an alert to view its status and timestamps.",
@@ -3728,7 +3749,7 @@
     },
     "gpuPools": {
       "eyebrow": "Training Resources",
-      "title": "GPU Resource Pools",
+      "title": "Resource Pools",
       "empty": "No resource pools",
       "summary": {
         "active": "Active {count}",
@@ -3779,7 +3800,7 @@
         "name": "Name",
         "description": "Description",
         "enabled": "Enable Scheduling",
-        "homogeneousRule": "A resource pool can only contain members with the same GPU vendor, architecture, generation, and SDK family. The scheduler validates this on save.",
+        "homogeneousRule": "All nodes must share a CPU architecture. GPUs must also share the same backend, vendor, architecture, generation and SDK family.",
         "nodeMembers": "Whole-Node Members",
         "nodeHint": "Search node UUIDs. Press Enter to add a new node.",
         "deviceMembers": "Specific GPU Members",
@@ -3789,7 +3810,7 @@
         "title": "Active Allocations: {pool}"
       },
       "messages": {
-        "memberRequired": "Add at least one whole node or one specific GPU",
+        "memberRequired": "Add at least one node or GPU",
         "saved": "Resource pool saved",
         "deleted": "Resource pool deleted",
         "adminRequired": "Scheduler administrator permission is required",
@@ -3797,7 +3818,7 @@
         "stateUpdated": "State updated; affected {count} GPUs"
       },
       "confirm": {
-        "delete": "Delete GPU resource pool \"{name}\"?"
+        "delete": "Delete resource pool \"{name}\"?"
       }
     },
     "runList": {
@@ -5994,11 +6015,11 @@
       "requestFailed": "The operation failed. Please try again."
     },
     "gpuPools": {
-      "eyebrow": "GPU Resource Pools",
-      "title": "GPU Resource Pools",
+      "eyebrow": "Resource Pools",
+      "title": "Resource Pools",
       "subtitle": "View node GPU inventory and scheduling status.",
-      "empty": "No GPU resource pool is configured",
-      "emptyDescription": "Group whole nodes or specific GPUs into logical scheduling pools and track utilization.",
+      "empty": "No resource pool is configured",
+      "emptyDescription": "Create pools with whole nodes, CPU-only capacity, or selected GPUs.",
       "sectionTitle": "Resource Pools",
       "poolCount": "{count} pools",
       "actions": {
@@ -6024,8 +6045,8 @@
         "clearSelection": "Clear selection",
         "selectTargetPool": "Select target GPU pool",
         "noGpuSelected": "None of the selected nodes report GPUs",
-        "addedToPool": "Added {count} GPU nodes to pool “{pool}”",
-        "addedToPoolWithSkipped": "Added {count} GPU nodes to pool “{pool}” (skipped {skipped} already assigned)",
+        "addedToPool": "Added {count} nodes to pool “{pool}”",
+        "addedToPoolWithSkipped": "Added {count} nodes to pool “{pool}” (skipped {skipped} already assigned)",
         "alreadyAssigned": "Selected nodes already have GPUs assigned to another pool",
         "skippedAssigned": "Skipped {count} nodes already assigned to another pool",
         "removedFromPool": "Removed {count} nodes from pool “{pool}”",
@@ -6093,8 +6114,8 @@
         "onlineNodes": "{count} online"
       },
       "editor": {
-        "createTitle": "Create GPU resource pool",
-        "editTitle": "Edit GPU resource pool",
+        "createTitle": "Create resource pool",
+        "editTitle": "Edit resource pool",
         "basicInfo": "Basic info",
         "memberSelection": "Pool members",
         "slug": "Pool identifier",
@@ -6106,11 +6127,11 @@
         "catalogUnavailable": "No configurable nodes available.",
         "nodeMembers": "Whole-node members",
         "deviceMembers": "Specific GPU members",
-        "selectedSummary": "{nodes} whole nodes and {devices} specific GPUs selected",
+        "selectedSummary": "{nodes} nodes and {devices} GPUs selected",
         "selectAllOnline": "Select online GPU nodes",
         "clearNodes": "Clear nodes",
         "duplicate": "This identifier is already in use",
-        "whole": "Whole nodes (all GPUs included)",
+        "whole": "Node members",
         "individual": "Individual GPUs",
         "addByModel": "{model} · {count} GPUs",
         "assignedToPool": "Assigned to {pools}"
@@ -6132,10 +6153,10 @@
       "messages": {
         "adminRequired": "Scheduler administrator permission is required",
         "nameAndSlugRequired": "Enter a pool name and identifier",
-        "memberRequired": "Add at least one whole node or one specific GPU",
-        "saved": "GPU resource pool saved",
-        "deleted": "GPU resource pool deleted",
-        "loadFailed": "GPU node inventory could not be loaded. Try again later.",
+        "memberRequired": "Add at least one node or GPU",
+        "saved": "resource pool saved",
+        "deleted": "resource pool deleted",
+        "loadFailed": "node inventory could not be loaded. Try again later.",
         "managementLoadFailed": "Resource-pool management data is temporarily unavailable.",
         "allocationsLoadFailed": "Active allocations could not be loaded. Try again.",
         "retry": "Retry",
@@ -6151,10 +6172,10 @@
           "schedulable": "Schedulable nodes"
         },
         "lastSync": "Last sync: {time}",
-        "title": "GPU node inventory",
+        "title": "node inventory",
         "subtitle": "Live node GPU and allocation summary.",
         "badge": "{count} nodes",
-        "loading": "Reading GPU node inventory…",
+        "loading": "Reading node inventory…",
         "quickFilters": {
           "all": "All nodes",
           "withGpu": "With GPUs",
@@ -6165,7 +6186,7 @@
           "aria": "GPU inventory filters",
           "title": "Node inventory",
           "count": "Showing {shown} / {total} nodes",
-          "search": "Search nodes, models, or GPU resource pool",
+          "search": "Search nodes, models, or resource pool",
           "status": "Node status",
           "allStatuses": "All statuses",
           "vendor": "Vendor",
@@ -6176,8 +6197,8 @@
           "allSchedulability": "All scheduling states",
           "schedulable": "Schedulable",
           "unschedulable": "Not schedulable",
-          "resourcePool": "GPU resource pool",
-          "allResourcePools": "All GPU resource pools",
+          "resourcePool": "resource pool",
+          "allResourcePools": "All resource pools",
           "open": "Filters",
           "dialogTitle": "Filter GPU nodes",
           "apply": "Apply filters"
@@ -6191,7 +6212,7 @@
           "memory": "Per-GPU memory",
           "capacity": "Idle / total",
           "schedulability": "Scheduling",
-          "resourcePool": "GPU resource pool",
+          "resourcePool": "resource pool",
           "heartbeat": "Latest heartbeat"
         },
         "actions": {
@@ -6202,7 +6223,7 @@
         "labels": {
           "physicalNode": "Physical node",
           "noHeartbeat": "Heartbeat time unavailable",
-          "unassignedPool": "No GPU resource pool",
+          "unassignedPool": "No resource pool",
           "unassignedShort": "Unassigned",
           "noGpuShort": "No GPU",
           "idle": "idle"
@@ -6221,7 +6242,7 @@
           "unknown": "Scheduling eligibility is currently indeterminate. Refresh to check again."
         },
         "empty": {
-          "title": "No GPU node inventory",
+          "title": "No node inventory",
           "description": "Shown after nodes come online and report GPUs.",
           "noMatchTitle": "No matching nodes",
           "noMatchDescription": "Adjust the search or status filter."
@@ -6240,7 +6261,7 @@
         "description": "Select nodes or GPUs to form resource pools."
       },
       "confirm": {
-        "delete": "Delete GPU resource pool “{name}”?",
+        "delete": "Delete resource pool “{name}”?",
         "deviceStateTitle": "Confirm device maintenance state",
         "deviceState": "Set {target} to “{state}”? This immediately affects scheduling."
       }

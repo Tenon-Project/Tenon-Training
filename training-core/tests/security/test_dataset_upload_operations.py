@@ -857,3 +857,53 @@ def test_legacy_single_file_multichunk_retry_preserves_exact_bytes(upload, monke
     manifest=json.loads(objects[receipt['manifest_object_key']]);entry=manifest['files'][0]
     assert entry['blob_hash']==item.sha256 and objects[entry['object_key']]==data
     assert not any(key.startswith(prefix) for key in objects)
+
+
+def test_large_running_progress_sql_projection(upload, monkeypatch):
+    """真实仓储 SQL 进度查询不选择 12,005 文件清单和部分结果。"""
+    import time
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    upload.files = [DatasetUploadFileSpec(path=f"images/{index}.png", size_bytes=512,
+                    content_type="image/png", sha256=f"{index:064x}") for index in range(12_005)]
+    pending = start(upload)
+    model = F.get_model("DatasetUploadOperation")
+    model.objects.filter(id=pending["operation_id"]).update(state="running", processed_files=1024,
+        result_json=[{"path": item.path, "sha256": item.sha256} for item in upload.files[:1024]])
+    with CaptureQueriesContext(connection) as captured:
+        before = time.perf_counter()
+        result = operations.read(upload.actor, project_id=upload.project_id,
+            dataset_id=upload.dataset_id, operation_id=pending["operation_id"])
+        elapsed_ms = (time.perf_counter() - before) * 1000
+    queries = [entry["sql"].lower() for entry in captured if "dataset_upload_operation" in entry["sql"].lower()]
+    assert len(queries) == 1, queries
+    assert "total_files" in queries[0] and "request_json" not in queries[0] and "result_json" not in queries[0]
+    assert result["processed_files"] == 1024 and result["total_files"] == 12005 and result["result"] is None
+    print(f"12005 files progress projection: {elapsed_ms:.3f} ms; operation SQL count={len(queries)}")
+    with CaptureQueriesContext(connection) as captured:
+        baseline_start = time.perf_counter()
+        assert operations._public(operations._get(pending["operation_id"])) == result
+        full_ms = (time.perf_counter() - baseline_start) * 1000
+    queries = [entry["sql"].lower() for entry in captured if "dataset_upload_operation" in entry["sql"].lower()]
+    assert len(queries) == 1 and "request_json" in queries[0] and "result_json" in queries[0]
+    print(f"12005 files full-read comparison: {full_ms:.3f} ms")
+
+
+def test_legacy_row_progress_read_only_then_worker_backfills_total(upload, monkeypatch):
+    """旧操作进度兼容，GET 不写入总数，合法 worker claim 正常补齐。"""
+    pending = start(upload)
+    model = F.get_model("DatasetUploadOperation")
+    model.objects.filter(id=pending["operation_id"]).update(total_files=None)
+    before = model.objects.get(id=pending["operation_id"])
+    result = operations.read(upload.actor, project_id=upload.project_id,
+        dataset_id=upload.dataset_id, operation_id=pending["operation_id"])
+    assert result["total_files"] == len(upload.files)
+    after = model.objects.get(id=pending["operation_id"])
+    assert after.total_files is None and after.row_version == before.row_version
+    monkeypatch.setattr(ds, "_cas_hit_for_file", lambda *_args, **_kwargs: False)
+    state = operations.worker({"operation_id": pending["operation_id"]})
+    assert state["state"] == "completed"
+    assert model.objects.get(id=pending["operation_id"]).total_files == len(upload.files)
+    assert operations.read(upload.actor, project_id=upload.project_id, dataset_id=upload.dataset_id,
+                           operation_id=pending["operation_id"])["result"] == state["result"]

@@ -6,7 +6,7 @@
 from dataclasses import asdict
 
 import pytest
-from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 
 from backend.agent_optimizer.operations import build_module_spec
@@ -30,7 +30,15 @@ async def test_declared_tools_reach_model_with_approval_and_schema(monkeypatch, 
 
     def respond(messages, info):
         """模型替身：捕获到达的工具定义并返回固定文本。"""
-        captured.update({tool.name: tool for tool in info.function_tools})
+        current = {tool.name: tool for tool in info.function_tools}
+        assert "search_tools" in current
+        previous = [part.content for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not previous:
+            assert set(current) == {"search_tools"}
+        captured.update({name: tool for name, tool in current.items() if name != "search_tools"})
+        page = previous[-1]["next_page"] if previous else 1
+        if page:
+            return ModelResponse(parts=[ToolCallPart("search_tools", {"page": page}, tool_call_id=f"training-{page}")])
         return ModelResponse(parts=[TextPart("已读取工具定义")])
 
     agent, profile = agents.build_agent(FunctionModel(respond), agents.AgentProfile(mode=mode))

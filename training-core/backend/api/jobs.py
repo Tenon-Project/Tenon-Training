@@ -372,12 +372,20 @@ def get_job(request: HttpRequest, job_id) -> JsonResponse:
             job_query_service.job_experiment_names((dto,))
             if H.has_permission(request, 'plugin.training-core.experiment.read') else {}
         )
+        project_name = None
+        try:
+            project_row = job_query_service._data().repository('TrainingProject').get(str(dto.project_id))
+            if project_row is not None:
+                project_name = str(project_row.fields.get('name') or '').strip() or None
+        except Exception:
+            project_name = None
         response = {
             **_dto_to_response(
                 dto,
                 include_node_summaries=True,
                 include_dataset_refs=H.has_permission(request, 'plugin.training-core.dataset.read'),
             ),
+            'project_name': project_name,
             'experiment_name': experiment_names.get(str(dto.id)),
             'artifact_outputs': output_results(dto),
             **_detail_allocations(dto),
@@ -492,10 +500,66 @@ def get_job_telemetry_stream_ticket(request: HttpRequest, job_id) -> JsonRespons
         return H.from_exception(exc)
 
 
+def _execution_view(job_id, action, **params):
+    """Delegate protected log reads to a host that supports the shared viewer."""
+    from .. import _get_plugin
+    plugin = _get_plugin()
+    try:
+        client = plugin.ctx.business_logs
+        view = client.execution_view
+    except (AttributeError, RuntimeError):
+        if action in {"metadata", "capture_status"}:
+            return {}
+        raise TrainingCoreError("历史日志查看器尚不可用", code="training.log_storage_unavailable", http_status=503)
+    try:
+        return view(job_id=str(job_id), action=action, **params)
+    except PermissionError:
+        if action in {"metadata", "capture_status"}:
+            return {}
+        raise TrainingCoreError("无权读取该任务执行的日志", code="training.forbidden", http_status=403)
+    except ValueError as exc:
+        if action == "capture_status":
+            return {}
+        raise ValidationError("历史日志参数无效") from exc
+    except Exception as exc:
+        if action in {"metadata", "capture_status"}:
+            return {}
+        raise TrainingCoreError("历史日志暂时不可用", code="training.log_storage_unavailable", http_status=503) from exc
+
+
+def get_job_log_context(request: HttpRequest, job_id) -> JsonResponse:
+    """按执行和受保护字节偏移返回上下文。"""
+    try:
+        H.require_actor(request)
+        query = request.GET
+        enforce_field_shape(query, allowed={"exec_handle_id", "stream", "byte_start", "before", "after", "refresh_index"})
+        return H.json_response(_execution_view(
+            job_id, "context", execution_id=parse_str(query.get("exec_handle_id"), "exec_handle_id", max_length=128),
+            stream=parse_str(query.get("stream"), "stream", max_length=20),
+            byte_start=parse_int(query.get("byte_start"), "byte_start", minimum=0, maximum=2**63-1),
+            refresh_index=parse_int(query["refresh_index"], "refresh_index", minimum=0, maximum=2**31-1) if "refresh_index" in query else None,
+            before=parse_int(query.get("before", 20), "before", minimum=0, maximum=100),
+            after=parse_int(query.get("after", 20), "after", minimum=0, maximum=100),
+        ))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
     """返回当前用户可见任务的有界历史日志尾部窗口。"""
     try:
         actor = H.require_actor(request)
+        if "keyword" in request.GET:
+            enforce_field_shape(request.GET, allowed={"exec_handle_id", "stream", "keyword", "limit", "direction"})
+            if request.GET.get("direction", "newer") != "newer":
+                raise ValidationError("检索方向无效")
+            stream = parse_optional_str(request.GET, "stream", max_length=20)
+            return H.json_response(_execution_view(
+                job_id, "search", execution_id=parse_optional_str(request.GET, "exec_handle_id", max_length=128) or "",
+                stream=None if stream in (None, "", "all") else stream,
+                keyword=parse_str(request.GET.get("keyword"), "keyword", max_length=256),
+                limit=parse_int(request.GET.get("limit", 100), "limit", minimum=1, maximum=1000),
+            ))
         enforce_field_shape(
             request.GET,
             allowed={'stream', 'limit', 'max_bytes', 'exec_handle_id', 'before_seq', 'after_seq'},
@@ -516,7 +580,7 @@ def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
         )
         before_seq = parse_int(request.GET['before_seq'], 'before_seq', minimum=0, maximum=2**31 - 1) if 'before_seq' in request.GET else None
         after_seq = parse_int(request.GET['after_seq'], 'after_seq', minimum=-1, maximum=2**31 - 1) if 'after_seq' in request.GET else None
-        return H.json_response(log_ingest_service.read_job_log_history(
+        data = log_ingest_service.read_job_log_history(
             actor,
             str(job_id),
             stream=stream,
@@ -525,7 +589,17 @@ def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
             exec_handle_id=exec_handle_id,
             before_seq=before_seq,
             after_seq=after_seq,
-        ))
+        )
+        view_meta = {}
+        if before_seq is None and after_seq is None:
+            view_meta = _execution_view(job_id, "metadata", execution_id=exec_handle_id)
+        elif after_seq is not None:
+            view_meta = _execution_view(job_id, "capture_status", execution_id=exec_handle_id)
+        page_coverage = data.get("coverage")
+        data = {**data, **view_meta}
+        if page_coverage and page_coverage != "complete" and data.get("coverage") == "complete":
+            data["coverage"] = page_coverage
+        return H.json_response(data)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

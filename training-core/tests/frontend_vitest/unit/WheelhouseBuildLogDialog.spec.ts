@@ -108,7 +108,6 @@ function mountDialog(options: {
         presetId: 'preset-1',
         versionId: 'version-1',
         buildId: 'b-1',
-        versionNumber: 3,
       }),
     }),
   }), {
@@ -155,8 +154,25 @@ describe('WheelhouseBuildLogDialog', () => {
     await nextTick()
     const content = wrapper.find('[data-test="wheelhouse-log-content"]')
     expect(content.exists()).toBe(true)
+    expect(wrapper.find('.wheelhouse-log-dialog__title p').exists()).toBe(false)
     expect(content.text()).toContain('Collecting numpy==1.26.4')
     expect(content.text()).toContain('Saved numpy wheel')
+    wrapper.unmount()
+  })
+
+  it('连续下载采样只显示当前进度条，保留其他文件及错误记录', async () => {
+    const bar = '█'.repeat(12) + '░'.repeat(12)
+    const { wrapper } = mountDialog({
+      getResult: { status: 1, data: { build_id: 'b-1', status: 'ready', seq: 5, truncated: false,
+        text: `下载 torch.whl 25 MiB / 100 MiB (25.0%) [${'█'.repeat(6) + '░'.repeat(18)}]  2 MiB/s\n下载 torch.whl 50 MiB / 100 MiB (50.0%) [${bar}]  4 MiB/s\n下载 numpy.whl 1 MiB / 2 MiB (50.0%) [${bar}]\n校验失败\n`,
+        error_message: '' } },
+    })
+    await flushPromises()
+    const content = wrapper.get('[data-test="wheelhouse-log-content"]').text()
+    expect(content).not.toContain('25 MiB')
+    expect(content).toContain('50 MiB')
+    expect(content).toContain('numpy.whl')
+    expect(content).toContain('校验失败')
     wrapper.unmount()
   })
 

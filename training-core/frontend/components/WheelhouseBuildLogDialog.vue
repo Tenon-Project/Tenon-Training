@@ -10,7 +10,6 @@
         <v-icon class="wheelhouse-log-dialog__header-icon" icon="mdi-console-line" />
         <div class="wheelhouse-log-dialog__title">
           <h3>{{ t('training_core.wheelhouseLog.title', '预热日志') }}</h3>
-          <p>{{ versionLabel }}</p>
         </div>
         <v-btn
           icon="mdi-close"
@@ -142,13 +141,12 @@ import { computed, nextTick, onBeforeUnmount, ref, toRef, watch } from 'vue'
 import { useWheelhouseBuildLog, type WheelhouseTerminalState } from '../composables/useWheelhouseBuildLog.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   modelValue: boolean
   presetId: string
   versionId: string
   buildId: string
-  versionNumber: number
-}>(), { versionNumber: 0 })
+}>()
 
 const emit = defineEmits<{
   (event: 'update:modelValue', value: boolean): void
@@ -167,11 +165,18 @@ const { text, truncated, loading, historyFailed, accessError, status, terminal, 
   onFinished: (next: string) => emit('finished', next),
 })
 
-const lines = computed(() => text.value)
-
-const versionLabel = computed(() => props.versionNumber > 0
-  ? t('training_core.envPresetVersions.versionLabel', 'v{version}', { version: props.versionNumber })
-  : '')
+// 下载同一文件的连续采样只更新终端当前行；原始日志仍用于复制、导出。
+const lines = computed(() => {
+  const rendered: string[] = []
+  let previousDownload = ''
+  for (const line of text.value.split('\n')) {
+    const download = /^下载 ([A-Za-z0-9._+!%=-]+) .+ \[([█░]{24})\](?: |$)/.exec(line)?.[1] || ''
+    if (download && download === previousDownload) rendered[rendered.length - 1] = line
+    else rendered.push(line)
+    previousDownload = download
+  }
+  return rendered.join('\n')
+})
 
 const effectiveTerminal = computed<WheelhouseTerminalState | null>(() => terminal.value)
 
@@ -208,7 +213,7 @@ function onDialogModelUpdate(value: boolean): void {
 async function copyLogs(): Promise<void> {
   if (!lines.value) return
   try {
-    await navigator.clipboard.writeText(lines.value)
+    await navigator.clipboard.writeText(text.value)
     copyState.value = 'copied'
   } catch {
     copyState.value = 'failed'
@@ -217,7 +222,7 @@ async function copyLogs(): Promise<void> {
 
 function exportLogs(): void {
   if (!lines.value) return
-  const blob = new Blob([`${lines.value}\n`], { type: 'text/plain;charset=utf-8' })
+  const blob = new Blob([`${text.value}\n`], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
@@ -253,12 +258,6 @@ onBeforeUnmount(() => { copyState.value = 'idle' })
   font-size: 1.05rem;
   font-weight: 700;
   overflow-wrap: anywhere;
-}
-
-.wheelhouse-log-dialog__title p {
-  margin: 2px 0 0;
-  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
-  font-size: 0.8rem;
 }
 
 .wheelhouse-log-dialog__body {

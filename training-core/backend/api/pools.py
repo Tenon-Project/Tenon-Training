@@ -207,16 +207,17 @@ def budget_precheck(request: HttpRequest, project_id) -> JsonResponse:
 
         snap = job_query_service.budget_snapshot(actor, str(project_id))
 
+        cpu_only = gpu_request.get('kind') == 'cpu'
         project_remaining = snap.pool_remaining_gpu_hours
-        project_sufficient = (project_remaining >= estimated) if project_remaining is not None else True
+        project_sufficient = cpu_only or project_remaining is None or project_remaining >= estimated
 
-        user_sufficient = True
+        user_sufficient = snap.user_pool is not None
         user_remaining = None
         if snap.user_pool is not None and not snap.user_pool.unlimited:
             user_remaining = snap.user_pool.remaining_this_cycle
-            user_sufficient = (user_remaining >= estimated) if user_remaining is not None else True
+            user_sufficient = cpu_only or user_remaining is None or user_remaining >= estimated
 
-        sufficient = project_sufficient and user_sufficient and not snap.over_committed
+        sufficient = project_sufficient and user_sufficient and (cpu_only or not snap.over_committed)
 
         return H.json_response({
             'sufficient': sufficient,

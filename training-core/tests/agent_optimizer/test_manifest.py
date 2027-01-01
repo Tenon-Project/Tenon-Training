@@ -162,7 +162,8 @@ class TestOperationConstants:
         """验证只读操作常量数量与关键成员完整。"""
         from backend.agent_optimizer.definitions import PHASE_1A_READONLY_OPERATIONS
 
-        assert len(PHASE_1A_READONLY_OPERATIONS) == 10
+        assert len(PHASE_1A_READONLY_OPERATIONS) == 12
+        assert {"training.list_datasets", "training.list_dataset_versions"} <= set(PHASE_1A_READONLY_OPERATIONS)
         assert "training.list_projects" in PHASE_1A_READONLY_OPERATIONS
         assert "training.list_jobs" in PHASE_1A_READONLY_OPERATIONS
         assert "training.get_budget" in PHASE_1A_READONLY_OPERATIONS

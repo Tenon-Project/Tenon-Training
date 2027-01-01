@@ -242,9 +242,9 @@ rc bucket create --ignore-existing training/training-acceptance >/dev/null
         '--entrypoint', '/bin/sh', state['images']['mc'], '-ec', storage_script,
         environment=storage_environment,
     )
-    for plugin_id in ('training-core', 'training-scheduler', 'training-runner-docker', 'training-runner-venv', 'training-cvat'):
+    for plugin_id in ('training-core', 'training-runner-docker', 'training-runner-venv', 'training-cvat'):
         enable_plugin(plugin_id)
-    print('独立验收身份、证书绑定节点、存储账户及五个沙箱插件已建立')
+    print('独立验收身份、证书绑定节点、存储账户及四个沙箱插件已建立')
 
 
 if __name__ == '__main__':

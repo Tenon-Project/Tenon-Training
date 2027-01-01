@@ -21,6 +21,12 @@ mappings:
       - plugins/training-core/backend/scheduler/services/plugin_apis_v3.py:gpu_inventory
     attack_types: [idor, validation]
     matrix_refs: [training_scheduler.inventory_presentation]
+  - test_id: plugins.training-core.tests.scheduler.test_v3_inventory_live.test_inventory_rejects_cross_scope_batch_and_preserves_unknown
+    surfaces: [plugin, worker]
+    entrypoints:
+      - plugins/training-core/backend/scheduler/services/inventory_live_v3.py
+    attack_types: [idor, validation, integrity]
+    matrix_refs: [training_scheduler.inventory_presentation]
   - test_id: plugins/training-core/tests/scheduler/security/gpu-inventory-node-detail.spec.ts
     surfaces: [plugin, frontend, authorization]
     entrypoints:

@@ -113,6 +113,15 @@ class GpuInventoryNodeDTO:
     scheduling_reason: str
     resource_pools: tuple[str, ...]
     last_heartbeat: str | None
+    cpu_model: str = ""
+    cpu_count: int = 0
+    architecture: str = ""
+    memory_bytes: int = 0
+    storage_total_bytes: int = 0
+    storage_free_bytes: int = 0
+    free_cpu_count: int = 0
+    free_memory_bytes: int = 0
+    free_storage_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -123,6 +132,12 @@ class GpuInventorySummaryDTO:
     gpu_total: int
     gpu_idle: int
     schedulable_node_count: int
+    total_cpu_count: int = 0
+    free_cpu_count: int = 0
+    total_memory_bytes: int = 0
+    free_memory_bytes: int = 0
+    total_storage_bytes: int = 0
+    free_storage_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -153,6 +168,12 @@ class SchedulerNodeOptionDTO:
     node_id: str
     name: str
     status: str
+    cpu_model: str = ""
+    cpu_count: int = 0
+    architecture: str = ""
+    memory_bytes: int = 0
+    storage_total_bytes: int = 0
+    storage_free_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -165,6 +186,10 @@ class SchedulerGpuDeviceOptionDTO:
     model: str
     total_memory_bytes: int
     state: str
+    accelerator_backend: str = ""
+    architecture: str = ""
+    generation: str = ""
+    sdk_family: str = ""
 
 
 @dataclass(frozen=True)
@@ -201,6 +226,15 @@ class ResourcePoolDTO:
     max_gpus_per_node: int
     node_uuids: tuple[str, ...]
     devices: tuple[ResourcePoolDeviceDTO, ...]
+    has_gpu_members: bool = False
+    cpu_architecture: str = ""
+    total_cpu_count: int = 0
+    free_cpu_count: int = 0
+    total_memory_bytes: int = 0
+    free_memory_bytes: int = 0
+    total_storage_bytes: int = 0
+    free_storage_bytes: int = 0
+    cpu_node_uuids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -212,6 +246,8 @@ class ResourcePoolAssignmentOptionDTO:
     enabled: bool
     accelerator_backend: str
     vendor: str
+    has_gpu_members: bool = False
+    cpu_architecture: str = ""
 
 
 __all__ = [

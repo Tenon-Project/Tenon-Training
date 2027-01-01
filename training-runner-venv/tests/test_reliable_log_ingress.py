@@ -92,3 +92,20 @@ def test_historical_exact_final_cap_and_no_current_authority_from_missing_state(
              "reliable_output_ack_pending":True,"reliable_output_final_seq":1,"actor_context":{"user_id":7}}
     invoke(host,p,execution=history)
     assert host.seals[0]["ack_sequence"]==1
+
+
+def test_authenticated_unknown_job_retains_journal_without_redacting_or_acknowledging():
+    host = Host()
+    deferred = {"status": "deferred", "reason": "unknown_job"}
+    value = frame(0, b"unacked frame")
+    def no_redactor(_handle):
+        pytest.fail("unknown output cannot read redaction context")
+    assert on_output_frame(host, value, origin=ORIGIN,
+        load_execution=lambda *_: deferred, load_redactor=no_redactor) == deferred
+    assert not host.commits and not host.acks and not host.seals
+    with pytest.raises(ValueError):
+        on_output_frame(host, {**value, "raw_digest": "0"*64}, origin=ORIGIN,
+            load_execution=lambda *_: deferred, load_redactor=no_redactor)
+    host.call_plugin_api = lambda *_a, **_kw: deferred
+    assert invoke(host, value) == deferred
+    assert not host.acks and not host.seals

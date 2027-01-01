@@ -489,6 +489,8 @@
             <v-text-field
               v-model.trim="jobSearch"
               :disabled="loading || Boolean(loadError)"
+              :loading="contactSearchPending"
+              :error-messages="contactSearchError ? [t('training_core.experimentDetail.jobs.contactSearchFailed', '邮箱搜索失败，请重试')] : []"
               data-help-id="training.experiment.job-search"
               class="training-experiment-detail__job-search"
               density="compact"
@@ -497,7 +499,7 @@
               :label="t('training_core.experimentDetail.jobs.search', '搜索任务')"
               :placeholder="t('training_core.experimentDetail.jobs.searchPlaceholder', '入口、状态或提交人')"
               clearable
-              hide-details
+              hide-details="auto"
             />
           </div>
         </header>
@@ -569,7 +571,7 @@ import { useExperimentJobArchive } from './composables/useExperimentJobArchive.t
 import { useTrainingRealtimeStream } from './composables/useTrainingRealtimeStream.ts'
 import { sameUuid, standardUuid } from './utils/uuid.ts'
 import { useExperimentCatalog } from './composables/useExperimentCatalog.ts'
-import { useExperimentJobListQuery } from './composables/useExperimentJobListQuery.ts'
+import { readExperimentSubmitterEmailMatches, useExperimentJobListQuery } from './composables/useExperimentJobListQuery.ts'
 import { useExperimentAnalysis } from './composables/useExperimentAnalysis.ts'
 import { parseExperimentTab } from './composables/experimentTabs.ts'
 import type { TrainingJobListItem } from './types/experimentDetail.ts'
@@ -796,9 +798,17 @@ const recentActivities = computed(() => recentJobs.value.slice(0, 5))
 const jobList = useExperimentJobListQuery({
   jobs, active: computed(() => activeTab.value === 'jobs' && canReadJobs.value),
   ready: computed(() => Boolean(exp.value) && !loading.value && !loadError.value && !archiving.value),
-  searchText: item => [jobDisplayName(item), item.state, statePresentation(item.state).label, item.submitted_by?.username, item.submitted_by?.real_name, item.submitted_by?.display_name, item.submitted_by?.email].filter(Boolean).join(' '),
+  searchText: item => [jobDisplayName(item), item.state, statePresentation(item.state).label, item.submitted_by?.username, item.submitted_by?.real_name, item.submitted_by?.display_name].filter(Boolean).join(' '),
+  contactSearch: async (query, signal) => {
+    const detail = exp.value
+    if (!detail) return new Set<string>()
+    return readExperimentSubmitterEmailMatches((page, pageSignal) => apiCall<unknown>(c => c.post(
+      trainingEndpoints.jobs.submitterEmailSearch(detail.id),
+      { project_id: detail.project_id, query, page }, { signal: pageSignal },
+    ), { silent: true }), signal)
+  },
 })
-const { search: jobSearch, filteredJobs } = jobList
+const { search: jobSearch, filteredJobs, contactSearchPending, contactSearchError } = jobList
 const jobsCountLabel = computed(() => jobSearch.value.trim()
   ? t('training_core.experimentDetail.jobs.filteredCount', '{visible}/{total} 个', { visible: filteredJobs.value.length, total: jobs.value.length })
   : t('training_core.experimentDetail.jobs.count', '{count} 个', { count: jobs.value.length }))

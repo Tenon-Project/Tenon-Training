@@ -1568,3 +1568,21 @@ def test_managed_repository_registration_persists_and_converges_clone_urls(monke
     row = CodeRepository.objects.get(external_id=repository_id)
     assert row.url == converged['url']
     assert row.web_url == web
+
+
+@pytest.mark.django_db(transaction=True)
+def test_code_package_rejects_over_host_single_object_limit_before_signing(monkeypatch):
+    """超出真实单对象上限时不得创建上传记录或调用签发。"""
+    from backend.services.storage_limits import MAX_SIGNED_SINGLE_OBJECT_BYTES
+
+    project = F.make_project(owner_user_id=81095, pool_total="100")
+    actor = F.actor(81095)
+    plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
+    monkeypatch.setattr(_service(), "_get_plugin", lambda: plugin)
+    with pytest.raises(_service().ValidationError, match="4 GiB"):
+        _service().prepare_upload_package(actor, project_id=str(project.id),
+            source_filename="code.zip", size_bytes=MAX_SIGNED_SINGLE_OBJECT_BYTES + 1)
+    assert F.get_model("CodeUploadPackage").objects.filter(project_id=project.id).count() == 0
+    result = _service().prepare_upload_package(actor, project_id=str(project.id),
+        source_filename="code.zip", size_bytes=MAX_SIGNED_SINGLE_OBJECT_BYTES)
+    assert result["size_bytes"] == MAX_SIGNED_SINGLE_OBJECT_BYTES

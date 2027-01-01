@@ -656,6 +656,7 @@
               </v-btn>
             </div>
             <RunMetricPanel
+              v-if="activeTab === 'metrics' && linkedRunId"
               :run-id="linkedRunId"
               :job-id="jobId"
               :poll="activeTab === 'metrics' && !terminalStates.has(job.state)"
@@ -2330,6 +2331,7 @@ function localizeRawStateTokens(text: string): string {
 }
 
 let activeLoadController: AbortController | null = null
+let relatedContextController: AbortController | null = null
 let activeRelatedController: AbortController | null = null
 
 /** 中止页面不可见、卸载或路由切换时尚未完成的详情读取。 */
@@ -2346,6 +2348,8 @@ function abortSseRefreshes(): void {
 function abortActiveLoad(): void {
   activeLoadController?.abort()
   activeLoadController = null
+  relatedContextController?.abort()
+  relatedContextController = null
   activeRelatedController?.abort()
   activeRelatedController = null
   abortSseRefreshes()
@@ -2513,23 +2517,40 @@ async function load(options: LoadOptions = {}): Promise<void> {
 }
 
 
-/** 次要读模型独立于任务状态请求，首次/终态完整更新，运行中仅刷新当前标签页。 */
+/** 次要读模型严格按当前标签页懒加载，切换标签时主动取消上一个标签页的过期请求。 */
 function refreshRelated(jobItem: TrainingJobDetailItem, full = false): void {
-  if (!full && !['overview', 'timeline', 'artifacts', 'checkpoints', 'models'].includes(activeTab.value)) return
-  if (activeRelatedController && !full) return
+  if (full) {
+    // 若任务详情接口已返回项目/实验名称，则跳过冗余面包屑请求；仅缺失时补拉。
+    const hasProjectName = Boolean((jobItem as any).project_name)
+    const hasExperimentName = Boolean((jobItem as any).experiment_name)
+    if (hasProjectName) projectName.value = String((jobItem as any).project_name).trim()
+    if (hasExperimentName) experimentName.value = String((jobItem as any).experiment_name).trim()
+    relatedContextController?.abort()
+    if (!hasProjectName || !hasExperimentName) {
+      relatedContextController = new AbortController()
+      void loadRelatedContext(jobItem, relatedContextController.signal)
+    }
+  }
+
+  const tab = activeTab.value
+  if (!['overview', 'timeline', 'artifacts', 'checkpoints', 'models'].includes(tab)) {
+    activeRelatedController?.abort()
+    activeRelatedController = null
+    return
+  }
+
+  // 切换标签页或全量刷新时始终取消旧的在途次要请求，避免旧标签慢请求阻塞或丢弃新标签加载。
   activeRelatedController?.abort()
   const controller = new AbortController()
   activeRelatedController = controller
   const requests: Promise<void>[] = []
-  if (full) {
-    requests.push(loadArtifacts(controller.signal), loadTimeline(controller.signal), loadRelatedContext(jobItem, controller.signal))
-  } else if (activeTab.value === 'overview' || activeTab.value === 'timeline') {
+  if (tab === 'overview' || tab === 'timeline') {
     requests.push(loadTimeline(controller.signal))
-  } else if (activeTab.value === 'artifacts' && canReadArtifacts.value) {
+  } else if (tab === 'artifacts' && canReadArtifacts.value) {
     requests.push(loadArtifactResults(controller.signal))
-  } else if (activeTab.value === 'checkpoints' && canReadArtifacts.value) {
+  } else if (tab === 'checkpoints' && canReadArtifacts.value) {
     requests.push(loadCheckpointResults(controller.signal))
-  } else if (activeTab.value === 'models' && canReadModels.value) {
+  } else if (tab === 'models' && canReadModels.value) {
     requests.push(loadModelResults(controller.signal))
   }
   void Promise.allSettled(requests).finally(() => {
@@ -2614,16 +2635,22 @@ async function loadLinkedRun(): Promise<void> {
 
 /** 读取面包屑所需的项目/实验名称；关联读取失败不影响任务详情本身。 */
 async function loadRelatedContext(jobItem: TrainingJobDetailItem, signal?: AbortSignal): Promise<void> {
-  const projectRequest = apiCall<RelatedProjectSummary>(
-    c => c.get<RelatedProjectSummary>(trainingEndpoints.projects.detail(jobItem.project_id), { signal }),
-    { silent: true },
-  ).catch(() => null)
-  const experimentRequest = apiCall<RelatedExperimentSummary>(
-    c => c.get<RelatedExperimentSummary>(trainingEndpoints.experiments.detail(jobItem.experiment_id), { signal }),
-    { silent: true },
-  ).catch(() => null)
+  const existingProjectName = String((jobItem as any).project_name || '').trim()
+  const existingExperimentName = String((jobItem as any).experiment_name || '').trim()
+  const projectRequest = existingProjectName
+    ? Promise.resolve<RelatedProjectSummary | null>({ id: jobItem.project_id, name: existingProjectName })
+    : apiCall<RelatedProjectSummary>(
+        c => c.get<RelatedProjectSummary>(trainingEndpoints.projects.detail(jobItem.project_id), { signal }),
+        { silent: true },
+      ).catch(() => null)
+  const experimentRequest = existingExperimentName
+    ? Promise.resolve<RelatedExperimentSummary | null>({ id: jobItem.experiment_id, project_id: jobItem.project_id, name: existingExperimentName })
+    : apiCall<RelatedExperimentSummary>(
+        c => c.get<RelatedExperimentSummary>(trainingEndpoints.experiments.detail(jobItem.experiment_id), { signal }),
+        { silent: true },
+      ).catch(() => null)
   const [project, experiment] = await Promise.all([projectRequest, experimentRequest])
-  if (signal?.aborted) return
+  if (signal?.aborted || jobItem.id !== jobId.value) return
   projectName.value = project?.name?.trim() || ''
   experimentName.value = experiment?.name?.trim() || ''
 }
@@ -2697,9 +2724,16 @@ function resultListError(section: 'artifacts' | 'checkpoints' | 'models'): strin
 
 async function retryResultList(section: 'artifacts' | 'checkpoints' | 'models'): Promise<void> {
   if (!jobId.value) return
-  if (section === 'artifacts' && canReadArtifacts.value && !artifactLoading.value) await loadArtifactResults()
-  if (section === 'checkpoints' && canReadArtifacts.value && !checkpointLoading.value) await loadCheckpointResults()
-  if (section === 'models' && canReadModels.value && !modelLoading.value) await loadModelResults()
+  activeRelatedController?.abort()
+  const controller = new AbortController()
+  activeRelatedController = controller
+  try {
+    if (section === 'artifacts' && canReadArtifacts.value && !artifactLoading.value) await loadArtifactResults(controller.signal)
+    if (section === 'checkpoints' && canReadArtifacts.value && !checkpointLoading.value) await loadCheckpointResults(controller.signal)
+    if (section === 'models' && canReadModels.value && !modelLoading.value) await loadModelResults(controller.signal)
+  } finally {
+    if (activeRelatedController === controller) activeRelatedController = null
+  }
 }
 
 /** 加载任务审计时间线和故障诊断读模型。 */
@@ -2713,7 +2747,14 @@ async function loadTimeline(signal?: AbortSignal): Promise<void> {
 
 async function retryTimeline(): Promise<void> {
   if (!job.value || timelineLoading.value) return
-  await loadTimeline()
+  activeRelatedController?.abort()
+  const controller = new AbortController()
+  activeRelatedController = controller
+  try {
+    await loadTimeline(controller.signal)
+  } finally {
+    if (activeRelatedController === controller) activeRelatedController = null
+  }
 }
 
 /** 手动标记一个故障诊断已处理；实际修复动作仍需单独审批执行。 */
@@ -2803,6 +2844,10 @@ watch(() => route.query.tab, () => {
 watch(activeTab, value => {
   abortSseRefreshes()
   if (value !== 'timeline') { resetTechnicalEvents(); resetOlderTimeline() }
+  if (value !== 'metrics') {
+    linkedRunController?.abort()
+    linkedRunController = null
+  }
   if (job.value) refreshRelated(job.value)
   if (value === 'metrics' && job.value?.project_id && !linkedRunId.value && !linkedRunLoading.value) {
     void loadLinkedRun()
@@ -2812,6 +2857,11 @@ watch(activeTab, value => {
   if (value === 'overview') delete query.tab
   else query.tab = value
   void router.push({ query, hash: route.hash })
+})
+watch(cloneDialog, opened => {
+  if (opened && job.value && canReadArtifacts.value && checkpoints.value.length === 0 && !checkpointLoading.value) {
+    void loadCheckpointResults()
+  }
 })
 watch(canReadTracking, allowed => {
   if (!allowed) {

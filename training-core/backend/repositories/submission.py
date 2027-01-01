@@ -261,10 +261,12 @@ def _validate_resource_limits(pool: UserPoolBudgetRecord, write: SubmissionWrite
     constraints = dict(write.node_constraint)
     if type(compute) is dict:
         constraints.update(compute)
+    if not {"storage_gib", "storage_gb"}.intersection(constraints):
+        constraints["storage_gib"] = 20
     checks = (
         (pool.cpu_cores_limit, ("cpu_cores", "min_cpu_cores", "cores", "cpu_count"), "CPU 核数"),
         (pool.memory_gb_limit, ("memory_gib", "memory_gb", "min_memory_gb", "ram_gb", "min_ram_gb"), "内存"),
-        (pool.storage_gb_limit, ("storage_gb", "min_storage_gb", "disk_gb", "min_disk_gb"), "存储"),
+        (pool.storage_gb_limit, ("storage_gib", "storage_gb", "min_storage_gb", "disk_gb", "min_disk_gb"), "存储"),
     )
     for limit, keys, label in checks:
         requested = _constraint_decimal(constraints, keys)
@@ -363,7 +365,7 @@ class SubmissionUnitOfWork:
             write.job_values, Mapping,
         ) else None
         is_cpu_task = isinstance(gpu_request, Mapping) and gpu_request.get("kind") == "cpu"
-        if estimated < 0 or (estimated == 0 and not is_cpu_task) or not write.idempotency_key:
+        if estimated < 0 or (estimated == 0) != is_cpu_task or not write.idempotency_key:
             raise ValueError("提交额度或幂等键无效")
         jobs = transaction.repository("TrainingJob")
         replay = self._replay(write, jobs)
@@ -384,11 +386,12 @@ class SubmissionUnitOfWork:
         assert_no_pending_intent(transaction, project.id)
         if project.archived:
             raise InvalidStateTransition(current="archived", requested="submit")
-        if project.over_committed:
-            raise OverCommittedError(project_id=project.id)
-        remaining_project = project.total - project.used - project.reserved
-        if estimated > remaining_project:
-            raise InsufficientProjectQuota(requested=estimated, remaining=remaining_project)
+        if not is_cpu_task:
+            if project.over_committed:
+                raise OverCommittedError(project_id=project.id)
+            remaining_project = project.total - project.used - project.reserved
+            if estimated > remaining_project:
+                raise InsufficientProjectQuota(requested=estimated, remaining=remaining_project)
 
         pools = transaction.repository("UserResourcePool")
         pool_dto = self._single(pools, DataQuery(
@@ -399,7 +402,7 @@ class SubmissionUnitOfWork:
         if pool_dto is None:
             raise InsufficientUserQuota(requested=estimated, remaining=Decimal("0"))
         pool = UserPoolBudgetRecord.from_dto(pool_dto)
-        if pool.total is not None:
+        if not is_cpu_task and pool.total is not None:
             remaining_user = pool.total - pool.used - pool.reserved
             if estimated > remaining_user:
                 raise InsufficientUserQuota(requested=estimated, remaining=remaining_user)

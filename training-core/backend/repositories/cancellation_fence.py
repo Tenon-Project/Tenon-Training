@@ -13,6 +13,8 @@ from src.plugin_sdk.time import system_now, parse_datetime_value
 MARKER = "__scheduler_cancel_intent_v1__:cleanup"
 ACK_EVENT = "training.job.cancel_cleanup_confirmed"
 _DISPATCH_EVENT = "training.job.dispatch_identity"
+_PREPARED_EVENT = "training.job.dispatch_prepared_before_issue"
+_RECOVERED_EVENT = "training.job.dispatch_preissue_requeued"
 _FENCE_EVENT = "training.job.cancel_cleanup_pending"
 _HANDLE = re.compile(r"dispatch-[a-f0-9]{64}\Z")
 _FIELDS = ("id", "aggregate_id", "project_id", "event_type", "payload_json", "idempotency_key")
@@ -93,6 +95,79 @@ def require_cleanup(data, job_id):
         receipt = cleanup_receipt(data, job_id)
         if receipt is None or any(receipt.get(key) != value for key, value in fence.items()):
             raise PluginConflictError("训练环境仍在停止及清理，确认完成前不得释放资源")
+
+
+def record_preissue_prepare(transaction, *, binding, job_version):
+    """Record the prepared job before the Venv scheduler can issue any RPC."""
+    payload = {
+        "job_id": binding.job_id, "project_id": binding.project_id,
+        "exec_handle": binding.exec_handle_id, "node_uuid": binding.node_uuid,
+        "runner_kind": "venv", "job_version": job_version,
+        "allocation_ids": list(binding.allocation_ids),
+    }
+    _create(transaction, payload, "dispatch-prepared:" + binding.dispatch_id,
+            _PREPARED_EVENT, published=True)
+
+
+def preissue_requeue_proof(transaction, *, entry, intent, dispatch_id):
+    """Return the previous prepared handle only when it is proven unissued."""
+    from .dispatch_ledger import _lookup
+
+    if (entry is None or entry.id != intent.entry_id or entry.job_id != intent.job_id
+            or entry.state != "allocating" or entry.gang_id is not None
+            or entry.version != intent.entry_version or entry.state_changed_at != intent.transitioned_at
+            or entry.last_error or intent.runner_kind != "venv"
+            or pending_fence(transaction, intent.job_id) is not None
+            or cleanup_receipt(transaction, intent.job_id) is not None):
+        return None
+    job = transaction.repository("TrainingJob").get(key=RecordKey(intent.job_id), select=(
+        "project_id", "state", "runner_exec_handle", "runner_kind", "assigned_node_uuids_json",
+        "assigned_gpu_alloc_ids_json", "started_at", "finished_at", "exit_code",
+    ))
+    allocation_ids = tuple(item.allocation_id for item in intent.allocations)
+    if (job is None or str(job.fields["project_id"]) != intent.project_id
+            or job.fields["state"] != "allocating" or job.fields["runner_kind"] != "venv"
+            or job.version != intent.job_version + 1
+            or tuple(job.fields["assigned_node_uuids_json"]) != (intent.node_uuid,)
+            or tuple(job.fields["assigned_gpu_alloc_ids_json"]) != allocation_ids
+            or any(job.fields.get(field) is not None for field in ("started_at", "finished_at", "exit_code"))):
+        return None
+    previous = str(job.fields["runner_exec_handle"] or "")
+    current = "dispatch-" + dispatch_id
+    if not _HANDLE.fullmatch(previous) or not _HANDLE.fullmatch(current) or previous == current:
+        return None
+    witness = _payload(_row(transaction, "dispatch-prepared:" + previous[9:], _PREPARED_EVENT), intent.job_id)
+    if witness is None or {
+        **witness, "allocation_ids": tuple(witness["allocation_ids"]),
+    } != {
+        "job_id": intent.job_id, "project_id": intent.project_id, "exec_handle": previous,
+        "node_uuid": intent.node_uuid, "runner_kind": "venv", "job_version": job.version,
+        "allocation_ids": allocation_ids,
+    }:
+        return None
+    # Identity is written under the same job lock *before* any Venv RPC.
+    # A missing identity without this positive prepare witness is not evidence.
+    for handle in (previous, current):
+        if (_row(transaction, "dispatch-identity:" + handle[9:], _DISPATCH_EVENT) is not None
+                or _lookup(transaction, handle) is not None):
+            return None
+    for model in ("TrainingJobAttempt", "TrainingReliableOutputCursor"):
+        page = transaction.repository(model).list(DataQuery(
+            filters=(DataFilter("job_id", "eq", intent.job_id),), page_size=1, select=("job_id",),
+        ))
+        if page.total or page.records:
+            return None
+    if _row(transaction, "dispatch-preissue-requeued:" + previous[9:], _RECOVERED_EVENT) is not None:
+        return None
+    return previous
+
+
+def record_preissue_requeue(transaction, *, intent, previous):
+    _create(transaction, {
+        "job_id": intent.job_id, "project_id": intent.project_id,
+        "exec_handle": previous, "node_uuid": intent.node_uuid,
+        "runner_kind": "venv", "queue_entry_version": intent.entry_version,
+    }, "dispatch-preissue-requeued:" + previous[9:], _RECOVERED_EVENT, published=True)
 
 
 def record_dispatch(transaction, *, entry, job_id, project_id, dispatch_id, node_uuid, queue_entry_version):

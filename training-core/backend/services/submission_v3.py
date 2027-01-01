@@ -334,6 +334,7 @@ class SubmissionV3Service:
                     node_constraint={
                         **({"cpu_cores": compute["cpu_cores"], "memory_gb": compute["memory_gib"]}
                            if "cpu_cores" in compute else {}),
+                        "storage_gib": compute.get("storage_gib", spec.node_constraint.get("storage_gib", spec.node_constraint.get("storage_gb", 20))),
                         "cpu_model": compute.get("cpu_model") or user_pool.cpu_model,
                         "cpu_architecture": compute.get("cpu_architecture"),
                     },

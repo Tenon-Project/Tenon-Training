@@ -50,9 +50,9 @@ def wait_for_panel(url: str | None = None) -> None:
 def verify_image_source(image: str, repository: Path) -> None:
     """启动前核对实际产品源码，拒绝旧 Worker 镜像。"""
     roots = ('Tenon', 'src/apps', 'src/gen', 'src/middleware', 'src/util', 'src/plugin_sdk',
-        *(f'src/plugins/training/{name}/{part}' for name in ('training-core', 'training-scheduler',
+        *(f'src/plugins/training/{name}/{part}' for name in ('training-core',
             'training-runner-docker', 'training-runner-venv', 'training-cvat') for part in ('backend', 'node')))
-    manifests = tuple(f'src/plugins/training/{name}/{filename}' for name in ('training-core', 'training-scheduler',
+    manifests = tuple(f'src/plugins/training/{name}/{filename}' for name in ('training-core',
         'training-runner-docker', 'training-runner-venv', 'training-cvat') for filename in ('plugin.yaml', 'requirements.txt'))
     expected = {str(path.relative_to(repository)): hashlib.sha256(path.read_bytes()).hexdigest()
         for name in roots for path in (repository / name).rglob('*.py')}

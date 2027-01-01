@@ -112,6 +112,28 @@ def _list_experiments() -> dict:
     )
 
 
+def _dataset_page(*, versions: bool) -> dict:
+    properties = {
+        "project_id": {"type": "string", "format": "uuid", "description": "项目 ID"},
+        "page": {"type": "integer", "minimum": 1, "default": 1},
+        "page_size": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+    }
+    if versions:
+        properties["dataset_id"] = {"type": "string", "format": "uuid", "description": "数据集 ID"}
+    return _op(
+        operation_id="training.list_dataset_versions" if versions else "training.list_datasets",
+        name="查询数据集版本" if versions else "查询项目数据集",
+        description=(
+            "分页查询指定项目内的数据集版本、文件数、样本数和大小，返回训练所需的版本 ID。"
+            if versions else "分页查询项目的数据集、最新版本、归档状态和引用次数。使用返回的数据集 ID 查询版本。"
+        ),
+        parameters_schema={
+            "type": "object", "properties": properties, "additionalProperties": False,
+            "required": ["project_id", "dataset_id"] if versions else ["project_id"],
+        },
+    )
+
+
 def _list_jobs() -> dict:
     """声明「列出训练任务」只读操作。"""
     return _op(
@@ -544,11 +566,11 @@ def _list_queue() -> dict:
 
 
 def _list_gpu_pools() -> dict:
-    """声明「列出 GPU 资源池」调度读取操作。"""
+    """声明「列出 资源池」调度读取操作。"""
     return _op(
         operation_id="training.list_gpu_pools",
-        name="列出 GPU 资源池",
-        description="列出集群 GPU 资源池的 slug、名称、启用状态与成员摘要，用于确认项目可绑定的资源池；需要调度读取权限。",
+        name="列出 资源池",
+        description="列出集群 资源池的 slug、名称、启用状态与成员摘要，用于确认项目可绑定的资源池；需要调度读取权限。",
         parameters_schema={
             "type": "object",
             "properties": {},
@@ -655,6 +677,8 @@ def _adjust_job_priority() -> dict:
 ALL_PHASE_1A_SPECS: list[dict] = [
     _list_projects(),
     _list_experiments(),
+    _dataset_page(versions=False),
+    _dataset_page(versions=True),
     _list_jobs(),
     _describe_job(),
     _get_job_metrics(),

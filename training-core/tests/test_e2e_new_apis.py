@@ -1310,11 +1310,11 @@ def test_b4_list_members(actor, project, monkeypatch, declared_project_plugin):
     from backend.services import project as proj
     import backend
 
-    monkeypatch.setattr(backend, 'get_user_summaries', lambda user_ids: {user_id: {
+    monkeypatch.setattr(backend, 'get_user_summaries', lambda user_ids, *, presentation_only=True: {user_id: {
         'id': int(user_id),
         'userName': f'user-{user_id}',
         'realName': f'User {user_id}',
-        'email': f'user-{user_id}@example.com',
+        'email': '' if presentation_only else f'user-{user_id}@example.com',
         'avatar': f'/media/avatar-{user_id}.png',
     } for user_id in user_ids})
     proj.add_member(actor, str(project.id), user_id=2001, role='developer')
@@ -1332,6 +1332,7 @@ def test_b4_list_members(actor, project, monkeypatch, declared_project_plugin):
     member_by_uid = {m['user_id']: m for m in members}
     assert member_by_uid[2001]['user']['display_name'] == 'User 2001'
     assert member_by_uid[2001]['user']['avatar'] == '/media/avatar-2001.png'
+    assert member_by_uid[2001]['user']['email'] == 'user-2001@example.com'
 
 
 @pytest.mark.django_db(transaction=True)

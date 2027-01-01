@@ -13,6 +13,7 @@ from .tensorboard_ingest_v3 import (
     TensorBoardIngestV3Service,
 )
 from .tensorboard_prepare_v3 import (
+    MAX_EVENT_FILES,
     TensorBoardPrepareDependencies,
     TensorBoardPrepareV3Service,
 )
@@ -237,10 +238,28 @@ def outbox_publisher_service_v3(
         if record.event_type == PLATFORM_LOG_PUSH_EVENT:
             log_ingest_service_v3(plugin).push_platform_log(str(record.payload['intent_id']))
             return
-        from ..repositories.reliable_output_retention import GUARDED_PURGE_EVENT, consume_guarded_tombstone
+        from ..repositories.reliable_output_retention import BUSINESS_OUTPUT_DELETE_EVENT, GUARDED_PURGE_EVENT, consume_guarded_tombstone
+        if record.event_type == BUSINESS_OUTPUT_DELETE_EVENT:
+            result=plugin.ctx.business_logs.execution_delete_output(outbox_id=record.id)
+            if not result.get('logically_deleted'):
+                raise RuntimeError('业务日志删除尚未提交')
+            return
         if record.event_type == GUARDED_PURGE_EVENT:
             consume_guarded_tombstone(record, lambda key,digest,size: plugin.ctx.object_storage.tombstone_immutable(
                 key,expected_sha256=digest,expected_size=size))
+            return
+        from .reliable_batches import BATCH_EVENT,CLEANUP_EVENT,GAP_EVENT
+        if record.event_type==BATCH_EVENT:
+            log_ingest_service_v3(plugin).push_reliable_batch(record,inline_payloads=inline_receipt_payloads)
+            return
+        if record.event_type==GAP_EVENT:
+            result=plugin.ctx.business_logs.execution_commit_gap(outbox_id=record.id)
+            if result.get("status") not in ("accepted","duplicate","staged"):
+                raise RuntimeError("可靠日志缺口尚未持久化")
+            return
+        if record.event_type==CLEANUP_EVENT:
+            cleanup_reliable_output_batches_handler_v3(plugin,{"cursor_id":str(record.payload["cursor_id"]),
+                "job_id":str(record.aggregate_id),"project_id":str(record.project_id)})
             return
         if record.event_type == LOG_FRAME_EVENT:
             receipt_id = str(record.payload['receipt_id'])
@@ -268,6 +287,12 @@ def outbox_publisher_service_v3(
             # 构建终态的兜底推送：worker 内正常路径已推过一次，这里覆盖
             # worker 崩溃 / 构建记录被新的缓存维度取代等异常路径。
             _push_wheelhouse_terminal_event(plugin, record)
+        if record.event_type in WHEELHOUSE_EVENT_TYPES or record.event_type == 'training.env.wheelhouse.requested':
+            from .view_realtime_stream import publish_outbox_view_updates
+            publish_outbox_view_updates(
+                record.event_type, record.payload, project_id=str(record.project_id or ""),
+                aggregate_id=str(record.aggregate_id or ""),
+            )
             return
         if record.event_type == 'training.archive.pending':
             from .archival_v3 import enqueue_archive_on_settled
@@ -373,6 +398,17 @@ def outbox_publisher_service_v3(
     )
 
 
+def cleanup_reliable_output_batches_handler_v3(plugin, payload):
+    from .reliable_batches import cleanup_batch_receipts
+    if type(payload) is not dict or set(payload)!={"cursor_id","job_id","project_id"}:
+        raise ValueError("invalid reliable output batch cleanup")
+    result=cleanup_batch_receipts(plugin.ctx.data,**payload)
+    if result["remaining"]:
+        plugin.host_enqueue_task("default","training_core.cleanup_reliable_output_batches",payload,
+            idempotency_key=f"reliable-batch-cleanup:{payload['cursor_id']}:{result['remaining']}")
+    return result
+
+
 def publish_outbox_events_handler_v3(plugin: object, value: object) -> dict[str, int]:
     payload = _payload(value, allowed=frozenset({"event_id", "max_attempts"}))
     max_attempts_value = payload.get("max_attempts", 5)
@@ -457,6 +493,28 @@ def tensorboard_ingest_service_v3(plugin: object) -> TensorBoardIngestV3Service:
     )
 
 
+def _tensorboard_object_keys(plugin, prefix: str) -> tuple[str, ...]:
+    keys: list[str] = []
+    cursor = None
+    while len(keys) <= MAX_EVENT_FILES:
+        limit = min(1000, MAX_EVENT_FILES + 1 - len(keys))
+        page = plugin.host_storage_list_page(prefix, cursor=cursor, limit=limit)
+        rows = page["items"]
+        if len(rows) > limit:
+            raise RuntimeError("TensorBoard 对象列表超过分页限制")
+        for row in rows:
+            key = row.get("key") if isinstance(row, Mapping) else row.key
+            if type(key) is not str or (keys and key <= keys[-1]):
+                raise RuntimeError("TensorBoard 对象列表顺序无效")
+            keys.append(key)
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return tuple(keys)
+        if not rows or cursor != keys[-1]:
+            raise RuntimeError("TensorBoard 对象分页游标无效")
+    return tuple(keys)
+
+
 def tensorboard_session_prepare_handler_v3(
     plugin: object,
     value: object,
@@ -494,7 +552,7 @@ def tensorboard_session_prepare_handler_v3(
         plugin.ctx.data,
         TensorBoardPrepareDependencies(
             now=system_now,
-            storage_list=lambda prefix: tuple(plugin.host_storage_list(prefix) or ()),
+            storage_list=lambda prefix: _tensorboard_object_keys(plugin, prefix),
             storage_read=lambda key, limit: bytes(
                 plugin.host_storage_read(key, max_bytes=limit) or b"",
             ),
@@ -716,7 +774,7 @@ def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
         offset: int,
         content: bytes,
         sequence: int,
-        *, preparation: bool = False,
+        *, preparation: bool = False, exec_handle_id: str | None = None, execution_seq: int | None = None, gap_size: int | None = None,
     ) -> None:
         for destination in (stream, 'all'):
             plugin.host_push_realtime_event(
@@ -727,6 +785,9 @@ def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
                     "stream": stream,
                     "offset": offset,
                     "seq": sequence,
+                    **({"exec_handle_id": exec_handle_id} if exec_handle_id else {}),
+                    **({"execution_seq": execution_seq} if type(execution_seq) is int else {}),
+                    **({"record_type":"gap","gap_size":gap_size} if type(gap_size) is int and gap_size>0 else {}),
                     "text": content.decode("utf-8", errors="replace"),
                     "preparation": preparation,
                     "preparation_kind": ("installer" if 20_000_000 <= offset < 90_000_000 else "stage") if preparation else None,
@@ -774,6 +835,22 @@ def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
                 key,expected_sha256=digest,expected_size=size),
             immutable_read_many=lambda specs, timeout: plugin.ctx.object_storage.read_immutable_many(
                 specs, timeout_seconds=timeout),
+            enqueue_metric_reconcile=lambda cursor_id: plugin.host_enqueue_task(
+                "default","training_core.reliable_metric_reconcile",{"cursor_id":cursor_id},
+                coalesce_key=f"reliable-metric:{cursor_id}"),
+            business_commit_batch=lambda batch_id,bodies: plugin.ctx.business_logs.execution_commit_batch(batch_id=batch_id,bodies=bodies),
+            business_commit_platform=lambda intent_id,body: plugin.ctx.business_logs.execution_commit_platform(intent_id=intent_id,body=body),
+            business_commit_frame=lambda receipt_id,_reference,body: plugin.ctx.business_logs.execution_commit_frame(
+                receipt_id=receipt_id,body=body),
+            business_export_fence=lambda job_id: plugin.ctx.business_logs.execution_export_fence(job_id=job_id),
+            business_read_export_range=lambda job_id,handle,start,end,stream: plugin.ctx.business_logs.execution_read_export_range(
+                job_id=job_id,execution_id=handle,start=start,end=end,stream=stream),
+            business_read_history=lambda job_id,handle,stream,limit,max_bytes: plugin.ctx.business_logs.execution_read_history(
+                job_id=job_id,execution_id=handle,stream=stream,limit=limit,max_bytes=max_bytes),
+            business_read_frame=lambda job_id,reference: plugin.ctx.business_logs.execution_read_frame(
+                job_id=job_id,reference=reference),
+            push_reliable_log=lambda job,owner,stream,offset,data,sequence,handle,execution_seq,gap_size=None: push_log(
+                job,owner,stream,offset,data,sequence,exec_handle_id=handle,execution_seq=execution_seq,gap_size=gap_size),
             publish_reliable_event=lambda event_id: outbox_publisher_service_v3(plugin).publish_event(event_id),
             publish_reliable_event_inline=lambda event_id, inline_payloads: outbox_publisher_service_v3(
                 plugin, inline_receipt_payloads=inline_payloads,

@@ -1,6 +1,6 @@
 # Run 列表读取契约
 
-`GET /api/plugins/training-core/experiments/{experiment_id}/tracking-context` 使用 `tracking.read` 与项目成员校验，只返回 `id`、`project_id`、`name`。它为 Tracking 页面提供最小实验上下文，不授予实验详情读取权限，不返回仓库、描述或创建者信息。查询参数和非空字段请求体均拒绝；成功读取记录 `training.tracking.context.read` 审计。
+`GET /api/plugins/training-core/experiments/{experiment_id}/tracking-context` 使用 `tracking.read` 与项目成员校验，只返回 `id`、`project_id`、`name`。它为 Tracking 页面提供最小实验上下文，不授予实验详情读取权限，不返回仓库、描述或创建者信息。查询参数和非空字段请求体均拒绝；成功读取最小展示上下文不写操作审计。
 
 `GET /api/plugins/training-core/projects/{project_id}/runs/search` 使用现有 `tracking.read` 权限，同时校验最终用户的项目成员身份。普通读取者不能查询其他项目；展示关联也限定在同一项目内。
 

@@ -75,7 +75,7 @@ function effectiveStyle(s: Rendition): LogStyle | undefined {
 
 export type TerminalToken =
   | { kind: 'text'; text: string; style?: LogStyle }
-  | { kind: 'cr' | 'lf' }
+  | { kind: 'cr' | 'lf' | 'backspace' }
   | { kind: 'erase'; mode: 0 | 1 | 2 }
 
 // State lives per output stream, survives history/SSE chunk boundaries, and is
@@ -107,6 +107,7 @@ export function parseTerminal(text: string, state: TerminalState, emit?: (token:
         else if (n === 0x9b) { flush(); state.mode = 'csi'; state.params = '' }
         else if ([0x90,0x98,0x9d,0x9e,0x9f].includes(n)) { flush(); controlString(n === 0x9d) }
         else if (c === '\r' || c === '\n') { flush(); emit?.({ kind: c === '\r' ? 'cr' : 'lf' }) }
+        else if (c === '\b') { flush(); emit?.({ kind: 'backspace' }) }
         else if (c === '\t' || (n >= 0x20 && !(n >= 0x7f && n <= 0x9f) && !(n >= 0x202a && n <= 0x202e) && !(n >= 0x2066 && n <= 0x2069))) {
           if (emit) { if (!run) runStyle = effectiveStyle(state.style); run += c }
         }

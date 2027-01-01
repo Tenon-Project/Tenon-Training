@@ -140,16 +140,20 @@ def _cached(plugin, repository_id: str, suffix: str) -> object:
         return None
 
 
-def _store_cache(plugin, repository_id: str, suffix: str, value: object) -> None:
+def _store_cache(plugin, repository_id: str, suffix: str, value: object, *, ttl_seconds: int | None = None) -> None:
     """写入缓存；缓存故障不影响主流程。"""
     try:
         plugin.ctx.cache.namespace(REFS_CACHE_NAMESPACE).set(
             key=_cache_key(repository_id, suffix),
             value=value,
-            ttl_seconds=REFS_CACHE_TTL_SECONDS,
+            ttl_seconds=int(ttl_seconds or REFS_CACHE_TTL_SECONDS),
         )
     except Exception:
         return
+
+
+_IMMUTABLE_COMMIT_CACHE_TTL_SECONDS = 600
+_MUTABLE_REF_CACHE_TTL_SECONDS = 30
 
 
 def list_branches(
@@ -160,7 +164,7 @@ def list_branches(
     page: object = None,
     limit: object = None,
 ) -> dict[str, object]:
-    """列出仓库分支。"""
+    """列出仓库分支（短 TTL 缓存挡掉 Tab 来回切换的重复远端调用）。"""
     project_id = _canonical_uuid(project_id, 'project_id')
     repository_id = _canonical_uuid(repository_id, 'repository_id')
     delivery._project_or_404(project_id)
@@ -169,6 +173,10 @@ def list_branches(
     external_id = _remote_repository_id(row)
     normalized_page, normalized_limit = page_number(page), page_size(limit)
     plugin = _get_plugin()
+    suffix = f'branches:{normalized_page}:{normalized_limit}'
+    cached = _cached(plugin, repository_id, suffix)
+    if isinstance(cached, dict):
+        return cached
     result = _call_provider('repository.branches', {
         'actor': {'user_id': get_actor_user_id(default=0)},
         'project_id': project_id,
@@ -177,6 +185,7 @@ def list_branches(
         'limit': normalized_limit,
     })
     response = _parse_branches(result, default_branch=str(row.default_branch or 'main'))
+    _store_cache(plugin, repository_id, suffix, response, ttl_seconds=_MUTABLE_REF_CACHE_TTL_SECONDS)
     return response
 
 
@@ -189,7 +198,7 @@ def list_commits(
     page: object = None,
     limit: object = None,
 ) -> dict[str, object]:
-    """列出指定引用上的提交历史。"""
+    """列出指定引用上的提交历史（短 TTL 缓存，按 project_id 隔离作者信息）。"""
     project_id = _canonical_uuid(project_id, 'project_id')
     repository_id = _canonical_uuid(repository_id, 'repository_id')
     delivery._project_or_404(project_id)
@@ -199,7 +208,10 @@ def list_commits(
     selected_ref = ref_name(ref, default=str(row.default_branch or 'main'))
     normalized_page, normalized_limit = page_number(page), page_size(limit)
     plugin = _get_plugin()
-    suffix = f'commits:{selected_ref}:{normalized_page}:{normalized_limit}'
+    suffix = f'commits:{project_id}:{selected_ref}:{normalized_page}:{normalized_limit}'
+    cached = _cached(plugin, repository_id, suffix)
+    if isinstance(cached, dict):
+        return cached
     result = _call_provider('repository.commits', {
         'actor': {'user_id': get_actor_user_id(default=0)},
         'project_id': project_id,
@@ -209,6 +221,7 @@ def list_commits(
         'limit': normalized_limit,
     })
     response = _parse_commits(result, selected_ref, project_id=project_id, plugin=plugin)
+    _store_cache(plugin, repository_id, suffix, response, ttl_seconds=_MUTABLE_REF_CACHE_TTL_SECONDS)
     return response
 
 
@@ -242,7 +255,7 @@ def browse_tree(
         'path': normalized_path,
     })
     response = _parse_tree(result, sha, normalized_path)
-    _store_cache(plugin, repository_id, suffix, response)
+    _store_cache(plugin, repository_id, suffix, response, ttl_seconds=_IMMUTABLE_COMMIT_CACHE_TTL_SECONDS)
     return response
 
 
@@ -322,7 +335,7 @@ def read_file(
         'path': normalized_path,
     })
     response = _parse_file(result, sha, normalized_path)
-    _store_cache(plugin, repository_id, suffix, response)
+    _store_cache(plugin, repository_id, suffix, response, ttl_seconds=_IMMUTABLE_COMMIT_CACHE_TTL_SECONDS)
     return response
 
 
@@ -367,7 +380,11 @@ def _parse_commits(result: object, ref: str, *, project_id: str | None = None, p
         }
         if candidate_ids:
             access = ProjectAccessRepository(plugin.ctx.data)
-            allowed_ids = [uid for uid in candidate_ids if access.is_member(project_id, user_id=uid)]
+            batch_fn = getattr(access, 'member_ids', None)
+            if callable(batch_fn):
+                allowed_ids = sorted(batch_fn(project_id, tuple(sorted(candidate_ids))))
+            else:
+                allowed_ids = [uid for uid in candidate_ids if access.is_member(project_id, user_id=uid)]
             identities = commit_author_summary_map(allowed_ids)
     for item in result['list']:
         if not isinstance(item, dict):

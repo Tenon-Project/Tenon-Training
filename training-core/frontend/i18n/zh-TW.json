@@ -1,5 +1,14 @@
 {
   "training_core": {
+    "storageLabel": "儲存空間（GiB）",
+    "storageHint": "預設 20 GiB（不含資料集）",
+    "storageInvalid": "請輸入 1 到 1048576 之間的整數",
+    "poolCpu": "僅 CPU 算力",
+    "poolPure": "純 CPU",
+    "poolConflict": "架構不相容",
+    "poolTaken": "已分配",
+    "poolMemory": "記憶體",
+    "poolStorage": "儲存空間",
     "personalQuota": {
       "title": "個人額度",
       "period": "本月 GPU·小時用量",
@@ -45,7 +54,7 @@
       "refresh": "重新整理程式碼快照",
       "upload": "上傳程式碼壓縮檔",
       "readyCount": "已驗證 {count} 個程式碼快照",
-      "archive": "選擇 .tar.gz、.tgz 或 .zip 檔案（最大 10 GiB）",
+      "archive": "選擇 .tar.gz、.tgz 或 .zip 檔案（最大 4 GiB）",
       "startUpload": "上傳並驗證",
       "cancel": "取消等待",
       "uploadInProgress": "正在上傳或驗證程式碼，請稍候",
@@ -56,7 +65,7 @@
       "failed": "驗證失敗",
       "verifying": "待驗證",
       "cancelled": "已取消等待，伺服器將保留已完成的快照，可重新整理查看。",
-      "invalidArchive": "請選擇非空 .tar.gz、.tgz 或 .zip 檔案，最大 10 GiB。",
+      "invalidArchive": "請選擇非空 .tar.gz、.tgz 或 .zip 檔案，最大 4 GiB。",
       "preparing": "正在申請上傳位址…",
       "uploading": "正在上傳程式碼壓縮檔…",
       "checking": "上傳完成，正在驗證並產生不可變快照…",
@@ -161,6 +170,11 @@
       "fallback": "未知使用者"
     },
     "log": {
+      "gapBytes": "[未收集 {count} 位元組日誌]",
+      "captureGap": "部分訓練日誌未能收集",
+      "attemptLabel": "執行 #{attempt}",
+      "executionScope": "執行記錄",
+      "allExecutions": "全部執行記錄",
       "preparation": {
         "prefix": "環境準備",
         "invalid": "無法辨識的準備日誌",
@@ -2343,6 +2357,7 @@
         "filteredCount": "{visible}/{total} 個",
         "search": "搜尋任務",
         "searchPlaceholder": "入口、狀態或提交人",
+        "contactSearchFailed": "電子郵件搜尋失敗，請重試",
         "fallbackName": "未命名訓練任務",
         "empty": "還沒有訓練任務",
         "headers": {
@@ -3085,7 +3100,8 @@
         "available": "可用",
         "building": "構建中",
         "failed": "構建失敗",
-        "notBuilt": "未構建"
+        "notBuilt": "未構建",
+        "otherVersions": "{count} 個版本 · {status}"
       },
       "filters": {
         "searchLabel": "搜尋環境預設",
@@ -3632,6 +3648,10 @@
         "resetFilters": "重置"
       },
       "filters": {
+        "allProjects": "全部專案",
+        "allStatus": "全部狀態",
+        "allLevel": "全部級別",
+        "allType": "全部類型",
         "project": "專案",
         "status": "狀態",
         "level": "級別",
@@ -3669,6 +3689,7 @@
         "filtered": "沒有匹配當前篩選條件的告警。"
       },
       "detail": {
+        "job": "訓練任務",
         "aria": "告警詳情",
         "emptyTitle": "選擇一條告警檢視詳情",
         "emptyDescription": "選擇告警以檢視狀態與時間詳情。",
@@ -3728,7 +3749,7 @@
     },
     "gpuPools": {
       "eyebrow": "訓練資源",
-      "title": "GPU 資源池",
+      "title": "資源池",
       "empty": "暫無資源池",
       "summary": {
         "active": "活躍 {count}",
@@ -3779,7 +3800,7 @@
         "name": "名稱",
         "description": "描述",
         "enabled": "啟用排程",
-        "homogeneousRule": "同一資源池只能包含同一 GPU 廠商、架構、代際和 SDK family 的成員，儲存時會由排程器校驗。",
+        "homogeneousRule": "池內節點的 CPU 架構必須一致。顯示卡的運算後端、廠商、架構、世代和 SDK 系列也必須一致。",
         "nodeMembers": "整機成員",
         "nodeHint": "搜尋節點 UUID，回車可新增新節點",
         "deviceMembers": "指定 GPU 成員",
@@ -3789,7 +3810,7 @@
         "title": "活躍分配：{pool}"
       },
       "messages": {
-        "memberRequired": "至少新增一臺整機或一張指定 GPU",
+        "memberRequired": "請至少選擇一個節點或一張顯示卡",
         "saved": "資源池已儲存",
         "deleted": "資源池已刪除",
         "adminRequired": "需要排程管理員許可權",
@@ -3797,7 +3818,7 @@
         "stateUpdated": "狀態已更新，影響 {count} 張 GPU"
       },
       "confirm": {
-        "delete": "刪除 GPU 資源池 \"{name}\"？"
+        "delete": "刪除資源池 \"{name}\"？"
       }
     },
     "runList": {
@@ -5994,11 +6015,11 @@
       "requestFailed": "操作失敗，請稍後重試"
     },
     "gpuPools": {
-      "eyebrow": "GPU 資源池",
-      "title": "GPU 資源池",
+      "eyebrow": "資源池",
+      "title": "資源池",
       "subtitle": "檢視節點 GPU 庫存與排程狀態",
-      "empty": "尚未配置 GPU 資源池",
-      "emptyDescription": "按整機節點或指定 GPU 劃分邏輯資源池，用於隔離排程與容量統計。",
+      "empty": "尚未配置資源池",
+      "emptyDescription": "可按整機、僅 CPU 算力或指定 GPU 劃分資源池。",
       "sectionTitle": "資源池列表",
       "poolCount": "{count} 個資源池",
       "actions": {
@@ -6022,10 +6043,10 @@
         "createPoolFromSelection": "新建資源池",
         "maintenance": "批次維護狀態",
         "clearSelection": "取消選擇",
-        "selectTargetPool": "選擇目標 GPU 資源池",
+        "selectTargetPool": "選擇目標資源池",
         "noGpuSelected": "所選節點均無 GPU，無法變更 GPU 狀態",
-        "addedToPool": "已將 {count} 臺 GPU 節點加入資源池“{pool}”",
-        "addedToPoolWithSkipped": "已將 {count} 臺 GPU 節點加入資源池“{pool}”，已略過 {skipped} 臺已分配節點",
+        "addedToPool": "已將 {count} 臺節點加入資源池“{pool}”",
+        "addedToPoolWithSkipped": "已將 {count} 臺節點加入資源池“{pool}”，已略過 {skipped} 臺已分配節點",
         "alreadyAssigned": "所選節點已有 GPU 分配至其他資源池，不能重複加入",
         "skippedAssigned": "已自動略過 {count} 臺已分配至其他資源池的節點",
         "removedFromPool": "已從資源池“{pool}”移出 {count} 臺節點",
@@ -6093,8 +6114,8 @@
         "onlineNodes": "線上 {count}"
       },
       "editor": {
-        "createTitle": "新建 GPU 資源池",
-        "editTitle": "編輯 GPU 資源池",
+        "createTitle": "新建資源池",
+        "editTitle": "編輯資源池",
         "basicInfo": "基本資訊",
         "memberSelection": "排程成員",
         "slug": "資源池標識",
@@ -6106,11 +6127,11 @@
         "catalogUnavailable": "暫無可配置節點",
         "nodeMembers": "整機成員",
         "deviceMembers": "指定 GPU 成員",
-        "selectedSummary": "已選 {nodes} 臺整機、{devices} 張指定 GPU",
+        "selectedSummary": "已選 {nodes} 個節點、{devices} 張指定 GPU",
         "selectAllOnline": "全選線上 GPU 節點",
         "clearNodes": "清空整機",
         "duplicate": "此識別碼已被使用",
-        "whole": "選擇整台節點（包含所有 GPU）",
+        "whole": "節點成員",
         "individual": "單獨選擇 GPU",
         "addByModel": "{model} · {count} 張",
         "assignedToPool": "已分配至 {pools}"
@@ -6132,10 +6153,10 @@
       "messages": {
         "adminRequired": "需要排程管理員許可權",
         "nameAndSlugRequired": "請填寫資源池名稱和標識",
-        "memberRequired": "至少新增一臺整機或一張指定 GPU",
-        "saved": "GPU 資源池已儲存",
-        "deleted": "GPU 資源池已刪除",
-        "loadFailed": "無法載入 GPU 節點庫存，請稍後重試。",
+        "memberRequired": "請至少選擇一個節點或一張顯示卡",
+        "saved": "資源池已儲存",
+        "deleted": "資源池已刪除",
+        "loadFailed": "無法載入 節點庫存，請稍後重試。",
         "managementLoadFailed": "資源池維護資料暫時不可用。",
         "allocationsLoadFailed": "無法載入活躍分配，請重試。",
         "retry": "重試",
@@ -6151,10 +6172,10 @@
           "schedulable": "可排程節點"
         },
         "lastSync": "最近同步：{time}",
-        "title": "GPU 節點庫存",
+        "title": "節點庫存",
         "subtitle": "實時彙總節點 GPU 與分配狀態",
         "badge": "{count} 個節點",
-        "loading": "正在讀取 GPU 節點庫存…",
+        "loading": "正在讀取 節點庫存…",
         "quickFilters": {
           "all": "全部節點",
           "withGpu": "僅含 GPU",
@@ -6165,7 +6186,7 @@
           "aria": "GPU 庫存篩選",
           "title": "節點庫存",
           "count": "顯示 {shown} / {total} 個節點",
-          "search": "搜尋節點、型號或 GPU 資源池",
+          "search": "搜尋節點、型號或資源池",
           "status": "節點狀態",
           "allStatuses": "全部狀態",
           "vendor": "廠商",
@@ -6176,8 +6197,8 @@
           "allSchedulability": "全部排程狀態",
           "schedulable": "可排程",
           "unschedulable": "不可排程",
-          "resourcePool": "GPU 資源池",
-          "allResourcePools": "全部 GPU 資源池",
+          "resourcePool": "資源池",
+          "allResourcePools": "全部資源池",
           "open": "篩選",
           "dialogTitle": "篩選 GPU 節點",
           "apply": "應用篩選"
@@ -6191,7 +6212,7 @@
           "memory": "單卡視訊記憶體",
           "capacity": "空閒 / 總數",
           "schedulability": "排程狀態",
-          "resourcePool": "GPU 資源池",
+          "resourcePool": "資源池",
           "heartbeat": "最新心跳"
         },
         "actions": {
@@ -6202,7 +6223,7 @@
         "labels": {
           "physicalNode": "物理節點",
           "noHeartbeat": "心跳時間未知",
-          "unassignedPool": "未繫結 GPU 資源池",
+          "unassignedPool": "未繫結資源池",
           "unassignedShort": "未分配",
           "noGpuShort": "無 GPU",
           "idle": "空閒"
@@ -6221,7 +6242,7 @@
           "unknown": "暫無法確認節點排程狀態，請稍後重新整理重試。"
         },
         "empty": {
-          "title": "暫無 GPU 節點庫存",
+          "title": "暫無 節點庫存",
           "description": "節點上線並上報 GPU 後顯示",
           "noMatchTitle": "沒有匹配的節點",
           "noMatchDescription": "請調整搜尋詞或狀態篩選。"
@@ -6240,7 +6261,7 @@
         "description": "選擇節點或 GPU 組建排程資源池"
       },
       "confirm": {
-        "delete": "刪除 GPU 資源池“{name}”？",
+        "delete": "刪除資源池“{name}”？",
         "deviceStateTitle": "確認裝置維護狀態",
         "deviceState": "將 {target} 設為“{state}”？這會立即影響其排程狀態。"
       }

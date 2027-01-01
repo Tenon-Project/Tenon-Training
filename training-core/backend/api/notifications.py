@@ -115,13 +115,25 @@ def delete_webhook(request: HttpRequest, project_id, webhook_id) -> JsonResponse
         return H.from_exception(exc)
 
 
-def list_alerts(request: HttpRequest, project_id) -> JsonResponse:
+def list_alert_projects(request: HttpRequest) -> JsonResponse:
+    """列出当前身份可见的告警项目选项。"""
+    try:
+        actor = H.require_actor(request)
+        _assert_single_value_query_params(request, allowed={'page', 'pageSize'})
+        page, page_size = H.parse_pagination(request, default_page_size=50, max_page_size=200)
+        rows, total = notification_service.list_alert_projects(actor, page=page, page_size=page_size)
+        return H.paginated_response(rows, total=total, page=page, page_size=page_size)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def list_alerts(request: HttpRequest, project_id=None) -> JsonResponse:
     """分页列出项目告警，支持状态、类型、级别与关键词过滤。"""
     try:
         actor = H.require_actor(request)
         _assert_single_value_query_params(
             request,
-            allowed={'status', 'alert_type', 'level', 'q', 'page', 'pageSize'},
+            allowed={'status', 'alert_type', 'level', 'q', 'page', 'pageSize'} | ({'project_ids'} if project_id is None else set()),
         )
         status = (request.GET.get('status') or '').strip() or None
         alert_type = (request.GET.get('alert_type') or '').strip() or None
@@ -138,7 +150,9 @@ def list_alerts(request: HttpRequest, project_id) -> JsonResponse:
         page, page_size = H.parse_pagination(request, default_page_size=50, max_page_size=200)
         result = notification_service.list_alerts(
             actor,
-            str(project_id),
+            str(project_id) if project_id is not None else None,
+            project_ids=_parse_alert_projects(request) if project_id is None else None,
+            include_job_link=H.has_permission(request, "plugin.training-core.job.read") or actor.is_superuser,
             status=status,
             alert_type=alert_type,
             level=level,
@@ -155,14 +169,30 @@ def list_alerts(request: HttpRequest, project_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
-def summarize_alerts(request: HttpRequest, project_id) -> JsonResponse:
+def summarize_alerts(request: HttpRequest, project_id=None) -> JsonResponse:
     """汇总项目告警的数量与分布。"""
     try:
         actor = H.require_actor(request)
-        _assert_single_value_query_params(request, allowed=set())
-        return H.json_response(notification_service.summarize_alerts(actor, str(project_id)))
+        _assert_single_value_query_params(request, allowed={'project_ids'} if project_id is None else set())
+        return H.json_response(notification_service.summarize_alerts(actor, str(project_id) if project_id is not None else None,
+            project_ids=_parse_alert_projects(request) if project_id is None else None))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
+
+
+def _parse_alert_projects(request: HttpRequest):
+    """读取 CSV 项目 UUID，空值与非法值不能退化为全部项目。"""
+    import uuid
+    raw = request.GET.get('project_ids')
+    if raw is None:
+        return None
+    values = raw.split(',')
+    if len(values) > 200:
+        raise ValidationError('最多筛选 200 个项目')
+    try:
+        return tuple(dict.fromkeys(str(uuid.UUID(value.strip())) for value in values))
+    except ValueError as exc:
+        raise ValidationError('project_ids 必须为 UUID 列表') from exc
 
 
 def _assert_single_value_query_params(request: HttpRequest, *, allowed: set[str]) -> None:

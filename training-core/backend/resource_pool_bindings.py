@@ -10,6 +10,8 @@ class ResourcePoolBinding:
 
     slug: str
     name: str
+    cpu_architecture: str = ""
+    has_gpu_members: bool = True
 
 
 def normalize_pool_slug(value: object) -> str:
@@ -21,13 +23,11 @@ def normalize_pool_slug(value: object) -> str:
 
 
 def normalize_pool_slugs(value: object) -> tuple[str, ...]:
-    """校验资源池标识数组：有限数量、逐项合法、去重后按字典序返回。"""
+    """校验资源池标识数组：有限数量、逐项合法、按首次出现顺序去重。"""
     if not isinstance(value, (list, tuple)) or len(value) > MAX_PROJECT_RESOURCE_POOLS:
         raise ValueError('项目资源池必须是有限的标识数组')
     slugs = tuple(normalize_pool_slug(item) for item in value)
-    if len(set(slugs)) != len(slugs):
-        raise ValueError('项目资源池标识重复')
-    return tuple(sorted(slugs))
+    return tuple(dict.fromkeys(slugs))
 
 
 def stored_pool_bindings(raw: object, legacy_slug: str = '', legacy_name: str = '') -> tuple[ResourcePoolBinding, ...]:
@@ -41,11 +41,13 @@ def stored_pool_bindings(raw: object, legacy_slug: str = '', legacy_name: str = 
     if not isinstance(raw, (list, tuple)):
         raise ValueError('项目资源池配置无效')
     slugs = normalize_pool_slugs([entry.get('slug') if isinstance(entry, dict) else None for entry in raw])
+    if len(slugs) != len(raw):
+        raise ValueError('项目资源池快照重复')
     by_slug = {}
     for entry in raw:
-        if set(entry) != {'slug', 'name'} or not isinstance(entry['name'], str) or not entry['name'].strip() or len(entry['name']) > 128:
+        if set(entry) - {'cpu_architecture', 'has_gpu_members'} != {'slug', 'name'} or type(entry.get('has_gpu_members', True)) is not bool or type(entry.get('cpu_architecture', '')) is not str or not isinstance(entry['name'], str) or not entry['name'].strip() or len(entry['name']) > 128:
             raise ValueError('项目资源池快照无效')
-        by_slug[entry['slug']] = ResourcePoolBinding(entry['slug'], entry['name'])
+        by_slug[entry['slug']] = ResourcePoolBinding(entry['slug'], entry['name'], entry.get('cpu_architecture', ''), entry.get('has_gpu_members', True))
     # A stale writer changing the legacy column cannot broaden a multi-pool
     # scope; mismatched data fails closed instead of silently choosing a pool.
     if slugs and legacy_slug != slugs[0]:
@@ -58,6 +60,8 @@ def scoped_pool_slugs(explicit: object = None, legacy_slug: object = '') -> tupl
     if explicit is None:
         return () if not legacy_slug else (normalize_pool_slug(legacy_slug),)
     slugs = normalize_pool_slugs(explicit)
+    if len(slugs) != len(explicit):
+        raise ValueError("项目资源池标识重复")
     if legacy_slug and (not slugs or normalize_pool_slug(legacy_slug) != slugs[0]):
         raise ValueError('项目资源池配置版本不一致')
     return slugs

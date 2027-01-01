@@ -183,6 +183,12 @@ def _r_projects_get(request, *a, **kw):
     from .api.projects import get_project
     return get_project(request, *a, **kw)
 
+@route(path="projects/<uuid:project_id>", methods=["PATCH"], required_permission="plugin.training-core.project.admin")
+def _r_project_pools_patch(request, *a, **kw):
+    from .api.projects import patch_project_pools
+    return patch_project_pools(request, *a, **kw)
+
+
 @route(path="projects/<uuid:project_id>/update", methods=["POST"], required_permission="plugin.training-core.project.write")
 def _r_projects_update(request, *a, **kw):
     """路由转发：POST projects/<id>/update 更新项目元信息。"""
@@ -309,6 +315,27 @@ def _r_notif_wh_delete(request, *a, **kw):
     """路由转发：POST notifications/webhooks/<id>/delete 删除 Webhook。"""
     from .api.notifications import delete_webhook
     return delete_webhook(request, *a, **kw)
+
+@route(path="alerts/projects", methods=["GET"], required_permission="plugin.training-core.project.read")
+def _r_alerts_projects(request, *a, **kw):
+    """返回可访问告警项目选项。"""
+    from .api.notifications import list_alert_projects
+    return list_alert_projects(request, *a, **kw)
+
+
+@route(path="alerts", methods=["GET"], required_permission="plugin.training-core.project.read")
+def _r_alerts_all(request, *a, **kw):
+    """分页列出可访问项目的告警。"""
+    from .api.notifications import list_alerts
+    return list_alerts(request, *a, **kw)
+
+
+@route(path="alerts/summary", methods=["GET"], required_permission="plugin.training-core.project.read")
+def _r_alerts_all_summary(request, *a, **kw):
+    """返回可访问项目的告警统计。"""
+    from .api.notifications import summarize_alerts
+    return summarize_alerts(request, *a, **kw)
+
 
 @route(path="projects/<uuid:project_id>/alerts", methods=["GET"], required_permission="plugin.training-core.project.read")
 def _r_alerts_list(request, *a, **kw):
@@ -958,13 +985,13 @@ def _r_managed_repository_retry(request, *args, **kwargs):
     from .api.managed_repositories import retry
     return retry(request, *args, **kwargs)
 
-@route(path="code-repositories/<uuid:repository_id>/branches", methods=["GET"], required_permission="plugin.training-core.project.read")
+@route(path="code-repositories/<uuid:repository_id>/branches", methods=["GET"], admission_class="heavy", required_permission="plugin.training-core.project.read")
 def _r_code_repository_branches(request, *a, **kw):
     """列出仓库分支。"""
     from .api.code_refs import list_repository_branches
     return list_repository_branches(request, *a, **kw)
 
-@route(path="code-repositories/<uuid:repository_id>/commits", methods=["GET"], required_permission="plugin.training-core.project.read")
+@route(path="code-repositories/<uuid:repository_id>/commits", methods=["GET"], admission_class="heavy", required_permission="plugin.training-core.project.read")
 def _r_code_repository_commits(request, *a, **kw):
     """列出仓库提交历史。"""
     from .api.code_refs import list_repository_commits
@@ -1097,7 +1124,7 @@ def _r_job_archive(request, *a, **kw):
     from .api.jobs import archive_job
     return archive_job(request, *a, **kw)
 
-@route(path="jobs/<uuid:job_id>/timeline", methods=["GET"], required_permission="plugin.training-core.job.read")
+@route(path="jobs/<uuid:job_id>/timeline", methods=["GET"], admission_class="heavy", required_permission="plugin.training-core.job.read")
 def _r_job_timeline(request, *a, **kw):
     """路由转发：GET jobs/<id>/timeline 返回任务事件时间线。"""
     from .api.jobs import get_job_timeline
@@ -1184,6 +1211,30 @@ def _r_job_log_history(request, *a, **kw):
     from .api.jobs import get_job_log_history
     return get_job_log_history(request, *a, **kw)
 
+@route(path="jobs/<uuid:job_id>/logs/context", methods=["GET"], required_permission="plugin.training-core.job.read")
+def _r_job_log_context(request, *a, **kw):
+    from .api.jobs import get_job_log_context
+    return get_job_log_context(request, *a, **kw)
+
+
+@route(path="jobs/<uuid:job_id>/logs/searches", methods=["POST"], required_permission="plugin.training-core.job.read")
+def _r_job_log_search_create(request, *a, **kw):
+    from .api.log_searches import create
+    return create(request, *a, **kw)
+
+
+@route(path="jobs/<uuid:job_id>/logs/searches/<str:search_id>/events", methods=["GET"], required_permission="plugin.training-core.job.read")
+def _r_job_log_search_events(request, *a, **kw):
+    from .api.log_searches import events
+    return events(request, *a, **kw)
+
+
+@route(path="jobs/<uuid:job_id>/logs/searches/<str:search_id>", methods=["DELETE"], required_permission="plugin.training-core.job.read")
+def _r_job_log_search_cancel(request, *a, **kw):
+    from .api.log_searches import cancel
+    return cancel(request, *a, **kw)
+
+
 @route(path="jobs/<uuid:job_id>/logs/export", methods=["GET"], required_permission="plugin.training-core.job.read")
 def _r_job_log_export(request, *a, **kw):
     """按顺序流式导出任务全量日志（有界字节上限与单块容错）。"""
@@ -1214,6 +1265,12 @@ def _r_job_list(request, *a, **kw):
     """路由转发：GET jobs 列出任务。"""
     from .api.jobs import list_jobs
     return list_jobs(request, *a, **kw)
+
+
+@route(path="experiments/<uuid:experiment_id>/jobs/submitter-email-search", methods=["POST"], required_permission="plugin.training-core.job.read")
+def _r_job_submitter_email_search(request, *a, **kw):
+    from .api.job_submitter_search import match_submitter_email
+    return match_submitter_email(request, *a, **kw)
 
 
 @route(path="projects/<uuid:project_id>/tracking/runs", methods=["GET"], required_permission="plugin.training-core.tracking.read")
@@ -1675,7 +1732,7 @@ def _r_hpo_trials_list(request, *a, **kw):
     return list_trials(request, *a, **kw)
 
 
-@route(path="jobs/<uuid:job_id>/artifacts", methods=["GET"], required_permission="plugin.training-core.artifact.read")
+@route(path="jobs/<uuid:job_id>/artifacts", methods=["GET"], admission_class="heavy", required_permission="plugin.training-core.artifact.read")
 def _r_art_list(request, *a, **kw):
     """路由转发：GET jobs/<jid>/artifacts 列出任务产物。"""
     from .api.artifacts import list_job_artifacts
@@ -2217,6 +2274,11 @@ class _M_TrainingReliableOutputCursor:
 class _M_TrainingReliableOutputReceipt:
     """注册 TrainingReliableOutputReceipt 数据模型（声明体为空，仅承载装饰器）。"""
 
+    pass
+
+
+@model(**DATABASE_MODELS_BY_NAME["TrainingReliableOutputBatchReceipt"])
+class _M_TrainingReliableOutputBatchReceipt:
     pass
 
 
@@ -2810,6 +2872,19 @@ def _pending_cancellation_reconcile(payload):
 
 
 @scheduler_job(
+    schedule={"interval_seconds": 30},
+    id="reliable-metric-reconciler",
+    task_type="training_core.reliable_metric_reconcile",
+    payload={},
+    single_instance=True,
+)
+def reconcile_reliable_metrics(payload):
+    """周期恢复已确认的训练指标进度。"""
+    from .services.reliable_metric_worker import reconcile_reliable_metrics as handle
+    return handle(payload)
+
+
+@scheduler_job(
     schedule={"interval_seconds": 60},
     id="outbox-publisher",
     task_type="training_core.publish_outbox_events",
@@ -3349,6 +3424,18 @@ def _api_runner_log_commit_frame(*args: object, **kwargs: object) -> dict[str, o
     """插件间 API：提交可靠日志帧。"""
     from .services.reliable_logs import api_commit_reliable_frame
     return api_commit_reliable_frame(*args, **kwargs)
+
+
+@plugin_api(name="training.logs.commit_batch")
+def _api_runner_log_commit_batch(*args: object, **kwargs: object) -> dict[str,object]:
+    from .services.reliable_logs import api_commit_reliable_batch
+    return api_commit_reliable_batch(*args,**kwargs)
+
+
+@plugin_api(name="training.logs.commit_gap")
+def _api_runner_log_commit_gap(*args: object, **kwargs: object) -> dict[str,object]:
+    from .services.reliable_logs import api_commit_reliable_gap
+    return api_commit_reliable_gap(*args,**kwargs)
 
 
 @plugin_api(name="training.logs.open_reliable_output")
@@ -4222,7 +4309,7 @@ def _fe_queue_view():
     """声明前端组件：调度队列页。"""
     pass
 
-@frontend_component(component_type="page", name="TrainingAlerts", entry="TrainingAlerts.vue", frontend_version="alerts-presentation-v2-card-surface", route="/plugins/training-core/alerts", menu_title="告警中心", menu_title_key="navigation.training.alerts", menu_icon="mdi-bell-alert", menu_order=72, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
+@frontend_component(component_type="page", name="TrainingAlerts", entry="TrainingAlerts.vue", frontend_version="alerts-multi-project-v3", route="/plugins/training-core/alerts", menu_title="告警中心", menu_title_key="navigation.training.alerts", menu_icon="mdi-bell-alert", menu_order=72, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
 def _fe_alerts():
     """声明前端组件：告警中心页。"""
     pass

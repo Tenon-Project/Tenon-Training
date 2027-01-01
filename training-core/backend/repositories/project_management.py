@@ -25,7 +25,7 @@ _PROJECT_FIELDS = (
     "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
     "pool_reserved_gpu_hours", "agent_auto_approve_threshold_gpu_hours", "archived",
     "over_committed", "default_image", "default_resource_pool_slug",
-    "default_resource_pool_name", "default_resource_pools_json", "created_by_id", "created_at", "updated_at",
+    "default_resource_pool_name", "default_resource_pools_json", "resource_pool_slugs", "created_by_id", "created_at", "updated_at",
     "version", "idempotency_key",
 )
 _PROJECT_CREATION_INTENT_FIELDS = ('idempotency_key', 'project_id', 'actor_user_id', 'fingerprint')
@@ -221,6 +221,15 @@ class ProjectRecord:
         fields = value.fields
         if set(fields) != set(_PROJECT_FIELDS) or fields["version"] != value.version:
             raise ValueError("Project Host 返回字段无效")
+        snapshots = fields.get("default_resource_pools_json")
+        slugs = fields.get("resource_pool_slugs")
+        if slugs:
+            if not isinstance(slugs, (list, tuple)) or not all(isinstance(slug, str) for slug in slugs):
+                raise ValueError("项目资源池标识无效")
+            if not snapshots:
+                snapshots = [{"slug": slug, "name": slug} for slug in slugs]
+            if list(slugs) != [row["slug"] for row in snapshots]:
+                raise ValueError("项目资源池快照与绑定不一致")
         threshold = fields["agent_auto_approve_threshold_gpu_hours"]
         return cls(
             str(value.key.id), str(fields["name"]), str(fields["slug"] or ""),
@@ -236,7 +245,7 @@ class ProjectRecord:
             str(fields["default_resource_pool_name"] or ""),
             int(fields["created_by_id"]),
             _time(fields["created_at"]), _time(fields["updated_at"]), value.version,
-            stored_pool_bindings(fields.get("default_resource_pools_json"), str(fields["default_resource_pool_slug"] or ""), str(fields["default_resource_pool_name"] or "")),
+            stored_pool_bindings(snapshots, str(fields["default_resource_pool_slug"] or ""), str(fields["default_resource_pool_name"] or "")),
         )
 
     def to_dto(self) -> ProjectDTO:
@@ -804,7 +813,8 @@ class ProjectManagementRepository:
             # same transaction as owned job deletion. Unknown capture blocks.
             versions = {str(value.key.id): purge_guarded_owned_job_objects(transaction,
                 project_id=project.id, job_id=str(value.key.id), state=value.fields['state'], version=value.version,
-                deleting_job_ids=frozenset(job_ids) if include_assets else frozenset())
+                deleting_job_ids=frozenset(job_ids) if include_assets else frozenset(),
+                deletion_scope={'type':'project','id':project.id,'approval_id':approval_id})
                 for value in job_values}
             assert_no_reliable_output(transaction, project_id=project.id)  # orphaned rows are not silently ignored
             if include_assets:

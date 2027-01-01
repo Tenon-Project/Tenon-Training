@@ -967,6 +967,7 @@ def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
         "request_id": str(uuid.uuid4()),
         "job_id": str(exec_state.get("job_id") or ""),
         "pid": _pid_value(str(exec_state.get("process_id") or "")),
+        **({"handle_id":exec_handle_id} if exec_state.get("reliable_output") is True else {}),
     }
     try:
         probe = _dispatch_and_wait(deps, actor, str(exec_state["node_uuid"]), NODE_VENV_PROBE, payload)

@@ -52,7 +52,7 @@ def test_v3_host_adapter_resolves_authoritative_job_runner_and_envelope(compute)
         get_inventory_nodes=lambda: (
             SimpleNamespace(
                 node_id="node-a", status="online", cpu_model="Example CPU", architecture="x86_64",
-                cpu_count=16, memory_bytes=64 * 1024**3,
+                cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3,
             ),
         ),
         host_resolve_runner=lambda kind: (
@@ -143,8 +143,8 @@ def test_v3_host_adapter_limits_online_nodes_to_project_resource_pool(monkeypatc
     payload["default_resource_pool_slug"] = "project-pool"
     plugin = SimpleNamespace(
         get_inventory_nodes=lambda: (
-            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
-            SimpleNamespace(node_id="node-outside", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
+            SimpleNamespace(node_id="node-outside", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
         ),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
@@ -188,12 +188,12 @@ def test_v3_host_adapter_unions_only_bound_enabled_device_pools(monkeypatch) -> 
         }[pool_id],
     )
     payload = _job_payload()
-    payload["default_resource_pool_slug"] = "p4"
+    payload["default_resource_pool_slug"] = "v100"
     payload["default_resource_pool_slugs"] = ["v100", "retired", "p4"]
     adapter = SchedulerHostAdapterV3(
         SimpleNamespace(get_inventory_nodes=lambda: (
-            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
-            SimpleNamespace(node_id="node-z", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
+            SimpleNamespace(node_id="node-z", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
         )),
         repository,
         call_training_core=lambda api_name, **_kwargs: (
@@ -232,7 +232,7 @@ def test_v3_host_adapter_waits_when_project_resource_pool_has_no_online_node(mon
     adapter = SchedulerHostAdapterV3(
         SimpleNamespace(
             get_inventory_nodes=lambda: (
-                SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+                SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
             ),
         ),
         repository,
@@ -254,7 +254,7 @@ def test_v3_host_adapter_rejects_blank_gpu_vendor() -> None:
     payload = _job_payload()
     payload["gpu_request_json"]["vendor"] = ""
     plugin = SimpleNamespace(
-        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),),
+        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
     adapter = SchedulerHostAdapterV3(
@@ -270,7 +270,8 @@ def test_v3_host_adapter_rejects_blank_gpu_vendor() -> None:
         adapter.resolve_job("job-a")
 
 
-def test_v3_host_adapter_resolves_uuid_gpu_from_trusted_telemetry_index(monkeypatch) -> None:
+@pytest.mark.parametrize("mode", ["snapshot", "pending"])
+def test_v3_host_adapter_resolves_uuid_gpu_without_historical_telemetry(monkeypatch, mode) -> None:
     import backend.scheduler as backend
     from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
@@ -280,7 +281,7 @@ def test_v3_host_adapter_resolves_uuid_gpu_from_trusted_telemetry_index(monkeypa
     repository.set_gpu_device_state(legacy.id, state="drain")
     repository.save_gpu_device({
         "node_uuid": "node-a",
-        "accelerator_id": "GPU-42ca-real-uuid",
+        "accelerator_id": "GPU-8fa1da64-201d-62cb-2dc5-cd1d5ceca4e8",
         "vendor": "nvidia",
         "model": "H100",
         "accelerator_backend": "cuda",
@@ -295,18 +296,22 @@ def test_v3_host_adapter_resolves_uuid_gpu_from_trusted_telemetry_index(monkeypa
         "mig_profile": None,
         "state": "online",
     })
+    collects=[]
+    def collect(**kwargs):
+        collects.append(kwargs)
+        return SimpleNamespace(node_id=kwargs["node_id"],request_id="probe")
     plugin = SimpleNamespace(
-        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),),
+        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),),
         host_resolve_runner=lambda _kind: "training-runner-docker",
+        ctx=SimpleNamespace(nodes=SimpleNamespace(get_inventory_gpu_indices=lambda **kwargs: SimpleNamespace(
+            node_id=kwargs["node_id"], devices=() if mode=="pending" else (SimpleNamespace(
+                accelerator_id="GPU-8fa1da64-201d-62cb-2dc5-cd1d5ceca4e8", index=3),)
+        ),collect_inventory_gpu_indices=collect)),
     )
     monkeypatch.setattr(
         backend,
         "_query_node_accelerator_telemetry",
-        lambda _plugin, node_uuid: ({
-            "ts": 1784429595000,
-            "accelerator_id": "GPU-42ca-real-uuid",
-            "device_index": 3,
-        },),
+        lambda *_: pytest.fail("whole NVIDIA GPU dispatch must not query historical telemetry"),
     )
 
     def call_training_core(api_name: str, **_kwargs):
@@ -323,11 +328,61 @@ def test_v3_host_adapter_resolves_uuid_gpu_from_trusted_telemetry_index(monkeypa
         candidate=candidate,
         resolve_job=lambda _job_id: job,
         resolve_runner=adapter.resolve_runner,
+        verify_gpu_selection=adapter.verify_gpu_selection,
     )
+    if mode=="pending":
+        assert outcome.intent is None and outcome.status=="retryable" and outcome.reservation_retained is False
+        entry=repository.get_queue_entry_by_job("job-a")
+        assert entry.state=="waiting" and "可信 GPU 索引采集" in entry.last_error
+        assert collects==[{"node_id":"node-a"}]
+        return
+    assert not collects
 
     envelope = adapter.build_envelope(outcome.intent)
 
     assert envelope.to_event_payload()["allocation"]["assignments"][0]["gpu_indices"] == [3]
+
+
+@pytest.mark.parametrize("mode", ["ok", "missing", "duplicate_index", "duplicate_uuid", "invalid", "wrong_node", "non_nvidia", "mig"])
+def test_v3_host_adapter_gpu_snapshot_when_telemetry_missing(monkeypatch, mode):
+    import backend.scheduler as backend
+    from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
+    from backend.scheduler.services.scheduler_tick_v3 import GpuIndexPendingError
+
+    gpu = "GPU-8fa1da64-201d-62cb-2dc5-cd1d5ceca4e8"
+    other = "GPU-42ca1d1b-a063-f498-b334-3ed8b138d4ce"
+    _host, repository, _candidate = _waiting_dispatch_fixture()
+    monkeypatch.setattr(backend, "_query_node_accelerator_telemetry", lambda *_: ())
+    calls = []
+    def read(**kwargs):
+        assert kwargs["node_id"] == "node-a"
+        calls.append(kwargs)
+        devices = [SimpleNamespace(accelerator_id=gpu, index=3)]
+        if mode == "missing":
+            devices = [SimpleNamespace(accelerator_id=other, index=0)]
+        elif mode == "duplicate_index":
+            devices.append(SimpleNamespace(accelerator_id=other, index=3))
+        elif mode == "duplicate_uuid":
+            devices.append(SimpleNamespace(accelerator_id=gpu, index=0))
+        elif mode == "invalid":
+            devices = [SimpleNamespace(accelerator_id=gpu, index=-1)]
+        return SimpleNamespace(node_id="node-b" if mode == "wrong_node" else "node-a", devices=tuple(devices))
+    plugin = SimpleNamespace(ctx=SimpleNamespace(nodes=SimpleNamespace(
+        get_inventory_gpu_indices=read,
+        collect_inventory_gpu_indices=lambda **kwargs:SimpleNamespace(node_id=kwargs["node_id"],request_id="probe"),
+    )))
+    adapter = SchedulerHostAdapterV3(plugin, repository, call_training_core=lambda *_: None)
+    kwargs = {"vendor": "AMD" if mode == "non_nvidia" else "NVIDIA", "mig_slice": mode == "mig"}
+    if mode == "ok":
+        assert adapter._physical_gpu_index("node-a", gpu, **kwargs) == 3
+        assert adapter._physical_gpu_index("node-a", gpu, **kwargs) == 3
+    elif mode=="missing":
+        with pytest.raises(GpuIndexPendingError, match="可信 GPU 索引采集"):
+            adapter._physical_gpu_index("node-a", gpu, **kwargs)
+    else:
+        with pytest.raises(ValueError, match="物理 GPU index|快照"):
+            adapter._physical_gpu_index("node-a", gpu, **kwargs)
+    assert len(calls) == (0 if mode in {"non_nvidia", "mig"} else 1)
 
 
 def test_v3_host_adapter_normalizes_declared_empty_working_dir_to_runner_root() -> None:
@@ -336,7 +391,7 @@ def test_v3_host_adapter_normalizes_declared_empty_working_dir_to_runner_root() 
 
     _host, repository, candidate = _waiting_dispatch_fixture()
     plugin = SimpleNamespace(
-        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),),
+        get_inventory_nodes=lambda: (SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
     payload = _job_payload()
@@ -370,7 +425,7 @@ def test_v3_host_adapter_rebuilds_core_allocating_state_for_exact_dispatch_repla
     plugin = SimpleNamespace(
         ctx=_host.context(),
         get_inventory_nodes=lambda: (
-            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+            SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
         ),
         host_resolve_runner=lambda _kind: "training-runner-docker",
     )
@@ -468,7 +523,7 @@ def test_v3_host_adapter_preserves_venv_insecure_fallback_authorization() -> Non
         get_inventory_nodes=lambda: (
             SimpleNamespace(
                 node_id="node-a", status="online", cpu_model="Example CPU",
-                cpu_count=16, memory_bytes=64 * 1024**3,
+                cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3,
             ),
         ),
         host_resolve_runner=lambda kind: (
@@ -530,7 +585,7 @@ def test_v3_host_adapter_waits_when_compute_filter_leaves_no_pinnable_node(compu
             get_inventory_nodes=lambda: (
                 SimpleNamespace(
                     node_id="node-a", status="online", cpu_model="Example CPU", architecture="x86_64",
-                    cpu_count=16, memory_bytes=64 * 1024**3,
+                    cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3,
                 ),
             ),
         ),
@@ -588,7 +643,7 @@ def test_v3_host_adapter_waits_when_constrained_node_is_offline() -> None:
     adapter = SchedulerHostAdapterV3(
         SimpleNamespace(
             get_inventory_nodes=lambda: (
-                SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+                SimpleNamespace(node_id="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
             ),
         ),
         repository,
@@ -601,3 +656,24 @@ def test_v3_host_adapter_waits_when_constrained_node_is_offline() -> None:
 
     with pytest.raises(JobNotDispatchableError, match="node-offline"):
         adapter.resolve_job("job-a")
+
+
+@pytest.mark.parametrize("storage,expected", [({}, 20), ({"storage_gib": 27}, 27), ({"compute": {"storage_gb": 8}}, 8)])
+def test_storage_dispatch_ignores_dataset_size_and_rejects_missing_disk(storage, expected):
+    from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
+    from backend.scheduler.services.scheduler_preparation_v3 import JobNotDispatchableError
+    from src.plugin_sdk.system.nodes import NodeSummary
+    from dataclasses import replace
+
+    _, repository, _ = _waiting_dispatch_fixture()
+    node = NodeSummary("node-a", "A", "online", cpu_count=16, memory_bytes=64 << 30)
+    adapter = SchedulerHostAdapterV3(SimpleNamespace(get_inventory_nodes=lambda: (node,)), repository,
+                                     call_training_core=lambda *a, **kw: None)
+    payload = _job_payload()
+    payload["node_constraint_json"] = storage
+    payload["dataset_version_refs"] = [{"size_bytes": 1000 << 30}]
+    with pytest.raises(JobNotDispatchableError, match="存储"):
+        adapter._placement(payload, (), env_spec={"kind": "docker"})
+    node = replace(node, storage_total_bytes=100 << 30, storage_free_bytes=70 << 30)
+    _, placement, _ = adapter._placement(payload, (), env_spec={"kind": "docker"})
+    assert placement.request.storage_bytes == expected << 30

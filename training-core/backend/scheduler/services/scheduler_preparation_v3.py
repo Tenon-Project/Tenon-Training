@@ -10,6 +10,7 @@ from src.plugin_sdk import Log
 from ...exceptions import RunnerDatasetIntegrityError, RunnerDatasetLimitError
 from ..repositories import (
     QueueEntryRecord,
+    GpuAllocationSelection,
     QueueFailureResult,
     SchedulerDataRepository,
     SingleEntryDispatchCandidate,
@@ -595,6 +596,7 @@ def prepare_planned_single_entries(
     *,
     resolve_job: Callable[[str], AuthoritativeSingleNodeJob | None],
     resolve_runner: Callable[[AuthoritativeSingleNodeJob], RunnerSelection | None],
+    verify_gpu_selection: Callable[[str, tuple[GpuAllocationSelection, ...]], None] | None = None,
 ) -> SchedulerPreparationBatch:
     """按本地规划顺序逐一准备非 gang 队列候选。
 
@@ -628,6 +630,7 @@ def prepare_planned_single_entries(
                     candidate=candidate,
                     resolve_job=resolve_job,
                     resolve_runner=resolve_runner,
+                    **({"verify_gpu_selection":verify_gpu_selection} if verify_gpu_selection is not None else {}),
                 ),
                 candidate=candidate,
             )

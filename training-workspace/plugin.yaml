@@ -145,6 +145,18 @@ scheduler_jobs:
   payload: {}
   single_instance: true
 cache_namespaces:
+- name: git_transit
+  operations: [get, add, delete]
+  key_fields:
+  - name: digest
+    type: str
+    max_length: 64
+  default_ttl_seconds: 30
+  max_ttl_seconds: 60
+  max_value_bytes: 512
+  loss_tolerance: recoverable
+  recovery: reauthenticate_git_request
+  sensitive: false
 - name: traffic_alerts
   operations: [get, add, delete]
   key_fields:
@@ -4637,7 +4649,23 @@ database_models:
     concurrency:
       version_field: version
       idempotency_field: idempotency_key
+gateway_services:
+- name: editor
+  mode: static
+  protocols: [http, websocket]
+  access: login
+  entry: {kind: path, binding: editor_path}
+  target: {kind: direct, binding: editor_proxy}
+- name: git-https
+  mode: static
+  protocols: [http]
+  access: public
+  entry: {kind: subdomain, binding: git_zone}
+  target: {kind: direct, binding: git_proxy}
 permissions:
+- permission: gateway.service.declare
+  purpose: {zh-CN: 注册在线编辑器、终端和 Git HTTPS 服务, en: "Register the editor, terminal and Git HTTPS services"}
+  effect: {zh-CN: 按管理员批准的策略转发工作区请求, en: Route workspace traffic under approved policies}
 - permission: plugin.realtime.publish
   purpose:
     zh-CN: 向工作区管理页推送实时状态与资源遥测 SSE 事件

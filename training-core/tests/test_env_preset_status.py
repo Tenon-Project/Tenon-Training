@@ -175,6 +175,41 @@ def test_env_preset_list_filters_by_runtime_status(_declared_plugin):
     assert [row['name'] for row in available_resp.json()['data']['list']] == ['filter-docker']
 
 
+@pytest.mark.django_db(transaction=True)
+def test_other_versions_keep_distinct_status_through_build_cycle(_declared_plugin):
+    user, token = bootstrap_super_admin(username='sb-env-status-multi')
+    F.make_user_pool(user_id=user.id, total=None)
+    project = F.make_project(owner_user_id=user.id, pool_total='100')
+    from backend.services import envpreset as ep
+    first = ep.create_env_preset(
+        F.actor(user.id), project_id=str(project.id), name='multi',
+        kind='venv', spec_json=_venv_spec(), idempotency_key='multi',
+    )
+    _make_wheelhouse(project_id=project.id, env=first, status='ready')
+    second = ep.create_env_preset_version(
+        F.actor(user.id), preset_id=first.preset_id, kind='venv',
+        spec_json=_venv_spec(), idempotency_key='multi-v2',
+    )
+    _make_wheelhouse(project_id=project.id, env=second, status='pending')
+    model = F.get_model('EnvWheelhouseBuild')
+    def read():
+        result = get_with_token(Client(), f'/api/plugins/training-core/projects/{project.id}/env-presets', token=token)
+        assert result.status_code == 200, result.content
+        return result.json()['data']['list'][0]
+    row = read()
+    assert row['latest_version'] == 2 and row['status'] == 'building'
+    assert row['other_version_status_counts'] == {'available': 1}
+    for latest in ('failed', 'ready'):
+        model.objects.filter(env_preset_version_id=second.id).update(status=latest)
+        row = read()
+        assert row['status'] == ('available' if latest == 'ready' else latest)
+        assert row['other_version_status_counts'] == {'available': 1}
+    model.objects.filter(env_preset_version_id=first.id).update(status='building')
+    row = read()
+    assert row['status'] == 'available'
+    assert row['other_version_status_counts'] == {'building': 1}
+
+
 def test_resolve_env_preset_status_priority_and_archival():
     """状态解析的优先级：归档最高，其次按类型与构建状态推导。"""
     from backend.env_preset_status import resolve_env_preset_status

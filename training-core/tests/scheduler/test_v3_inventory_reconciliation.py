@@ -116,3 +116,28 @@ def test_v3_inventory_use_case_rejects_a_snapshot_for_a_non_online_node() -> Non
             online_node_uuids=("node-online",),
             snapshots={"node-forged": ()},
         )
+
+
+def test_unobserved_online_node_preserves_last_inventory(monkeypatch) -> None:
+    """未探测或未完成的在线节点不能被当作空 GPU 清单。"""
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.inventory_v3 import refresh_inventory
+
+    repository = SchedulerDataRepository(_host().context().data)
+    unknown = repository.save_gpu_device(_device("node-unobserved", "gpu-last"))
+    confirmed_empty = repository.save_gpu_device(_device("node-empty", "gpu-removed"))
+    stale = repository.save_gpu_device(_device("node-offline", "gpu-stale"))
+    synced = []
+    normal_sync = SchedulerDataRepository.sync_gpu_inventory
+
+    def sync(self, **kwargs):
+        synced.append(kwargs["node_uuid"])
+        return normal_sync(self, **kwargs)
+
+    monkeypatch.setattr(SchedulerDataRepository, "sync_gpu_inventory", sync)
+    refresh_inventory(repository, online_node_uuids=("node-unobserved", "node-empty"),
+                      snapshots={"node-empty": ()})
+    assert synced == ["node-empty"]
+    assert repository.get_gpu_device(unknown.id).state == "online"
+    assert repository.get_gpu_device(confirmed_empty.id).state == "online"
+    assert repository.get_gpu_device(stale.id).state == "offline"

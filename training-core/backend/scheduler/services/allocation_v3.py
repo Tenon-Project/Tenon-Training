@@ -5,6 +5,7 @@ from __future__ import annotations
 from .pool_scope import PoolScope
 
 from dataclasses import dataclass
+from collections.abc import Callable
 
 from ..compute_resources import ComputeCapacityUnavailable, ComputePlacement
 from ..repositories import (
@@ -671,7 +672,9 @@ def _select_single_node_cpu_node(
     authoritative job 解析阶段完成）。按节点 UUID 排序取首项，保证 allocating
     重放（不落任何分配记录）能确定性还原同一节点。
     """
-    for node_uuid in sorted(request.online_node_uuids):
+    from .pool_scope import node_key
+    preferred = request.scope.cpu_nodes if request.scope else frozenset()
+    for node_uuid in sorted(request.online_node_uuids, key=lambda node: (node_key(node) not in preferred, node)):
         if request.node_uuids and node_uuid not in request.node_uuids:
             continue
         if available is not None and node_uuid not in available:
@@ -912,6 +915,7 @@ def claim_and_reserve_single_node_gpu_allocation(
     request: SingleNodeGpuAllocationRequest,
     expected_entry_state: str | None = None,
     expected_entry_version: int | None = None,
+    verify_gpu_selection: Callable[[str, tuple[GpuAllocationSelection, ...]], None] | None = None,
 ) -> SingleNodeQueueAllocationResult:
     """在同一数据事务内领取等待队列项并预留经版本校验的 GPU。
 
@@ -998,6 +1002,9 @@ def claim_and_reserve_single_node_gpu_allocation(
             )
         else:
             node_uuid, selections, _legacy_replay_allocations = replay
+    # 身份和设备索引验证在预留事务外执行，等候采集时不占新 GPU 资源。
+    if verify_gpu_selection is not None:
+        verify_gpu_selection(node_uuid, selections)
     try:
         claim = repository.claim_queue_entry_and_reserve_gpu_allocations(
             entry_id=entry_id,

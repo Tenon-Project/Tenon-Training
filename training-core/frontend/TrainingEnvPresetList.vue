@@ -221,7 +221,7 @@
                 <span aria-hidden="true">·</span>
                 <span class="training-envpresets__time">{{ formatTime(item.latest_version_at || item.created_at) }}</span>
               </div>
-              <EnvPresetRowActions :can-write="canWrite" :can-delete="canDelete" :busy="Boolean(deletingPresetId) || batchDeleting || loading"
+              <EnvPresetRowActions :show-details="false" :can-write="canWrite" :can-delete="canDelete" :busy="Boolean(deletingPresetId) || batchDeleting || loading"
                 :expanded="isDetailSheet && detailOpen && selectedPresetId === item.id"
                 @details="selectPreset(item)" @delete="onDeletePreset(item)" @new-version="openNewVersion(item)" />
             </footer>
@@ -390,7 +390,7 @@
 
                 </div>
                 <div class="training-envpresets__mobile-actions">
-                  <EnvPresetRowActions :can-write="canWrite" :can-delete="canDelete" :busy="Boolean(deletingPresetId) || loading"
+                  <EnvPresetRowActions :show-details="false" :can-write="canWrite" :can-delete="canDelete" :busy="Boolean(deletingPresetId) || loading"
                         :expanded="isDetailSheet && detailOpen && selectedPresetId === item.id"
                         @details="selectPreset(item)" @delete="onDeletePreset(item)" @new-version="openNewVersion(item)" />
                 </div>
@@ -1004,7 +1004,7 @@ watch(projectId, (nextProjectId, previousProjectId) => {
   statusFilter.value = 'all'
   void load()
 })
-defineExpose({ refresh: () => load() })
+defineExpose({ refresh: async () => { await load(); if (detailOpen.value) versionsRefreshKey.value++ } })
 </script>
 
 <style scoped>

@@ -695,12 +695,7 @@ def test_gpu_catalog_uses_read_permission_and_returns_display_metadata_only_for_
         'total_memory_bytes': 80 * 1024**3,
         'state': 'online',
     }]
-    assert len(audit_calls) == 1
-    assert audit_calls[0][1:3] == (
-        'scheduler.gpu_catalog.read',
-        'TrainingScheduler',
-    )
-    assert json.loads(audit_calls[0][3])['resource'] == 'TrainingSchedulerGpuCatalog'
+    assert not audit_calls
 
     unknown_query = _get(Client(), '/api/plugins/training-core/gpu-catalog?unexpected=1', reader_token)
     assert unknown_query.status_code == 400

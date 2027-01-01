@@ -148,9 +148,7 @@ def enforce_user_pool_resource_limits(
 ) -> None:
     """按用户资源池预设限制校验提交规格。
 
-    当前任务规格已支持 runner 类型与开放式 ``node_constraint``。CPU、内存、
-    存储和处理器型号在提交方显式传入相应约束时即时校验；未传约束时不做
-    推断，避免把 GPU 显存等字段误当成系统资源限制。
+    存储按每节点请求量校验，未指定时预留 20 GiB。
     """
     runner_limit = str(user_pool.runner_kind_limit or '').strip().lower()
     current_runner = str(runner_kind or 'docker').strip().lower()
@@ -172,7 +170,7 @@ def enforce_user_pool_resource_limits(
         raise ValidationError(f'内存请求 {requested_memory} GB 超出用户资源池限制 {_C.to_decimal(memory_limit)} GB')
 
     storage_limit = user_pool.storage_gb_limit
-    requested_storage = _constraint_decimal(node_constraint, ('storage_gb', 'min_storage_gb', 'disk_gb', 'min_disk_gb'))
+    requested_storage = _constraint_decimal(constraints, ('storage_gib', 'storage_gb', 'min_storage_gb', 'disk_gb', 'min_disk_gb')) or Decimal(20)
     if storage_limit is not None and requested_storage is not None and requested_storage > _C.to_decimal(storage_limit):
         raise ValidationError(f'存储请求 {requested_storage} GB 超出用户资源池限制 {_C.to_decimal(storage_limit)} GB')
 

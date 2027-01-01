@@ -15,7 +15,7 @@ def compute_test_host() -> FakeHost:
         ordering=("node_uuid", "id"),
         idempotency_field="idempotency_key",
     )
-    resources = {"job_id": "str", "cpu_count": "int", "memory_bytes": "int", "active": "bool"}
+    resources = {"job_id": "str", "cpu_count": "int", "memory_bytes": "int", "storage_bytes": "bigint", "active": "bool"}
     host.declare_model(
         "NodeComputeReservation", fields={"id": "uuid", **fields, **resources},
         operations=("list", "create", "update"),

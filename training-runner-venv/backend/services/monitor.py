@@ -479,17 +479,20 @@ def poll_once(
         if item:
             _emit_artifact_ready(ctx, deps, item)
 
-    protected_capture_failed = ctx.reliable_output and new_state in TERMINAL_STATES and bool(outcome.get("logs_incomplete"))
-    # 只有已认证且成功退出的进程才能在捕获失败的同时暂存产物；
-    # 与之矛盾的退出结果必须立即判失败。
-    if protected_capture_failed and new_state == STATE_COMPLETED and exit_code != 0:
-        new_state = STATE_FAILED
-        outcome["state"] = new_state
-    elif protected_capture_failed and new_state == STATE_FAILED and exit_code == 0 and not timed_out and not lost:
-        # 节点可能在实际 exit(0) 之后才把捕获异常归类为 failed。
-        # 保留其中合法的已声明产物；Core 仍按捕获失败而非训练成功记录结果。
-        new_state = STATE_COMPLETED
-        outcome["state"] = new_state
+    capture_unverified = False
+    if ctx.reliable_output and new_state == STATE_COMPLETED and outcome.get("logs_incomplete"):
+        receipt = ctx.reliable_terminal_receipt or {}
+        if exit_code != 0:
+            new_state = STATE_FAILED
+            outcome["state"] = new_state
+        else:
+            capture_unverified = not (
+                receipt.get("workload_quiescent") is True
+                and receipt.get("status") == STATE_COMPLETED
+                and type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0
+                and receipt.get("output_ack_seq") == receipt.get("output_final_seq")
+                and not timed_out and not lost
+            )
     if new_state != ctx.last_state or new_state in TERMINAL_STATES:
         outcome["transitions"].append((ctx.last_state, new_state))
         if _emit_state_changed(ctx, deps, new_state, exit_code,
@@ -498,11 +501,11 @@ def poll_once(
                 logs_incomplete=bool(outcome.get("logs_incomplete")),
                 failure_type=(
                     RUNTIME_LIMIT_FAILURE_TYPE if timed_out
-                    else PROCESS_LOST_FAILURE_TYPE if lost else 'logs_incomplete' if protected_capture_failed else ''
+                    else PROCESS_LOST_FAILURE_TYPE if lost else 'logs_incomplete' if capture_unverified else ''
                 ),
                 failure_reason=(
                     _runtime_limit_reason(ctx) if timed_out
-                    else PROCESS_LOST_FAILURE_REASON if lost else '训练日志捕获不完整' if protected_capture_failed else ''
+                    else PROCESS_LOST_FAILURE_REASON if lost else '训练日志捕获不完整' if capture_unverified else ''
                 )):
             ctx.last_state = new_state
             outcome["terminal_committed"] = new_state in TERMINAL_STATES

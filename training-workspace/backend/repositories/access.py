@@ -163,7 +163,11 @@ class WorkspaceAccessRepository:
         return self._workspace_rows(workspaces)
 
     def list_workspaces_for_projects(
-        self, *, project_ids: tuple[str, ...], owner_user_id: int | None,
+        self,
+        *,
+        project_ids: tuple[str, ...],
+        owner_user_id: int | None,
+        include_runtime_bindings: bool = True,
     ) -> tuple[dict[str, object], ...]:
         """Batch authorized project scope, retaining the 500 rows/project limit."""
         if (type(project_ids) is not tuple
@@ -207,13 +211,18 @@ class WorkspaceAccessRepository:
                     counts[project_id] = counts.get(project_id, 0) + 1
                     if counts[project_id] > 500:
                         raise ValueError("workspace project row limit exceeded")
-                result.extend(self._workspace_rows(rows))
+                result.extend(self._workspace_rows(rows, include_runtime_bindings=include_runtime_bindings))
                 if page_number * 500 >= total:
                     break
                 page_number += 1
         return tuple(result)
 
-    def _workspace_rows(self, workspaces: tuple[RecordDTO, ...]) -> tuple[dict[str, object], ...]:
+    def _workspace_rows(
+        self,
+        workspaces: tuple[RecordDTO, ...],
+        *,
+        include_runtime_bindings: bool = True,
+    ) -> tuple[dict[str, object], ...]:
         ids = tuple(str(item.key.id) for item in workspaces)
         reservations: list[RecordDTO] = []
         bindings: list[RecordDTO] = []
@@ -226,20 +235,27 @@ class WorkspaceAccessRepository:
                 )),
                 maximum=500,
             ))
-            bindings.extend(_records(
-                self.__data.repository("WorkspaceRuntimeBinding").list(DataQuery(
-                    filters=(DataFilter("workspace_id", "in", chunk),),
-                    ordering=(DataSort("id"),), page=1, page_size=500,
-                )),
-                maximum=500,
-            ))
-        quota_by_workspace = {
-            str(item.fields.get("workspace_id")): (
+            if include_runtime_bindings:
+                bindings.extend(_records(
+                    self.__data.repository("WorkspaceRuntimeBinding").list(DataQuery(
+                        filters=(DataFilter("workspace_id", "in", chunk),),
+                        ordering=(DataSort("id"),), page=1, page_size=500,
+                    )),
+                    maximum=500,
+                ))
+        quota_by_workspace: dict[str, tuple[object, object, int | None, int | None]] = {}
+        for item in reservations:
+            wid = str(item.fields.get("workspace_id"))
+            raw_cpu = item.fields.get("cpu_millicores")
+            raw_mem = item.fields.get("memory_bytes")
+            cpu = raw_cpu if type(raw_cpu) is int and raw_cpu > 0 else None
+            mem = raw_mem if type(raw_mem) is int and raw_mem > 0 else None
+            quota_by_workspace[wid] = (
                 item.fields.get("disk_bytes"),
                 item.fields.get("disk_inodes"),
+                cpu,
+                mem,
             )
-            for item in reservations
-        }
         binding_by_workspace = {
             str(item.fields.get("workspace_id")): item.fields
             for item in bindings
@@ -247,7 +263,7 @@ class WorkspaceAccessRepository:
         result = []
         for item in workspaces:
             record = _record(item)
-            quota, inode_quota = quota_by_workspace.get(record["id"], (0, 0))
+            quota, inode_quota, cpu_limit, mem_limit = quota_by_workspace.get(record["id"], (0, 0, None, None))
             if (
                 type(quota) is not int
                 or quota < 0
@@ -257,7 +273,9 @@ class WorkspaceAccessRepository:
                 raise ValueError("workspace disk quota 响应无效")
             record["disk_quota_bytes"] = quota
             record["disk_quota_inodes"] = inode_quota
-            binding = binding_by_workspace.get(record["id"])
+            record["reservation_cpu_millicores"] = cpu_limit
+            record["reservation_memory_bytes"] = mem_limit
+            binding = binding_by_workspace.get(record["id"]) if include_runtime_bindings else None
             if binding is None:
                 record["runtime_pool_name"] = ""
                 record["runtime_target_kind"] = ""
@@ -398,6 +416,45 @@ class WorkspaceAccessRepository:
             )),
             maximum=500,
         )
+        # 预先批量拉取非签名模板的 WorkspaceEnvTarget，消除按模板 N+1 查询
+        unsigned_ids = tuple(
+            str(row.key.id)
+            for row in rows
+            if isinstance(row.fields.get("signature_ref"), str)
+            and not row.fields.get("signature_ref", "").startswith(RUNTIME_RELEASE_SIGNATURE_REF_PREFIX)
+        )
+        env_targets_by_key: dict[tuple[str, str], str] = {}
+        env_repo = None
+        if unsigned_ids:
+            from .environment import EnvironmentRepository
+
+            env_repo = EnvironmentRepository(self.__data)
+            for offset in range(0, len(unsigned_ids), _FILTER_CHUNK):
+                chunk = unsigned_ids[offset:offset + _FILTER_CHUNK]
+                target_repository = self.__data.repository("WorkspaceEnvTarget")
+                # WorkspaceEnvTarget declares a 100-row page limit. Bound the
+                # history scan; unresolved targets use the exact lookup below.
+                for page_number in range(1, 6):
+                    page = target_repository.list(DataQuery(
+                        filters=(DataFilter("artifact_id", "in", chunk),),
+                        ordering=(DataSort("id"),),
+                        page=page_number,
+                        page_size=100,
+                    ))
+                    if (type(page) is not PageDTO or page.page != page_number
+                            or page.page_size != 100 or page.total < len(page.records)
+                            or len(page.records) != min(100, max(0, page.total - (page_number - 1) * 100))):
+                        raise ValueError("workspace environment target page is invalid")
+                    for tr in page.records:
+                        artifact_id = str(tr.fields.get("artifact_id") or "")
+                        if artifact_id not in chunk:
+                            raise ValueError("workspace environment target scope is invalid")
+                        key = (artifact_id, str(tr.fields.get("arch") or ""))
+                        if key not in env_targets_by_key and tr.fields.get("source_revision_id"):
+                            env_targets_by_key[key] = str(tr.fields["source_revision_id"])
+                    if page_number * 100 >= page.total:
+                        break
+
         result = []
         for row in rows:
             fields = row.fields
@@ -416,9 +473,19 @@ class WorkspaceAccessRepository:
             ):
                 raise ValueError("runtime template 响应无效")
             if not signature_ref.startswith(RUNTIME_RELEASE_SIGNATURE_REF_PREFIX):
-                from .environment import EnvironmentRepository
-                if (signature_ref or len(architectures) != 1 or
-                        EnvironmentRepository(self.__data).artifact_digest(str(row.key.id), architectures[0]) != fields.get("image_digest")):
+                if signature_ref or len(architectures) != 1 or env_repo is None:
+                    raise ValueError("runtime template provenance 响应无效")
+                source_rev = env_targets_by_key.get((str(row.key.id), architectures[0]))
+                if source_rev is not None:
+                    from .environment import EnvironmentTarget
+
+                    digest = env_repo._target_digest(
+                        self.__data,
+                        EnvironmentTarget(architectures[0], str(row.key.id), source_rev),
+                    )
+                else:
+                    digest = env_repo.artifact_digest(str(row.key.id), architectures[0])
+                if digest != fields.get("image_digest"):
                     raise ValueError("runtime template provenance 响应无效")
             elif fields.get("attestation_hash") is None:
                 raise ValueError("runtime template attestation 响应无效")

@@ -123,13 +123,21 @@ export const trainingEndpoints = {
   },
   jobs: {
     list: (params?: Record<string, QueryValue>): string => `${path('jobs')}${queryString(params)}`,
+    submitterEmailSearch: (experimentId: string): string => path('experiments', experimentId, 'jobs', 'submitter-email-search'),
     detail: (jobId: string): string => path('jobs', jobId),
     timeline: (jobId: string, params?: { view?: 'events' | 'timeline'; limit?: number; page?: number }): string => path('jobs', jobId, 'timeline') + queryString(params),
     metrics: (jobId: string): string => path('jobs', jobId, 'metrics'),
     resourceSeries: (jobId: string, params?: Record<string, QueryValue>): string =>
       path('jobs', jobId, 'resource-series') + queryString(params),
-    logs: (jobId: string, stream?: 'stdout' | 'stderr' | 'all', params?: { limit?: number; max_bytes?: number; before_seq?: number; after_seq?: number }): string =>
+    logs: (jobId: string, stream?: 'stdout' | 'stderr' | 'all', params?: { limit?: number; max_bytes?: number; before_seq?: number; after_seq?: number; exec_handle_id?: string }): string =>
       path('jobs', jobId, 'logs') + queryString({ stream, ...params }),
+    searchLogs: (jobId: string, params: { keyword: string; stream?: string; exec_handle_id?: string; limit: number; cursor?: string; direction?: 'tail' | 'older' | 'newer' }): string =>
+      path('jobs', jobId, 'logs') + queryString(params),
+    logSearchCreate: (jobId: string): string => path('jobs', jobId, 'logs', 'searches'),
+    logSearchEvents: (jobId: string, searchId: string): string => path('jobs', jobId, 'logs', 'searches') + '/' + encodeURIComponent(searchId) + '/events',
+    logSearchCancel: (jobId: string, searchId: string): string => path('jobs', jobId, 'logs', 'searches') + '/' + encodeURIComponent(searchId),
+    logContext: (jobId: string, params: { exec_handle_id: string; stream: string; byte_start: string; refresh_index: number; before: number; after: number }): string =>
+      path('jobs', jobId, 'logs', 'context') + queryString(params),
     exportLogs: (jobId: string, stream: 'stdout' | 'stderr' | 'all' = 'all'): string =>
       path('jobs', jobId, 'logs', 'export') + queryString({ stream }),
     logStreamTicket: (jobId: string): string => path('jobs', jobId, 'log-stream-ticket'),
@@ -246,6 +254,9 @@ export const trainingEndpoints = {
       `${path('pools', 'quota-overview')}${queryString(params)}`,
   },
   alerts: {
+    projects: (): string => path('alerts', 'projects'),
+    all: (params?: Record<string, QueryValue>): string => `${path('alerts')}${queryString(params)}`,
+    allSummary: (params?: Record<string, QueryValue>): string => `${path('alerts', 'summary')}${queryString(params)}`,
     list: (projectId: string, params?: Record<string, QueryValue>): string =>
       `${path('projects', projectId, 'alerts')}${queryString(params)}`,
     summary: (projectId: string): string => path('projects', projectId, 'alerts', 'summary'),

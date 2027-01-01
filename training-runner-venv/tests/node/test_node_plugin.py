@@ -122,6 +122,7 @@ def test_manifest_owns_all_runtime_actions() -> None:
         "collect_manifest",
         "collect_chunk",
         "output_frame",
+        "output_batch",
         "output_ack",
         "state_changed",
         "output",
@@ -132,7 +133,7 @@ def test_manifest_owns_all_runtime_actions() -> None:
     assert actions["prepare"]["protocol_version"] == 11
     assert all(actions[f"stage_input_{phase}"]["critical"] and
                actions[f"stage_input_{phase}"]["protocol_version"]==1 for phase in ("begin","chunk","finish"))
-    for name in ("state_changed", "output", "output_frame"):
+    for name in ("state_changed", "output", "output_frame", "output_batch"):
         assert actions[name]["direction"] == "node_to_panel"
         assert "handler" not in actions[name]
 

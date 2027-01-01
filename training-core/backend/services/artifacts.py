@@ -504,14 +504,34 @@ def list_artifacts(actor: ActorContext, job_id: str) -> list[dict]:
     """
     job = _authorize_job(actor, job_id)
     rows = [row for row in _repository().artifacts_for_job(job.id) if row.artifact_type != 'log']
+    # 前 20 个产物仅在需要时并行做有界 HEAD 校验（最多 4 并发），避免 20 次串行对象存储阻塞；
+    # 已有摘要校验标记或无 object_key 时直接判定。
+    probe_targets = [(idx, row) for idx, row in enumerate(rows[:20]) if row.object_key]
+    probed_status: dict[int, str] = {}
+    if len(probe_targets) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(probe_targets))) as pool:
+            futures = {
+                idx: pool.submit(probe_stored_object_status, row.object_key, artifact=row)
+                for idx, row in probe_targets
+            }
+            for idx, fut in futures.items():
+                try:
+                    probed_status[idx] = fut.result(timeout=5)
+                except Exception:
+                    probed_status[idx] = 'unknown'
+    elif len(probe_targets) == 1:
+        idx, row = probe_targets[0]
+        probed_status[idx] = probe_stored_object_status(row.object_key, artifact=row)
+
     items: list[dict] = []
     for index, row in enumerate(rows):
         payload = artifact_to_response(row)
-        payload['object_status'] = (
-            probe_stored_object_status(row.object_key, artifact=row)
-            if index < 20
-            else ('unknown' if row.object_key else 'missing')
-        )
+        if index < 20:
+            payload['object_status'] = probed_status.get(index, 'missing' if not row.object_key else 'unknown')
+        else:
+            payload['object_status'] = 'unknown' if row.object_key else 'missing'
         items.append(payload)
     return items
 

@@ -38,6 +38,16 @@ _JOB_SCAN_FIELDS = (
 )
 
 
+def _ids_predicate(field, ids):
+    from ..exceptions import ValidationError
+    if not ids or len(ids) > 9400:
+        raise ValidationError("项目筛选范围超限")
+    return DataPredicate.any_of(*(
+        DataFilter(field, "in", ids[start:start + 200])
+        for start in range(0, len(ids), 200)
+    ))
+
+
 def _key(prefix: str, *values: object) -> str:
     """以 SHA-256 摘要派生稳定的幂等键。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
@@ -348,21 +358,77 @@ class NotificationRepository:
         ), _ALERT_FIELDS)
         return None if value is None else AlertRecord.from_dto(value)
 
+    def alert_project_scope(self, user_id, is_superuser, ids=None):
+        """读取当前用户授权项目的角色，限定为请求范围（如有）。"""
+        def pages(model, filters, select, predicate=None):
+            page = 1
+            while True:
+                result = self.__data.repository(model).list(DataQuery(
+                    filters=filters, predicate=predicate, ordering=(DataSort("id"),),
+                    page=page, page_size=200, select=select))
+                yield from result.records
+                if page * 200 >= result.total:
+                    return
+                page += 1
+        roles = {}
+        member_ids = ()
+        if not is_superuser:
+            roles = {str(row.fields["project_id"]): str(row.fields["role"]) for row in pages(
+                "ProjectMember", (DataFilter("user_id", "eq", user_id),), ("project_id", "role"),
+                _ids_predicate("project_id", ids) if ids else None)}
+            member_ids = tuple(roles)
+        if is_superuser:
+            predicate = _ids_predicate("id", ids) if ids else None
+        else:
+            owner = DataFilter("owner_user_id", "eq", user_id)
+            permission = DataPredicate.any_of(owner, _ids_predicate("id", member_ids)) if member_ids else DataPredicate.all_of(owner)
+            predicate = DataPredicate.all_of(permission, _ids_predicate("id", ids)) if ids else permission
+        visible = {}
+        for row in pages("Project", (), ("owner_user_id",), predicate):
+            project_id = str(row.key.id)
+            visible[project_id] = "owner" if is_superuser or int(row.fields["owner_user_id"]) == user_id else roles.get(project_id, "")
+        return visible
+
+
+    def alert_projects_page(self, ids, *, page, page_size):
+        if not ids:
+            return (), 0
+        result = self.__data.repository("Project").list(DataQuery(
+            predicate=_ids_predicate("id", ids), ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+            page=page, page_size=page_size, select=("name",),
+        ))
+        return tuple({"id": str(row.key.id), "name": str(row.fields["name"])} for row in result.records), result.total
+
+    def alert_job_names(self, rows):
+        """批量读取本页告警涉及的真实任务名。"""
+        ids = tuple(dict.fromkeys(row.job_id for row in rows if row.job_id))
+        if not ids:
+            return {}
+        page = self.__data.repository("TrainingJob").list(DataQuery(
+            filters=(DataFilter("id", "in", ids),), page_size=len(ids),
+            select=("project_id", "name"),
+        ))
+        return {(str(row.fields["project_id"]), str(row.key.id)): str(row.fields["name"] or "")
+                for row in page.records}
+
     def alerts_page(
-        self, project_id: str, *, status: str | None, alert_type: str | None,
+        self, project_id: str | tuple[str, ...] | None, *, status: str | None, alert_type: str | None,
         level: str | None, search: str, page: int, page_size: int,
     ):
         """分页查询项目内告警，支持状态、类型、级别与标题/内容搜索。"""
-        filters = [DataFilter("project_id", "eq", project_id)]
+        if project_id == ():
+            return (), 0
+        filters = [DataFilter("project_id", "eq", project_id)] if isinstance(project_id, str) else []
+        predicates = [_ids_predicate("project_id", project_id)] if isinstance(project_id, tuple) else []
         for field, value in (("status", status), ("alert_type", alert_type), ("level", level)):
             if value:
                 filters.append(DataFilter(field, "eq", value))
-        predicate = None
         if search:
-            predicate = DataPredicate.any_of(
+            predicates.append(DataPredicate.any_of(
                 DataFilter("title", "contains", search),
                 DataFilter("content", "contains", search),
-            )
+            ))
+        predicate = DataPredicate.all_of(*predicates) if predicates else None
         result = self.__data.repository("TrainingAlertState").list(DataQuery(
             filters=tuple(filters), predicate=predicate,
             ordering=(DataSort("last_seen_at", "desc"), DataSort("id", "desc")),
@@ -370,7 +436,7 @@ class NotificationRepository:
         ))
         return tuple(AlertRecord.from_dto(value) for value in result.records), result.total
 
-    def alert_counts(self, project_id: str) -> dict[str, int]:
+    def alert_counts(self, project_id: str | tuple[str, ...] | None) -> dict[str, int]:
         """返回项目范围的精确告警计数，不泄漏告警记录本体。
 
         声明式数据端口为每个有界查询返回权威 total，因此计数不依赖用户

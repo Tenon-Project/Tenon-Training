@@ -62,6 +62,8 @@ def _validate_global(row, job_id: str, stream: str) -> str | None:
         raise _unavailable()
     if row.byte_size > _MAX_CHUNK_SIZE:
         raise _too_large()
+    if row.object_key.startswith("business-log:"):
+        return None  # exact host reference read verifies the receipt digest and identity
     if not is_guarded_key(row.object_key):
         return _legacy_digest(row.object_key, job_id, row.level)
     try:
@@ -107,6 +109,14 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
     deadline = monotonic() + MAX_LOG_EXPORT_SECONDS
     project_id, _owner = repository.job_identity(job_id)
     authorize(actor, project_id)
+    def backend_fence():
+        if dependencies.business_export_fence is None:
+            return None
+        try:
+            return dependencies.business_export_fence(job_id)
+        except Exception as exc:
+            raise _unavailable() from exc
+    fence=backend_fence()
 
     def check_budget():
         """检查导出时间预算是否耗尽，耗尽则抛不可用。"""
@@ -173,13 +183,14 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
     cursors = data.repository("TrainingReliableOutputCursor").list(DataQuery(
         filters=(DataFilter("job_id", "eq", job_id), DataFilter("project_id", "eq", project_id)),
         ordering=(DataSort("id"),), page_size=_MAX_CURSOR_COUNT,
-        select=("job_id", "project_id", "exec_handle_id", "node_uuid", "runner_kind"),
+        select=("job_id", "project_id", "exec_handle_id", "node_uuid", "runner_kind","old_last_seq","next_sequence"),
     ))
     if cursors.total > _MAX_CURSOR_COUNT:
         raise _too_large()
     if cursors.total != len(cursors.records):
         raise _unavailable()
     group_no = 0
+    scanned_new = 0
     receipt_fields = ("cursor_id", "job_id", "project_id", "sequence", "stream", "stream_offset",
                       "byte_size", "redacted_digest", "object_key", "state", "log_sequence", "history_only")
     for cursor in cursors.records:
@@ -194,6 +205,7 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
         if stream != "all":
             filters += (DataFilter("stream", "eq", stream),)
         receipt_repo = data.repository("TrainingReliableOutputReceipt")
+        group_open=False
         page_no, expected_total, seen, previous = 1, None, 0, -1
         while expected_total is None or seen < expected_total:
             check_budget()
@@ -212,6 +224,7 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
                 )
                 if binding.get("history_only") is not True:
                     raise IDORError("日志导出历史执行证明不匹配")
+                group_open=True
                 group_no += 1
                 heading = f"\n[此前执行补录日志（分组 {group_no}）]\n".encode("utf-8")
                 reserve(len(heading))
@@ -237,7 +250,13 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
                 if size > _MAX_CHUNK_SIZE:
                     raise _too_large()
                 try:
-                    key_facts = parse_reliable_log_key(frame["object_key"])
+                    if frame["object_key"].startswith("business-log:"):
+                        from .reliable_logs import business_reference
+                        if frame["object_key"]!=business_reference(project_id,job_id,facts["exec_handle_id"],seq):
+                            raise ValueError("invalid business log reference")
+                        key_facts=(job_id,facts["exec_handle_id"],level,frame["redacted_digest"],frame["stream_offset"])
+                    else:
+                        key_facts = parse_reliable_log_key(frame["object_key"])
                 except ValueError as exc:
                     raise _unavailable() from exc
                 expected = (job_id, facts["exec_handle_id"], level,
@@ -248,10 +267,45 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
                 plan.append(("receipt", frame, frame["redacted_digest"]))
                 previous, seen = seq, seen + 1
             page_no += 1
+        boundary=facts.get("old_last_seq")
+        count=facts.get("next_sequence")
+        if boundary is not None and type(count) is int and count>boundary+1:
+            binding=ReliableLogStore(data,repository,dependencies).output_scope(
+                ReliableOutputScope(job_id,facts["exec_handle_id"],facts["node_uuid"],facts["runner_kind"]))
+            if binding.get("history_only") is not True:
+                continue
+            scanned_new+=count-boundary-1
+            if scanned_new>MAX_LOG_EXPORT_CHUNKS:raise _too_large()
+            if dependencies.business_read_export_range is None:raise _unavailable()
+            for start in range(boundary+1,count,_EXPORT_PAGE_CHUNKS):
+                reauthorize()
+                end=min(start+_EXPORT_PAGE_CHUNKS,count)
+                try:
+                    rows=dependencies.business_read_export_range(job_id,facts["exec_handle_id"],start,end,stream)["items"]
+                    if type(rows) is not list or len(rows)>end-start:raise ValueError("invalid export range")
+                    last=start-1
+                    for row in rows:
+                        seq=row["seq"];body=row["body"];digest=row["digest"]
+                        from .reliable_logs import business_reference
+                        if (type(seq) is not int or not last<seq<end or
+                                row["reference"]!=business_reference(project_id,job_id,facts["exec_handle_id"],seq)
+                                or type(body) is not bytes or hashlib.sha256(body).hexdigest()!=digest
+                                or row["stream"] not in ("stdout","stderr") or stream not in ("all",row["stream"])):
+                            raise ValueError("invalid export historical record")
+                        last=seq
+                        if not group_open:
+                            group_open=True;group_no+=1
+                            heading=f"\n[此前执行补录日志（分组 {group_no}）]\n".encode("utf-8")
+                            reserve(len(heading));plan.append(("heading",heading,None))
+                        reserve(len(body),object_required=True)
+                        plan.append(("business_history",row,digest))
+                except TrainingCoreError:raise
+                except Exception as exc:raise _unavailable() from exc
 
-    # 全部元数据、范围与上限检查都在读取存储之前完成。
+    # 全部元数据、范围与上限检查都在返回任何字节之前完成。
     # 出错或授权撤销时绝不返回成功的部分附件。
     output = bytearray()
+    rendered_gap_bytes=0
     for batch_start in range(0, len(plan), _EXPORT_READ_BATCH):
         reauthorize()
         batch = plan[batch_start:batch_start + _EXPORT_READ_BATCH]
@@ -260,7 +314,7 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
             for kind, row, digest in batch:
                 if kind == "global" and is_guarded_key(row.object_key):
                     protected.append((row.object_key, digest, row.byte_size))
-                elif kind == "receipt":
+                elif kind == "receipt" and not row["object_key"].startswith("business-log:"):
                     protected.append((row["object_key"], digest, row["byte_size"]))
         payloads = ()
         try:
@@ -276,13 +330,43 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
                 if kind == "heading":
                     output.extend(row)
                     continue
-                guarded = kind == "receipt" or is_guarded_key(row.object_key)
-                size = row.byte_size if kind == "global" else row["byte_size"]
-                if protected and guarded:
+                gap_size=0
+                gap_stream=None
+                gap_offset=None
+                if kind=="business_history":
+                    payload=row["body"]
+                    if hashlib.sha256(payload).hexdigest()!=digest:raise _unavailable()
+                    if row.get("record_type")=="gap":
+                        gap_size=row.get("gap_size");gap_stream=row["stream"];gap_offset=row["offset"]
+                    if not gap_size:
+                        output.extend(payload)
+                        continue
+                    size=0
+                else:
+                    size = row.byte_size if kind == "global" else row["byte_size"]
+                guarded = (kind == "receipt" and not row["object_key"].startswith("business-log:")) or (kind == "global" and is_guarded_key(row.object_key))
+                if kind=="business_history":
+                    pass
+                elif protected and guarded:
                     payload = payloads[protected_index]
                     protected_index += 1
                 elif kind == "global":
-                    payload = read_chunk(row)
+                    if row.object_key.startswith("business-log:"):
+                        if dependencies.business_read_frame is None:
+                            raise _unavailable()
+                        info=dependencies.business_read_frame(job_id,row.object_key)
+                        payload=info.get("body")
+                        if info.get("record_type")=="gap":
+                            gap_size=info.get("gap_size");gap_stream=info.get("stream");gap_offset=info.get("offset")
+                        if (type(payload) is not bytes or info.get("stream")!=row.level
+                                or hashlib.sha256(payload).hexdigest()!=info.get("digest")):
+                            raise _unavailable()
+                    else:
+                        payload = read_chunk(row)
+                elif row["object_key"].startswith("business-log:"):
+                    if dependencies.business_read_frame is None:
+                        raise _unavailable()
+                    payload=dependencies.business_read_frame(job_id,row["object_key"]).get("body")
                 else:
                     if dependencies.immutable_read is None:
                         raise _unavailable()
@@ -291,13 +375,24 @@ def export_complete_logs(data, repository, dependencies, authorize, read_chunk, 
                         or (digest is not None and hashlib.sha256(payload).hexdigest() != digest)):
                     raise _unavailable()
                 check_budget()
-                output.extend(payload)
+                if gap_size:
+                    if (type(gap_size) is not int or gap_size<=0 or size!=0 or gap_stream not in ("stdout","stderr")
+                            or type(gap_offset) is not int or gap_offset<0):raise _unavailable()
+                    marker=f"\n[日志缺口：{gap_stream}，偏移 {gap_offset}，丢失 {gap_size} 字节]\n".encode("utf-8")
+                    rendered_gap_bytes+=len(marker)
+                    if total_size+rendered_gap_bytes>max_bytes:raise _too_large()
+                    output.extend(marker)
+                else:
+                    output.extend(payload)
+        except TrainingCoreError:
+            raise
         except IDORError:
             raise
         except Exception as exc:
             Log.warning(f"[training-core] log export read unavailable job={job_id} error={type(exc).__name__}")
             raise _unavailable() from exc
     reauthorize()
-    if len(output) != total_size:
+    if backend_fence()!=fence:raise _unavailable()
+    if len(output) != total_size+rendered_gap_bytes:
         raise _unavailable()
     return bytes(output)

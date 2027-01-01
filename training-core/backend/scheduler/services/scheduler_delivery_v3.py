@@ -27,6 +27,7 @@ from .scheduler_preparation_v3 import (
 from .scheduler_runner_envelope_v3 import RunnerDispatchEnvelope
 from .scheduler_tick_v3 import (
     DispatchAcknowledgement,
+    GpuIndexPendingError,
     DispatchAllocation,
     SingleEntryDispatchIntent,
     SingleEntryDispatchOutcome,
@@ -173,6 +174,50 @@ def _compensated_dispatch_type(exc: BaseException) -> str:
             return error_type
         current = current.__cause__ or current.__context__
     return ""
+
+
+_PROVEN_COMMIT_RETRIES = 3
+_RETRYABLE_COMMIT_ERRORS = frozenset({
+    "PluginConflictError", "TrainingJobDispatchConflict", "TrainingJobDataAccessFailure",
+})
+
+
+def _retryable_commit_error(exc: BaseException) -> bool:
+    error_type = read_optional_member(exc, lambda member: member.error_type, None)
+    return (type(exc).__name__ in _RETRYABLE_COMMIT_ERRORS
+            or isinstance(error_type, str) and error_type in _RETRYABLE_COMMIT_ERRORS)
+
+
+def _commit_confirmed_dispatch(repository, deliver_core, original_request, *, durable_dispatch: bool) -> None:
+    """Commit an existing Runner receipt; retry only from the exact durable version proof."""
+    attempts = _PROVEN_COMMIT_RETRIES if durable_dispatch else 1
+    for attempt in range(attempts):
+        try:
+            request = repository.rebase_dispatch_commit(original_request) if durable_dispatch else original_request
+        except Exception as exc:
+            if attempt + 1 < attempts and _retryable_commit_error(exc):
+                continue
+            raise
+        callback = {**request, "allocation_ids": list(request["allocation_ids"])}
+        try:
+            response = deliver_core(_CORE_COMMIT_API, callback)
+        except Exception as exc:
+            if (attempt + 1 < attempts and _retryable_commit_error(exc)
+                    and _exact_tree_equal(callback, request)):
+                continue
+            raise
+        if not _exact_tree_equal(callback, request):
+            raise ValueError("core commit callback 篡改请求")
+        _validate_core_result(response, request=request, callback_request=callback, operation="commit")
+        return
+
+
+def _request_confirmed_dispatch_reconcile(repository, handle: str) -> None:
+    """Make an existing, unclaimed ledger eligible for the next normal scheduler tick."""
+    try:
+        repository.expedite_dispatch_reconcile(handle)
+    except Exception as exc:
+        Log.debug(f"[training-scheduler] dispatch reconcile expedite failed: {type(exc).__name__}")
 
 
 def _fail_invalid_dispatch(repository, deliver_core, job_id: str, reason: str) -> None:
@@ -1350,6 +1395,12 @@ def deliver_prepared_single_entries(
         callback_intent = _rebuild_intent(intent)
         try:
             built_envelope = build_envelope(callback_intent)
+        except GpuIndexPendingError:
+            # 重放已有分配时可能再次失去可信索引；尚未调用 Runner，安全等下一轮。
+            results.append(SchedulerDeliveryItem(
+                prepared.entry_id, prepared.job_id, prepared.status, "in_progress", None, None,
+            ))
+            continue
         except ValueError as exc:
             Log.error(
                 "[training-scheduler] Runner 信封构建参数校验失败 "
@@ -1474,6 +1525,22 @@ def deliver_prepared_single_entries(
                 )
         except Exception as exc:
             _log_delivery_exception(phase="cancel_dispatch_fence", job_id=prepared.job_id, exc=exc)
+            if durable_dispatch and runner_intent.runner_kind == "venv":
+                try:
+                    def reset_preissue_job(transaction):
+                        deliver_core("training.job.update_state", {
+                            "actor_context": {"user_id": 0, "service_caller_plugin_id": "training-scheduler"},
+                            "job_id": runner_intent.job_id, "new_state": "queued",
+                            "runner_exec_handle": "", "runner_kind": "",
+                            "assigned_node_uuids": (), "assigned_gpu_alloc_ids": (),
+                            "version_expected": runner_intent.job_version + 1, "transaction": transaction,
+                        })
+                    repository.recover_venv_preissue_dispatch(
+                        intent=runner_intent, dispatch_id=current_envelope.dispatch_id,
+                        sync_job=reset_preissue_job,
+                    )
+                except Exception as recovery_exc:
+                    _log_delivery_exception(phase="preissue_requeue", job_id=prepared.job_id, exc=recovery_exc)
             results.append(SchedulerDeliveryItem(prepared.entry_id, prepared.job_id, prepared.status,
                                                  "in_progress", None, None))
             continue
@@ -1569,44 +1636,18 @@ def deliver_prepared_single_entries(
                     envelope=current_envelope,
                 )
                 try:
-                    if durable_dispatch:
-                        commit_request=repository.rebase_dispatch_commit(commit_request)
-                    commit_callback_request = {**commit_request,'allocation_ids':list(commit_request['allocation_ids'])}
-                except Exception as exc:
-                    _log_delivery_exception(phase='dispatch_version_proof',job_id=prepared.job_id,exc=exc)
-                    results.append(SchedulerDeliveryItem(prepared.entry_id,prepared.job_id,prepared.status,'core_commit_retryable',committed_receipt,None))
-                    continue
-                try:
-                    commit_result = deliver_core(
-                        _CORE_COMMIT_API,
-                        commit_callback_request,
-                    )
-                    if not _exact_tree_equal(
-                        commit_callback_request,
-                        commit_request,
-                    ):
-                        raise ValueError("core commit callback 篡改请求")
-                    _validate_core_result(
-                        commit_result,
-                        request=commit_request,
-                        callback_request=commit_callback_request,
-                        operation="commit",
+                    _commit_confirmed_dispatch(
+                        repository, deliver_core, commit_request, durable_dispatch=durable_dispatch,
                     )
                     if _rebuild_receipt(committed_receipt) != receipt:
                         raise ValueError("core commit 前 Runner 回执重建不一致")
                 except Exception as exc:
-                    _log_delivery_exception(
-                        phase="core_commit",
-                        job_id=prepared.job_id,
-                        exc=exc,
-                    )
+                    _log_delivery_exception(phase="core_commit", job_id=prepared.job_id, exc=exc)
+                    if durable_dispatch:
+                        _request_confirmed_dispatch_reconcile(repository, commit_request["exec_handle_id"])
                     results.append(SchedulerDeliveryItem(
-                        prepared.entry_id,
-                        prepared.job_id,
-                        prepared.status,
-                        "core_commit_retryable",
-                        committed_receipt,
-                        None,
+                        prepared.entry_id, prepared.job_id, prepared.status,
+                        "core_commit_retryable", committed_receipt, None,
                     ))
                     continue
                 try:
@@ -1627,6 +1668,8 @@ def deliver_prepared_single_entries(
                     ):
                         raise ValueError("ACK 与 delivery intent 不匹配")
                 except Exception:
+                    if durable_dispatch:
+                        _request_confirmed_dispatch_reconcile(repository, commit_request["exec_handle_id"])
                     results.append(SchedulerDeliveryItem(
                         prepared.entry_id,
                         prepared.job_id,

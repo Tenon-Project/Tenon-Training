@@ -295,17 +295,38 @@ def test_guarded_archive_multi_part_manifest_real_restore_and_corruption_rejecte
         digest=sha256(data).hexdigest(),size=len(data),read=ports.immutable_read)
 
 
+def _seed_legacy_platform_pending(data, ports, job, *, source, stream, offset, body, captured=True):
+    """Construct an exact pre-cutover intent and optional already-written object."""
+    from backend.services.guarded_platform_logs import GuardedPlatformLogStore
+    from backend.reliable_log_keys import platform_log_key
+    store=GuardedPlatformLogStore(data,LogIngestRepository(data),ports.deps())
+    row=store._claim(job_id=str(job.id),handle=job.runner_exec_handle,runner_kind=job.runner_kind,
+        source=source,stream=stream,offset=offset,body=body)
+    intent=F.get_model('JobOutboxEvent').objects.get(pk=row.key.id)
+    key=platform_log_key(str(job.id),job.runner_exec_handle,source,stream,sha256(body).hexdigest(),offset)
+    payload={**intent.payload_json,'key':key}
+    intent.payload_json=payload;intent.save(update_fields=['payload_json'])
+    if captured:
+        ports.objects[key]=body  # historical bytes, not a new production writer
+    return store,str(intent.pk),payload
+
+
 @pytest.mark.parametrize('kind',['project','experiment'])
 def test_prep_failed_platform_only_logs_and_collection_failure_are_guarded_purgeable(kind):
     from backend.services.guarded_platform_logs import GuardedPlatformLogStore
+    from backend.services.log_ingest_v3 import LogIngestV3Service,LogIngestDependencies
+    from backend.services.archival_v3 import ArchivalV3Service,ArchivalDependencies
     from backend.reliable_log_keys import PLATFORM_LOG_INTENT_EVENT,PLATFORM_LOG_PUSH_EVENT
     project,exp,job=_facts('allocating');job.runner_exec_handle='dispatch-'+'a'*64;job.save(update_fields=['runner_exec_handle'])
-    handle=job.runner_exec_handle; ports=Ports();data=_client();service=LogIngestV3Service(data,ports.deps())
+    handle=job.runner_exec_handle; ports=Ports();data=_client();deps=ports.deps(LogIngestDependencies);service=LogIngestV3Service(data,deps)
     import base64
     statement=b'\x1b[32mInstalling dependency\x1b[0m\n'
+    _seed_legacy_platform_pending(data,ports,job,source='prep',stream='stdout',offset=20_000_001,body=statement)
     prep=service.store(str(job.id),stream='stdout',offset=20_000_001,data_base64=base64.b64encode(statement).decode(),
         exec_handle_id=handle,runner_kind='venv',preparation=True)
     assert '/platform-logs/prep/' in prep['object_key']
+    source='collection-'+sha256(f'{handle}:required-artifact-failure'.encode()).hexdigest()
+    _seed_legacy_platform_pending(data,ports,job,source=source,stream='stderr',offset=0,body=b'required artifact collection failed\n')
     collection=service.store_collection_result(str(job.id),exec_handle_id=handle,runner_kind='venv',
         event_id='required-artifact-failure',lines=('required artifact collection failed',),failed=True)
     assert collection['created']
@@ -322,7 +343,7 @@ def test_prep_failed_platform_only_logs_and_collection_failure_are_guarded_purge
     with pytest.raises(Conflict):_delete(kind,project,exp)
     def consume(record):
         if record.event_type==PLATFORM_LOG_PUSH_EVENT:
-            GuardedPlatformLogStore(_client(),LogIngestRepository(_client()),ports.deps()).push(record.payload['intent_id'])
+            GuardedPlatformLogStore(_client(),LogIngestRepository(_client()),deps).push(record.payload['intent_id'])
         else:raise AssertionError('unexpected event')
     publisher=OutboxPublisherV3Service(_client(),OutboxPublisherDependencies(publish=lambda *a:None,consume=consume,
         now=timezone.now,token=new_claim_token,audit_replay=lambda *a:None))
@@ -351,17 +372,17 @@ def test_postgres_pending_platform_writer_cannot_resurrect_after_delete(source,m
         if current_thread().name=='delayed-platform':reached.set();assert release.wait(20)
         return original(key,data,digest)
     monkeypatch.setattr(ports,'immutable_write',delay)
+    # An old-version writer has already reserved the immutable key before cutover.
+    body=b'pending prep\n' if source=='prep' else b'pending collection error\n'
+    source_name='prep' if source=='prep' else 'collection-'+sha256(f'{job.runner_exec_handle}:required-artifact-failure'.encode()).hexdigest()
+    stream='stdout' if source=='prep' else 'stderr';offset=20_000_000 if source=='prep' else 0
+    _old_store,intent_id,payload=_seed_legacy_platform_pending(_client(),ports,job,source=source_name,stream=stream,offset=offset,body=body,captured=False)
     def worker():
         close_old_connections()
         try:
-            data=_client();service=LogIngestV3Service(data,ports.deps())
-            if source=='prep':
-                import base64
-                service.store(str(job.id),stream='stdout',offset=20_000_000,data_base64=base64.b64encode(b'pending prep\n').decode(),
-                    exec_handle_id=job.runner_exec_handle,runner_kind='venv',preparation=True)
-            else:
-                service.store_collection_result(str(job.id),exec_handle_id=job.runner_exec_handle,runner_kind='venv',
-                    event_id='required-artifact-failure',lines=('pending collection error',),failed=True)
+            result=ports.immutable_write(payload['key'],body,payload['digest'])
+            if result['status']=='tombstoned':raise Conflict('pre-cutover platform writer fenced by tombstone')
+            data=_client();GuardedPlatformLogStore(data,LogIngestRepository(data),ports.deps())._finalize(intent_id,payload,1,body=body)
         except Exception as exc:failures.append(exc)
         finally:close_old_connections()
     thread=Thread(target=worker,name='delayed-platform',daemon=True);thread.start()

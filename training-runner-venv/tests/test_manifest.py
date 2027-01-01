@@ -246,6 +246,7 @@ def test_node_actions_are_plugin_owned_and_directional(manifest):
         "collect_manifest",
         "collect_chunk",
         "output_frame",
+        "output_batch",
         "output_ack",
         "state_changed",
         "output",
@@ -260,7 +261,7 @@ def test_node_actions_are_plugin_owned_and_directional(manifest):
             "phase": phase, "source_plugin": "training-core", "descriptor_api": "training.artifacts.inputs",
             "chunk_api": "training.artifacts.read_chunk",
         }
-    for name in ("state_changed", "output", "output_frame"):
+    for name in ("state_changed", "output", "output_frame", "output_batch"):
         assert actions[name]["direction"] == "node_to_panel"
         assert callable(actions[name]["handler"])
         assert actions[name]["needs_signature"] is True

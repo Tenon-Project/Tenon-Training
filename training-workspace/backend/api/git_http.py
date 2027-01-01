@@ -14,6 +14,7 @@ from ..repositories.capability import WorkspaceCapabilityGrantRecord, WorkspaceC
 from ..services.code_access import require_code_access
 from ..services.editor_repository import resolve_editor_repository
 from ..services.git_http_auth import WorkspaceGitHttpAuthenticator, workspace_password
+from ..services.git_transit import consume_transit, issue_transit
 from ..services.git_http_protocol import GitCredentialExpired, GitOperation, clone_target, git_operation
 from ..services.git_lfs_metadata import MAX_BODY, MEDIA, parse_metadata, rewrite_batch
 from . import _helpers as H
@@ -112,12 +113,30 @@ def authenticate_git_http(request: HttpRequest, *, metadata=None):
             target = requested.target
             return JsonResponse(rewrite_batch(result, body=body, target_url=f"https://{target.authority}{target.path}"), content_type=MEDIA)
         # 仅返回受控数值身份；网关根据 Gitea 稳定用户映射生成反代身份头。
-        return empty_response(status=204, headers={"X-Tenon-Git-User-Id": str(identity.user_id)})
+        headers = {"X-Tenon-Git-User-Id": str(identity.user_id)}
+        if request.headers.get("X-Workspace-Transit") == "issue":
+            headers["X-Workspace-Transit"] = issue_transit(
+                plugin.ctx.cache.namespace("git_transit"), identity.user_id, method, uri,
+            )
+        return empty_response(status=204, headers=headers)
     except GitCredentialExpired:
         return empty_response(status=401, headers={"WWW-Authenticate": 'Basic realm="tenon-workspace-git"'})
     except Exception:
         # 不返回、不记录 bearer、证明、仓库目录或 host secret 异常正文。
         # 任一依赖不可用也 fail closed，不使用 native Basic/PAT 作为兜底。
+        return empty_response(status=403)
+
+
+def redeem_git_transit(request: HttpRequest) -> HttpResponse:
+    try:
+        user_id = consume_transit(
+            H.plugin_service().ctx.cache.namespace("git_transit"),
+            request.headers.get("X-Workspace-Transit", ""),
+            request.headers.get("X-Original-Method", ""),
+            request.headers.get("X-Original-URI", ""),
+        )
+        return empty_response(status=204, headers={"X-Tenon-Git-User-Id": str(user_id)})
+    except Exception:
         return empty_response(status=403)
 
 

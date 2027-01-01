@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import uuid as uuid_mod
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as datetime_timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 from pathlib import PurePosixPath
@@ -18,9 +20,10 @@ from typing import Iterable, Mapping, Sequence
 
 from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
 from src.plugin_sdk.time import ensure_aware_datetime, system_now
+from src.plugin_sdk.telemetry import TelemetryMetricSample
 
 from .. import _get_plugin
-from ..dtos import ActorContext
+from ..dtos import ActorContext, TrainingJobDTO
 from ..exceptions import Conflict, Forbidden, IDORError, NotFound, ValidationError
 from ..repositories.artifacts import ArtifactRepository
 from ..repositories.dataset_version_reads import DatasetVersionReadRepository
@@ -29,6 +32,7 @@ from ..repositories.experiments import ExperimentRepository
 from ..repositories.job_queries import JobQueryRepository
 from ..repositories.project_management import ProjectManagementRepository
 from ..repositories.tracking import TrackingRepository, stable_key
+from .storage_limits import MAX_SIGNED_SINGLE_OBJECT_BYTES
 from . import _common as _C
 from ._auth import actor_required, caller_required, _assert_actor_authorized, _current_caller_plugin_id
 
@@ -50,7 +54,7 @@ _AGGREGATE_QUANTUM = Decimal('0.00000001')
 def _aggregate_decimal(value: Decimal) -> Decimal:
     """按统一精度量化聚合值（银行家舍入）。"""
     return value.quantize(_AGGREGATE_QUANTUM, rounding=ROUND_HALF_EVEN)
-MAX_ARTIFACT_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024
+MAX_ARTIFACT_UPLOAD_BYTES = MAX_SIGNED_SINGLE_OBJECT_BYTES
 
 
 def _data():
@@ -623,26 +627,30 @@ def _update_metric_aggregate(
 
 
 def _enqueue_raw_metric_stream(run: object, *, batch_id: str, rows: tuple[Mapping[str, object], ...]) -> None:
-    """提交后投递本插件原始指标写入，失败由 Worker 重试和死信处理。"""
+    """镜像已提交的主库指标，不占用训练业务 Worker。"""
     plugin = _get_plugin()
     if plugin is None:
-        _C.Log.warning('training-core 插件未加载，跳过原始指标异步写入')
+        _C.Log.warning('training-core 插件未加载，跳过原始指标镜像')
         return
+    run_id = _C.to_uuid_str(run.id)
+    project_id = _C.to_uuid_str(run.project_id)
     try:
-        plugin.host_enqueue_task(
-            'default',
-            'training_core.tracking_metrics.write',
-            {
-                'run_id': _C.to_uuid_str(run.id),
-                'project_id': _C.to_uuid_str(run.project_id),
-                'experiment_id': _C.to_uuid_str(run.experiment_id),
-                'job_id': _C.to_uuid_str(run.job_id) if run.job_id else '',
-                'samples': [dict(row) for row in rows],
-            },
-            idempotency_key=f'training-metric:{_C.to_uuid_str(run.id)}:{batch_id}',
-        )
+        for offset in range(0, len(rows), 256):
+            samples = tuple(
+                TelemetryMetricSample(
+                    entity_id=run_id,
+                    metric_name=str(row['name']).strip(),
+                    sequence=int(row['step']),
+                    numeric_value=float(row['value']),
+                    source=str(row['source']).strip(),
+                    partition=int(row['rank']),
+                    timestamp_ms=int(row['timestamp_ms']),
+                )
+                for row in rows[offset:offset + 256]
+            )
+            plugin.ctx.telemetry.enqueue_metrics('metrics', samples, project_id=project_id)
     except Exception as exc:
-        _C.Log.warning(f'原始指标写入任务投递失败 run={_C.to_uuid_str(run.id)}: {exc}')
+        _C.Log.warning(f'原始指标镜像提交失败 run={run_id}: {type(exc).__name__}')
 
 
 def _log_metrics(
@@ -1010,8 +1018,134 @@ def list_runs_page(
     return (_reconcile_run_payloads(rows), total)
 
 
+_TERMINAL_ATTEMPT_STATES = frozenset({'completed', 'failed', 'cancelled', 'killed'})
+_ACTIVE_DISPATCH_STATES = frozenset({'allocating', 'dispatching', 'running'})
+_FORMAL_DISPATCH_HANDLE = re.compile(r'dispatch-[0-9a-f]{64}\Z')
+
+
+@dataclass(frozen=True)
+class _RunnerAttemptBinding:
+    """已验证的单实例派发身份。"""
+
+    project_id: str
+    handle: str
+    node_uuid: str
+    runner_kind: str
+    generation: int | None
+
+
+def _verify_current_runner(
+    data, job: TrainingJobDTO, *, handle: str, node_uuid: str,
+    runner_kind: str, project_id: str, generation: int | None,
+) -> int | None:
+    """在任务写事务内复核当前绑定及不可变派发代次。"""
+    if (str(job.project_id) != project_id or job.runner_exec_handle != handle
+            or job.runner_kind != runner_kind
+            or node_uuid not in job.assigned_node_uuids
+            or job.state not in _ACTIVE_DISPATCH_STATES):
+        raise Conflict('Runner execution 与训练任务派发绑定不匹配')
+    if generation is not None and (type(generation) is not int or not 1 <= generation <= 2**53 - 1):
+        raise ValidationError('attempt_generation 必须为有效正整数')
+    if not _FORMAL_DISPATCH_HANDLE.fullmatch(handle):
+        if generation is not None:
+            raise Conflict('Runner 派发世代与执行句柄不匹配')
+        return None
+
+    from ..repositories.dispatch_ledger import _lookup, _payload
+    from ..repositories.cancellation_fence import pending_fence, _row, _payload as identity_payload, _DISPATCH_EVENT
+
+    if runner_kind == 'venv':
+        fence = pending_fence(data, str(job.id))
+        if fence is not None and fence.get('exec_handle') == handle:
+            raise Conflict('Runner 派发已进入取消清理')
+
+    verified = None
+    ledger = _lookup(data, handle)
+    if ledger is not None:
+        payload = _payload(ledger)
+        request = payload['request']
+        if (payload['phase'] not in {'issued', 'committed', 'done'}
+                or request['job_id'] != str(job.id)
+                or request['project_id'] != project_id
+                or payload['experiment_id'] != str(job.experiment_id)
+                or payload['actor_user_id'] != job.submitted_by_user_id
+                or request['exec_handle_id'] != handle
+                or request['runner_kind'] != runner_kind
+                or request['node_uuid'] != node_uuid
+                or tuple(request['allocation_ids']) != tuple(job.assigned_gpu_alloc_ids)
+                or tuple(job.assigned_node_uuids) != (node_uuid,)):
+            raise Conflict('Runner 派发账本与执行身份不匹配')
+        verified = payload['intent']['entry_version']
+    elif runner_kind == 'venv':
+        proof = identity_payload(
+            _row(data, 'dispatch-identity:' + handle.removeprefix('dispatch-'), _DISPATCH_EVENT),
+            str(job.id),
+        )
+        if proof is not None:
+            if (proof.get('project_id') != project_id or proof.get('exec_handle') != handle
+                    or proof.get('runner_kind') != runner_kind or proof.get('node_uuid') != node_uuid
+                    or tuple(job.assigned_node_uuids) != (node_uuid,)):
+                raise Conflict('Runner 派发身份事实不匹配')
+            verified = proof.get('queue_entry_version')
+    if verified is not None and (type(verified) is not int or not 1 <= verified <= 2**53 - 1):
+        raise Conflict('Runner 派发世代事实无效')
+    if generation is not None and generation != verified:
+        raise Conflict('Runner 派发世代缺失或不匹配')
+    return verified
+
+
+def _exact_attempt(repository: TrackingRepository, job: TrainingJobDTO, handle: str):
+    """按任务及精确执行句柄读取唯一尝试，重复记录拒绝猜测。"""
+    if not handle:
+        return None
+    try:
+        rows = repository.list('TrainingJobAttempt', (
+            DataFilter('job_id', 'eq', job.id), DataFilter('runner_exec_handle', 'eq', handle),
+        ), maximum=2)
+    except ValueError as exc:
+        raise Conflict('Runner 执行尝试身份存在歧义') from exc
+    if len(rows) > 1:
+        raise Conflict('Runner 执行尝试身份存在歧义')
+    row = rows[0] if rows else None
+    if row is not None:
+        _validate_attempt_scope(row, job)
+    return row
+
+
+def _validate_attempt_scope(row, job: TrainingJobDTO) -> None:
+    """尝试、任务、项目及实验必须属于同一资源范围。"""
+    if (str(row.job_id) != str(job.id) or str(row.project_id) != str(job.project_id)
+            or str(row.experiment_id) != str(job.experiment_id)):
+        raise Conflict('Runner 执行尝试不属于当前任务范围')
+
+
+def _check_attempt_binding(row, *, handle: str, kind: str,
+                           node_uuids: Sequence[str] = (), allocation_ids: Sequence[str] = (),
+                           resource_id: str = '') -> None:
+    """已有执行身份不可被不同句柄、资源、Runner 或节点替换。"""
+    if ((handle and row.runner_exec_handle and row.runner_exec_handle != handle)
+            or (kind and row.runner_kind and row.runner_kind != kind)
+            or (resource_id and row.runner_resource_id and row.runner_resource_id != resource_id)
+            or (node_uuids and row.assigned_node_uuids_json
+                and tuple(row.assigned_node_uuids_json) != tuple(node_uuids))
+            or (allocation_ids and row.assigned_gpu_alloc_ids_json
+                and tuple(row.assigned_gpu_alloc_ids_json) != tuple(allocation_ids))):
+        raise Conflict('Runner execution identity conflict')
+
+
+def _locked_job(data, job: TrainingJobDTO, *, dispatch_source: str) -> TrainingJobDTO:
+    """通过任务 CAS 串行化写入并重新读取权威当前绑定。"""
+    from .job_deletion import touch_job
+    touch_job(data, str(job.id), str(job.project_id), dispatch_source=dispatch_source)
+    current = JobQueryRepository(data).get(str(job.id))
+    if (current is None or current.project_id != job.project_id
+            or current.experiment_id != job.experiment_id):
+        raise Conflict('Runner 任务归属已变化')
+    return current
+
+
 def _ensure_attempt_row(
-    repository: TrackingRepository, job: object, *,
+    repository: TrackingRepository, job: TrainingJobDTO, *,
     attempt_no: int | None = None,
     runner_exec_handle: str = '',
     runner_resource_id: str = '',
@@ -1021,16 +1155,32 @@ def _ensure_attempt_row(
     state: str = 'pending',
 ):
     """幂等确保任务的第 attempt_no 次执行尝试行存在；缺省时自动递增编号。"""
-    if attempt_no is None:
+    row = _exact_attempt(repository, job, runner_exec_handle)
+    if row is not None:
+        if attempt_no is not None and int(attempt_no) != row.attempt_no:
+            raise Conflict('Runner 执行尝试编号与句柄不匹配')
+        attempt_no = row.attempt_no
+    elif attempt_no is None:
         previous = repository.first(
             'TrainingJobAttempt', (DataFilter('job_id', 'eq', job.id),),
             ordering=(DataSort('attempt_no', 'desc'), DataSort('id')),
         )
         attempt_no = 1 if previous is None else int(previous.attempt_no or 0) + 1
     attempt_no = _int_value(attempt_no, 'attempt_no', default=1, minimum=1)
-    row = repository.first('TrainingJobAttempt', (
-        DataFilter('job_id', 'eq', job.id), DataFilter('attempt_no', 'eq', attempt_no),
-    ))
+    if row is None:
+        row = repository.first('TrainingJobAttempt', (
+            DataFilter('job_id', 'eq', job.id), DataFilter('attempt_no', 'eq', attempt_no),
+        ))
+    if row is not None:
+        _validate_attempt_scope(row, job)
+        _check_attempt_binding(row, handle=runner_exec_handle, kind=runner_kind,
+                               node_uuids=assigned_node_uuids, allocation_ids=assigned_gpu_alloc_ids,
+                               resource_id=runner_resource_id)
+        if (runner_exec_handle and _FORMAL_DISPATCH_HANDLE.fullmatch(runner_exec_handle)
+                and not row.runner_exec_handle):
+            raise Conflict('不能将匿名尝试推断为特定派发')
+        if row.state in _TERMINAL_ATTEMPT_STATES and state not in _TERMINAL_ATTEMPT_STATES:
+            raise Conflict('Runner 执行尝试已结束')
     created = row is None
     if row is None:
         row = repository.create('TrainingJobAttempt', {
@@ -1076,8 +1226,7 @@ def ensure_attempt_for_job(
         raise NotFound('训练任务不存在')
     _authorize_project(actor, job.project_id)
     with _data().transaction() as transaction_data:
-        from .job_deletion import touch_job
-        touch_job(transaction_data,str(job.id),str(job.project_id),dispatch_source="tracking-attempt")
+        job = _locked_job(transaction_data, job, dispatch_source='tracking-attempt')
         row, created = _ensure_attempt_row(
             _repo(transaction_data), job, attempt_no=attempt_no,
             runner_exec_handle=runner_exec_handle,
@@ -1086,6 +1235,11 @@ def ensure_attempt_for_job(
             assigned_node_uuids=assigned_node_uuids,
             assigned_gpu_alloc_ids=assigned_gpu_alloc_ids, state=state,
         )
+    return _ensure_attempt_response(row, created)
+
+
+def _ensure_attempt_response(row, created: bool) -> dict[str, object]:
+    """投影创建或复用的执行尝试。"""
     return {
         'id': _C.to_uuid_str(row.id),
         'job_id': _C.to_uuid_str(row.job_id),
@@ -1118,99 +1272,162 @@ def update_attempt_lifecycle(
     assigned_node_uuids: Sequence[str] = (),
     assigned_gpu_alloc_ids: Sequence[str] = (),
 ) -> dict[str, object]:
-    """幂等更新 TrainingJobAttempt 生命周期字段。
-
-    Scheduler completion handler 通过该入口把 Runner 的 running/terminal
-    回调映射回 attempt 行，避免 attempt 只创建、不记录时间戳和退出结果。
-    """
+    """幂等更新精确 TrainingJobAttempt 生命周期字段。"""
     job = JobQueryRepository(_data()).get(job_id)
     if job is None:
         raise NotFound('训练任务不存在')
     _authorize_project(actor, job.project_id)
     with _data().transaction() as transaction_data:
-        from .job_deletion import touch_job
-        touch_job(transaction_data,str(job.id),str(job.project_id),dispatch_source="tracking-attempt-lifecycle")
-        repository = _repo(transaction_data)
-        row = None
-        if attempt_id:
-            candidate = repository.get('TrainingJobAttempt', attempt_id)
-            row = candidate if candidate is not None and candidate.job_id == job.id else None
-        if row is None and attempt_no is not None:
-            attempt_number = _int_value(attempt_no, 'attempt_no', default=1, minimum=1)
-            row = repository.first('TrainingJobAttempt', (
-                DataFilter('job_id', 'eq', job.id),
-                DataFilter('attempt_no', 'eq', attempt_number),
-            ))
+        job = _locked_job(transaction_data, job, dispatch_source='tracking-attempt-lifecycle')
+        return _update_attempt_lifecycle_locked(
+            transaction_data, job, attempt_id=attempt_id, attempt_no=attempt_no,
+            state=state, runner_exec_handle=runner_exec_handle, runner_resource_id=runner_resource_id,
+            runner_kind=runner_kind, started_at_ts=started_at_ts, finished_at_ts=finished_at_ts,
+            exit_code=exit_code, failure_type=failure_type, failure_reason=failure_reason,
+            assigned_node_uuids=assigned_node_uuids, assigned_gpu_alloc_ids=assigned_gpu_alloc_ids,
+        )
+
+
+def _update_attempt_lifecycle_locked(
+    transaction_data,
+    job: TrainingJobDTO,
+    *,
+    attempt_id: str | None = None,
+    attempt_no: int | None = None,
+    state: str,
+    runner_exec_handle: str = '',
+    runner_resource_id: str = '',
+    runner_kind: str = '',
+    started_at_ts: object | None = None,
+    finished_at_ts: object | None = None,
+    exit_code: object | None = None,
+    failure_type: str = '',
+    failure_reason: str = '',
+    assigned_node_uuids: Sequence[str] = (),
+    assigned_gpu_alloc_ids: Sequence[str] = (),
+) -> dict[str, object]:
+    """调用方持有任务写事务；显式尝试或句柄不允许回落至任意最新尝试。"""
+    repository = _repo(transaction_data)
+    handle = _bounded_str(runner_exec_handle, 'runner_exec_handle', max_length=200)
+    row = None
+    if attempt_id:
+        row = repository.get('TrainingJobAttempt', attempt_id)
         if row is None:
-            row = repository.first(
-                'TrainingJobAttempt', (DataFilter('job_id', 'eq', job.id),),
-                ordering=(DataSort('attempt_no', 'desc'), DataSort('id')),
-            )
+            raise Conflict('Runner 执行尝试不存在')
+        _validate_attempt_scope(row, job)
+        if attempt_no is not None and row.attempt_no != _int_value(attempt_no, 'attempt_no', minimum=1):
+            raise Conflict('Runner 执行尝试编号不匹配')
+        if handle:
+            exact = _exact_attempt(repository, job, handle)
+            if exact is not None and exact.id != row.id:
+                raise Conflict('Runner 执行尝试与精确句柄不匹配')
+    elif handle:
+        row = _exact_attempt(repository, job, handle)
+        if row is not None and attempt_no is not None and row.attempt_no != _int_value(attempt_no, 'attempt_no', minimum=1):
+            raise Conflict('Runner 执行尝试编号与句柄不匹配')
+    elif attempt_no is not None:
+        number = _int_value(attempt_no, 'attempt_no', minimum=1)
+        row = repository.first('TrainingJobAttempt', (
+            DataFilter('job_id', 'eq', job.id), DataFilter('attempt_no', 'eq', number),
+        ))
         if row is None:
-            row, _created = _ensure_attempt_row(
-                repository, job, attempt_no=attempt_no,
-                runner_exec_handle=runner_exec_handle,
-                runner_resource_id=runner_resource_id,
-                runner_kind=runner_kind,
-                assigned_node_uuids=assigned_node_uuids,
-                assigned_gpu_alloc_ids=assigned_gpu_alloc_ids, state=state or 'running',
+            raise Conflict('Runner 执行尝试编号不存在')
+    elif job.runner_exec_handle:
+        handle = str(job.runner_exec_handle)
+        row = _exact_attempt(repository, job, handle)
+        if row is None:
+            raise Conflict('缺少当前 Runner 执行尝试')
+    else:
+        row = repository.first(
+            'TrainingJobAttempt', (DataFilter('job_id', 'eq', job.id),),
+            ordering=(DataSort('attempt_no', 'desc'), DataSort('id')),
+        )
+
+    if row is None:
+        if handle and _FORMAL_DISPATCH_HANDLE.fullmatch(handle):
+            nodes = tuple(assigned_node_uuids or job.assigned_node_uuids)
+            if len(nodes) != 1 or attempt_no is not None:
+                raise Conflict('缺少可证明的 Runner 执行尝试绑定')
+            verified = _verify_current_runner(
+                transaction_data, job, handle=handle, node_uuid=nodes[0],
+                runner_kind=runner_kind or job.runner_kind, project_id=str(job.project_id), generation=None,
             )
-
-        normalized_state = _bounded_str(
-            state or row.state or 'running', 'state', max_length=40, allow_blank=False,
+            if verified is None:
+                raise Conflict('缺少 Runner 派发世代证明')
+            runner_kind = runner_kind or job.runner_kind
+            assigned_node_uuids = nodes
+            assigned_gpu_alloc_ids = tuple(assigned_gpu_alloc_ids or job.assigned_gpu_alloc_ids)
+        elif handle and job.runner_exec_handle and handle != job.runner_exec_handle:
+            raise Conflict('Runner 执行句柄与当前任务不匹配')
+        row, _created = _ensure_attempt_row(
+            repository, job, runner_exec_handle=handle,
+            runner_kind=runner_kind, assigned_node_uuids=assigned_node_uuids,
+            assigned_gpu_alloc_ids=assigned_gpu_alloc_ids, state=state or 'running',
         )
-        changes: dict[str, object] = {}
-        normalized_handle = _bounded_str(
-            runner_exec_handle, 'runner_exec_handle', max_length=200,
-        )
-        if normalized_handle and row.runner_exec_handle != normalized_handle:
-            changes['runner_exec_handle'] = normalized_handle
-        normalized_resource_id = _bounded_str(
-            runner_resource_id, 'runner_resource_id', max_length=200,
-        )
-        if normalized_resource_id and row.runner_resource_id != normalized_resource_id:
-            if row.runner_resource_id:
-                raise Conflict('Runner execution resource identity conflict')
-            changes['runner_resource_id'] = normalized_resource_id
-        if normalized_resource_id and normalized_state == 'running' and job.repro_bundle.get('artifact_outputs'):
-            changes['artifact_cleanup_pending'] = True
-        normalized_runner_kind = _bounded_str(
-            runner_kind, 'runner_kind', max_length=20,
-        )
-        if normalized_runner_kind and row.runner_kind != normalized_runner_kind:
-            changes['runner_kind'] = normalized_runner_kind
-        if row.state != normalized_state:
-            changes['state'] = normalized_state
+    _validate_attempt_scope(row, job)
 
-        started_at = _timestamp_to_datetime(started_at_ts)
-        if started_at is not None and row.started_at is None:
-            changes['started_at'] = started_at
-        elif normalized_state == 'running' and row.started_at is None:
-            changes['started_at'] = system_now()
+    normalized_state = _bounded_str(
+        state or row.state or 'running', 'state', max_length=40, allow_blank=False,
+    )
+    changes: dict[str, object] = {}
+    normalized_handle = _bounded_str(
+        handle, 'runner_exec_handle', max_length=200,
+    )
+    if normalized_handle and row.runner_exec_handle != normalized_handle:
+        if _FORMAL_DISPATCH_HANDLE.fullmatch(normalized_handle):
+            raise Conflict('不能将匿名尝试推断为特定派发')
+        changes['runner_exec_handle'] = normalized_handle
+    normalized_resource_id = _bounded_str(
+        runner_resource_id, 'runner_resource_id', max_length=200,
+    )
+    if normalized_resource_id and row.runner_resource_id != normalized_resource_id:
+        if row.runner_resource_id:
+            raise Conflict('Runner execution resource identity conflict')
+        changes['runner_resource_id'] = normalized_resource_id
+    if normalized_resource_id and normalized_state == 'running' and job.repro_bundle.get('artifact_outputs'):
+        changes['artifact_cleanup_pending'] = True
+    normalized_runner_kind = _bounded_str(
+        runner_kind, 'runner_kind', max_length=20,
+    )
+    _check_attempt_binding(row, handle=normalized_handle, kind=normalized_runner_kind,
+                           node_uuids=assigned_node_uuids, allocation_ids=assigned_gpu_alloc_ids,
+                           resource_id=normalized_resource_id)
+    if row.state in _TERMINAL_ATTEMPT_STATES and normalized_state not in _TERMINAL_ATTEMPT_STATES:
+        raise Conflict('Runner 执行尝试已结束')
+    if normalized_runner_kind and row.runner_kind != normalized_runner_kind:
+        changes['runner_kind'] = normalized_runner_kind
+    if row.state != normalized_state:
+        changes['state'] = normalized_state
 
-        finished_at = _timestamp_to_datetime(finished_at_ts)
-        if normalized_state in {'completed', 'failed', 'cancelled', 'killed'}:
-            if finished_at is None:
-                finished_at = system_now()
-            changes['finished_at'] = finished_at
-            if exit_code is not None and not isinstance(exit_code, bool):
-                try:
-                    changes['exit_code'] = int(exit_code)
-                except (TypeError, ValueError):
-                    pass
-            changes['failure_type'] = _bounded_str(
-                failure_type, 'failure_type', max_length=40,
-            )
-            changes['failure_reason'] = str(failure_reason or '')[:2000]
+    started_at = _timestamp_to_datetime(started_at_ts)
+    if started_at is not None and row.started_at is None:
+        changes['started_at'] = started_at
+    elif normalized_state == 'running' and row.started_at is None:
+        changes['started_at'] = system_now()
 
-        if assigned_node_uuids:
-            changes['assigned_node_uuids_json'] = [str(item) for item in assigned_node_uuids]
-        if assigned_gpu_alloc_ids:
-            changes['assigned_gpu_alloc_ids_json'] = [
-                str(item) for item in assigned_gpu_alloc_ids
-            ]
-        if changes:
-            row = repository.update(row, changes)
+    finished_at = _timestamp_to_datetime(finished_at_ts)
+    if normalized_state in {'completed', 'failed', 'cancelled', 'killed'}:
+        if finished_at is None:
+            finished_at = system_now()
+        changes['finished_at'] = finished_at
+        if exit_code is not None and not isinstance(exit_code, bool):
+            try:
+                changes['exit_code'] = int(exit_code)
+            except (TypeError, ValueError):
+                pass
+        changes['failure_type'] = _bounded_str(
+            failure_type, 'failure_type', max_length=40,
+        )
+        changes['failure_reason'] = str(failure_reason or '')[:2000]
+
+    if assigned_node_uuids:
+        changes['assigned_node_uuids_json'] = [str(item) for item in assigned_node_uuids]
+    if assigned_gpu_alloc_ids:
+        changes['assigned_gpu_alloc_ids_json'] = [
+            str(item) for item in assigned_gpu_alloc_ids
+        ]
+    if changes:
+        row = repository.update(row, changes)
     return _attempt_to_response(row)
 
 
@@ -1230,6 +1447,7 @@ def start_run(
     offline_resume_key: str | None = None,
     issue_token: bool = False,
     token_expires_seconds: int = DEFAULT_TOKEN_EXPIRES_SECONDS,
+    _runner_binding: _RunnerAttemptBinding | None = None,
 ) -> dict[str, object]:
     """创建或恢复 TrackingRun。"""
     _authorize_project(actor, project_id)
@@ -1247,6 +1465,18 @@ def start_run(
         touch_project_scope(transaction_data,project_id=str(project_id),experiment_id=str(experiment_id))
         if job_id:touch_job(transaction_data,str(job_id),str(project_id),dispatch_source="tracking-run")
         repository = _repo(transaction_data)
+        if _runner_binding is not None:
+            current = JobQueryRepository(transaction_data).get(str(job_id))
+            if current is None or str(current.experiment_id) != str(experiment_id):
+                raise Conflict('Runner 训练任务已变化')
+            _verify_current_runner(
+                transaction_data, current, handle=_runner_binding.handle,
+                node_uuid=_runner_binding.node_uuid, runner_kind=_runner_binding.runner_kind,
+                project_id=_runner_binding.project_id, generation=_runner_binding.generation,
+            )
+            row = _exact_attempt(repository, current, _runner_binding.handle)
+            if row is None or str(row.id) != str(attempt_id) or row.state in _TERMINAL_ATTEMPT_STATES:
+                raise Conflict('Runner 执行尝试已变化')
         if resume_key:
             existing = repository.first(
                 'TrackingRun', (DataFilter('offline_resume_key', 'eq', resume_key),),
@@ -1668,18 +1898,55 @@ def api_start_run_for_job(
     framework: str = '',
     name: str = '',
     issue_token: bool = True,
+    project_id: str = '',
+    node_uuid: str = '',
+    attempt_generation: int | None = None,
 ) -> dict[str, object]:
     """Runner 专用 plugin_api：创建 attempt 并启动绑定 run。"""
     caller = _current_caller_plugin_id()
     actor = ActorContext(user_id=0, service_caller_plugin_id=caller)
-    attempt = ensure_attempt_for_job(
-        actor,
-        str(job_id),
-        attempt_no=attempt_no,
-        runner_exec_handle=runner_exec_handle,
-        runner_kind=runner_kind or caller.replace('training-runner-', ''),
-        state='running',
-    )
+    kind = _RUNNER_KIND_BY_PLUGIN[caller]
+    if runner_kind and runner_kind != kind:
+        raise Forbidden('runner_kind 与可信调用插件不匹配')
+    job = JobQueryRepository(_data()).get(str(job_id))
+    if job is None:
+        raise NotFound('训练任务不存在')
+    _authorize_project(actor, job.project_id)
+    explicit = bool(project_id or node_uuid or attempt_generation is not None)
+    binding = None
+    with _data().transaction() as transaction_data:
+        current = _locked_job(transaction_data, job, dispatch_source='tracking-attempt')
+        gang = kind == 'docker' and len(current.node_constraint_json.get('node_uuids', ())) > 1
+        current_formal = bool(_FORMAL_DISPATCH_HANDLE.fullmatch(current.runner_exec_handle or ''))
+        supplied_formal = bool(_FORMAL_DISPATCH_HANDLE.fullmatch(runner_exec_handle))
+        repository = _repo(transaction_data)
+        if explicit or (not gang and (current_formal or supplied_formal)):
+            if explicit and not (project_id and node_uuid and runner_exec_handle and attempt_generation is not None):
+                raise ValidationError('Runner 派发身份字段必须完整提供')
+            if gang or len(current.assigned_node_uuids) != 1:
+                raise Conflict('Runner 派发与单节点执行绑定不匹配')
+            handle = runner_exec_handle or current.runner_exec_handle
+            project = project_id or str(current.project_id)
+            node = node_uuid or current.assigned_node_uuids[0]
+            verified = _verify_current_runner(
+                transaction_data, current, handle=handle, node_uuid=node,
+                runner_kind=kind, project_id=project, generation=attempt_generation,
+            )
+            exact = _exact_attempt(repository, current, handle)
+            if exact is None and (verified is None or attempt_no is not None):
+                raise Conflict('缺少可证明的 Runner 执行尝试绑定')
+            row, created = _ensure_attempt_row(
+                repository, current, attempt_no=attempt_no, runner_exec_handle=handle,
+                runner_kind=kind, assigned_node_uuids=(node,),
+                assigned_gpu_alloc_ids=current.assigned_gpu_alloc_ids, state='running',
+            )
+            binding = _RunnerAttemptBinding(project, handle, node, kind, verified)
+        else:
+            row, created = _ensure_attempt_row(
+                repository, current, attempt_no=attempt_no,
+                runner_exec_handle=runner_exec_handle, runner_kind=kind, state='running',
+            )
+        attempt = _ensure_attempt_response(row, created)
     run = start_run(
         actor,
         str(attempt['project_id']),
@@ -1690,6 +1957,7 @@ def api_start_run_for_job(
         framework=framework,
         name=name,
         issue_token=issue_token,
+        _runner_binding=binding,
     )
     run['attempt'] = attempt
     return run
@@ -1838,6 +2106,8 @@ def api_register_runner_execution(
     node_uuid: str,
     runner_kind: str,
     started_at_ts: object | None = None,
+    project_id: str = '',
+    attempt_generation: int | None = None,
 ) -> dict[str, object]:
     """持久登记实际容器/进程身份，供 Redis 全失后受控恢复。"""
 
@@ -1861,31 +2131,37 @@ def api_register_runner_execution(
             and len(job.node_constraint_json.get('node_uuids', ())) > 1):
         from .gang_executions import register
         return register(_data(), job, handle=normalized_handle, resource_id=normalized_resource, node_uuid=normalized_node)
-    if (
-        job.runner_exec_handle != normalized_handle
-        or job.runner_kind != normalized_kind
-        or normalized_node not in job.assigned_node_uuids
-        or job.state not in {'allocating', 'dispatching', 'running'}
-    ):
-        raise Conflict('Runner execution 与训练任务派发绑定不匹配')
     actor = ActorContext(user_id=0, service_caller_plugin_id=caller)
-    result = update_attempt_lifecycle(
-        actor,
-        normalized_job_id,
-        state='running',
-        runner_exec_handle=normalized_handle,
-        runner_resource_id=normalized_resource,
-        runner_kind=normalized_kind,
-        started_at_ts=started_at_ts,
-        assigned_node_uuids=(normalized_node,),
-    )
-    if (
-        result.get('runner_exec_handle') != normalized_handle
-        or result.get('runner_resource_id') != normalized_resource
-        or result.get('runner_kind') != normalized_kind
-        or result.get('assigned_node_uuids') != [normalized_node]
-    ):
-        raise Conflict('Runner execution 持久化结果不一致')
+    _authorize_project(actor, job.project_id)
+    if attempt_generation is not None and not project_id:
+        raise ValidationError('Runner 派发身份字段必须完整提供')
+    with _data().transaction() as transaction_data:
+        current = _locked_job(transaction_data, job, dispatch_source='tracking-attempt-lifecycle')
+        verified = _verify_current_runner(
+            transaction_data, current, handle=normalized_handle, node_uuid=normalized_node,
+            runner_kind=normalized_kind, project_id=project_id or str(current.project_id),
+            generation=attempt_generation,
+        )
+        exact = _exact_attempt(_repo(transaction_data), current, normalized_handle)
+        if exact is None and _FORMAL_DISPATCH_HANDLE.fullmatch(normalized_handle) and verified is None:
+            raise Conflict('缺少 Runner 派发世代证明')
+        result = _update_attempt_lifecycle_locked(
+            transaction_data, current, attempt_id=str(exact.id) if exact is not None else None,
+            state='running',
+            runner_exec_handle=normalized_handle,
+            runner_resource_id=normalized_resource,
+            runner_kind=normalized_kind,
+            started_at_ts=started_at_ts,
+            assigned_node_uuids=(normalized_node,),
+            assigned_gpu_alloc_ids=current.assigned_gpu_alloc_ids,
+        )
+        if (
+            result.get('runner_exec_handle') != normalized_handle
+            or result.get('runner_resource_id') != normalized_resource
+            or result.get('runner_kind') != normalized_kind
+            or result.get('assigned_node_uuids') != [normalized_node]
+        ):
+            raise Conflict('Runner execution 持久化结果不一致')
     return result
 
 

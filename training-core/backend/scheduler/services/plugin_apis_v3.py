@@ -1201,9 +1201,9 @@ class SchedulerPluginApiV3:
             include_disabled=False,
         ):
             pool_name = snapshot.pool.name.strip() or snapshot.pool.slug.strip()
-            if not pool_name:
+            if not pool_name or any(_normalize_node_uuid(row[0]) not in visible_ids for row in (*snapshot.node_members, *snapshot.device_members)):
                 continue
-            for node_uuid, _note in snapshot.node_members:
+            for node_uuid, _note, *mode in snapshot.node_members:
                 node_id = _normalize_node_uuid(node_uuid)
                 if node_id in pool_names_by_node:
                     pool_names_by_node[node_id].add(pool_name)
@@ -1212,6 +1212,7 @@ class SchedulerPluginApiV3:
                 if node_id in visible_ids:
                     pool_names_by_device.setdefault((node_id, accelerator_id), set()).add(pool_name)
 
+        usage = self._repository.node_compute_usage()
         inventory_nodes: list[GpuInventoryNodeDTO] = []
         for raw_node in sorted(visible_nodes, key=lambda item: (item.name.casefold(), item.node_id)):
             node_id = _normalize_node_uuid(raw_node.node_id)
@@ -1267,7 +1268,13 @@ class SchedulerPluginApiV3:
                     # 心跳是辅助展示字段；节点列表和 GPU 库存仍然可用。
                     last_heartbeat = None
 
+            available = self._hardware(raw_node, usage)
             inventory_nodes.append(GpuInventoryNodeDTO(
+                cpu_model=raw_node.cpu_model, architecture=raw_node.architecture,
+                cpu_count=raw_node.cpu_count, memory_bytes=raw_node.memory_bytes,
+                storage_total_bytes=raw_node.storage_total_bytes, storage_free_bytes=raw_node.storage_free_bytes,
+                free_cpu_count=available["free_cpu_count"], free_memory_bytes=available["free_memory_bytes"],
+                free_storage_bytes=available["free_storage_bytes"],
                 node_id=node_id,
                 name=raw_node.name.strip(),
                 status=status,
@@ -1283,6 +1290,7 @@ class SchedulerPluginApiV3:
         return GpuInventoryDTO(
             nodes=tuple(inventory_nodes),
             summary=GpuInventorySummaryDTO(
+                **self._totals(visible_nodes, usage),
                 node_count=len(inventory_nodes),
                 gpu_total=sum(item.total_gpus for item in inventory_nodes),
                 gpu_idle=sum(item.idle_gpus for item in inventory_nodes),
@@ -1300,6 +1308,7 @@ class SchedulerPluginApiV3:
         description: str = "",
         enabled: bool = True,
         node_uuids: object = (),
+        cpu_node_uuids: object = (),
         devices: object = (),
     ) -> ResourcePoolDTO:
         """原子更新资源池及成员，并返回 V1 冻结 DTO。"""
@@ -1323,8 +1332,12 @@ class SchedulerPluginApiV3:
         )
         if type(enabled) is not bool:
             raise ValueError("enabled 必须是布尔值")
-        node_members = self._parse_node_members(node_uuids)
+        node_members = self._parse_node_members(node_uuids) + tuple(
+            (node, note, False) for node, note in self._parse_node_members(cpu_node_uuids)
+        )
         device_members = self._parse_device_members(devices)
+        if {row[0] for row in node_members}.intersection(row[0] for row in device_members):
+            raise ValueError("同一节点不能重复选择整机和单卡")
         if not node_members and not device_members:
             raise ValueError("资源池至少需要一个成员")
         visible_nodes, visible_devices = self._visible_gpu_catalog()
@@ -1352,10 +1365,11 @@ class SchedulerPluginApiV3:
             enabled=enabled,
             node_members=node_members,
             device_members=device_members,
+            node_architectures={node.node_id: node.architecture for node in visible_nodes},
             created_by_user_id=user_id,
             expected_pool=(existing.pool.id, existing.pool.version) if existing is not None else None,
         )
-        return self._pool_dto(snapshot)
+        return self._pool_dto(snapshot, visible_nodes, self._repository.node_compute_usage())
 
     def list_resource_pools(
         self,
@@ -1370,8 +1384,9 @@ class SchedulerPluginApiV3:
             raise ValueError("include_disabled 必须是布尔值")
         visible_nodes, visible_devices = self._visible_gpu_catalog()
         visible_node_ids = {node.node_id for node in visible_nodes}
+        usage = self._repository.node_compute_usage()
         return tuple(
-            self._pool_dto(snapshot)
+            self._pool_dto(snapshot, visible_nodes, usage)
             for snapshot in self._repository.list_resource_pool_management_snapshots(
                 include_disabled=include_disabled,
             )
@@ -1394,6 +1409,8 @@ class SchedulerPluginApiV3:
         _require_project_assignment_read(actor_context)
         if type(include_disabled) is not bool:
             raise ValueError("include_disabled 必须是布尔值")
+        nodes, devices = self._visible_gpu_catalog()
+        visible_ids = {node.node_id for node in nodes}
         return tuple(
             ResourcePoolAssignmentOptionDTO(
                 slug=snapshot.pool.slug,
@@ -1401,11 +1418,15 @@ class SchedulerPluginApiV3:
                 enabled=snapshot.pool.enabled,
                 accelerator_backend=snapshot.pool.accelerator_backend,
                 vendor=snapshot.pool.vendor,
+                cpu_architecture=snapshot.pool.cpu_architecture,
+                has_gpu_members=bool(snapshot.device_members or any(row[2:] != (False,) for row in snapshot.node_members)),
             )
             for snapshot in self._repository.list_resource_pool_management_snapshots(
                 include_disabled=include_disabled,
             )
-            if include_disabled or snapshot.pool.enabled
+            if (include_disabled or snapshot.pool.enabled) and self._resource_pool_members_are_visible(
+                snapshot, visible_node_ids=visible_ids, visible_devices=devices,
+            )
         )
 
     def resource_pool_catalog(
@@ -1420,6 +1441,8 @@ class SchedulerPluginApiV3:
             "nodes": nodes,
             "devices": tuple(
                 SchedulerGpuDeviceOptionDTO(
+                    accelerator_backend=device.accelerator_backend, architecture=device.architecture,
+                    generation=device.generation, sdk_family=device.sdk_family,
                     node_id=_normalize_node_uuid(device.node_uuid),
                     accelerator_id=device.accelerator_id,
                     vendor=device.vendor,
@@ -1450,6 +1473,9 @@ class SchedulerPluginApiV3:
                 raise ValueError("节点目录包含重复节点")
             node_ids.add(node_id)
             nodes.append(SchedulerNodeOptionDTO(
+                cpu_model=raw_node.cpu_model, architecture=raw_node.architecture,
+                cpu_count=raw_node.cpu_count, memory_bytes=raw_node.memory_bytes,
+                storage_total_bytes=raw_node.storage_total_bytes, storage_free_bytes=raw_node.storage_free_bytes,
                 node_id=node_id,
                 name=_strict_optional_text(
                     raw_node.name,
@@ -1490,7 +1516,7 @@ class SchedulerPluginApiV3:
         """校验资源池成员节点与设备均在授权范围内。"""
 
         requested_node_ids = {
-            *(_normalize_node_uuid(node_uuid) for node_uuid, _note in node_members),
+            *(_normalize_node_uuid(node_uuid) for node_uuid, _note, *mode in node_members),
             *(
                 _normalize_node_uuid(node_uuid)
                 for node_uuid, _accelerator_id, _note in device_members
@@ -1506,8 +1532,8 @@ class SchedulerPluginApiV3:
         nodes_with_devices = {node_uuid for node_uuid, _accelerator_id in device_pairs}
         empty_node_members = {
             node_uuid
-            for node_uuid, _note in node_members
-            if _normalize_node_uuid(node_uuid) not in nodes_with_devices
+            for node_uuid, _note, *mode in node_members
+            if mode != [False] and _normalize_node_uuid(node_uuid) not in nodes_with_devices
         }
         if empty_node_members:
             raise ValueError("资源池节点成员未发现真实 GPU 设备")
@@ -1631,8 +1657,11 @@ class SchedulerPluginApiV3:
             include_disabled=False,
             snapshots=visible,
         )
+        usage = self._repository.node_compute_usage()
+        capacities = {snap.pool.slug: self._pool_capacity(snap, visible_nodes, usage) for snap in visible}
         items = [
             {
+                **capacities[item.slug],
                 "slug": item.slug,
                 "name": item.name,
                 "enabled": item.enabled,
@@ -1832,11 +1861,39 @@ class SchedulerPluginApiV3:
         return tuple(members)
 
     @staticmethod
-    def _pool_dto(snapshot: ResourcePoolManagementSnapshot) -> ResourcePoolDTO:
+    def _hardware(node, usage):
+        used = usage.get(node.node_id)
+        return {
+            "total_cpu_count": node.cpu_count, "total_memory_bytes": node.memory_bytes,
+            "total_storage_bytes": node.storage_total_bytes,
+            "free_cpu_count": max(0, node.cpu_count - (used.cpu_count if used else 0)),
+            "free_memory_bytes": max(0, node.memory_bytes - (used.memory_bytes if used else 0)),
+            "free_storage_bytes": min(node.storage_free_bytes, max(0, node.storage_total_bytes - (used.storage_bytes if used else 0))),
+        }
+
+    @classmethod
+    def _totals(cls, nodes, usage):
+        result = {}
+        for node in nodes:
+            for key, value in cls._hardware(node, usage).items():
+                result[key] = result.get(key, 0) + value
+        return result
+
+    @classmethod
+    def _pool_capacity(cls, snapshot, nodes, usage):
+        ids = {_normalize_node_uuid(row[0]) for row in (*snapshot.node_members, *snapshot.device_members)}
+        return dict(cls._totals((n for n in nodes if n.node_id in ids), usage),
+                    cpu_architecture=snapshot.pool.cpu_architecture,
+                    has_gpu_members=bool(snapshot.device_members or any(row[2:] != (False,) for row in snapshot.node_members)))
+
+    @classmethod
+    def _pool_dto(cls, snapshot: ResourcePoolManagementSnapshot, nodes, usage) -> ResourcePoolDTO:
         """投影资源池快照为固定 DTO。"""
 
         pool = snapshot.pool
         return ResourcePoolDTO(
+            **cls._pool_capacity(snapshot, nodes, usage),
+            cpu_node_uuids=tuple(_normalize_node_uuid(n) for n, _, *mode in snapshot.node_members if mode == [False]),
             pool_id=pool.id,
             slug=pool.slug,
             name=pool.name,
@@ -1854,7 +1911,7 @@ class SchedulerPluginApiV3:
             max_gpus_per_node=snapshot.max_gpus_per_node,
             node_uuids=tuple(
                 _normalize_node_uuid(node_uuid)
-                for node_uuid, _note in snapshot.node_members
+                for node_uuid, _note, *mode in snapshot.node_members if mode != [False]
             ),
             devices=tuple(
                 ResourcePoolDeviceDTO(
@@ -1979,6 +2036,37 @@ def reset_plugin_apis() -> None:
     _live_count_nodes = None
 
 
+def _read_complete_visible_nodes(list_visible: Callable[..., Any]) -> tuple[NodeSummary, ...]:
+    """完整读取有界节点目录，不把截断结果用于容量或权限过滤。"""
+    nodes: list[NodeSummary] = []
+    seen: set[str] = set()
+    page = 1
+    page_size = 500
+    maximum_total = 5_000
+    total = None
+    while True:
+        response = list_visible(page=page, page_size=page_size, online_only=False)
+        if type(response.nodes) is not tuple:
+            raise TypeError("Host 节点目录必须返回 tuple")
+        if type(response.total) is not int or not 0 <= response.total <= maximum_total:
+            raise PluginValidationError("可见节点目录超过完整读取上限或总数无效")
+        if ((total is not None and total != response.total)
+                or len(response.nodes) != min(page_size, response.total - len(nodes))):
+            raise PluginValidationError("可见节点目录分页期间发生变化，请重试")
+        total = response.total
+        for node in response.nodes:
+            if type(node) is not NodeSummary:
+                raise TypeError("Host 节点目录必须返回 NodeSummary")
+            key = _node_lookup_key(node.node_id)
+            if not key or key in seen:
+                raise PluginValidationError("可见节点目录存在无效或重复节点，请重试")
+            seen.add(key)
+            nodes.append(node)
+        if len(nodes) == total:
+            return tuple(nodes)
+        page += 1
+
+
 def _live_service() -> SchedulerPluginApiV3:
     """把 facade 绑定到当前插件声明的数据与宿主端口。"""
 
@@ -2042,21 +2130,7 @@ def _live_service() -> SchedulerPluginApiV3:
             if type(value) not in {tuple, list}:
                 raise TypeError("测试节点目录必须返回 list 或 tuple")
             return tuple(value)
-        nodes: list[NodeSummary] = []
-        page = 1
-        while len(nodes) < 5_000:
-            response = context.nodes.list_visible(
-                page=page,
-                page_size=500,
-                online_only=False,
-            )
-            if type(response.nodes) is not tuple:
-                raise TypeError("Host 节点目录必须返回 tuple")
-            nodes.extend(response.nodes)
-            if len(nodes) >= response.total or not response.nodes:
-                break
-            page += 1
-        return tuple(nodes)
+        return _read_complete_visible_nodes(context.nodes.list_visible)
 
     def count_nodes(node_ids: tuple[str, ...]) -> int:
         """读取在线节点数；``node_ids`` 为空时统计全集群。"""

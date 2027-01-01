@@ -75,15 +75,45 @@ def _canonical_uuid_text(value: object) -> str:
 
 
 def job_gpu_allocation_summaries(dto, *, data=None) -> list[dict[str, object]]:
-    """任务粒度的 GPU 展示元数据；调用方必须先完成任务授权。"""
+    """任务粒度的 GPU 展示元数据（按设备 ID 批量预取，避免 N+1 查询）；调用方必须先完成任务授权。"""
+    from src.plugin_sdk.data import DataFilter, DataQuery
     from ..scheduler.repositories import SchedulerDataRepository
 
-    repository = SchedulerDataRepository(_data(data))
+    client = _data(data)
+    repository = SchedulerDataRepository(client)
     assigned = set(dto.assigned_gpu_alloc_ids)
     gpu_allocations = []
     if assigned or dto.state in {'allocating', 'dispatching', 'running'}:
-        for allocation in repository.list_job_gpu_allocations(str(dto.id)):
-            if allocation.id not in assigned and allocation.state not in {'active', 'reserved'}:
+        selected = [
+            allocation
+            for allocation in repository.list_job_gpu_allocations(str(dto.id))
+            if allocation.id in assigned or allocation.state in {'active', 'reserved'}
+        ]
+        device_ids = tuple(dict.fromkeys(str(a.gpu_device_id) for a in selected if a.gpu_device_id))
+        devices_by_id = {}
+        if device_ids:
+            try:
+                page = client.repository('GpuDevice').list(
+                    DataQuery(
+                        filters=(DataFilter('id', 'in', device_ids),),
+                        page=1,
+                        page_size=max(len(device_ids), 1),
+                    )
+                )
+                for row in page.records:
+                    devices_by_id[str(row.key.id)] = row.fields
+            except Exception:
+                devices_by_id = {}
+        for allocation in selected:
+            fields = devices_by_id.get(str(allocation.gpu_device_id))
+            if fields is not None:
+                gpu_allocations.append({
+                    'vendor': fields.get('vendor'),
+                    'model': fields.get('model'),
+                    'memory_bytes': fields.get('total_memory_bytes'),
+                    'state': allocation.state,
+                    'mig_profile': fields.get('mig_profile') or '',
+                })
                 continue
             device = repository.get_gpu_device(allocation.gpu_device_id)
             if device is None:
@@ -565,6 +595,39 @@ def api_experiment_get(actor, experiment_id):
     return _to_plain(get_experiment(actor, experiment_id))
 
 
+@actor_required(allow_observer=False)
+def api_dataset_list(actor, project_id, page, page_size):
+    from .dataset import list_dataset_summary_page
+
+    rows, total = list_dataset_summary_page(actor, project_id, page=page, page_size=page_size)
+    return {
+        "datasets": [{
+            "id": str(row.id), "project_id": str(row.project_id), "name": row.name,
+            "archived": row.archived, "version_count": row.version_count,
+            "latest_version_id": str(row.latest_version_id) if row.latest_version_id else None,
+            "latest_version": row.latest_version, "referenced_job_count": row.referenced_job_count,
+        } for row in rows],
+        "total": total, "page": page, "page_size": page_size,
+    }
+
+
+@actor_required(allow_observer=False)
+def api_dataset_versions(actor, project_id, dataset_id, page, page_size):
+    from .dataset import list_dataset_version_page
+
+    result = list_dataset_version_page(
+        actor, dataset_id, expected_project_id=project_id, page=page, page_size=page_size,
+    )
+    return {
+        "versions": [{
+            "id": str(row.id), "dataset_id": str(row.dataset_id), "project_id": str(row.project_id),
+            "version": row.version, "file_count": row.file_count, "sample_count": row.sample_count,
+            "total_size_bytes": row.total_size_bytes,
+        } for row in result.records],
+        "total": result.total, "page": page, "page_size": page_size,
+    }
+
+
 @actor_required()
 def api_experiment_list(actor, project_id):
     """列出调用者可见项目中的实验。"""
@@ -639,6 +702,7 @@ def api_job_get(actor, job_id, *, include_dataset_refs=True, require_ready_archi
         pool = project_repository.user_pool(project.budget_source_user_id)
         payload['compute_pool_limits'] = None if pool is None else {
             'cpu_cores_limit': pool.cpu_cores_limit,
+            'storage_gib_limit': str(pool.storage_gb_limit) if pool.storage_gb_limit is not None else None,
             'memory_gib_limit': str(pool.memory_gb_limit) if pool.memory_gb_limit is not None else None,
             'cpu_model': pool.cpu_model,
         }
@@ -796,6 +860,51 @@ def _job_reference_labels(
     dataset_labels: list[str | None] = []
     dataset_refs: list[dict[str, object]] = []
     dataset_repository = DatasetRepository(client)
+    # 批量预取 DatasetVersion / Dataset / DatasetTag / DatasetBranch，消除循环 N+1 查询
+    versions_by_id: dict[str, object] = {}
+    datasets_by_id: dict[str, object] = {}
+    tags_by_version: dict[str, list[str]] = {}
+    branches_by_id: dict[str, object] = {}
+    if dto.dataset_version_ids:
+        unique_vids = tuple(dict.fromkeys(str(v) for v in dto.dataset_version_ids if v))
+        try:
+            ver_rows = dataset_repository.top(
+                'DatasetVersion',
+                (DataFilter('id', 'in', unique_vids), DataFilter('project_id', 'eq', project_id)),
+                limit=max(len(unique_vids), 1),
+            )
+            for item in ver_rows:
+                versions_by_id[str(item.id)] = item
+            ds_ids = tuple(dict.fromkeys(str(item.dataset_id) for item in ver_rows if item.dataset_id))
+            if ds_ids:
+                for ds in dataset_repository.top(
+                    'Dataset',
+                    (DataFilter('id', 'in', ds_ids), DataFilter('project_id', 'eq', project_id)),
+                    limit=max(len(ds_ids), 1),
+                ):
+                    datasets_by_id[str(ds.id)] = ds
+            if include_dataset_metadata and versions_by_id:
+                for tag in dataset_repository.top(
+                    'DatasetTag',
+                    (DataFilter('version_id', 'in', tuple(versions_by_id.keys())),),
+                    ordering=(DataSort('created_at', 'desc'), DataSort('name')),
+                    limit=max(len(versions_by_id) * 10, 10),
+                ):
+                    vid = str(tag.version_id)
+                    name = str(tag.name or '').strip()
+                    if name and len(tags_by_version.setdefault(vid, [])) < 10:
+                        tags_by_version[vid].append(name)
+                branch_ids = tuple(dict.fromkeys(str(item.branch_id) for item in ver_rows if item.branch_id))
+                if branch_ids:
+                    for br in dataset_repository.top(
+                        'DatasetBranch',
+                        (DataFilter('id', 'in', branch_ids),),
+                        limit=max(len(branch_ids), 1),
+                    ):
+                        branches_by_id[str(br.id)] = br
+        except (TypeError, ValueError, KeyError, NotFound):
+            pass
+
     for version_id in dto.dataset_version_ids:
         label: str | None = None
         ref: dict[str, object] = {
@@ -810,22 +919,16 @@ def _job_reference_labels(
             'archived': False,
         }
         try:
-            version = dataset_repository.get('DatasetVersion', version_id)
+            version = versions_by_id.get(str(version_id)) or dataset_repository.get('DatasetVersion', version_id)
             if version is not None and _canonical_uuid_text(version.project_id) == project_id:
-                dataset = dataset_repository.get('Dataset', version.dataset_id)
+                dataset = datasets_by_id.get(str(version.dataset_id)) or dataset_repository.get('Dataset', version.dataset_id)
                 if dataset is not None and _canonical_uuid_text(dataset.project_id) == project_id:
                     tag_names: list[str] = []
                     branch_name = ''
                     if include_dataset_metadata:
-                        tag_rows = dataset_repository.top(
-                            'DatasetTag',
-                            (DataFilter('dataset_id', 'eq', dataset.id), DataFilter('version_id', 'eq', version.id)),
-                            ordering=(DataSort('created_at', 'desc'), DataSort('name')),
-                            limit=10,
-                        )
-                        tag_names = [str(item.name).strip() for item in tag_rows if str(item.name or '').strip()]
+                        tag_names = list(tags_by_version.get(str(version.id), ()))
                         if version.branch_id:
-                            branch = dataset_repository.get('DatasetBranch', version.branch_id)
+                            branch = branches_by_id.get(str(version.branch_id)) or dataset_repository.get('DatasetBranch', version.branch_id)
                             if branch is not None and _canonical_uuid_text(branch.dataset_id) == _canonical_uuid_text(dataset.id):
                                 branch_name = str(branch.name or '').strip()
                     label, is_content_hash = _format_dataset_version_label(
@@ -854,14 +957,27 @@ def _job_reference_labels(
 
     secret_labels: list[str | None] = []
     secret_repository = ProjectSecretRepository(client)
+    secrets_by_id: dict[str, object] = {}
+    secrets_by_name: dict[str, object] = {}
+    if dto.secret_refs:
+        try:
+            for item in secret_repository.list_for_project(project_id):
+                if getattr(item, 'revoked_at', None):
+                    continue
+                secrets_by_id[str(item.id)] = item
+                secrets_by_name[str(item.name)] = item
+        except Exception:
+            pass
     for secret_ref in dto.secret_refs:
         label: str | None = None
         try:
-            secret = (
-                secret_repository.get_for_project(project_id, secret_ref)
-                if _is_uuid_reference(secret_ref)
-                else secret_repository.get_by_name(project_id, secret_ref)
-            )
+            secret = secrets_by_id.get(str(secret_ref)) or secrets_by_name.get(str(secret_ref))
+            if secret is None:
+                secret = (
+                    secret_repository.get_for_project(project_id, secret_ref)
+                    if _is_uuid_reference(secret_ref)
+                    else secret_repository.get_by_name(project_id, secret_ref)
+                )
             if secret is None and _is_uuid_reference(secret_ref):
                 secret = secret_repository.get_by_name(project_id, secret_ref)
             if secret is not None and _canonical_uuid_text(secret.project_id) == project_id and not secret.revoked_at:
@@ -1343,7 +1459,11 @@ def api_job_submit(
         env_vars=cfg.get('env_vars', {}),
         secret_refs=tuple(cfg.get('secret_refs', [])),
         working_dir=str(cfg.get('working_dir', '/')),
-        gpu_request=cfg.get('gpu_request', {'count': gpu_count, 'kind': 'gpu'}),
+        gpu_request=cfg.get('gpu_request', (
+            {'count': 1, 'kind': 'cpu', 'vendor': 'cpu', 'min_memory_gb': 0}
+            if gpu_count == 0 and type(raw_gpu_count) in {str, int}
+            else {'count': gpu_count, 'kind': 'gpu'}
+        )),
         node_constraint=cfg.get('node_constraint', {}),
         priority=int(priority or 0),
         timeout_seconds=int(cfg.get('timeout_seconds', 0) or 0),

@@ -57,7 +57,10 @@
           "runner_kind": { "type": "string", "maxLength": 40 },
           "framework": { "type": "string", "maxLength": 64 },
           "name": { "type": "string", "maxLength": 200 },
-          "issue_token": { "type": "boolean" }
+          "issue_token": { "type": "boolean" },
+          "project_id": { "$ref": "#/$defs/uuid" },
+          "node_uuid": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "attempt_generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
         }
       },
       "response_schema": {

@@ -145,7 +145,7 @@ def test_queue_facade_delegates_to_scheduler_service(monkeypatch):
     assert api_name == "scheduler.queue.detailed_snapshot"
     assert actor["user_id"] == 7
     assert actor["permissions"] == ("training.scheduler.read",)
-    assert kwargs == {}
+    assert kwargs == {"page": 1, "page_size": None, "state": None}
 
 
 def test_queue_facade_rejects_unknown_query_before_scheduler_call(monkeypatch):
@@ -153,7 +153,7 @@ def test_queue_facade_rejects_unknown_query_before_scheduler_call(monkeypatch):
     scheduler.install(monkeypatch)
 
     response = facade.list_queue(_request(
-        query={"state": "waiting"},
+        query={"unknown_state": "waiting"},
         permissions=("training.scheduler.read",),
     ))
 

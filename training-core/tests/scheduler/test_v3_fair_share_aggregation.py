@@ -150,6 +150,24 @@ def test_v3_fair_share_aggregation_counts_only_active_allocation_states() -> Non
     assert counts == {"job-a": 2, "job-b": 1}
 
 
+def test_v3_fair_share_aggregates_more_than_500_jobs() -> None:
+    from backend.scheduler.repositories import SchedulerDataRepository
+
+    host = _host()
+    allocations = host.context().data.repository("GpuAllocation")
+    for i in range(501):
+        allocations.create(CreateRecord({"job_id": f"job-{i:03}", "state": "active"}),
+                           idempotency_key=f"job-{i:03}-1")
+    allocations.create(CreateRecord({"job_id": "job-500", "state": "reserved"}),
+                       idempotency_key="job-500-2")
+    allocations.create(CreateRecord({"job_id": "released", "state": "released"}),
+                       idempotency_key="released-1")
+
+    counts = SchedulerDataRepository(host.context().data).active_allocation_counts_by_job()
+
+    assert counts == {f"job-{i:03}": 2 if i == 500 else 1 for i in range(501)}
+
+
 def test_v3_fair_share_resolves_trusted_job_ownership_outside_repository() -> None:
     """作业归属由仓储外的解析器提供，罚分按权重与上限正确聚合。"""
     from backend.scheduler.repositories import SchedulerDataRepository

@@ -13,6 +13,44 @@ from compute_test_helpers import compute_test_host
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("count", (0, 499, 500, 501, 5_000))
+def test_complete_visible_nodes_preserves_acl_page_contract(count):
+    from backend.scheduler.services.plugin_apis_v3 import _read_complete_visible_nodes
+    from src.plugin_sdk.system.nodes import NodeListResponse
+
+    visible = tuple(NodeSummary(f"node-{i}", f"Node {i}", "online") for i in range(count))
+    calls = []
+    def list_visible(*, page, page_size, online_only):
+        calls.append((page, page_size, online_only))
+        return NodeListResponse(visible[(page - 1) * page_size:page * page_size], count)
+
+    assert _read_complete_visible_nodes(list_visible) == visible
+    assert calls == [(page, 500, False) for page in range(1, max(1, (count + 499) // 500) + 1)]
+
+
+@pytest.mark.parametrize("failure", ("overflow", "drift", "duplicate", "short"))
+def test_complete_visible_nodes_rejects_incomplete_snapshot(failure):
+    from backend.scheduler.services.plugin_apis_v3 import _read_complete_visible_nodes
+    from src.plugin_sdk import PluginValidationError
+    from src.plugin_sdk.system.nodes import NodeListResponse
+
+    nodes = tuple(NodeSummary(f"node-{i}", f"Node {i}", "online") for i in range(501))
+    def list_visible(*, page, page_size, online_only):
+        assert page_size == 500 and online_only is False
+        if failure == "overflow":
+            return NodeListResponse(nodes[:500], 5_001)
+        if page == 1:
+            return NodeListResponse(nodes[:500], 501)
+        if failure == "drift":
+            return NodeListResponse(nodes[500:], 502)
+        if failure == "duplicate":
+            return NodeListResponse(nodes[:1], 501)
+        return NodeListResponse((), 501)
+
+    with pytest.raises(PluginValidationError):
+        _read_complete_visible_nodes(list_visible)
+
+
 def _host() -> FakeHost:
     device_fields = {
         "id": "uuid",
@@ -132,6 +170,7 @@ def _host() -> FakeHost:
     host.declare_model(
         "GpuResourcePool",
         fields={
+            "cpu_architecture": "str",
             "id": "uuid",
             "slug": "str",
             "name": "str",
@@ -150,12 +189,12 @@ def _host() -> FakeHost:
         },
         operations=("get", "list", "create", "update", "delete"),
         readable_fields=(
-            "slug", "name", "description", "enabled", "accelerator_backend", "vendor",
+            "cpu_architecture", "slug", "name", "description", "enabled", "accelerator_backend", "vendor",
             "architecture", "generation", "sdk_family", "min_sdk_version",
             "min_compute_capability", "created_by_user_id", "version", "idempotency_key",
         ),
         writable_fields=(
-            "slug", "name", "description", "enabled", "accelerator_backend", "vendor",
+            "cpu_architecture", "slug", "name", "description", "enabled", "accelerator_backend", "vendor",
             "architecture", "generation", "sdk_family", "min_sdk_version",
             "min_compute_capability", "created_by_user_id",
         ),
@@ -167,12 +206,13 @@ def _host() -> FakeHost:
     host.declare_model(
         "GpuResourcePoolNode",
         fields={
+            "include_gpus": "bool",
             "id": "uuid", "pool": "str", "node_uuid": "str", "note": "str",
             "version": "int", "idempotency_key": "str",
         },
         operations=("list", "create", "delete"),
-        readable_fields=("pool", "node_uuid", "note", "version", "idempotency_key"),
-        writable_fields=("pool", "node_uuid", "note"),
+        readable_fields=("include_gpus", "pool", "node_uuid", "note", "version", "idempotency_key"),
+        writable_fields=("include_gpus", "pool", "node_uuid", "note"),
         filters={"pool": ("eq",)},
         ordering=("node_uuid", "id"),
         scope="plugin",
@@ -1469,6 +1509,7 @@ def test_v3_api_assignment_options_are_minimal_and_filter_disabled_pools() -> No
     assert options == (
         ResourcePoolAssignmentOptionDTO(
             slug="enabled",
+            has_gpu_members=True,
             name="Preset V12",
             enabled=True,
             accelerator_backend="cuda",
@@ -1579,6 +1620,10 @@ def test_v3_api_resource_pool_capacity_and_allocation_membership_use_union() -> 
 
     assert capacity == {
         "slug": "mixed",
+        "has_gpu_members": True, "cpu_architecture": "",
+        "free_cpu_count": 0, "total_cpu_count": 0,
+        "free_memory_bytes": 0, "total_memory_bytes": 0,
+        "free_storage_bytes": 0, "total_storage_bytes": 0,
         "name": "Mixed",
         "enabled": True,
         "total_capacity": 2,
@@ -1807,3 +1852,33 @@ def test_queue_job_detail_capability_requires_matching_authorized_job(role, memb
         assert snapshot['items'] == [] and calls == []
     else:
         assert snapshot['items'][0]['can_open_job_detail'] is expected
+
+
+def test_cpu_only_pool_shares_hardware_but_never_grants_gpu():
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+    from backend.scheduler.services.pool_scope import project_pool_scope
+
+    host = _host()
+    repo = SchedulerDataRepository(host.context().data)
+    api = SchedulerPluginApiV3(repo, call_training_core=lambda *a, **kw: None,
+        list_visible_nodes=lambda: (NodeSummary("node-a", "A", "online", architecture="amd64", cpu_count=8,
+                                                storage_total_bytes=80, storage_free_bytes=60),
+                                    NodeSummary("node-b", "B", "online", architecture="arm64")))
+    repo.save_gpu_device(_device(node_uuid="node-a"))
+    gpu = api.upsert_resource_pool(_admin(), slug="gpu", name="GPU", node_uuids=["node-a"])
+    assert gpu.has_gpu_members and gpu.cpu_architecture == "x86_64"
+    pool = api.upsert_resource_pool(_admin(), slug="cpu", name="CPU", cpu_node_uuids=["node-a"])
+    assert not pool.has_gpu_members and pool.cpu_architecture == "x86_64"
+    assert pool.free_storage_bytes == 60 and pool.total_cpu_count == 8
+    scope = project_pool_scope(repo, ("cpu",))
+    assert "nodea" in scope.nodes and not scope.allows("node-a", "gpu-0")
+    assert project_pool_scope(repo, ("gpu", "cpu")).allows("node-a", "gpu-0")
+    with pytest.raises(ValueError, match="重复"):
+        api.upsert_resource_pool(_admin(), slug="gpu", name="GPU", node_uuids=["node-a"], cpu_node_uuids=["node-a"])
+    with pytest.raises(ValueError, match="其他"):
+        api.upsert_resource_pool(_admin(), slug="other", name="Other", node_uuids=["node-a"])
+    with pytest.raises(ValueError, match="CPU 架构"):
+        api.upsert_resource_pool(_admin(), slug="cpu", name="CPU", cpu_node_uuids=["node-a", "node-b"])
+    with pytest.raises(ValueError, match="其他"):
+        api.upsert_resource_pool(_admin(), slug="second", name="Second", cpu_node_uuids=["node-a"])

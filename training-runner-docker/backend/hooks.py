@@ -25,6 +25,16 @@ def _plugin():
 @node_action(name="output_frame", needs_signature=True, direction="node_to_panel",
              protocol_version=8, channel="command")
 def on_node_output_frame(payload):
+    return _handle_reliable_output(payload, batch=False)
+
+
+@node_action(name="output_batch", needs_signature=True, direction="node_to_panel",
+             protocol_version=8, channel="command")
+def on_node_output_batch(payload):
+    return _handle_reliable_output(payload, batch=True)
+
+
+def _handle_reliable_output(payload, *, batch):
     """处理节点上行日志帧（签名校验后交由可靠日志入口持久化）。
 
     校验帧来源与执行态归属：优先从状态缓存恢复执行态，缓存缺失时
@@ -45,16 +55,19 @@ def on_node_output_frame(payload):
     def load_execution(handle):
         """恢复执行态：优先状态缓存，缺失时校验持久 Core 作用域。"""
         execution=state_cache.load_exec_state(handle)
-        if execution is not None:
+        if execution is not None and execution != {'status': 'deferred', 'reason': 'unknown_job'}:
             return execution
         # 入口回调执行前，ingress 已校验签名来源与帧身份；
         # 这里只恢复精确匹配的持久 Core 作用域。
         if (not isinstance(origin,tuple) or len(origin)!=2
-                or origin[1]!="plugin:training-runner-docker:output_frame"):
+                or origin[1]!="plugin:training-runner-docker:"+("output_batch" if batch else "output_frame")):
             return None
+        job = payload["frames"][0]["job_id"] if batch else payload["job_id"]
         scope=plugin.call_plugin_api("training-core","training.logs.output_scope",
-            payload["job_id"],exec_handle_id=handle,node_uuid=origin[0])
-        if (not isinstance(scope,dict) or scope.get("job_id")!=payload["job_id"]
+            job,exec_handle_id=handle,node_uuid=origin[0])
+        if scope == {'status': 'deferred', 'reason': 'unknown_job'}:
+            return scope
+        if (not isinstance(scope,dict) or scope.get("job_id")!=job
                 or scope.get("exec_handle_id")!=handle or scope.get("node_uuid")!=origin[0]
                 or scope.get("runner_kind")!="docker" or type(scope.get("owner_user_id")) is not int
                 or scope["owner_user_id"]<=0 or type(scope.get("history_only")) is not bool
@@ -69,7 +82,7 @@ def on_node_output_frame(payload):
             return _LOG_REDACTORS.get(handle)
         return None
     return on_output_frame(plugin, payload, origin=origin,
-                           load_execution=load_execution, load_redactor=load_redactor)
+                           load_execution=load_execution, load_redactor=load_redactor, batch=batch)
 
 @event("training.scheduler.job.dispatched")
 def on_scheduler_job_dispatched(event_payload):

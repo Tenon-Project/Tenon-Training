@@ -10,7 +10,7 @@ const stubs = {
   VBtn: {
     inheritAttrs: false,
     emits: ['click'],
-    template: '<button type="button" v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>',
+    template: '<button type="button" v-bind="$attrs" @click="$emit(\'click\', $event)"><slot /></button>',
   },
   VCard: { template: '<section v-bind="$attrs"><slot /></section>' },
   VCardActions: { template: '<footer v-bind="$attrs"><slot /></footer>' },
@@ -52,7 +52,7 @@ async function openFirstEntryDetail(wrapper: VueWrapper) {
   await flushPromises()
 }
 
-function mountQueue(get: ReturnType<typeof vi.fn>, permissions?: string[], router?: Router) {
+function mountQueue(get: ReturnType<typeof vi.fn>, permissions?: string[], router?: Router, post = vi.fn()) {
   const hasPermission = permissions
     ? vi.fn((code: string) => permissions.includes(code))
     : vi.fn(() => true)
@@ -60,7 +60,7 @@ function mountQueue(get: ReturnType<typeof vi.fn>, permissions?: string[], route
     global: {
       plugins: router ? [router] : [],
       provide: {
-        httpClient: { get, post: vi.fn() },
+        httpClient: { get, post },
         pluginFrontendHost: { hasPermission, notify: vi.fn() },
       },
       stubs: router ? stubs : { ...stubs, RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' } },
@@ -224,6 +224,82 @@ describe('permission-gated queue job links', () => {
     await openFirstEntryDetail(wrapper)
     expect(get.mock.calls.some(call=>String(call[0]).includes('/jobs/'))).toBe(false)
     expect(wrapper.find('.training-queue-view__mobile-inline-detail').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+
+describe('TrainingQueueView priority operation fence', () => {
+  const button = (wrapper: VueWrapper, text: string) =>
+    wrapper.findAll('button').find(node => node.text().trim() === text)
+
+  const queueGet = (state: () => string) => vi.fn(async (url: string) => {
+    const row = { ...queueRow(), state: state() }
+    if (url.endsWith('/jobs/' + row.job_id)) return { status: 1, data: { id: row.job_id, state: row.state, priority: row.priority } }
+    if (url.endsWith('/timeline')) return { status: 1, data: { timeline: [] } }
+    return { status: 1, data: { list: [row], counts_by_state: { [row.state]: 1 } } }
+  })
+  const mutationCalls = (post: ReturnType<typeof vi.fn>) =>
+    post.mock.calls.filter(call => /\/(priority|requeue|cancel)$/.test(String(call[0])))
+
+  it.each(['waiting', 'allocating', 'ready', 'dispatched'] as const)(
+    'shows priority only for waiting, preserves requeue and cancel for %s',
+    async (state) => {
+      const get = queueGet(() => state)
+      const post = vi.fn().mockResolvedValue({ status: 1, data: {} })
+      const wrapper = mountQueue(get, undefined, undefined, post)
+      await flushPromises()
+      await openFirstEntryDetail(wrapper)
+      expect(Boolean(button(wrapper, '调整优先级'))).toBe(state === 'waiting')
+      expect(Boolean(button(wrapper, '重入队'))).toBe(true)
+      expect(Boolean(button(wrapper, '取消排队'))).toBe(true)
+      if (state === 'waiting') {
+        await button(wrapper, '调整优先级')!.trigger('click')
+        await flushPromises()
+        await button(wrapper, '更新优先级')!.trigger('click')
+        await flushPromises()
+        expect(mutationCalls(post)).toHaveLength(1)
+        expect(String(mutationCalls(post)[0][0])).toContain('/priority')
+        expect(mutationCalls(post)[0][1]).toEqual({ priority: 4 })
+      } else {
+        expect(mutationCalls(post)).toHaveLength(0)
+      }
+      wrapper.unmount()
+    },
+  )
+
+  it('rechecks the latest queue row before submitting a previously opened priority dialog', async () => {
+    let state = 'waiting'
+    const get = queueGet(() => state)
+    const post = vi.fn().mockResolvedValue({ status: 1, data: {} })
+    const wrapper = mountQueue(get, undefined, undefined, post)
+    await flushPromises()
+    await openFirstEntryDetail(wrapper)
+    await button(wrapper, '调整优先级')!.trigger('click')
+    await flushPromises()
+    expect(button(wrapper, '更新优先级')).toBeTruthy()
+    state = 'allocating'
+    await button(wrapper, '刷新')!.trigger('click')
+    await flushPromises()
+    await button(wrapper, '更新优先级')!.trigger('click')
+    await flushPromises()
+    expect(mutationCalls(post)).toHaveLength(0)
+    expect(button(wrapper, '调整优先级')).toBeUndefined()
+    expect(button(wrapper, '重入队')).toBeTruthy()
+    expect(button(wrapper, '取消排队')).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('does not expose queue priority to a read-only user even for waiting rows', async () => {
+    const get = queueGet(() => 'waiting')
+    const post = vi.fn()
+    const wrapper = mountQueue(get, ['plugin.training-core.training.scheduler.read', 'plugin.training-core.job.read'], undefined, post)
+    await flushPromises()
+    await openFirstEntryDetail(wrapper)
+    expect(button(wrapper, '调整优先级')).toBeUndefined()
+    expect(button(wrapper, '重入队')).toBeUndefined()
+    expect(button(wrapper, '取消排队')).toBeUndefined()
+    expect(mutationCalls(post)).toHaveLength(0)
     wrapper.unmount()
   })
 })

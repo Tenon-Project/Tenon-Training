@@ -216,6 +216,7 @@ export function useWorkspaceTelemetryStream(
     }
 
     const fullStreamId = `plugin/${pluginId}/${LOCAL_STREAM_ID}`
+    let hasOpenedOnce = false
     const stream = new PluginStreamClient(pluginId, fullStreamId, {
       transport: 'sse',
       fetchTicket: async (): Promise<StreamTicket> => {
@@ -260,8 +261,12 @@ export function useWorkspaceTelemetryStream(
       onStatus: (nextStatus) => {
         if (!isCurrent()) return
         status.value = nextStatus
-        // Catch up both on first open and every reconnect, coalescing inflight requests.
-        if (nextStatus === 'open') void fetchSnapshot(false, true)
+        // 首次打开时 connect() 顶部已主动拉取过最新快照，无需 2 秒后再重复全量刷新目录；
+        // 仅在断线重连后重新 open 时补拉一次快照与目录。
+        if (nextStatus === 'open') {
+          if (hasOpenedOnce) void fetchSnapshot(false, true)
+          hasOpenedOnce = true
+        }
       },
     })
 

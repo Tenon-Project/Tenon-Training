@@ -357,12 +357,13 @@ def test_scheduler_jobs_declared(normalized_manifest):
         'queue-orphan-scan': 300,
         'project-deletion-reconciler': 10,
         'pending-cancellation-reconcile': 15,
+        'reliable-metric-reconciler': 30,
     }
     by_id = {job['id']: job for job in jobs}
     for job_id, interval in scheduler_job_intervals.items():
         assert job_id in by_id, f'缺少调度器周期任务: {job_id}'
         assert by_id[job_id]['schedule']['interval_seconds'] == interval
-        if job_id in {'project-deletion-reconciler', 'pending-cancellation-reconcile'}:
+        if job_id in {'project-deletion-reconciler', 'pending-cancellation-reconcile', 'reliable-metric-reconciler'}:
             assert by_id[job_id].get('single_instance') is True
     for job in jobs:
         sched = job['schedule']
@@ -401,9 +402,8 @@ def test_audit_actions_declared(manifest):
 @pytest.mark.django_db(transaction=True)
 def test_storage_quota_within_limits(normalized_manifest):
     storage = normalized_manifest.get('storage') or {}
-    # max_object_bytes must be <= bucket_quota_bytes (loader enforces; we
-    # double-check the policy intent here).
-    assert storage['max_object_bytes'] <= storage['bucket_quota_bytes']
+    assert 'bucket_quota_bytes' not in storage
+    assert storage['max_object_bytes'] == 4294967296
     assert storage['retention_days'] >= 1
     # Archives are gzipped tarballs by convention.
     assert 'application/gzip' in storage['allowed_content_types']
@@ -1597,3 +1597,10 @@ def test_personal_quota_dashboard_registry_accepts_only_opt_in_layout():
     assert (saved['x'], saved['y'], saved['w'], saved['h'], saved['hidden']) == (2, 1, 6, 4, True)
     with pytest.raises(DashboardValidationError):
         sanitize_layout({'modules': [item]}, [], [], allow_missing=False, strict=True)
+
+
+def test_single_object_transfer_bound_matches_training_manifest():
+    """代码与SDK产物签发上限不得大于宿主声明。"""
+    from backend.services.storage_limits import MAX_SIGNED_SINGLE_OBJECT_BYTES
+
+    assert raw_manifest()["storage"]["max_object_bytes"] == MAX_SIGNED_SINGLE_OBJECT_BYTES

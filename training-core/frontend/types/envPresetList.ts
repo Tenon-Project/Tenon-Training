@@ -11,6 +11,7 @@ export interface EnvPresetListItem {
   name: string
   archived: boolean
   status?: EnvPresetRuntimeStatus | null
+  other_version_status_counts?: Partial<Record<EnvPresetRuntimeStatus, number>>
   kind?: string | null
   latest_version?: number | null
   latest_version_at?: string | null

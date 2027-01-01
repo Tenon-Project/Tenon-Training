@@ -74,6 +74,10 @@ class _DefaultExecutorPlugin(_Plugin):
                 ]
             }
         if callable_name == "training.tracking.start_run_for_job":
+            assert _kwargs["runner_exec_handle"] == f"dispatch-{DISPATCH_ID}"
+            assert _kwargs["node_uuid"] == "node-1"
+            assert _kwargs["project_id"] == "project-1"
+            assert type(_kwargs["attempt_generation"]) is int and _kwargs["attempt_generation"] > 0
             return {
                 "id": "run-1",
                 "attempt": {"id": "attempt-1"},
@@ -82,6 +86,8 @@ class _DefaultExecutorPlugin(_Plugin):
         if callable_name == "training.code_snapshot.resolve_for_runner":
             return {"presigned_url": "https://objects.invalid/code-secret"}
         if callable_name == "training.runner.execution.register":
+            assert _kwargs["project_id"] == "project-1"
+            assert type(_kwargs["attempt_generation"]) is int and _kwargs["attempt_generation"] > 0
             if self.fail_mode in {"registration_failure", "registration_response_lost"}:
                 raise RuntimeError("training-core unavailable")
             return {"runner_resource_id": _kwargs["resource_id"]}

@@ -12,13 +12,6 @@ from django.test import override_settings
 from src.apps.plugin.core.guarded_object_factory import guarded_storage_for_owner
 from src.apps.plugin.core.guarded_object_storage import GuardedStorageUnavailable
 from src.apps.plugin.core.guarded_object_storage import canonical_policy_digest, required_bucket_policy
-from backend.dtos import ActorContext
-from backend.exceptions import Conflict, IDORError
-from backend.reliable_log_keys import PLATFORM_LOG_INTENT_EVENT
-from backend.services.guarded_platform_logs import GuardedPlatformLogStore
-from backend.services.log_ingest_v3 import LogIngestV3Service
-from backend.services.reliable_logs import ReliableFrame, ReliableOutputScope
-from backend.repositories.log_ingest import LogIngestRepository
 from test_guarded_owned_purge_db import _client, _facts, F
 from test_reliable_logs import Ports
 
@@ -29,6 +22,14 @@ pytestmark = pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("runner_kind", ["venv", "docker"])
 def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runner_kind):
     """受保护日志在关闭时拒绝降级写入，开启后按精确摘要提交并支持翻页与重试。"""
+    # Plugin lifecycle fixtures reload its definitions between test files.
+    # Construct all typed runtime objects from the active plugin generation.
+    from backend.reliable_log_keys import PLATFORM_LOG_INTENT_EVENT
+    from backend.services.guarded_platform_logs import GuardedPlatformLogStore
+    from backend.services.log_ingest_v3 import (
+        ActorContext, Conflict, IDORError, LogIngestDependencies, LogIngestRepository, LogIngestV3Service,
+    )
+    from backend.services.reliable_logs import ReliableFrame, ReliableOutputScope, ReliableLogStore
     endpoint = os.getenv("TEST_GUARDED_LOG_S3_ENDPOINT")
     if not endpoint:
         pytest.skip("dedicated isolated guarded RustFS fixture absent")
@@ -99,7 +100,7 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
         return guarded_storage_for_owner("training-core").read_immutable(key, expected_sha256=digest, expected_size=size)
 
     ports = Ports()
-    deps = replace(ports.deps(), storage_write=generic_forbidden,
+    deps = replace(ports.deps(dependency_type=LogIngestDependencies), storage_write=generic_forbidden,
         storage_read=generic_forbidden, storage_delete=generic_forbidden,
         immutable_write=write, immutable_read=read)
     data = _client()
@@ -120,13 +121,31 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
             data_base64=base64.b64encode(body).decode(), exec_handle_id=exec_handle,
             runner_kind=runner_kind, preparation=True)
 
+    def seed_old_prep(exec_handle=handle, *, captured=False):
+        from backend.reliable_log_keys import platform_log_key
+        from test_guarded_owned_purge_db import _seed_legacy_platform_pending
+        _store,intent_id,payload=_seed_legacy_platform_pending(data,ports,job,source='prep',stream='stdout',
+            offset=1_000_000,body=prep,captured=False)
+        if captured:
+            # Fixture creation models bytes written by the old release, before replay.
+            write(payload['key'],prep,payload['digest'])
+        return payload
+
+    old_prep=seed_old_prep()
+    # Today's formal writer no longer uses guarded S3. This fixture models
+    # an actual pre-cutover formal receipt and object instead of invoking it.
+    formal_store=ReliableLogStore(data,LogIngestRepository(data),deps)
+    scope=ReliableOutputScope(job_id,handle,'node-1',runner_kind)
+    service.open_reliable_output(scope)
+    F.get_model('TrainingReliableOutputCursor').objects.filter(job_id=job.id).update(old_last_seq=None)
+    pending=formal_store.claim(frame)
+    F.get_model('TrainingReliableOutputReceipt').objects.filter(pk=pending.receipt_id).update(object_key=frame.object_key)
+
     with override_settings(S3=generic, GUARDED_OBJECT_STORAGE={**cfg, "ENABLED": False}):
         with pytest.raises(GuardedStorageUnavailable):
             store_prep()
-        scope = ReliableOutputScope(job_id, handle, "node-1", runner_kind)
-        service.open_reliable_output(scope)
         with pytest.raises(GuardedStorageUnavailable):
-            service.store_reliable_frame(frame)
+            read(frame.object_key,sha256(formal).hexdigest(),len(formal))
         assert not F.get_model("TrainingJobLogChunk").objects.filter(job_id=job.id).exists()
         with pytest.raises(Conflict):
             service.store(job_id, stream="stdout", offset=0, data_base64=base64.b64encode(formal).decode(),
@@ -135,6 +154,8 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
     with override_settings(S3=generic, GUARDED_OBJECT_STORAGE=cfg):
         port = guarded_storage_for_owner("training-core")
         port.verify_startup()
+        write(old_prep['key'],prep,old_prep['digest'])
+        write(frame.object_key,formal,sha256(formal).hexdigest())
         record = store_prep()
         assert record["ingest"]["created"]
         assert store_prep()["ingest"]["created"] is False
@@ -146,6 +167,10 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
                 store_prep(offset=20_000_001)
         with pytest.raises(IDORError):
             store_prep(exec_handle="dispatch-" + "b" * 64)
+        formal_store.finalize(frame)
+        from backend.services.log_ingest_v3 import encode_hot_log_text
+        F.get_model('TrainingJobLogChunk').objects.filter(job_id=job.id,object_key=frame.object_key).update(
+            content_text=encode_hot_log_text(formal))  # historical inline cache fixture
         ack = service.store_reliable_frame(frame)
         assert service.store_reliable_frame(frame) == ack
         history = service.history(ActorContext(1, is_superuser=True), job_id, stream="all")
@@ -170,6 +195,7 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
         next_handle = "dispatch-" + "b" * 64
         job.runner_exec_handle = next_handle
         job.save(update_fields=['runner_exec_handle'])
+        seed_old_prep(exec_handle=next_handle,captured=True)
         store_prep(exec_handle=next_handle)
         retry = service.history(ActorContext(1, is_superuser=True), job_id, stream="all", limit=2,
                                 after_seq=earlier['chunks'][0]['seq'])

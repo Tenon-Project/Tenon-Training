@@ -1,6 +1,8 @@
 """Scheduler 事件订阅与 Hook 观察，任务状态以 Core 持久记录为准。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import uuid as uuid_mod
 from dataclasses import dataclass
@@ -469,9 +471,11 @@ def _enqueue_resource_sample(payload: object) -> bool:
     from .resource_samples_worker import RESOURCE_SAMPLE_TASK_TYPE
 
     bucket = ts_ms // _RESOURCE_BUCKET_MS
+    identity = json.dumps((job_id, handle_id, source), separators=(',', ':')).encode()
+    coalesce_key = 'job-resource:' + hashlib.sha256(identity).hexdigest()
     try:
         plugin.host_enqueue_task(
-            'default',
+            'telemetry',
             RESOURCE_SAMPLE_TASK_TYPE,
             {
                 'job_id': job_id,
@@ -481,6 +485,7 @@ def _enqueue_resource_sample(payload: object) -> bool:
                 'samples': samples,
             },
             idempotency_key=f'job-resource:{job_id}:{handle_id}:{bucket}',
+            coalesce_key=coalesce_key,
         )
     except Exception as exc:
         Log.warning(f'资源样本入队失败 job={job_id}: {exc}')

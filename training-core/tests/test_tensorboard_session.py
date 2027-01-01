@@ -152,6 +152,11 @@ class _TensorBoardRuntimePlugin:
         """列出测试对象。"""
         return [key for key in self.objects if prefix in key]
 
+    def host_storage_list_page(self, prefix, *, cursor=None, limit=1000):
+        keys = sorted(key for key in self.host_storage_list(prefix) if cursor is None or key > cursor)
+        return {"items": [{"key": key} for key in keys[:limit]],
+                "next_cursor": keys[limit - 1] if len(keys) > limit else None}
+
     def host_storage_read(self, key: str, **_kwargs: object) -> bytes:
         """读取测试对象。"""
         return self.objects[key]

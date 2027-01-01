@@ -136,6 +136,13 @@ def _r_git_http_auth(request, *args, **kwargs):
     return authenticate_git_http(request)
 
 
+@route(path="git-http/redeem", methods=["GET"], required_permission="allowAny")
+def _r_git_http_redeem(request, *args, **kwargs):
+    from .api.git_http import redeem_git_transit
+
+    return redeem_git_transit(request)
+
+
 @route(path="git-http/lfs-metadata", methods=["POST"], required_permission="allowAny")
 def _r_git_lfs_metadata(request, *args, **kwargs):
     """Nginx 专用小型 LFS batch/verify 控制面入口。"""
@@ -179,6 +186,7 @@ def _r_my_workspace_stop(request, *args, **kwargs):
 
 @route(
     path="admin/workspaces",
+    admission_class="heavy",
     methods=["GET"],
     required_permission="plugin.manage",
 )

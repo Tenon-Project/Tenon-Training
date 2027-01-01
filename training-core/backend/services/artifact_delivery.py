@@ -385,11 +385,18 @@ def _log_collection_result(job: TrainingJobDTO, event_id: str, outputs, results:
         )
 
 
-def _settle_capture_failure(event: dict) -> dict:
-    """保留成功的进程输出，但不把受损的日志捕获当作成功上报。"""
+def _settle_capture_failure(event: dict, facts=None) -> dict:
+    """将已核实的计算结果与日志完整性分开结算，旧无凭证终态保持保守。"""
+    from .reliable_exit import confirmed_successful_exit
     if (event.get("runner_kind") == "venv" and event.get("exit_code") == 0
             and event.get("logs_incomplete") is True
-            and event.get("failure_type") == "logs_incomplete"):
+            and (event.get("failure_type") == "logs_incomplete"
+                 or (facts and not event.get("failure_type") and not confirmed_successful_exit(facts)))):
+        handle = event.get("handle_id") or event.get("exec_handle") or event.get("runner_exec_handle")
+        if (confirmed_successful_exit(facts) and event.get("state") == "completed"
+                and handle == facts["handle"] and event.get("node_uuid") == facts["node_uuid"]
+                and event.get("finished_at") == facts["process"].get("finished_at")):
+            return {k: v for k, v in event.items() if k not in ("failure_type", "failure_reason", "error")}
         return {**event, "state": "failed", "failure_type": "logs_incomplete",
                 "failure_reason": "训练日志捕获不完整", "error": "训练日志捕获不完整"}
     return event
@@ -417,11 +424,16 @@ def stage_process_terminal(job: TrainingJobDTO, event: dict, *, data, gang_root:
     """
     from .reliable_exit import current_exit, delivery_complete
     reliable_exit = current_exit(data, job)
+    if reliable_exit and event.get("state") == "completed":
+        process = reliable_exit["process"]
+        if (process.get("status") != "completed" or type(process.get("exit_code")) is not int
+                or process["exit_code"] != 0 or type(event.get("exit_code")) is not int or event["exit_code"] != 0):
+            raise Conflict("成功终态与已确认的进程退出结果不符")
     if reliable_exit and not delivery_complete(data, job, reliable_exit):
         return None
     outputs = parse_artifact_outputs(job.repro_bundle.get('artifact_outputs', []))
     if not outputs:
-        return _settle_capture_failure(event)
+        return _settle_capture_failure(event, reliable_exit)
     handle = event.get('handle_id') or event.get('exec_handle') or event.get('runner_exec_handle')
     if (job.runner_exec_handle != handle or job.runner_kind != event.get('runner_kind')
             or event.get('node_uuid') not in job.assigned_node_uuids):
@@ -476,7 +488,7 @@ def stage_process_terminal(job: TrainingJobDTO, event: dict, *, data, gang_root:
         reason = ('必需产物收集失败：' + '、'.join(failed))[:1000] if failed else '经审批放弃未完成上传的产物'
         event.update(state='failed', failure_type='artifact_collection', failure_reason=reason, error=reason)
         return event
-    return _settle_capture_failure(event)
+    return _settle_capture_failure(event, reliable_exit)
 
 
 def _finalize_staged(job: TrainingJobDTO, current: dict) -> bool:

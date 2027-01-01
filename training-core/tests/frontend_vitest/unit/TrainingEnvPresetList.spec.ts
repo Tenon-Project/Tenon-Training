@@ -147,8 +147,8 @@ function responseFor(url: string, framework = 'PyTorch') {
   })
 }
 
-async function mountPage(permissions: readonly string[], framework = 'PyTorch') {
-  window.localStorage.setItem('tenon:training:view-mode:env-presets', 'table')
+async function mountPage(permissions: readonly string[], framework = 'PyTorch', mode = 'table') {
+  window.localStorage.setItem('tenon:training:view-mode:env-presets', mode)
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/plugins/training-core/projects/:projectId/env-presets', component: TrainingEnvPresetList }],
@@ -352,6 +352,29 @@ describe('TrainingEnvPresetList', () => {
     expect(wrapper.find('[data-test="env-preset-detail-title"]').text()).toBe('CPU 工具')
     expect(wrapper.get('[data-test="env-preset-status-chip"]').text()).toBe('已归档')
     expect(wrapper.find('[data-test="env-preset-detail"]').attributes('data-referenced-count')).toBe('0')
+  })
+
+  it('cards keep title navigation and distinguish older builds from latest availability', async () => {
+    const { wrapper, get } = await mountPage([], 'PyTorch', 'cards')
+    const card = wrapper.get('.training-envpresets__card')
+    expect(card.find('[aria-label="展开详情"]').exists()).toBe(false)
+    expect(card.find('[aria-label="删除"]').exists()).toBe(false)
+    await card.get('.training-envpresets__card-title').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="env-preset-detail"]').exists()).toBe(true)
+    get.mockImplementation(async (url: string) => {
+      const response = await responseFor(url)
+      if (response.data.list) {
+        Object.assign(response.data.list[0], { status: 'available', other_version_status_counts: { building: 1 } })
+      }
+      return response
+    })
+    await (wrapper.vm as unknown as { refresh(): Promise<void> }).refresh()
+    await flushPromises()
+    expect(card.get('[data-status="available"]').text()).toBe('可用')
+    expect(card.get('[data-other-status="building"]').text()).toContain('构建中')
+    expect(wrapper.get('[data-test="env-preset-detail"]').attributes('data-refresh-key')).toBe('1')
+    wrapper.unmount()
   })
 
   it('renders real runtime statuses and supports runtime status filtering', async () => {

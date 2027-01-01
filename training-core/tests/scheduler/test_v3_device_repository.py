@@ -303,6 +303,7 @@ def _resource_pool_host(host: FakeHost | None = None) -> FakeHost:
     host = (host or compute_test_host()).declare_model(
         "GpuResourcePool",
         fields={
+            "cpu_architecture": "str",
             "id": "uuid",
             "slug": "str", "name": "str", "description": "str", "enabled": "bool",
             "accelerator_backend": "str", "vendor": "str", "architecture": "str", "generation": "str",
@@ -311,12 +312,12 @@ def _resource_pool_host(host: FakeHost | None = None) -> FakeHost:
         },
         operations=("get", "list", "create", "update", "delete"),
         readable_fields=(
-            "slug", "name", "description", "enabled", "accelerator_backend", "vendor", "architecture",
+            "cpu_architecture", "slug", "name", "description", "enabled", "accelerator_backend", "vendor", "architecture",
             "generation", "sdk_family", "min_sdk_version", "min_compute_capability", "created_by_user_id",
             "version", "idempotency_key",
         ),
         writable_fields=(
-            "slug", "name", "description", "enabled", "accelerator_backend", "vendor", "architecture",
+            "cpu_architecture", "slug", "name", "description", "enabled", "accelerator_backend", "vendor", "architecture",
             "generation", "sdk_family", "min_sdk_version", "min_compute_capability", "created_by_user_id",
         ),
         filters={"slug": ("eq",), "enabled": ("eq",)},
@@ -326,10 +327,10 @@ def _resource_pool_host(host: FakeHost | None = None) -> FakeHost:
     )
     host.declare_model(
         "GpuResourcePoolNode",
-        fields={"pool": "str", "node_uuid": "str", "note": "str", "version": "int", "idempotency_key": "str"},
+        fields={"include_gpus": "bool", "pool": "str", "node_uuid": "str", "note": "str", "version": "int", "idempotency_key": "str"},
         operations=("list", "create", "delete"),
-        readable_fields=("pool", "node_uuid", "note", "version", "idempotency_key"),
-        writable_fields=("pool", "node_uuid", "note"),
+        readable_fields=("include_gpus", "pool", "node_uuid", "note", "version", "idempotency_key"),
+        writable_fields=("include_gpus", "pool", "node_uuid", "note"),
         filters={"pool": ("eq",)}, ordering=("node_uuid", "id"), scope="plugin", idempotency_field="idempotency_key",
     )
     host.declare_model(
@@ -1751,3 +1752,22 @@ def test_v3_rendezvous_cache_allocates_next_declared_port_without_process_local_
     assert (first, second, replayed) == (29500, 29501, 29500)
     host.freeze_time(host.gateway.fixed_time + 7200)
     assert store.allocate_port() == 29500
+
+
+@pytest.mark.unit
+
+def test_late_submission_and_priority_updates_cannot_change_allocating_dispatch_version():
+    from backend.scheduler.repositories import SchedulerDataRepository
+
+    repository = SchedulerDataRepository(_queue_host().context().data)
+    waiting = repository.upsert_submitted_queue_entry(job_id="job-preissue", priority=0)
+    aged = repository.adjust_queue_entry_priority(job_id=waiting.job_id, priority=5)
+    claimed = repository.claim_queue_entry(aged.entry.id)
+    replay = repository.upsert_submitted_queue_entry(job_id=claimed.job_id, priority=0)
+    assert replay.version == claimed.version and replay.priority == 5
+    assert replay.state == "allocating"
+    same = repository.adjust_queue_entry_priority(job_id=claimed.job_id, priority=5)
+    assert same.entry.version == claimed.version
+    with pytest.raises(ValueError, match="已分配"):
+        repository.adjust_queue_entry_priority(job_id=claimed.job_id, priority=6)
+    assert repository.get_queue_entry_by_job(claimed.job_id).version == claimed.version

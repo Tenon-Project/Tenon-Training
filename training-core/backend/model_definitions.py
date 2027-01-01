@@ -94,6 +94,7 @@ DATABASE_MODELS = [{'name': 'UserResourcePool',
              'default_image': {'type': 'str', 'max_length': 500, 'default': ''},
              'default_resource_pool_slug': {'type': 'str', 'max_length': 64, 'default': '', 'index': True},
              'default_resource_pool_name': {'type': 'str', 'max_length': 128, 'default': ''},
+             'resource_pool_slugs': {'type': 'json', 'default': '[]'},
              'default_resource_pools_json': {'type': 'json', 'null': True},
              'created_by_id': {'type': 'int', 'index': True},
              'created_at': {'type': 'datetime', 'auto_now_add': True, 'index': True},
@@ -1933,6 +1934,7 @@ DATABASE_MODELS.append({
         'request_json': {'type': 'json', 'default': '{}'},
         'result_json': {'type': 'json', 'default': '[]'},
         'processed_files': {'type': 'int', 'default': 0},
+        'total_files': {'type': 'int', 'null': True},
         'claim_until': {'type': 'bigint', 'default': 0, 'index': True},
         'attempts': {'type': 'int', 'default': 0},
         'error_message': {'type': 'str', 'max_length': 200, 'default': ''},
@@ -2044,7 +2046,7 @@ DATABASE_MODELS_BY_NAME["Project"]["access"] = _plugin_access(
         "budget_source_user_id", "pool_total_gpu_hours",
         "pool_used_gpu_hours", "pool_reserved_gpu_hours", "archived",
         "over_committed", "default_image", "default_resource_pool_slug",
-        "default_resource_pool_name", "default_resource_pools_json", "agent_auto_approve_threshold_gpu_hours",
+        "default_resource_pool_name", "default_resource_pools_json", "resource_pool_slugs", "agent_auto_approve_threshold_gpu_hours",
         "created_by_id", "created_at", "updated_at", "version", "idempotency_key",
     ),
     writable_fields=(
@@ -2052,7 +2054,7 @@ DATABASE_MODELS_BY_NAME["Project"]["access"] = _plugin_access(
         "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
         "pool_reserved_gpu_hours", "agent_auto_approve_threshold_gpu_hours", "archived",
         "over_committed", "default_image", "default_resource_pool_slug",
-        "default_resource_pool_name", "default_resource_pools_json", "created_by_id",
+        "default_resource_pool_name", "default_resource_pools_json", "resource_pool_slugs", "created_by_id",
     ),
     filters={
         "id": ["eq", "in", "gt"], "owner_user_id": ["eq"],
@@ -2479,7 +2481,7 @@ DATABASE_MODELS_BY_NAME["TrainingAlertState"]["access"] = _plugin_access(
         "content", "level", "payload_json", "resolved_at", "last_seen_at",
     ),
     filters={
-        "id": ["eq"], "project_id": ["eq"], "alert_type": ["eq"],
+        "id": ["eq"], "project_id": ["eq", "in"], "alert_type": ["eq"],
         "entity_id": ["eq"], "status": ["eq"], "level": ["eq"],
         "title": ["contains"], "content": ["contains"],
         "idempotency_key": ["eq"],
@@ -3909,7 +3911,7 @@ DATABASE_MODELS_BY_NAME['DatasetUploadOperation']['access'] = _plugin_access(
     operations=('get', 'list', 'create', 'update'),
     readable_fields=tuple(DATABASE_MODELS_BY_NAME['DatasetUploadOperation']['fields']),
     writable_fields=('project_id', 'dataset_id', 'actor_user_id', 'actor_was_superuser', 'phase', 'state',
-        'request_json', 'result_json', 'processed_files', 'claim_until', 'attempts', 'error_message'),
+        'request_json', 'result_json', 'processed_files', 'total_files', 'claim_until', 'attempts', 'error_message'),
     filters={'state': ['in', 'eq'], 'claim_until': ['lte'], 'idempotency_key': ['eq']},
     ordering=('updated_at',), max_page_size=100, version_field='row_version', idempotency_field='idempotency_key',
 )
@@ -3964,12 +3966,17 @@ _reliable_cursor_fields = {
     "stderr_offset": {"type": "bigint", "default": 0},
     "stdout_tail_digest": {"type": "str", "max_length": 64},
     "stderr_tail_digest": {"type": "str", "max_length": 64},
+    "stdout_gap_end_offset": {"type": "bigint", "null": True, "default": None},
+    "stderr_gap_end_offset": {"type": "bigint", "null": True, "default": None},
     "stdout_metric_tail": {"type": "text", "default": ""},
+    "stdout_diagnostic_tail": {"type": "text", "default": ""},
     "stdout_metric_discard": {"type": "bool", "default": False},
     "stderr_diagnostic_tail": {"type": "text", "default": ""},
     "terminal_final_sequence": {"type": "bigint", "null": True},
     "terminal_ack_sequence": {"type": "bigint", "null": True},
     "capture_incomplete": {"type": "bool", "default": False},
+    "old_last_seq": {"type": "bigint", "null": True, "default": None},
+    "metric_next_sequence": {"type": "bigint", "default": 0},
     "created_at": {"type": "datetime", "auto_now_add": True},
     "updated_at": {"type": "datetime", "auto_now": True},
 }
@@ -3982,7 +3989,8 @@ _reliable_cursor = {
         readable_fields=tuple(_reliable_cursor_fields),
         writable_fields=("project_id", "job_id", "exec_handle_id", "node_uuid", "runner_kind",
                          "next_sequence", "stdout_offset", "stderr_offset", "stdout_tail_digest", "stderr_tail_digest",
-                         "stdout_metric_tail", "stdout_metric_discard", "stderr_diagnostic_tail", "terminal_final_sequence", "terminal_ack_sequence", "capture_incomplete"),
+                         "stdout_metric_tail", "stdout_metric_discard", "stdout_diagnostic_tail", "stderr_diagnostic_tail", "terminal_final_sequence", "terminal_ack_sequence", "capture_incomplete",
+                         "old_last_seq", "metric_next_sequence", "stdout_gap_end_offset", "stderr_gap_end_offset"),
         filters={"job_id": ["eq"], "project_id": ["eq"], "exec_handle_id": ["eq"], "node_uuid": ["eq"]},
         ordering=("id",), max_page_size=100, version_field="version", idempotency_field="idempotency_key",
     ),
@@ -4031,3 +4039,28 @@ _reliable_receipt = {
 }
 DATABASE_MODELS.append(_reliable_receipt)
 DATABASE_MODELS_BY_NAME["TrainingReliableOutputReceipt"] = _reliable_receipt
+
+_reliable_batch_receipt_fields = {
+    "id": {"type": "uuid", "primary_key": True},
+    "idempotency_key": {"type": "str", "max_length": 128, "unique": True},
+    "cursor_id": {"type": "uuid", "index": True},
+    "first_seq": {"type": "bigint"},
+    "last_seq": {"type": "bigint"},
+    "frame_count": {"type": "int"},
+    "frame_meta": {"type": "json", "default": "[]"},
+    "created_at": {"type": "datetime", "auto_now_add": True},
+}
+_reliable_batch_receipt = {
+    "name": "TrainingReliableOutputBatchReceipt", "table": "training_reliable_output_batch_receipt",
+    "fields": _reliable_batch_receipt_fields,
+    "unique_together": [["cursor_id", "first_seq"]],
+    "access": _plugin_access(
+        operations=("get", "list", "create", "delete"),
+        readable_fields=tuple(_reliable_batch_receipt_fields),
+        writable_fields=("cursor_id", "first_seq", "last_seq", "frame_count", "frame_meta"),
+        filters={"cursor_id": ["eq"], "first_seq": ["eq", "lte", "gte"], "last_seq": ["eq", "gte"]},
+        ordering=("first_seq", "id"), max_page_size=200, idempotency_field="idempotency_key",
+    ),
+}
+DATABASE_MODELS.append(_reliable_batch_receipt)
+DATABASE_MODELS_BY_NAME["TrainingReliableOutputBatchReceipt"] = _reliable_batch_receipt

@@ -89,6 +89,7 @@ describe('TrainingJobSubmit submission intent', () => {
         free_cpu_count: 16, free_memory_bytes: 64 * 1024 ** 3,
         devices: [{ vendor: 'NVIDIA', model: 'Tesla P4', memory_gb: 7.5, busy: false }] }],
     })
+    await wrapper.get('input[name="storage_gib"]').setValue('35')
     const selector = wrapper.findComponent({ name: 'JobResourceSelector' })
     selector.vm.$emit('update:modelValue', { kind: 'gpu', vendor: 'NVIDIA', gpuModel: 'Tesla P4', gpuCount: 1, minMemoryGb: 0, cpuModel: 'x86_64' })
     await flushPromises()
@@ -99,7 +100,7 @@ describe('TrainingJobSubmit submission intent', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(post).toHaveBeenCalledTimes(1)
-    expect(post.mock.calls[0][1].node_constraint).toEqual({ compute: { cpu_model: 'x86_64' } })
+    expect(post.mock.calls[0][1].node_constraint).toEqual({ storage_gib: 35, compute: { cpu_model: 'x86_64' } })
     wrapper.unmount()
   })
 
@@ -120,6 +121,32 @@ describe('TrainingJobSubmit submission intent', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(post.mock.calls[0][1].node_constraint).toEqual({ compute: { cpu_architecture: 'x86_64', cpu_model: 'Intel Xeon Gold 5218' } })
+    wrapper.unmount()
+  })
+
+  it.each([
+    { selection: { kind: 'cpu', vendor: 'cpu', gpuCount: 1, minMemoryGb: 0 }, expected: undefined },
+    { selection: { kind: 'cpu', vendor: 'cpu', gpuCount: 1, minMemoryGb: 0, cpuArchitecture: 'x86_64' }, expected: { compute: { cpu_architecture: 'x86_64' } } },
+    { selection: { kind: 'cpu', vendor: 'cpu', gpuCount: 1, minMemoryGb: 0, cpuCores: 4, memoryGib: 8, cpuModel: 'Intel Xeon', cpuArchitecture: 'x86_64' },
+      expected: { compute: { cpu_cores: 4, memory_gib: 8, cpu_model: 'Intel Xeon', cpu_architecture: 'x86_64' } } },
+    { selection: { kind: 'gpu', vendor: 'NVIDIA', gpuModel: 'Tesla P4', gpuCount: 1, minMemoryGb: 0, cpuCores: 4, memoryGib: 8 },
+      expected: { compute: { cpu_cores: 4, memory_gib: 8 } } },
+  ])('preserves the compute contract for $selection', async ({ selection, expected }) => {
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'compute-job', state: 'queued' } })
+    const wrapper = await setup(post, undefined, {
+      total_gpus_by_vendor: { NVIDIA: 1 }, free_gpus_by_vendor: { NVIDIA: 1 }, total_gpus: 1, free_gpus_total: 1, cpu_nodes: 1,
+      by_node: [{ node_uuid: 'compute-node', cpu_architecture: 'x86_64', cpu_model: 'Intel Xeon', cpu_count: 16,
+        memory_bytes: 64 * 1024 ** 3, free_cpu_count: 16, free_memory_bytes: 64 * 1024 ** 3,
+        devices: [{ vendor: 'NVIDIA', model: 'Tesla P4', memory_gb: 7.5, busy: false }] }],
+    })
+    wrapper.findComponent({ name: 'JobResourceSelector' }).vm.$emit('update:modelValue', selection)
+    await flushPromises()
+    expect(wrapper.get('button.training-job-submit__actions-submit').attributes('disabled')).toBeUndefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][1].gpu_request).toMatchObject({ count: 1, kind: selection.kind, vendor: selection.vendor, min_memory_gb: 0 })
+    expect(post.mock.calls[0][1].node_constraint).toEqual(expected)
     wrapper.unmount()
   })
 

@@ -241,6 +241,18 @@ system_services:
     purpose:
       zh-CN: 后台枚举在线节点以刷新 GPU 库存
       en: List online nodes for background GPU inventory refresh
+  - operation: inventory.accelerators.read
+    purpose:
+      zh-CN: 批量读取指定在线训练节点当前连接的加速器观测，增量更新GPU资源目录
+      en: Read bounded current-connection accelerator observations for selected online training nodes
+  - operation: inventory.gpu_indices.collect
+    purpose:
+      zh-CN: 在可信索引缺失时为指定在线训练节点入队受控 GPU 健康采集，不执行任意命令
+      en: Enqueue fixed GPU health collection for a selected online training node when trusted physical index is absent
+  - operation: inventory.gpu_indices.read
+    purpose:
+      zh-CN: 读取当前在线训练节点可信 GPU UUID 与物理索引，用于遥测不可用时的派发校验
+      en: Read trusted physical GPU UUID and index of an online training node for dispatch validation when historical telemetry is unavailable
   - operation: detail.read
     purpose:
       zh-CN: 读取可见节点的最新心跳用于 GPU 库存页
@@ -1656,6 +1668,20 @@ cache_namespaces:
   loss_tolerance: recoverable
   recovery: request_new_project_delete_preview
   sensitive: true
+- name: reliable_metric_scan
+  operations:
+  - get
+  - set
+  key_fields:
+  - name: scope
+    type: str
+    max_length: 16
+  default_ttl_seconds: 300
+  max_ttl_seconds: 300
+  max_value_bytes: 64
+  loss_tolerance: acceptable
+  recovery: resume_metric_scan_from_start
+  sensitive: false
 - name: managed_repository_backfill
   operations:
   - get
@@ -1679,8 +1705,8 @@ cache_namespaces:
     type: str
     max_length: 64
   default_ttl_seconds: 60
-  max_ttl_seconds: 60
-  max_value_bytes: 65536
+  max_ttl_seconds: 3600
+  max_value_bytes: 1048576
   loss_tolerance: acceptable
   recovery: refetch_branch_commit_and_tree_list_from_scm_provider
   sensitive: false
@@ -1710,7 +1736,6 @@ cache_namespaces:
   recovery: resend_notification_if_event_replayed
   sensitive: false
 storage:
-  bucket_quota_bytes: 10737418240
   max_object_bytes: 4294967296
   allowed_content_types:
   - application/gzip
@@ -1989,6 +2014,7 @@ security_matrix:
   - Worker有界分批与游标持久化
   - 最终用户和项目绑定的短期委托
   - 普通用户与跨项目操作ID拒绝
+  - 上传进度先判定项目、数据集与发起人，内部 pack_index 不对外；拒绝请求不读取终态票据
   - 重复请求与重复投递幂等
   - 过期领取恢复与Worker重启
   - 权限撤销后停止执行
@@ -3180,6 +3206,7 @@ security_matrix:
   - 无读取权限不得取得库存，详情关闭和响应式切换不得派发设备维护或分配写请求
   - 非空库存按内容容器宽度布局，清除搜索的空值不得导致页面崩溃
   - 实际显存保留小数而不向上取整，缺失或非法显存不展示伪造零值
+  - 批量遥测拒绝越界节点且不得回退直采；探测超时或受限截断保留已有设备状态
 - id: training_agent.approval_gated_resource_writes
   area: training_agent
   surface: training Agent project, experiment, dataset, environment and scheduler queue writes

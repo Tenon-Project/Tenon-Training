@@ -12,8 +12,12 @@ from security.test_resource_series_http import _submit_job, _grant_job_read, RES
 
 
 @pytest.mark.django_db(transaction=True)
-def test_real_resource_worker_fallback_and_http_scope():
-    """验证真实 worker 在 TDengine 降级时落主库，HTTP 序列与权限边界正确。"""
+@pytest.mark.parametrize("configured", [False, True])
+def test_real_resource_worker_fallback_and_http_scope(configured, settings, monkeypatch):
+    """未配置时主库保留；已配置故障时丢弃资源历史，权限边界一致。"""
+    monkeypatch.delenv("TDENGINE_URL", raising=False)
+    settings.TDENGINE = {**settings.TDENGINE, "URL": "http://127.0.0.1:1" if configured else ""}
+
     from backend.services.resource_samples_worker import write_resource_samples
     from src.apps.tdengine import degradation
     from src.apps.tdengine.models import TelemetryPluginMetric
@@ -38,20 +42,26 @@ def test_real_resource_worker_fallback_and_http_scope():
     degradation._cache_set_degraded()
     try:
         result=write_resource_samples(payload)
-        assert result['written']==6, result
+        assert result['written']==(0 if configured else 6), result
         rows=TelemetryPluginMetric.objects.filter(entity_id=job_id,plugin_id='training-core',stream='resource')
-        assert {row.metric_name for row in rows}=={'cpu_usage_pct','memory_used_bytes','memory_total_bytes','disk_read_bytes','disk_write_bytes','network_rx_bytes'}
-        assert all(row.source=='venv_cgroup' for row in rows)
+        if configured:
+            assert not rows.exists()
+        else:
+            assert {row.metric_name for row in rows}=={'cpu_usage_pct','memory_used_bytes','memory_total_bytes','disk_read_bytes','disk_write_bytes','network_rx_bytes'}
+            assert all(row.source=='venv_cgroup' for row in rows)
         assert write_resource_samples({**payload,'exec_handle_id':'stale'})['skipped_reason']=='stale_handle'
         response=get_with_token(Client(),RESOURCE_PATH.format(job_id=job_id),token=token)
         assert response.status_code==200,response.content
         data=response.json()['data']
-        assert data['precision']['task']=='cgroup',data
         assert data['node_series']==[]
-        point=data['task_series'][0]
-        assert point['cpu_usage']==82 and point['memory_used']==69529600
-        assert point['disk_write_bytes']==16777216 and point['network_rx_bytes']==3151776
-        assert point['network_tx_bytes'] is None
+        if configured:
+            assert data['task_series']==[]
+        else:
+            assert data['precision']['task']=='cgroup',data
+            point=data['task_series'][0]
+            assert point['cpu_usage']==82 and point['memory_used']==69529600
+            assert point['disk_write_bytes']==16777216 and point['network_rx_bytes']==3151776
+            assert point['network_tx_bytes'] is None
         assert get_with_token(Client(),RESOURCE_PATH.format(job_id=job_id),token=outsider_token).status_code==403
     finally:
         degradation._cache_clear_degraded()
@@ -72,8 +82,12 @@ def test_real_resource_worker_fallback_and_http_scope():
     (False, "docker", "docker", 1, 120.0, 100.0, True),
 ])
 def test_real_cpu_capacity_projection_preserves_raw_storage_and_http_scope(
-        degraded_mode, runner, source, capacity, raw, percent, over):
+        degraded_mode, runner, source, capacity, raw, percent, over, settings, monkeypatch):
     """验证 CPU 容量投影保留原始采样值，并按分配账本换算核数与占比。"""
+    if degraded_mode:
+        monkeypatch.delenv("TDENGINE_URL", raising=False)
+        settings.TDENGINE = {**settings.TDENGINE, "URL": ""}
+
     from backend.services.resource_samples_worker import write_resource_samples
     from backend.repositories.dispatch_ledger import EVENT
     from src.apps.tdengine import degradation

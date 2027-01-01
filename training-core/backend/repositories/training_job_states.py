@@ -1830,6 +1830,10 @@ class TrainingJobDispatchStateRepository:
                     expected_binding=True,
                 )
                 _require_transition_timestamp(updated, binding)
+                if binding.runner_kind == "venv":
+                    from .cancellation_fence import record_preissue_prepare
+                    record_preissue_prepare(transaction, binding=binding, job_version=updated.version)
+
                 return _SchedulerJobEnsureDispatchOutcome(
                     _projection(updated, binding),
                     "prepared_created",

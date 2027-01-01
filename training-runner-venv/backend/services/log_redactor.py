@@ -18,6 +18,7 @@ class LogRedactor:
         self.needles = tuple(dict.fromkeys(needle for needle in needles if needle))
         self.overlap = max((len(needle) - 1 for needle in self.needles), default=0)
         self.prefixes = tuple(self._prefix_table(needle) for needle in self.needles)
+        self._ends = tuple((rev, self._prefix_table(rev)) for rev in (n[::-1] for n in self.needles))
 
     @staticmethod
     def _prefix_table(needle: bytes):
@@ -31,6 +32,24 @@ class LogRedactor:
                 matched += 1
             table[index] = matched
         return table
+
+    def protect_unknown_prefix(self, raw: bytes, redacted: bytes, stream_offset: int) -> bytes:
+        """Protect a possible continuation when the authenticated wire omits overlap bytes."""
+        protect = 0
+        for needle, (rev, table) in zip(self.needles, self._ends):
+            if len(needle) <= 1:
+                continue
+            if len(raw) < len(needle) and needle.find(raw, 1, stream_offset + len(raw)) >= 0:
+                return b"*" * len(raw)
+            matched = 0
+            for byte in reversed(raw[:len(needle)-1]):
+                while matched and byte != rev[matched]:
+                    matched = table[matched-1]
+                if byte == rev[matched]:
+                    matched += 1
+            if len(needle)-matched <= stream_offset:
+                protect = max(protect, matched)
+        return b"*" * protect + redacted[protect:] if protect else redacted
 
     def redact(self, data: bytes, *, skip: int = 0) -> bytes:
         """脱敏输入字节并保持长度不变，跳过前 skip 个字节的前置重叠区。

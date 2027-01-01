@@ -63,14 +63,15 @@ def active_user_summaries() -> list[dict[str, object]]:
     return summaries
 
 
-def user_summary_map(user_ids: Iterable[int]) -> dict[int, dict[str, object]]:
+def user_summary_map(user_ids: Iterable[int], *, include_contact: bool = False) -> dict[int, dict[str, object]]:
     """批量规范化用户快照，并对重复 ID 去重。"""
     from .. import get_user_summaries
 
     requested = sorted({int(value) for value in user_ids if value is not None})
     if not requested:
         return {}
-    summaries = get_user_summaries(requested)
+    summaries = (get_user_summaries(requested, presentation_only=False) if include_contact
+                 else get_user_summaries(requested))
     return {
         user_id: _normalize_user_summary(user_id, summaries.get(user_id))
         for user_id in requested

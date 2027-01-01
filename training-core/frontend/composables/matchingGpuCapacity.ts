@@ -1,6 +1,6 @@
 import type { ClusterCapacityNode, ClusterCapacitySnapshot, JobResourceSelection } from '../types/jobResources.ts'
 
-const archAliases: Record<string, string> = { amd64: 'x86_64', x64: 'x86_64', 'x86-64': 'x86_64', arm64: 'aarch64', arm64v8: 'aarch64' }
+const archAliases: Record<string, string> = { amd64: 'x86_64', x64: 'x86_64', 'x86-64': 'x86_64', arm64: 'aarch64', arm64v8: 'aarch64', loong64: 'loongarch64' }
 const knownArchitectures = new Set(['x86_64', 'i386', 'i686', 'aarch64', 'arm', 'armv7l', 'loongarch64', 'riscv64', 'ppc64le', 's390x'])
 export function normalizeCpuArchitecture(value: string | undefined): string {
   const arch = (value || '').trim().toLowerCase()

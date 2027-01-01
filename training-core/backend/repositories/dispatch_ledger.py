@@ -14,7 +14,7 @@ from src.plugin_sdk.time import parse_datetime_value, system_now
 
 EVENT='training.job.dispatch_ledger.v1'
 _HANDLE=re.compile(r'dispatch-[a-f0-9]{64}\Z')
-_SOURCES=frozenset(('tracking-run','tracking-attempt','tracking-attempt-lifecycle','reliable-open','reliable-metrics','platform-log'))
+_SOURCES=frozenset(('tracking-run','tracking-attempt','tracking-attempt-lifecycle','reliable-open','reliable-metrics','reliable-batch-index','platform-log'))
 _FIELDS=('id','aggregate_id','project_id','event_type','idempotency_key','payload_json','published','publish_claimed_at','publish_claim_token','failure_count')
 _JOB_FIELDS=('project_id','experiment_id','submitted_by_user_id','state','runner_kind','runner_exec_handle','assigned_node_uuids_json','assigned_gpu_alloc_ids_json')
 
@@ -353,6 +353,38 @@ def commit_request(data,request):
     return {**request,'expected_job_version':p['last_job_version']-1}
 
 
+def expedite_reconcile(data, handle):
+    """Shorten the initial lease only for an unclaimed, still-current dispatch ledger."""
+    for attempt in range(3):
+        try:
+            with data.transaction() as tx:
+                row = _lookup(tx, handle)
+                if row is None:
+                    return
+                p = _payload(row)
+                if p["phase"] not in ("issued", "committed") or row.fields.get("publish_claim_token"):
+                    return
+                request = p["request"]
+                job = tx.repository("TrainingJob").get(
+                    key=RecordKey(request["job_id"]), select=("project_id", "runner_exec_handle", "runner_kind"),
+                )
+                if (job is None or str(job.fields["project_id"]) != request["project_id"]
+                        or job.fields["runner_exec_handle"] != handle or job.fields["runner_kind"] != request["runner_kind"]):
+                    return
+                due = parse_datetime_value(row.fields.get("publish_claimed_at"))
+                now = system_now()
+                if due is None or due <= now:
+                    return
+                tx.repository("JobOutboxEvent").update(
+                    row.key, UpdateRecord({"publish_claimed_at": now}),
+                    expected_version=row.version, select=("event_type",),
+                )
+                return
+        except PluginConflictError:
+            if attempt == 2:
+                raise
+
+
 def before_commit(tx,binding):
     """在提交事务前复验提交绑定与版本证明。
 
@@ -425,6 +457,72 @@ def require_compensating(tx,handle,job_id,entry):
     return row,p
 
 
+def is_compensated_preparation_origin(data, *, job_id, handle, runner_kind, node_uuid, project_ids):
+    """Prove a stale preparation event without granting write access to its execution."""
+    try:
+        row = _lookup(data, handle)
+        if row is None:
+            return False
+        p = _payload(row)
+    except PluginConflictError:
+        return False
+    r = p['request']
+    if (
+        p['phase'] != 'compensated' or p['compensation_type'] not in _COMPENSATED_TYPES
+        or r['job_id'] != job_id or r['exec_handle_id'] != handle
+        or r['runner_kind'] != runner_kind or r['runner_plugin_id'] != f'training-runner-{runner_kind}'
+        or r['node_uuid'] != node_uuid
+        or (project_ids and r['project_id'] not in project_ids)
+    ):
+        return False
+    job = data.repository('TrainingJob').get(key=RecordKey(job_id), select=_JOB_FIELDS)
+    return (
+        job is not None and job.fields['runner_exec_handle'] != handle
+        and str(job.fields['project_id']) == r['project_id']
+        and str(job.fields['experiment_id']) == p['experiment_id']
+        and job.fields['submitted_by_user_id'] == p['actor_user_id']
+    )
+
+
+def _close_compensated_attempt(tx, p):
+    """Terminate only the exact attempt bound to the compensated ledger."""
+    r = p['request']
+    attempts = tx.repository('TrainingJobAttempt')
+    result = attempts.list(DataQuery(
+        filters=(DataFilter('job_id', 'eq', r['job_id']),
+                 DataFilter('runner_exec_handle', 'eq', r['exec_handle_id'])),
+        page_size=2,
+        select=('job_id', 'project_id', 'experiment_id', 'runner_exec_handle', 'runner_kind',
+                'assigned_node_uuids_json', 'assigned_gpu_alloc_ids_json', 'state',
+                'failure_type', 'failure_reason', 'finished_at'),
+    ))
+    if result.total > 1:
+        raise PluginConflictError('compensated attempt identity ambiguous')
+    if not result.records:
+        return
+    row = result.records[0]
+    f = row.fields
+    if (
+        str(f['job_id']) != r['job_id'] or str(f['project_id']) != r['project_id']
+        or str(f['experiment_id']) != p['experiment_id'] or f['runner_exec_handle'] != r['exec_handle_id']
+        or f['runner_kind'] != r['runner_kind']
+        or tuple(f['assigned_node_uuids_json'] or ()) != (r['node_uuid'],)
+        or tuple(f['assigned_gpu_alloc_ids_json'] or ()) != tuple(r['allocation_ids'])
+    ):
+        raise PluginConflictError('compensated attempt binding mismatch')
+    if f['state'] in ('completed', 'failed', 'cancelled', 'killed'):
+        return
+    from ..scheduler.services.scheduler_delivery_v3 import _PERMANENT_LAUNCH_FAILURES
+    failure_type, failure_reason = _PERMANENT_LAUNCH_FAILURES.get(
+        p['compensation_type'], ('dispatch_compensated', 'Runner 派发失败，执行资源已回收。')
+    )
+    attempts.update(row.key, UpdateRecord({
+        'state': 'failed', 'finished_at': f['finished_at'] or system_now(),
+        'failure_type': f['failure_type'] or failure_type,
+        'failure_reason': f['failure_reason'] or failure_reason,
+    }), expected_version=row.version, select=('state',))
+
+
 def compensate_in_transaction(tx,handle):
     """在调用方事务内把账本阶段收敛为 compensated。
 
@@ -432,7 +530,9 @@ def compensate_in_transaction(tx,handle):
         PluginConflictError: 账本阶段已不是 compensating。
     """
     row=_lookup(tx,handle);p=_payload(row)
-    if p['phase']!='compensating':raise PluginConflictError('compensation ledger phase changed')
+    if p['phase']!='compensating' or p['compensation_type'] not in _COMPENSATED_TYPES:
+        raise PluginConflictError('compensation ledger phase changed')
+    _close_compensated_attempt(tx,p)
     set_phase(tx,row,p,'compensated')
 
 def finish_terminal_compensation(data,handle):
@@ -457,6 +557,7 @@ def finish_terminal_compensation(data,handle):
             raise PluginConflictError('terminal compensation settlement incomplete')
         if tx.repository('GpuAllocation').list(DataQuery(filters=(DataFilter('job_id','eq',r['job_id']),DataFilter('state','in',('reserved','active'))),page_size=1,select=('job_id',))).total or tuple(active_reservations(tx,DataFilter('job_id','eq',r['job_id']))):
             raise PluginConflictError('terminal compensation retains resources')
+        _close_compensated_attempt(tx,p)
         set_phase(tx,row,p,'compensated')
 
 

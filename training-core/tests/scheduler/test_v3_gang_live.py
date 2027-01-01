@@ -94,8 +94,8 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
         return call_plugin_api(plugin_id, api_name, payload)
 
     node_summaries = (
-        NodeSummary(node_id="node-a", name="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
-        NodeSummary(node_id="node-b", name="node-b", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3),
+        NodeSummary(node_id="node-a", name="node-a", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
+        NodeSummary(node_id="node-b", name="node-b", status="online", cpu_model="Example CPU", cpu_count=16, memory_bytes=64 * 1024**3, storage_total_bytes=100 * 1024**3, storage_free_bytes=70 * 1024**3),
     )
     node_details = {
         "node-a": NodeDetail(
@@ -210,7 +210,7 @@ def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch,
     }
     assert repository.list_active_gpu_allocations() and len(repository.list_active_gpu_allocations()) == 2
     from backend.scheduler.compute_resources import ComputeResources
-    assert repository.reserved_compute(job_id) == {node: ComputeResources(4, 8 * 1024**3) for node in ("node-a", "node-b")}
+    assert repository.reserved_compute(job_id) == {node: ComputeResources(4, 8 * 1024**3, 20 * 1024**3) for node in ("node-a", "node-b")}
 
 
 def test_gang_discovery_of_single_node_never_resolves_runner_dataset_refs():

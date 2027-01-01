@@ -15,6 +15,7 @@ from src.plugin_sdk.workload import ALLOWED_RUNNER_KINDS
 from ..compute_resources import ComputePlacement
 from ..repositories import (
     GpuAllocationRecord,
+    GpuAllocationSelection,
     QueueDispatchAcknowledgeResult,
     QueueEntryRecord,
     SchedulerDataRepository,
@@ -30,6 +31,10 @@ from .allocation_v3 import (
 
 class RetryableDispatchResolutionError(RuntimeError):
     """外部 resolver 明确声明本次失败可安全重试。"""
+
+
+class GpuIndexPendingError(RetryableDispatchResolutionError):
+    """当前节点可信物理索引正在采集或暂时不可用。"""
 
 
 def _strict_text(
@@ -663,6 +668,7 @@ def prepare_single_entry_dispatch(
     candidate: SingleEntryDispatchCandidate,
     resolve_job: Callable[[str], AuthoritativeSingleNodeJob | None],
     resolve_runner: Callable[[AuthoritativeSingleNodeJob], RunnerSelection | None],
+    verify_gpu_selection: Callable[[str, tuple[GpuAllocationSelection, ...]], None] | None = None,
 ) -> SingleEntryDispatchOutcome:
     """准备或重放一条本地分配；只返回提交后外部派发意图。
 
@@ -771,7 +777,11 @@ def prepare_single_entry_dispatch(
             request=job.allocation_request(),
             expected_entry_state=current.state,
             expected_entry_version=current.version,
+            verify_gpu_selection=verify_gpu_selection,
         )
+    except GpuIndexPendingError as exc:
+        repository.record_capacity_wait(current, "preparation:" + str(exc))
+        return SingleEntryDispatchOutcome(current.id, current.job_id, "retryable", None, current.state == "allocating")
     except GpuCapacityUnavailable as exc:
         repository.record_capacity_wait(current, "capacity:" + exc.waiting_reason)
         return SingleEntryDispatchOutcome(
@@ -890,6 +900,7 @@ __all__ = (
     "DispatchAcknowledgement",
     "DispatchAllocation",
     "RetryableDispatchResolutionError",
+    "GpuIndexPendingError",
     "RunnerSelection",
     "SingleEntryDispatchIntent",
     "SingleEntryDispatchOutcome",

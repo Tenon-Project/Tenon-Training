@@ -271,7 +271,8 @@ def propose_hpo_trials(payload: Mapping[str, Any]) -> dict:
     strategy = str(payload.get('strategy') or 'random')
     num_trials = int(payload.get('num_trials') or 10)
     num_points_per_dim = int(payload.get('num_points_per_dim') or 5)
-    max_total_gpu_hours = float(payload.get('max_total_gpu_hours') or 100)
+    raw_budget = payload.get('max_total_gpu_hours')
+    max_total_gpu_hours = float(100 if raw_budget is None else raw_budget)
     seed = payload.get('seed')
 
     params = {}
@@ -328,7 +329,8 @@ def propose_hpo_trials(payload: Mapping[str, Any]) -> dict:
         trials = generate_random_trials(space, num_trials, seed=seed)
 
     # 估算 GPU 小时：未指定时按每个试验 1 GPU·小时粗略估算
-    estimated_per_trial = float(payload.get('estimated_gpu_hours_per_trial') or 1.0)
+    raw_estimate = payload.get('estimated_gpu_hours_per_trial')
+    estimated_per_trial = float(1.0 if raw_estimate is None else raw_estimate)
     estimated_total = len(trials) * estimated_per_trial
     budget_ok = estimated_total <= max_total_gpu_hours
 

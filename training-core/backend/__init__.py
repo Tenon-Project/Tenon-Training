@@ -87,7 +87,7 @@ def get_user_summary(user_id: int) -> dict:
     return get_user_summaries((normalized_user_id,)).get(normalized_user_id, {})
 
 
-def get_user_summaries(user_ids: Iterable[int]) -> dict[int, dict]:
+def get_user_summaries(user_ids: Iterable[int], *, presentation_only: bool = True) -> dict[int, dict]:
     """通过公开 users port 批量解析用户摘要，避免列表序列化逐行跨域调用。"""
     try:
         normalized_ids = tuple(dict.fromkeys(int(user_id) for user_id in user_ids))
@@ -99,7 +99,7 @@ def get_user_summaries(user_ids: Iterable[int]) -> dict[int, dict]:
     if plugin is None:
         return {}
     try:
-        summaries = plugin.host_get_user_summaries(normalized_ids)
+        summaries = plugin.host_get_user_summaries(normalized_ids, presentation_only=presentation_only)
     except PluginError as exc:
         Log.warning(
             f"[training-core] 批量用户摘要解析失败 count={len(normalized_ids)}: {exc}"
@@ -299,6 +299,7 @@ class TrainingCore(PluginService):
                 cleanup_stale_code_uploads,
             )
             from .services.code_snapshot_recovery import CODE_SNAPSHOT_RECOVERY_TASK_TYPE, reconcile_code_snapshots
+            from .services.reliable_metric_worker import RELIABLE_METRIC_TASK_TYPE, reconcile_reliable_metrics
             from .services.tracking_metric_worker import (
                 TRACKING_METRIC_WRITE_TASK_TYPE,
                 write_tracking_metrics,
@@ -327,10 +328,14 @@ class TrainingCore(PluginService):
             )
 
             try:
-                _reg(
-                    'training_core.publish_outbox_events',
-                    lambda payload: publish_outbox_events_handler_v3(self, payload),
-                )
+                def publish_training_outbox_worker(payload):
+                    return publish_outbox_events_handler_v3(self, payload)
+                _reg('training_core.publish_outbox_events',publish_training_outbox_worker)
+                from .services.workers_live_v3 import cleanup_reliable_output_batches_handler_v3
+                def cleanup_training_output_batches_worker(payload):
+                    return cleanup_reliable_output_batches_handler_v3(self,payload)
+                _reg("training_core.cleanup_reliable_output_batches",cleanup_training_output_batches_worker)
+
                 from .scheduler.services.cancellation_reconcile import (
                     SCAN_TASK as CANCEL_SCAN_TASK, RETRY_TASK as CANCEL_RETRY_TASK,
                     scan_pending_cancellations, retry_pending_cancellation,
@@ -446,6 +451,7 @@ class TrainingCore(PluginService):
                     cleanup_stale_code_uploads,
                 )
                 _reg(CODE_SNAPSHOT_RECOVERY_TASK_TYPE, reconcile_code_snapshots)
+                _reg(RELIABLE_METRIC_TASK_TYPE, reconcile_reliable_metrics, timeout_seconds=60)
                 _reg(
                     TRACKING_METRIC_WRITE_TASK_TYPE,
                     write_tracking_metrics,

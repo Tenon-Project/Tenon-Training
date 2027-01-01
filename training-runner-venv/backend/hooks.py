@@ -127,6 +127,13 @@ def on_node_output(payload: object):
     return _plugin().on_node_output(payload)
 
 
+@node_action(name="output_batch", needs_signature=True, direction="node_to_panel",
+             protocol_version=8, channel="command")
+def on_node_output_batch(payload: object):
+    from .node_actions import handle_output_frame
+    return handle_output_frame(_plugin(), payload, batch=True)
+
+
 @node_action(name="output_frame", needs_signature=True, direction="node_to_panel",
              protocol_version=8, channel="command")
 def on_node_output_frame(payload: object):

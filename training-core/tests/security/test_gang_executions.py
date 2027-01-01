@@ -76,10 +76,20 @@ def test_gang_member_registration_is_durable_and_bound_to_the_selected_node(monk
     assert gang.job_network_report(data, job)["links"] == [sample, reverse]
     with pytest.raises(Conflict):
         gang.register(data, job, handle=handle, resource_id="container-a", node_uuid=nodes[1])
+    root_attempt = tracking.ensure_attempt_for_job(
+        F.actor(1), submitted.job_id, runner_exec_handle=gang._root_handle(gang_id),
+        runner_kind="docker", state="running",
+    )
     for _ in range(2):
-        assert gang.register(data, job, handle=handle, resource_id="container-a", node_uuid=nodes[0]) == {
-            "runner_resource_id": "container-a",
-        }
+        with F.sdk_call_context(caller_plugin_id="training-runner-docker",
+                                callable_name="training.runner.execution.register"):
+            assert tracking.api_register_runner_execution(
+                job_id=submitted.job_id, exec_handle_id=handle, resource_id="container-a",
+                node_uuid=nodes[0], runner_kind="docker",
+            ) == {"runner_resource_id": "container-a"}
+    root_row = F.get_model("TrainingJobAttempt").objects.get(pk=root_attempt["id"])
+    assert root_row.runner_exec_handle == gang._root_handle(gang_id)
+    assert root_row.runner_resource_id == ""
     with pytest.raises(Conflict):
         gang.register(data, job, handle=handle, resource_id="container-b", node_uuid=nodes[0])
     assert gang.list_active(data, page=1, page_size=500)["items"][0]["resource_id"] == "container-a"

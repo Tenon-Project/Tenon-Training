@@ -403,23 +403,23 @@ def test_multi_pool_binding_migrates_legacy_singleton_atomically(monkeypatch):
     monkeypatch.setattr(ops,'list_resource_pool_assignment_options',lambda _:(_option(slug='p4',name='Tesla P4'),_option(slug='v100',name='Tesla V100')))
     before=ops.repo().project(str(p.id)).version
     result=ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=['v100','p4'],expected_resource_pool_slugs=['p4'])
-    assert result.resource_pool_slugs==('p4','v100')
-    assert [x.name for x in result.resource_pool_bindings]==['Tesla P4','Tesla V100']
+    assert result.resource_pool_slugs==('v100','p4')
+    assert [x.name for x in result.resource_pool_bindings]==['Tesla V100','Tesla P4']
     p.refresh_from_db()
-    assert p.default_resource_pools_json==[{'slug':'p4','name':'Tesla P4'},{'slug':'v100','name':'Tesla V100'}]
+    assert p.resource_pool_slugs == ['v100', 'p4'] and p.default_resource_pool_slug == 'v100'
+    assert [item['slug'] for item in p.default_resource_pools_json] == p.resource_pool_slugs
     assert ops.repo().project(str(p.id)).version==before+1
-    # Replays and permutations are idempotent; retired singleton callers cannot drop the second pool.
-    ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=['p4','v100'],expected_resource_pool_slugs=['p4'])
+    ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=['v100','p4','v100'],expected_resource_pool_slugs=['p4'])
     assert ops.repo().project(str(p.id)).version==before+1
     with pytest.raises(Conflict):
         ops.update_project_resource_pool(F.actor(760),str(p.id),resource_pool_slug='p4')
     with pytest.raises(Conflict):
         ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=['p4'],expected_resource_pool_slugs=['p4'])
     with pytest.raises(NotFound):
-        ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=['p4','foreign'],expected_resource_pool_slugs=['p4','v100'])
+        ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=['p4','foreign'],expected_resource_pool_slugs=['v100','p4'])
     with pytest.raises(ValidationError):
-        ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=['p4','p4'],expected_resource_pool_slugs=['p4','v100'])
-    assert ops.repo().project(str(p.id)).resource_pool_slugs==('p4','v100')
+        ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=['p4',''],expected_resource_pool_slugs=['v100','p4'])
+    assert ops.repo().project(str(p.id)).resource_pool_slugs==('v100','p4')
     cleared=ops.update_project_resource_settings(F.actor(760),str(p.id),resource_pool_slugs=[],expected_resource_pool_slugs=['v100','p4'])
     assert cleared.resource_pool_slugs==()
     p.refresh_from_db()
@@ -436,7 +436,7 @@ def test_multi_pool_api_validates_array_and_returns_all_bindings(monkeypatch):
     request=SimpleNamespace(data={'resource_pool_slugs':['v100','p4'],'expected_resource_pool_slugs':[]},body=b'',context=SimpleNamespace(principal=actor))
     response=projects.update_resource_settings(request,p.id)
     assert response.status_code==200
-    assert json.loads(response.content)['data']['default_resource_pools']==[{'slug':'p4','name':'Tesla P4'},{'slug':'v100','name':'Tesla V100'}]
+    assert json.loads(response.content)['data']['default_resource_pools']==[{'slug':'v100','name':'Tesla V100'},{'slug':'p4','name':'Tesla P4'}]
     request.data={'resource_pool_slugs':'v100','expected_resource_pool_slugs':['p4','v100']}
     assert projects.update_resource_settings(request,p.id).status_code==400
 

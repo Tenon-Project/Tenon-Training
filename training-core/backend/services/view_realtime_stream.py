@@ -594,7 +594,7 @@ def publish_outbox_view_updates(
             publish_project_update(raw_project_id, kind="datasets", list_kind="overview")
         return
 
-    if event_type.startswith("training.envpreset."):
+    if event_type.startswith(("training.envpreset.", "training.env.wheelhouse.")):
         if raw_project_id:
             publish_project_update(raw_project_id, kind="env_presets")
         return

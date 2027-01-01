@@ -156,6 +156,13 @@
       "channel": "command"
     },
     {
+      "name": "output_batch",
+      "direction": "node_to_panel",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command"
+    },
+    {
       "name": "output_ack",
       "handler": "handle_output_ack",
       "direction": "panel_to_node",

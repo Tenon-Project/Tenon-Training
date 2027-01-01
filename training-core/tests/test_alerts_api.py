@@ -434,3 +434,85 @@ def test_list_alerts_cross_project_isolation():
     result_b = notifications.list_alerts(F.actor(owner_b.id, is_superuser=True), str(project_b.id))
     assert result_b['total'] == 1
     assert result_b['items'][0]['title'] == 'B-Alert'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_all_alerts_scopes_membership_and_real_job_link():
+    from backend.services import notifications
+    from backend.services.job_query import get_job
+    from backend.exceptions import IDORError
+
+    owner, _ = bootstrap_super_admin(username='alerts-all-owner')
+    member, _ = bootstrap_plain_user(username='alerts-all-member')
+    outsider, _ = bootstrap_plain_user(username='alerts-all-outsider')
+    F.make_user_pool(user_id=owner.id, total=None)
+    projects = [F.make_project(owner_user_id=owner.id, pool_total='100') for _ in range(3)]
+    F.add_member(projects[0].id, member.id, role='viewer')
+    F.add_member(projects[1].id, member.id, role='admin')
+    job = F.make_completed_cache_source(projects[0])
+    job.name = '实际任务名'
+    job.save(update_fields=['name'])
+    for idx, project in enumerate(projects):
+        _make_alert_state(project_id=project.id, entity_id=f'all-{idx}', alert_type='job.failed',
+                          level='error', title=f'错误告警 {idx}',
+                          content=f'训练任务 旧名称（UUID：{job.id}）运行失败。',
+                          job_id=job.id)
+    first = notifications.list_alerts(F.actor(member.id), search='错误', page_size=1)
+    assert first['total'] == 2 and len(first['items']) == 1
+    second = notifications.list_alerts(F.actor(member.id), page=2, page_size=1)
+    rows = first['items'] + second['items']
+    by_project = {row['project_id']: row for row in rows}
+    assert set(by_project) == {str(projects[0].id), str(projects[1].id)}
+    row = by_project[str(projects[0].id)]
+    assert row['job_name'] == '实际任务名'
+    assert row['job_content'] == '运行失败。'
+    assert row['can_resolve'] is False
+    F.get_model('TrainingAlertState').objects.filter(id=row['id']).update(
+        content=f'训练任务 {job.id.hex} 已运行 10 秒，未检测到新的日志分片。')
+    scanned = notifications.list_alerts(F.actor(member.id), str(projects[0].id))['items'][0]
+    assert scanned['job_name'] == '实际任务名'
+    assert scanned['job_content'] == '已运行 10 秒，未检测到新的日志分片。'
+    restricted = notifications.list_alerts(F.actor(member.id), str(projects[0].id), include_job_link=False)['items'][0]
+    assert 'job_name' not in restricted
+    assert job.id.hex not in restricted['job_content']
+    other = by_project[str(projects[1].id)]
+    assert 'job_name' not in other
+    assert str(job.id) not in other['job_content']
+    assert other['can_resolve'] is True
+    assert notifications.summarize_alerts(F.actor(member.id)) == {'active': 2, 'resolved': 0, 'error': 2, 'total': 2}
+    assert notifications.summarize_alerts(F.actor(owner.id, is_superuser=True))['total'] == 3
+    assert notifications.summarize_alerts(F.actor(outsider.id))['total'] == 0
+    assert notifications.list_alerts(F.actor(outsider.id))['items'] == []
+    selected = tuple(str(project.id) for project in projects[:2])
+    assert notifications.list_alerts(F.actor(member.id), project_ids=selected)['total'] == 2
+    with pytest.raises(IDORError):
+        notifications.list_alerts(F.actor(member.id), project_ids=(str(projects[2].id),))
+    with pytest.raises(IDORError):
+        notifications.summarize_alerts(F.actor(member.id), project_ids=selected + (str(projects[2].id),))
+    with pytest.raises(IDORError):
+        get_job(F.actor(outsider.id), str(job.id))
+    assert get_job(F.actor(member.id), str(job.id)).name == '实际任务名'
+    with pytest.raises(IDORError):
+        notifications.resolve_alert(F.actor(member.id), str(projects[0].id), row['id'])
+    assert notifications.resolve_alert(F.actor(member.id), str(projects[1].id), other['id'])['status'] == 'resolved'
+    members = F.get_model('ProjectMember')
+    members.objects.filter(project_id=projects[0].id, user_id=member.id).delete()
+    assert notifications.summarize_alerts(F.actor(member.id))['total'] == 1
+    with pytest.raises(IDORError):
+        get_job(F.actor(member.id), str(job.id))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_all_alerts_http_project_filter_rejects_invalid_and_unauthorized_ids():
+    from backend.api.notifications import list_alerts, summarize_alerts, list_alert_projects
+    owner, _ = bootstrap_super_admin(username='alerts-filter-owner')
+    outsider, _ = bootstrap_plain_user(username='alerts-filter-outsider')
+    F.make_user_pool(user_id=owner.id, total=None)
+    project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    _make_alert_state(project_id=project.id)
+    assert list_alerts(_api_request('/?project_ids=bad', user_id=owner.id, is_superuser=True)).status_code == 400
+    assert list_alerts(_api_request('/?project_ids=', user_id=owner.id, is_superuser=True)).status_code == 400
+    assert list_alerts(_api_request(f'/?project_ids={project.id}', user_id=outsider.id)).status_code == 403
+    assert summarize_alerts(_api_request(f'/?project_ids={project.id}', user_id=outsider.id)).status_code == 403
+    body = json.loads(list_alert_projects(_api_request('/', user_id=outsider.id)).content)
+    assert body['data']['list'] == []

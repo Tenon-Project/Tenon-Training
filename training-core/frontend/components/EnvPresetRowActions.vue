@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 
-defineProps<{ canWrite: boolean; canDelete: boolean; busy: boolean; expanded?: boolean }>()
+withDefaults(defineProps<{ canWrite: boolean; canDelete: boolean; busy: boolean; expanded?: boolean; showDetails?: boolean }>(), { showDetails: true })
 const emit = defineEmits<{ details: []; delete: []; newVersion: [] }>()
 const { t } = useTrainingI18n()
 </script>
 
 <template>
   <div class="sm-row-actions" @click.stop>
-    <v-btn icon="mdi-information-outline" size="small" variant="text" color="default" rounded="lg" :disabled="busy"
+    <v-btn v-if="showDetails !== false" icon="mdi-information-outline" size="small" variant="text" color="default" rounded="lg" :disabled="busy"
       :aria-label="expanded ? t('training_core.envPresetList.actions.collapseDetails', '收起详情') : t('training_core.envPresetList.actions.expandDetails', '展开详情')"
       :title="expanded ? t('training_core.envPresetList.actions.collapseDetails', '收起详情') : t('training_core.envPresetList.actions.expandDetails', '展开详情')"
       @click="emit('details')" />

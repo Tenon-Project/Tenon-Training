@@ -28,8 +28,9 @@ def test_compute_reservation_rolls_back_when_full_and_releases_on_completion():
 
     repository = _repository(calls=[])
     node = str(uuid4())
-    resources = ComputeResources(8, 32 * 1024**3)
-    placement = ComputePlacement(resources, ((node, resources),))
+    resources = ComputeResources(2, 4 * 1024**3, 20 * 1024**3)
+    capacity = ComputeResources(8, 32 * 1024**3, 25 * 1024**3, 25 * 1024**3)
+    placement = ComputePlacement(resources, ((node, capacity),))
     winner = repository.enqueue_queue_entry(job_id=str(uuid4()), priority=0)
     waiting = repository.enqueue_queue_entry(job_id=str(uuid4()), priority=0)
 
@@ -70,8 +71,9 @@ def test_concurrent_compute_claims_do_not_oversubscribe_a_postgres_node():
         pytest.skip("requires PostgreSQL row-lock semantics")
     repository = _repository(calls=[])
     node = str(uuid4())
-    resources = ComputeResources(8, 32 * 1024**3)
-    placement = ComputePlacement(resources, ((node, resources),))
+    resources = ComputeResources(2, 4 * 1024**3, 20 * 1024**3)
+    capacity = ComputeResources(8, 32 * 1024**3, 25 * 1024**3, 25 * 1024**3)
+    placement = ComputePlacement(resources, ((node, capacity),))
     entries = [repository.enqueue_queue_entry(job_id=str(uuid4()), priority=0) for _ in range(2)]
     gate = Barrier(2)
 
@@ -92,3 +94,16 @@ def test_concurrent_compute_claims_do_not_oversubscribe_a_postgres_node():
     assert sorted(repository.get_queue_entry_by_job(entry.job_id).state for entry in entries) == [
         "allocating", "waiting",
     ]
+
+
+def test_storage_limits_and_disk_availability():
+    from backend.scheduler.compute_policy import GIB, resolve_compute
+    from backend.scheduler.compute_resources import ComputeCapacityUnavailable, ComputeResources
+    env = {"kind": "docker"}
+    request, _ = resolve_compute(env, None, "")
+    assert request.storage_bytes == 20 * GIB
+    assert not request.fits(ComputeResources(8, 32 * GIB))
+    assert not request.fits(ComputeResources(8, 32 * GIB, 100 * GIB, 19 * GIB).after(ComputeResources(0, 0)))
+    assert request.fits(ComputeResources(8, 32 * GIB, 100 * GIB, 21 * GIB).after(ComputeResources(1, GIB, 70 * GIB)))
+    with pytest.raises(ComputeCapacityUnavailable):
+        resolve_compute(env, None, "", storage_gib_limit=19)

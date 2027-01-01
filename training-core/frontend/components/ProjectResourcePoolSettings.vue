@@ -33,6 +33,7 @@
         <v-select
           id="project-resource-pool-select"
           v-model="selected"
+          multiple chips closable-chips
           :items="items"
           item-title="name"
           item-value="slug"
@@ -74,9 +75,9 @@ import type { ProjectResourcePoolBinding } from '../composables/projectResourceP
 const props = defineProps<{ projectId: string; ready: boolean; active: boolean; binding: ProjectResourcePoolBinding | null }>()
 const emit = defineEmits<{ updated: [ProjectResourcePoolBinding | null] }>()
 const { t } = useTrainingI18n()
-const { pools, selected, state, loading, saving, saveError, canSave, load, save } = useProjectResourcePool({ projectId: toRef(props, 'projectId'), ready: toRef(props, 'ready'), active: toRef(props, 'active'), binding: toRef(props, 'binding'), updated: value => emit('updated', value) })
-const items = computed(() => props.binding && !pools.value.some(item => item.slug === props.binding?.slug) ? [{ ...props.binding, unavailable: true }, ...pools.value] : pools.value)
-const itemProps = (item: ProjectResourcePoolBinding & { unavailable?: boolean }) => ({ disabled: item.unavailable === true })
+const { original, pools, selected, state, loading, saving, saveError, canSave, load, save } = useProjectResourcePool({ projectId: toRef(props, 'projectId'), ready: toRef(props, 'ready'), active: toRef(props, 'active'), binding: toRef(props, 'binding'), updated: value => emit('updated', value) })
+const items = computed(() => [...original.value.filter(pool => !pools.value.some(item => item.slug === pool.slug)).map(pool => ({ ...pool, unavailable: true })), ...pools.value])
+const itemProps = (item: ProjectResourcePoolBinding & { unavailable?: boolean }) => ({ disabled: item.unavailable === true && !selected.value.includes(item.slug) })
 </script>
 
 <style scoped>

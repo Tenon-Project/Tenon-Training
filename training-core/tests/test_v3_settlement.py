@@ -51,19 +51,20 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         "TrainingJob",
         fields={
             "id": "uuid", "project_id": "uuid", "state": "str",
-            "reserved_gpu_hours": "decimal", "actual_gpu_hours": "decimal",
+            "reserved_gpu_hours": "decimal", "actual_gpu_hours": "decimal", "gpu_request_json": "json",
             "entrypoint": "str", "failure_type": "str", "failure_reason": "str",
+            "assigned_gpu_alloc_ids_json": "json",
             "exit_code": "int", "finished_at": "datetime", "version": "int",
             "idempotency_key": "str",
         },
         operations=("get", "create", "update"),
         readable_fields=(
-            "project_id", "state", "reserved_gpu_hours", "actual_gpu_hours", "entrypoint",
-            "failure_type", "failure_reason", "exit_code", "finished_at", "version",
+            "project_id", "state", "reserved_gpu_hours", "actual_gpu_hours", "entrypoint", "gpu_request_json",
+            "failure_type", "failure_reason", "exit_code", "finished_at", "version", "assigned_gpu_alloc_ids_json",
         ),
         writable_fields=(
-            "project_id", "state", "reserved_gpu_hours", "actual_gpu_hours", "entrypoint",
-            "failure_type", "failure_reason", "exit_code", "finished_at",
+            "project_id", "state", "reserved_gpu_hours", "actual_gpu_hours", "entrypoint", "gpu_request_json",
+            "failure_type", "failure_reason", "exit_code", "finished_at", "assigned_gpu_alloc_ids_json",
         ),
         filters={}, version_field="version", idempotency_field="idempotency_key",
     ).declare_model(
@@ -94,20 +95,27 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         writable_fields=("user_id", "used_this_cycle", "reserved_this_cycle"),
         filters={"user_id": ("eq",)}, version_field="version", idempotency_field="idempotency_key",
     ).declare_model(
+        "GpuAllocation",
+        fields={"id": "uuid", "job_id": "uuid", "idempotency_key": "str"},
+        operations=("list", "create"),
+        readable_fields=("job_id",), writable_fields=("job_id",),
+        filters={"job_id": ("eq",)}, idempotency_field="idempotency_key",
+    ).declare_model(
         "TrainingJobAttempt",
         fields={
             "id": "uuid", "job_id": "uuid", "attempt_no": "int", "state": "str",
             "failure_type": "str", "failure_reason": "str", "exit_code": "int",
             "finished_at": "datetime", "version": "int", "idempotency_key": "str",
+            "assigned_gpu_alloc_ids_json": "json", "artifact_delivery_json": "json",
         },
         operations=("list", "create", "update"),
         readable_fields=(
             "job_id", "attempt_no", "state", "failure_type", "failure_reason", "exit_code",
-            "finished_at", "version",
+            "finished_at", "version", "assigned_gpu_alloc_ids_json", "artifact_delivery_json",
         ),
         writable_fields=(
             "job_id", "attempt_no", "state", "failure_type", "failure_reason", "exit_code",
-            "finished_at",
+            "finished_at", "assigned_gpu_alloc_ids_json", "artifact_delivery_json",
         ),
         filters={"job_id": ("eq",)}, ordering=("attempt_no",),
         version_field="version", idempotency_field="idempotency_key",
@@ -140,7 +148,7 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
 
 def _facts(
     host: FakeHost, *, state: str = "running", project_reserved: str = "2",
-    project_total: str = "100", over_committed: bool = False,
+    project_total: str = "100", over_committed: bool = False, cpu: bool = False,
 ) -> tuple[str, str]:
     """铺设项目、用户资源池、作业与尝试记录，返回项目与作业标识。"""
     data = host.context().data
@@ -153,13 +161,15 @@ def _facts(
         "user_id": 7, "used_this_cycle": "10", "reserved_this_cycle": "2",
     }), idempotency_key="pool")
     job = data.repository("TrainingJob").create(CreateRecord({
-        "project_id": str(project.key.id), "state": state, "reserved_gpu_hours": "2",
-        "actual_gpu_hours": None, "entrypoint": "train.py", "failure_type": "",
+        "project_id": str(project.key.id), "state": state, "reserved_gpu_hours": "0" if cpu else "2",
+        "gpu_request_json": {"kind": "cpu", "count": 1} if cpu else {"kind": "gpu", "count": 1},
+        "actual_gpu_hours": None, "entrypoint": "train.py", "failure_type": "", "assigned_gpu_alloc_ids_json": [],
         "failure_reason": "", "exit_code": None, "finished_at": None,
     }), idempotency_key="job")
     data.repository("TrainingJobAttempt").create(CreateRecord({
         "job_id": str(job.key.id), "attempt_no": 1, "state": "running",
         "failure_type": "", "failure_reason": "", "exit_code": None, "finished_at": None,
+        "artifact_delivery_json": {}, "assigned_gpu_alloc_ids_json": [],
     }), idempotency_key="attempt")
     return str(project.key.id), str(job.key.id)
 
@@ -310,3 +320,69 @@ def test_v3_settlement_outbox_failure_rolls_back_every_record() -> None:
     assert host.gateway.declared_v3_models["UserResourcePool"].rows[0]["reserved_this_cycle"] == "2"
     assert host.gateway.declared_v3_models["TrainingJobAttempt"].rows[0]["state"] == "running"
     assert host.gateway.declared_v3_models["JobOutboxEvent"].rows == []
+
+
+def test_cpu_settlement_never_charges_gpu_or_changes_other_reservations():
+    host = _host()
+    _pid, jid = _facts(host, project_total="0", over_committed=True, cpu=True)
+    project = host.gateway.declared_v3_models["Project"].rows[0]
+    pool = host.gateway.declared_v3_models["UserResourcePool"].rows[0]
+    before_project = dict(project)
+    before_pool = dict(pool)
+    published = []
+    service = _service(host, published)
+    settled = _settle(service, jid, actual="0.000278")
+    assert settled.actual_gpu_hours == Decimal("0")
+    assert settled.charge_amount == Decimal("0")
+    assert settled.refund_amount == Decimal("0")
+    assert not settled.over_commit_cleared
+    assert project == before_project
+    assert pool == before_pool
+    assert _settle(service, jid, actual="99").actual_gpu_hours == Decimal("0")
+    assert len(published) == 1
+    job = host.gateway.declared_v3_models["TrainingJob"].rows[0]
+    assert job["state"] == "completed"
+    assert job["actual_gpu_hours"] == Decimal("0")
+
+
+def test_existing_misbilled_cpu_settlement_replay_does_not_rewrite_history():
+    host = _host()
+    _pid, jid = _facts(host, cpu=True)
+    job = host.gateway.declared_v3_models["TrainingJob"].rows[0]
+    job["actual_gpu_hours"] = Decimal("0.000278")
+    job["state"] = "completed"
+    result = _settle(_service(host, []), jid, actual="0")
+    assert result.actual_gpu_hours == Decimal("0.000278")
+    assert job["actual_gpu_hours"] == Decimal("0.000278")
+
+
+@pytest.mark.parametrize("evidence", ["reservation", "job_binding", "allocation", "attempt_binding", "reliable_exit"])
+def test_cpu_settlement_rejects_conflicting_gpu_evidence(evidence):
+    from backend.exceptions import ValidationError
+
+    host = _host()
+    _pid, jid = _facts(host, cpu=True)
+    gateway = host.gateway.declared_v3_models
+    job = gateway["TrainingJob"].rows[0]
+    attempt = gateway["TrainingJobAttempt"].rows[0]
+    if evidence == "reservation":
+        job["reserved_gpu_hours"] = Decimal("2")
+    elif evidence == "job_binding":
+        job["assigned_gpu_alloc_ids_json"] = ["gpu-allocation"]
+    elif evidence == "allocation":
+        host.context().data.repository("GpuAllocation").create(
+            CreateRecord({"job_id": jid}), idempotency_key="real-allocation",
+        )
+    elif evidence == "attempt_binding":
+        attempt["assigned_gpu_alloc_ids_json"] = ["gpu-allocation"]
+    else:
+        attempt["artifact_delivery_json"] = {"reliable_exit": {"allocation_ids": [], "actual_gpu_hours": "0.03"}}
+    before_project = dict(gateway["Project"].rows[0])
+    before_pool = dict(gateway["UserResourcePool"].rows[0])
+    with pytest.raises(ValidationError, match="GPU"):
+        _settle(_service(host, []), jid, actual="0.03")
+    assert gateway["TrainingJob"].rows[0]["actual_gpu_hours"] is None
+    assert gateway["TrainingJob"].rows[0]["state"] == "running"
+    assert gateway["Project"].rows[0] == before_project
+    assert gateway["UserResourcePool"].rows[0] == before_pool
+    assert gateway["JobOutboxEvent"].rows == []

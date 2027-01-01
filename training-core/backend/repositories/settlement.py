@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,7 +32,8 @@ ALLOWED_TERMINAL_OUTCOMES = frozenset({
 })
 _JOB_FIELDS = frozenset({
     "project_id", "state", "reserved_gpu_hours", "actual_gpu_hours", "entrypoint",
-    "failure_type", "failure_reason", "exit_code", "finished_at", "version",
+    "failure_type", "failure_reason", "exit_code", "finished_at", "version", "gpu_request_json",
+    "assigned_gpu_alloc_ids_json",
 })
 _PROJECT_FIELDS = frozenset({
     "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
@@ -42,6 +44,7 @@ _ATTEMPT_FIELDS = frozenset({
     "job_id", "attempt_no", "state", "failure_type", "failure_reason", "exit_code",
     "finished_at", "version",
 })
+_CPU_ATTEMPT_FIELDS = _ATTEMPT_FIELDS | {"assigned_gpu_alloc_ids_json", "artifact_delivery_json"}
 _CANCEL_EVENT_TYPES = ("training.job.cancel_requested", "training.job.cancelled")
 _GPU_HOUR_QUANTUM = Decimal("0.000001")
 
@@ -138,12 +141,13 @@ class SettlementUnitOfWork:
         )
 
     @staticmethod
-    def _latest_attempt(repository, job_id: str) -> RecordDTO | None:
+    def _latest_attempt(repository, job_id: str, *, include_gpu_evidence: bool = False) -> RecordDTO | None:
         """读取任务最新一次尝试记录；不存在返回 None。"""
+        fields = _CPU_ATTEMPT_FIELDS if include_gpu_evidence else _ATTEMPT_FIELDS
         page = repository.list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),),
             ordering=(DataSort("attempt_no", "desc"),), page_size=1,
-            select=tuple(sorted(_ATTEMPT_FIELDS)),
+            select=tuple(sorted(fields)),
         ))
         if (
             type(page) is not PageDTO
@@ -153,15 +157,17 @@ class SettlementUnitOfWork:
         ):
             raise ValueError("TrainingJobAttempt settlement Host 响应无效")
         value = page.records[0] if page.records else None
-        return None if value is None else _record(value, _ATTEMPT_FIELDS, label="TrainingJobAttempt settlement")
+        return None if value is None else _record(value, fields, label="TrainingJobAttempt settlement")
 
     @classmethod
     def _sync_attempt(
         cls, repository, job_id: str, *, outcome: str, now: datetime,
         failure_type: str, failure_reason: str, exit_code: object,
+        attempt: RecordDTO | None | object = ...,
     ) -> None:
         """把最新尝试记录的终态、失败信息与完成时间同步为结算结论。"""
-        attempt = cls._latest_attempt(repository, job_id)
+        if attempt is ...:
+            attempt = cls._latest_attempt(repository, job_id)
         if attempt is None:
             return
         values = {
@@ -332,6 +338,31 @@ class SettlementUnitOfWork:
                 return SettlementCommit(self._existing(job, final_state=effective), tuple(event_ids), True)
 
             reserved = _decimal(job.fields["reserved_gpu_hours"], field="reserved_gpu_hours")
+            gpu_request = job.fields["gpu_request_json"]
+            is_cpu_task = isinstance(gpu_request, Mapping) and gpu_request.get("kind") == "cpu"
+            latest_attempt = ...
+            if is_cpu_task:
+                latest_attempt = self._latest_attempt(
+                    transaction.repository("TrainingJobAttempt"), job_id, include_gpu_evidence=True,
+                )
+                delivery = latest_attempt.fields["artifact_delivery_json"] if latest_attempt else None
+                reliable = delivery.get("reliable_exit") if isinstance(delivery, Mapping) else None
+                reliable_gpu = bool(reliable) and (
+                    not isinstance(reliable, Mapping) or bool(reliable.get("allocation_ids"))
+                    or ("actual_gpu_hours" in reliable
+                        and _decimal(reliable["actual_gpu_hours"], field="reliable actual_gpu_hours") != 0)
+                )
+                allocation = transaction.repository("GpuAllocation").list(DataQuery(
+                    filters=(DataFilter("job_id", "eq", job_id),), page_size=1, select=("job_id",),
+                ))
+                if (type(allocation) is not PageDTO or len(allocation.records) > 1
+                        or allocation.total < len(allocation.records)
+                        or (allocation.total == 0) != (len(allocation.records) == 0)):
+                    raise ValueError("GpuAllocation settlement Host 响应无效")
+                if (reserved or job.fields["assigned_gpu_alloc_ids_json"] or allocation.total or reliable_gpu
+                        or (latest_attempt and latest_attempt.fields["assigned_gpu_alloc_ids_json"])):
+                    raise ValidationError("CPU 任务存在 GPU 分配或计费证据，请先核实资源与任务类型")
+                actual = Decimal("0")
             project_id = str(job.fields["project_id"])
             projects = transaction.repository("Project")
             project = _one(projects.list(DataQuery(
@@ -346,21 +377,23 @@ class SettlementUnitOfWork:
                 raise ValidationError("项目预留额度小于任务结算额度")
             new_project_reserved = project_reserved - reserved
             project_total = _decimal(project.fields["pool_total_gpu_hours"], field="pool_total_gpu_hours")
-            clear_over_commit = bool(project.fields["over_committed"]) and new_project_reserved <= project_total
-            projects.update(
-                RecordKey(project_id), UpdateRecord({
-                    "pool_reserved_gpu_hours": new_project_reserved,
-                    "pool_used_gpu_hours": _decimal(project.fields["pool_used_gpu_hours"], field="pool_used_gpu_hours") + actual,
-                    "over_committed": False if clear_over_commit else bool(project.fields["over_committed"]),
-                }), expected_version=project.version, select=tuple(sorted(_PROJECT_FIELDS)),
-            )
+            budget_changed = not is_cpu_task or reserved > 0 or actual > 0
+            clear_over_commit = budget_changed and bool(project.fields["over_committed"]) and new_project_reserved <= project_total
+            if budget_changed:
+                projects.update(
+                    RecordKey(project_id), UpdateRecord({
+                        "pool_reserved_gpu_hours": new_project_reserved,
+                        "pool_used_gpu_hours": _decimal(project.fields["pool_used_gpu_hours"], field="pool_used_gpu_hours") + actual,
+                        "over_committed": False if clear_over_commit else bool(project.fields["over_committed"]),
+                    }), expected_version=project.version, select=tuple(sorted(_PROJECT_FIELDS)),
+                )
 
             pools = transaction.repository("UserResourcePool")
             pool = _one(pools.list(DataQuery(
                 filters=(DataFilter("user_id", "eq", project.fields["budget_source_user_id"]),),
                 page_size=1, select=tuple(sorted(_POOL_FIELDS)),
             )), label="UserResourcePool settlement")
-            if pool is not None:
+            if pool is not None and budget_changed:
                 pool = _record(pool, _POOL_FIELDS, label="UserResourcePool settlement")
                 pool_reserved = _decimal(pool.fields["reserved_this_cycle"], field="reserved_this_cycle")
                 if reserved > pool_reserved:
@@ -390,7 +423,7 @@ class SettlementUnitOfWork:
             self._sync_attempt(
                 transaction.repository("TrainingJobAttempt"), job_id, outcome=effective, now=now,
                 failure_type=failure_type, failure_reason=failure_reason,
-                exit_code=updated.fields["exit_code"],
+                exit_code=updated.fields["exit_code"], attempt=latest_attempt,
             )
             self._sync_tracking_runs(
                 transaction.repository("TrackingRun"), job_id, outcome=effective, now=now,

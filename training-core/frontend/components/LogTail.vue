@@ -1,5 +1,41 @@
 <template>
-  <section class="training-log-tail" :class="{ 'training-log-tail--compact': compact }" :aria-label="t('training_core.jobDetail.tabs.logs', '日志')">
+  <section v-if="viewerContract" class="training-business-log" :class="{ 'training-business-log--compact': compact }" :aria-label="t('training_core.jobDetail.tabs.logs', '日志')">
+    <v-alert v-if="accessError || historyFailed || streamFailed" type="warning" variant="tonal" density="compact" class="ma-2">
+      {{ errorText }}
+      <template v-if="!accessError" #append><v-btn size="small" variant="text" :disabled="retrying" @click="retry">{{ t('training_core.common.actions.retry') }}</v-btn></template>
+    </v-alert>
+    <v-alert v-if="viewerGap && !accessError" type="warning" variant="tonal" density="compact" class="ma-2" role="status">{{ t('training_core.log.captureGap', '部分训练日志未能采集') }}</v-alert>
+    <v-alert v-if="exportWarning" type="warning" variant="tonal" density="compact" class="ma-2">{{ exportWarning }}</v-alert>
+    <v-progress-linear v-if="loading || status === 'connecting'" height="2" indeterminate color="primary" />
+    <LogViewer
+      v-if="!accessError"
+      :key="`${jobId}:${selectedExecution}`"
+      :resource-key="`${jobId}:${selectedExecution}`"
+      :source="businessLogSource"
+      :streams="[{ value: 'stdout', label: 'stdout' }, { value: 'stderr', label: 'stderr' }]"
+      :finished="finished"
+      :compact="compact"
+      :allow-export="!compact && !selectedExecution"
+      :wrap="true"
+      @error="onBusinessViewerError"
+    >
+      <template #toolbar-start>
+        <span v-if="compact">{{ t('training_core.log.previewTitle', '日志（最新 {count} 行）', { count: 100 }) }}</span>
+        <span v-else-if="finished">{{ t('training_core.log.ended', '已结束') }}</span>
+        <span v-else-if="status === 'open'">{{ t('training_core.jobDetail.resourceCharts.live', '实时') }}</span>
+        <select v-if="!compact && executionOptions.length" v-model="selectedExecution" class="training-business-log__executions" :aria-label="t('training_core.log.executionScope', '运行记录')">
+          <option value="">{{ t('training_core.log.allExecutions', '全部运行记录') }}</option>
+          <option v-for="item in executionOptions" :key="item.id" :value="item.id">{{ item.label || item.id.slice(0,8) }}</option>
+        </select>
+      </template>
+      <template #toolbar-end>
+        <v-btn v-if="compact" size="small" variant="text" @click="openFullLogs">{{ t('training_core.log.openFull', '打开完整日志') }}</v-btn>
+        <v-btn v-else color="error" size="small" variant="text" icon="mdi-delete-sweep-outline" :aria-label="t('training_core.log.clear')" :disabled="!visibleRecords.length" @click="clearLogs" />
+      </template>
+      <template #empty>{{ cleared ? t('training_core.log.clearedWindow') : finished ? t('training_core.log.emptyFinished') : t('training_core.log.waiting') }}</template>
+    </LogViewer>
+  </section>
+  <section class="training-log-tail" v-else :class="{ 'training-log-tail--compact': compact }" :aria-label="t('training_core.jobDetail.tabs.logs', '日志')">
     <div class="training-log-tail__toolbar">
       <template v-if="compact">
         <v-icon class="me-2 training-log-tail__toolbar-icon" size="18">mdi-console-line</v-icon>
@@ -118,7 +154,7 @@
             data-test="log-copy-btn"
             @click="copyLogs"
           />
-          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-download" :loading="exporting" :disabled="exporting || Boolean(accessError) || (exportLines.length === 0 && !hasOlder)" @click="exportLogs">
+          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-download" :loading="exporting" :disabled="exporting || Boolean(accessError) || (exportLines.length === 0 && !hasOlder)" @click="exportLogs()">
             {{ t('training_core.log.export', '导出日志') }}
           </v-btn>
           <v-btn
@@ -206,7 +242,7 @@
 </template>
 
 <script setup lang="ts">
-import { StateIllustration } from '@tenon/plugin-ui'
+import { StateIllustration, LogViewer, type LogSource, type LogPage } from '@tenon/plugin-ui'
 import { ref, computed, watch, toRef, nextTick, onBeforeUnmount, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
@@ -214,13 +250,16 @@ import { useJobLogs } from '../composables/useJobLogs.ts'
 import { type JobLogLine } from '../composables/jobLogBuffer.ts'
 import { formatPreparationLog } from '../composables/preparationLogLocale.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
-import { type TrainingHttpClient } from '../composables/useTrainingApi.ts'
+import { unwrapTrainingApiPayload, type TrainingHttpClient } from '../composables/useTrainingApi.ts'
+import { currentLogLines, logCoverage, logHistory, parseBusinessLogPage } from '../composables/trainingLogViewerSource.ts'
+import { searchTrainingLogs } from '../composables/trainingLogSearchStream.ts'
 
 const props = withDefaults(defineProps<{ jobId: string; compact?: boolean; finished?: boolean }>(), { compact: false, finished: false })
 const { t } = useTrainingI18n()
 const httpClient = inject<TrainingHttpClient | null>('httpClient', null)
 const route = useRoute(), router = useRouter()
-const { records, loading, historyFailed, status, accessError, hasOlder, olderLoading, olderFailed, cleared, retry, clear, loadOlder, rejectAccess } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'))
+const selectedExecution = ref('')
+const { records, loading, historyFailed, status, accessError, hasOlder, olderLoading, olderFailed, cleared, retry, clear, loadOlder, rejectAccess, viewerContract, viewerHistory, viewerCoverage, viewerExecutions, viewerGap } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'), selectedExecution)
 const following = ref(true)
 const scrollable = ref(false)
 let scrollEpoch = 0
@@ -253,6 +292,88 @@ const visibleRecords = computed<JobLogLine[]>(() => {
   })
   return props.compact ? visible.slice(-100) : visible
 })
+const executionOptions = computed(() => {
+  const source = Array.isArray(viewerExecutions.value) ? viewerExecutions.value : []
+  const options = source.flatMap(row => {
+    if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id) return []
+    const attempt = typeof row.attempt === 'number' && Number.isSafeInteger(row.attempt) && row.attempt >= 0 ? row.attempt : null
+    const started = typeof row.started_at === 'string' ? new Date(row.started_at) : null
+    const label = typeof row.label === 'string' && row.label ? row.label : attempt !== null
+      ? t('training_core.log.attemptLabel', '运行 #{attempt}', { attempt })
+      : started && Number.isFinite(started.getTime()) ? started.toLocaleString() : ''
+    return [{ id: row.id, label }]
+  })
+  const seen = new Set(options.map(option => option.id))
+  for (const record of records.value) {
+    if (record.executionId && !seen.has(record.executionId)) {
+      seen.add(record.executionId); options.push({ id: record.executionId, label: '' })
+    }
+  }
+  return options
+})
+watch([() => props.jobId, executionOptions], () => {
+  if (selectedExecution.value && !executionOptions.value.some(row => row.id === selectedExecution.value)) selectedExecution.value = ''
+})
+function snapshotFor(stream?: string): LogPage {
+  return {
+    items: currentLogLines(visibleRecords.value, props.jobId, stream),
+    nextCursor: !props.compact && hasOlder.value ? 'older' : null,
+    coverage: logCoverage(viewerCoverage.value), history: logHistory(viewerHistory.value),
+    epoch: 'tail', asOf: new Date().toISOString(),
+  }
+}
+async function queryBusinessPage(url: string, signal: AbortSignal): Promise<LogPage> {
+  if (!httpClient || accessError.value || signal.aborted) throw new DOMException('Inactive log query', 'AbortError')
+  const id = props.jobId
+  try {
+    const response = await httpClient.get<unknown>(url, { signal, timeout: 30000, suppressErrorToast: true })
+    if (signal.aborted || props.jobId !== id || accessError.value) throw new DOMException('Inactive log query', 'AbortError')
+    return parseBusinessLogPage(unwrapTrainingApiPayload(response))
+  } catch (error: unknown) {
+    if (!signal.aborted && props.jobId === id) rejectAccess(error)
+    throw error
+  }
+}
+const businessLogSource: LogSource = {
+  async page(query, signal) {
+    if (query.direction === 'older') await loadOlder()
+    if (signal.aborted || accessError.value) throw new DOMException('Inactive log query', 'AbortError')
+    return snapshotFor(query.stream)
+  },
+  subscribe(onEvent, filter) {
+    const id = props.jobId
+    const execution = selectedExecution.value
+    let active = true
+    const publish = () => {
+      if (!active || props.jobId !== id || execution !== selectedExecution.value) return
+      if (accessError.value) { onEvent({ type: 'revoked' }); return }
+      const page = snapshotFor(filter?.stream)
+      onEvent({ type: 'snapshot', lines: page.items, nextCursor: page.nextCursor, coverage: page.coverage, history: page.history })
+    }
+    const stop = watch([visibleRecords, hasOlder, viewerCoverage, viewerHistory, accessError], publish, { flush: 'post' })
+    return () => { active = false; stop() }
+  },
+  async search(query, signal, onUpdate) {
+    if (!httpClient) throw new Error('Missing training log client')
+    const id = props.jobId
+    try {
+      return await searchTrainingLogs({ http: httpClient, jobId: id, executionId: selectedExecution.value || undefined, query, signal, onUpdate })
+    } catch (error: unknown) {
+      if (!signal.aborted && props.jobId === id) rejectAccess(error)
+      throw error
+    }
+  },
+  context(position, signal) {
+    return queryBusinessPage(trainingEndpoints.jobs.logContext(props.jobId, { exec_handle_id: position.executionId, stream: position.stream, byte_start: position.byteStart ?? position.lineStart, refresh_index: position.refreshIndex, before: position.before, after: position.after }), signal)
+  },
+  async export(filter, signal) {
+    if (signal.aborted) return
+    await exportLogs(filter.stream === 'stderr' || filter.stream === 'stdout' ? filter.stream : 'all', signal)
+  },
+}
+function onBusinessViewerError(error: { code: string }): void {
+  if (error.code === 'ACCESS_REVOKED' && !accessError.value) rejectAccess({ response: { status: 403 } })
+}
 const stderrCount = computed(() => visibleRecords.value.filter(r => r.stream === 'stderr').length)
 const prepCount = computed(() => visibleRecords.value.filter(r => r.preparation).length)
 const hasActiveFilter = computed(() => !props.compact && (Boolean((searchQuery.value || '').trim()) || streamFilter.value !== 'all'))
@@ -425,7 +546,7 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   link.remove()
   URL.revokeObjectURL(url)
 }
-async function exportLogs(): Promise<void> {
+async function exportLogs(stream: 'stdout' | 'stderr' | 'all' = 'all', externalSignal?: AbortSignal): Promise<void> {
   if (exporting.value || accessError.value || (exportLines.value.length === 0 && !hasOlder.value)) return
   const targetJobId = props.jobId
   const filename = `job-${targetJobId.replace(/[^A-Za-z0-9._-]+/g, '-') || 'logs'}-logs.txt`
@@ -436,12 +557,15 @@ async function exportLogs(): Promise<void> {
   }
   const gen = ++exportGeneration
   const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (externalSignal?.aborted) return
+  externalSignal?.addEventListener('abort', abort, { once: true })
   exportController = controller
   exporting.value = true
   const current = () => gen === exportGeneration && props.jobId === targetJobId && !controller.signal.aborted && !accessError.value
   try {
     const response = await httpClient.get<unknown>(
-      trainingEndpoints.jobs.exportLogs(targetJobId, 'all'),
+      trainingEndpoints.jobs.exportLogs(targetJobId, stream),
       { responseType: 'blob', timeout: 120000, suppressErrorToast: true, signal: controller.signal },
     )
     if (!current()) return
@@ -455,6 +579,7 @@ async function exportLogs(): Promise<void> {
       exportWarning.value = t('training_core.log.errors.exportFailed', '全量日志导出失败，请重试。')
     }
   } finally {
+    externalSignal?.removeEventListener('abort', abort)
     if (gen === exportGeneration) {
       if (exportController === controller) exportController = null
       exporting.value = false
@@ -464,6 +589,13 @@ async function exportLogs(): Promise<void> {
 </script>
 
 <style scoped>
+.training-business-log { min-width: 0; --training-log-background: #0f172a; --training-log-foreground: #e7edf5; }
+.training-business-log :deep(.tlv-scroller) { background: var(--training-log-background); color: var(--training-log-foreground); }
+.training-business-log :deep(.tlv-stream-stderr) { color: #fca5a5; }
+.training-business-log :deep(.tlv-kind-stage) { color: #93c5fd; }
+.training-business-log :deep(.tenon-log-viewer) { height: max(360px, min(60vh, 760px)); }
+.training-business-log--compact :deep(.tenon-log-viewer) { height: 240px; }
+.training-business-log__executions { max-width: 12rem; padding: 3px 8px; border: 1px solid rgba(128,128,128,.35); border-radius: 4px; background: transparent; color: inherit; }
 .training-log-tail {
   display: grid;
   gap: 0;

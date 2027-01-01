@@ -13,31 +13,37 @@ const PAGE_BYTES = 4 * 1024 * 1024
 const CATCHUP_MIN_INTERVAL_MS = 800
 const TERMINAL_DRAIN_MS = 2500
 
-type LogChunk = { text: string; offset: number; stream: 'stdout' | 'stderr'; preparation: boolean }
+type LogChunk = { text: string; offset: number; stream: 'stdout' | 'stderr'; preparation: boolean; executionId?: string; gapSize?: number }
 type HistoryDirection = 'latest' | 'before' | 'after'
-type HistoryPage = { chunks: LogChunk[]; cursor: number | null; hasMore: boolean; paginated: boolean; truncated: boolean }
+type HistoryPage = { chunks: LogChunk[]; cursor: number | null; hasMore: boolean; paginated: boolean; truncated: boolean; viewerContract: boolean; viewerHistory: unknown; viewerCoverage: unknown; viewerExecutions: unknown; viewerGap: boolean }
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
+function executionHandle(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,160}$/.test(value) ? value : undefined
+}
 function sequence(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
-function parseHistory(value: unknown, id: string, direction: HistoryDirection, cursor: number | undefined, maxPageSize: number, unavailableText: string): HistoryPage {
+function parseHistory(value: unknown, id: string, direction: HistoryDirection, cursor: number | undefined, maxPageSize: number, unavailableText: string, gapText: (size: number) => string): HistoryPage {
   if (!record(value) || value.job_id !== id || value.stream !== 'all' || !Array.isArray(value.chunks)) throw new Error('Invalid log history')
   const chunks = value.chunks.map((chunk: unknown): LogChunk => {
     if (!record(chunk) || typeof chunk.text !== 'string' || typeof chunk.available !== 'boolean' ||
       (chunk.stream !== 'stdout' && chunk.stream !== 'stderr') || !sequence(chunk.offset) || !sequence(chunk.seq)) throw new Error('Invalid log chunk')
-    const text = chunk.available ? chunk.text : unavailableText
-    return { text, offset: chunk.seq, stream: chunk.stream, preparation: chunk.available && chunk.preparation === true && chunk.preparation_kind === 'stage' }
+    const gap = chunk.record_type === 'gap'
+    if (gap && (!chunk.available || chunk.text !== '' || !sequence(chunk.gap_size) || chunk.gap_size === 0)) throw new Error('Invalid gap metadata')
+    const text = gap ? gapText(chunk.gap_size as number) : chunk.available ? chunk.text : unavailableText
+    return { text, offset: chunk.seq, stream: chunk.stream, preparation: chunk.available && chunk.preparation === true && chunk.preparation_kind === 'stage', executionId: executionHandle(chunk.exec_handle_id), gapSize: gap ? chunk.gap_size as number : undefined }
   })
   for (let i = 1; i < chunks.length; i++) {
     if (chunks[i]!.offset <= chunks[i - 1]!.offset) throw new Error('Invalid log sequence order')
   }
+  const contract = { viewerContract: value.log_viewer_contract === 1, viewerHistory: value.history_status, viewerCoverage: value.coverage, viewerExecutions: value.log_viewer_executions, viewerGap: value.log_viewer_gap === true }
   const paginated = typeof value.has_more === 'boolean'
   if (!paginated) {
     if (direction !== 'latest') throw new Error('Missing log history cursor')
-    return { chunks, cursor: null, hasMore: false, paginated: false, truncated: value.truncated === true }
+    return { chunks, cursor: null, hasMore: false, paginated: false, truncated: value.truncated === true, ...contract }
   }
   if (chunks.length > maxPageSize) throw new Error('Invalid log page size')
   if (direction === 'before' && chunks.some(chunk => cursor === undefined || chunk.offset >= cursor) ||
@@ -45,10 +51,10 @@ function parseHistory(value: unknown, id: string, direction: HistoryDirection, c
   const next = direction === 'after' ? value.next_after_seq : value.next_before_seq
   const expected = direction === 'after' ? chunks.at(-1)?.offset : chunks[0]?.offset
   if (value.has_more ? !sequence(next) || next !== expected : next !== null) throw new Error('Invalid log history continuation')
-  return { chunks, cursor: value.has_more ? next as number : null, hasMore: value.has_more as boolean, paginated, truncated: value.truncated === true }
+  return { chunks, cursor: value.has_more ? next as number : null, hasMore: value.has_more as boolean, paginated, truncated: value.truncated === true, ...contract }
 }
 
-export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> = ref(false)) {
+export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> = ref(false), executionFilter: Readonly<Ref<string>> = ref('')) {
   const http = inject<TrainingHttpClient | null>('httpClient', null)
   const sdk = inject<{ pluginId?: string | null } | null>('pluginSDK', null)
   const { hasPermission } = useTrainingApi()
@@ -62,6 +68,11 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
   const hasOlder = ref(false), truncated = ref(false), cleared = ref(false)
   const status = ref<PluginStreamClientStatus>('idle')
   const accessError = ref<'denied' | 'missing' | null>(null)
+  const viewerContract = ref(false)
+  const viewerHistory = shallowRef<unknown>()
+  const viewerCoverage = shallowRef<unknown>()
+  const viewerExecutions = shallowRef<unknown>()
+  const viewerGap = ref(false)
   const buffer = new JobLogBuffer()
   let generation = 0, controller: AbortController | null = null, client: PluginStreamClient | null = null
   let olderCursor: number | null = null, earliestLoaded: number | null = null, confirmed = -1
@@ -97,14 +108,14 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
     }
   }
   function append(chunk: LogChunk): void {
-    if (!buffer.append(chunk.text, chunk.offset, chunk.stream, chunk.preparation) || fallback !== undefined) return
+    if (!buffer.append(chunk.text, chunk.offset, chunk.stream, chunk.preparation, chunk.executionId, chunk.gapSize) || fallback !== undefined) return
     if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(publish)
     fallback = setTimeout(publish, 100)
   }
   function appendPage(page: HistoryPage, retain: boolean): void {
     if (retain) buffer.retainHistoryPage(page.chunks)
     let changed = false
-    for (const chunk of page.chunks) changed = buffer.append(chunk.text, chunk.offset, chunk.stream, chunk.preparation) || changed
+    for (const chunk of page.chunks) changed = buffer.append(chunk.text, chunk.offset, chunk.stream, chunk.preparation, chunk.executionId, chunk.gapSize) || changed
     if (changed || fallback !== undefined) publish()
   }
 
@@ -125,21 +136,23 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
     return true
   }
 
-  async function load(reset: boolean): Promise<void> {
-    const serial = ++generation, id = jobId.value
+  async function load(reset: boolean, resetMetadata = reset): Promise<void> {
+    const serial = ++generation, id = jobId.value, execution = executionFilter.value
     cancelTimers()
     controller?.abort()
     client?.close()
     client = null
     const abort = new AbortController()
     controller = abort
-    const current = () => serial === generation && id === jobId.value && !abort.signal.aborted && allowed.value
+    const current = () => serial === generation && id === jobId.value && execution === executionFilter.value && !abort.signal.aborted && allowed.value
     olderAction = null
     catchupAction = null
     initialLoading.value = false; olderLoading.value = false; catchupLoading.value = false
     if (reset) {
       cancelPublish(); lines.value = []; records.value = []; buffer.reset()
       truncated.value = false; cleared.value = false; clearedWindow = false
+      if (resetMetadata) { viewerContract.value = false; viewerExecutions.value = undefined }
+      viewerHistory.value = undefined; viewerCoverage.value = undefined; viewerGap.value = false
       hasOlder.value = false; olderCursor = null; earliestLoaded = null; confirmed = -1
       initialReady = false; paginationSupported = false; clearVersion++; lastCatchupAt = 0
       olderFailed.value = false
@@ -159,12 +172,14 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
     }
 
     async function requestPage(direction: HistoryDirection, cursor?: number, limit = PAGE_SIZE): Promise<HistoryPage> {
-      const params = { limit, max_bytes: PAGE_BYTES,
+      const params = { limit, max_bytes: PAGE_BYTES, exec_handle_id: execution || undefined,
         before_seq: direction === 'before' ? cursor : undefined,
         after_seq: direction === 'after' ? cursor : undefined }
       const result = unwrapTrainingApiPayload(await historyHttp.get<unknown>(
         trainingEndpoints.jobs.logs(id, 'all', params), { signal: abort.signal, timeout: 30000 }))
-      return parseHistory(result, id, direction, cursor, limit, t('training_core.log.unavailableChunk', '[该段日志暂不可用]') + '\n')
+      const page = parseHistory(result, id, direction, cursor, limit, t('training_core.log.unavailableChunk', '[该段日志暂不可用]') + '\n', size => t('training_core.log.gapBytes', '[未采集 {count} 字节日志]', { count: size }))
+      if (current() && page.viewerGap) { viewerGap.value = true; viewerHistory.value = 'incomplete'; viewerCoverage.value = 'partial' }
+      return page
     }
 
     function scheduleCatchup(immediate = false): void {
@@ -234,6 +249,8 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
         const page = await requestPage('latest')
         if (!current()) return
         paginationSupported = page.paginated
+        if (!execution) { viewerContract.value = page.viewerContract; viewerExecutions.value = page.viewerExecutions }
+        viewerHistory.value = viewerGap.value ? 'incomplete' : page.viewerHistory; viewerCoverage.value = viewerGap.value ? 'partial' : page.viewerCoverage
         if (version === clearVersion && !clearedWindow) {
           olderCursor = page.cursor
           earliestLoaded = page.chunks[0]?.offset ?? null
@@ -307,9 +324,27 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
         || event.data.job_id !== id || (event.data.stream !== 'stdout' && event.data.stream !== 'stderr')) return
       const { text, offset, seq } = event.data
       if (typeof text !== 'string' || !sequence(offset) || !sequence(seq) || event.seq !== seq) return
-      append({ text, offset: seq, stream: event.data.stream, preparation: event.data.preparation === true && event.data.preparation_kind === 'stage' })
+      const handle = executionHandle(event.data.exec_handle_id)
+      if (execution && handle !== execution) return
+      const executionSeq = event.data.execution_seq
+      if (execution && !sequence(executionSeq)) { scheduleCatchup(false); return }
+      const logicalSeq = execution ? executionSeq as number : seq
+      const gap = event.data.record_type === 'gap'
+      const gapSize = event.data.gap_size
+      if (gap && (text !== '' || !sequence(gapSize) || gapSize === 0)) { scheduleCatchup(false); return }
+      if (gap) {
+        viewerGap.value = true
+        viewerHistory.value = 'incomplete'
+        viewerCoverage.value = 'partial'
+      }
+      append({
+        text: gap ? t('training_core.log.gapBytes', '[未采集 {count} 字节日志]', { count: gapSize as number }) : text,
+        offset: logicalSeq, stream: event.data.stream,
+        preparation: !gap && event.data.preparation === true && event.data.preparation_kind === 'stage',
+        executionId: handle, gapSize: gap ? gapSize as number : undefined,
+      })
       if (initialReady && paginationSupported) {
-        if (seq > confirmed) liveSequences.add(seq)
+        if (logicalSeq > confirmed) liveSequences.add(logicalSeq)
         confirmLive()
         if (liveSequences.size && status.value === 'open') { catchupRequested = true; scheduleCatchup(false) }
       }
@@ -342,16 +377,17 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
     cleared.value = true; clearedWindow = true; clearVersion++
     olderCursor = null; earliestLoaded = null; hasOlder.value = false; olderFailed.value = false
   }
-  watch([jobId, allowed, finished], ([id, access, isFinished], previous) => {
-    const reset = !previous || id !== previous[0] || access !== previous[1]
+  watch([jobId, allowed, finished, executionFilter], ([id, access, isFinished, execution], previous) => {
+    const resetMetadata = !previous || id !== previous[0] || access !== previous[1]
+    const reset = resetMetadata || execution !== previous?.[3]
     if (!reset && previous && isFinished && !previous[2] && client) {
       // Delay closing SSE on terminal transition so trailing error lines and final
       // metrics arrive before disconnecting, with a compensatory catchup.
       scheduleTerminalDrain()
       return
     }
-    void load(reset)
+    void load(reset, resetMetadata)
   }, { immediate: true, flush: 'sync' })
   onBeforeUnmount(() => { cancelPublish(); cancelTimers(); generation++; controller?.abort(); client?.close(); client = null; buffer.reset(); lines.value = []; records.value = [] })
-  return { lines, records, loading, olderLoading, olderFailed, hasOlder, historyFailed, status, accessError, truncated, cleared, retry, clear, loadOlder, rejectAccess }
+  return { lines, records, loading, olderLoading, olderFailed, hasOlder, historyFailed, status, accessError, truncated, cleared, retry, clear, loadOlder, rejectAccess, viewerContract, viewerHistory, viewerCoverage, viewerExecutions, viewerGap }
 }

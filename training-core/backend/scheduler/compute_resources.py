@@ -12,14 +12,19 @@ class ComputeResources:
 
     cpu_count: int
     memory_bytes: int
+    storage_bytes: int = 0
+    storage_free_bytes: int | None = None
 
     def fits(self, available: "ComputeResources") -> bool:
         """判断自身是否不超过给定可用容量。"""
-        return self.cpu_count <= available.cpu_count and self.memory_bytes <= available.memory_bytes
+        return self.cpu_count <= available.cpu_count and self.memory_bytes <= available.memory_bytes and self.storage_bytes <= available.storage_bytes
 
     def after(self, used: "ComputeResources") -> "ComputeResources":
         """返回扣除已用资源后的剩余容量。"""
-        return ComputeResources(self.cpu_count - used.cpu_count, self.memory_bytes - used.memory_bytes)
+        remaining = max(0, self.storage_bytes - used.storage_bytes)
+        if self.storage_free_bytes is not None:
+            remaining = min(remaining, self.storage_free_bytes)
+        return ComputeResources(self.cpu_count - used.cpu_count, self.memory_bytes - used.memory_bytes, remaining)
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,7 @@ def compute_usage(data, *filters) -> dict[str, ComputeResources]:
         usage[node_id] = ComputeResources(
             used.cpu_count + int(fields["cpu_count"]),
             used.memory_bytes + int(fields["memory_bytes"]),
+            used.storage_bytes + int(fields.get("storage_bytes", 0)),
         )
     return usage
 
@@ -125,6 +131,7 @@ def reserve_compute(
                 not existing[0].fields["active"]
                 or existing[0].fields["cpu_count"] != requested.cpu_count
                 or existing[0].fields["memory_bytes"] != requested.memory_bytes
+                or existing[0].fields.get("storage_bytes", 0) != requested.storage_bytes
             ):
                 raise ComputeCapacityUnavailable("任务的节点资源预留与重放请求不匹配")
             continue
@@ -132,8 +139,8 @@ def reserve_compute(
         usage = compute_usage(transaction, DataFilter("node_uuid", "eq", node_id))
         used = usage.get(node_id, ComputeResources(0, 0))
         if not requested.fits(capacity.after(used)):
-            raise ComputeCapacityUnavailable("节点没有足够的 CPU 或内存")
-        values = {"cpu_count": requested.cpu_count, "memory_bytes": requested.memory_bytes, "active": True}
+            raise ComputeCapacityUnavailable("节点没有足够的 CPU、内存或可用存储空间")
+        values = {"cpu_count": requested.cpu_count, "memory_bytes": requested.memory_bytes, "storage_bytes": requested.storage_bytes, "active": True}
         if existing:
             reservations.update(existing[0].key, UpdateRecord(values), expected_version=existing[0].version)
         else:

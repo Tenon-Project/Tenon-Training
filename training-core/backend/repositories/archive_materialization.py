@@ -240,7 +240,7 @@ class ArchiveMaterializationRepository:
         """
         page=transaction.repository('TrainingReliableOutputCursor').list(DataQuery(
             filters=(DataFilter('job_id','eq',job_id),),page_size=100,
-            select=('terminal_final_sequence','terminal_ack_sequence','next_sequence','capture_incomplete')))
+            select=('terminal_final_sequence','terminal_ack_sequence','next_sequence','capture_incomplete','old_last_seq')))
         if page.total>len(page.records):
             return True,False,True
         # 仅预处理失败的任务和仅采集的任务，即使没有正式进程游标，
@@ -259,8 +259,23 @@ class ArchiveMaterializationRepository:
             receipts=transaction.repository('TrainingReliableOutputReceipt'); filters=(DataFilter('cursor_id','eq',str(row.key.id)),)
             all_rows=receipts.list(DataQuery(filters=filters,page_size=1,select=('state',)))
             committed=receipts.list(DataQuery(filters=(*filters,DataFilter('state','eq','committed')),page_size=1,select=('state',)))
-            if all_rows.total!=count or committed.total!=count:
+            boundary=row.fields.get('old_last_seq')
+            old_count=count if boundary is None else boundary+1
+            if type(old_count) is not int or not 0<=old_count<=count or all_rows.total!=old_count or committed.total!=old_count:
                 return True,False,True
+            # New batch receipts may be compacted immediately after terminal
+            # ACK. Their body lives exclusively in business storage and is
+            # not an input to the S3 archive bundle.
+            if boundary is not None:
+                from ..services.reliable_batches import BATCH_MODEL,FIELDS,_batch_record
+                batch_repo=transaction.repository(BATCH_MODEL)
+                batch_rows=_rows(batch_repo,filters,FIELDS,ordering=('first_seq','id'),page_size=200)
+                last=boundary
+                for batch in batch_rows:
+                    meta=_batch_record(batch)
+                    if meta[0]['state']!='committed' or batch.fields['first_seq']<=last or batch.fields['last_seq']>final:
+                        return True,False,True
+                    last=batch.fields['last_seq']
         return True,True,any(row.fields['capture_incomplete'] is True for row in page.records)
 
     @staticmethod
@@ -388,7 +403,7 @@ class ArchiveMaterializationRepository:
             ordering=(DataSort("seq"),DataSort("id")))
         result=[ArchiveLogChunk(id=str(item.key.id),object_key=str(item.fields['object_key']),
             seq=int(item.fields['seq']),level=str(item.fields['level'] or 'info'),byte_size=int(item.fields['byte_size']))
-            for item in records]
+            for item in records if not str(item.fields['object_key']).startswith('business-log:')]
         if guarded:
             # 仅历史迟到回执缺少对应的 TrainingJobLogChunk 行。它们按执行尝试
             # 归入独立的归档文件，绝不把迟到的旧字节拼接进当前 stdout/stderr。
@@ -405,7 +420,10 @@ class ArchiveMaterializationRepository:
                     if cursor is None or str(cursor.fields['job_id'])!=job_id:
                         raise IDORError('历史归档回执游标归属不匹配')
                     per_cursor[c]=cursor.fields['exec_handle_id']
-                handle=per_cursor[c]; key=row.fields['object_key']; j,h,l,_d,_o=parse_reliable_log_key(key)
+                handle=per_cursor[c]; key=row.fields['object_key']
+                if key.startswith('business-log:'):
+                    continue  # 正式正文由统一日志后端保存，不再复制进S3归档。
+                j,h,l,_d,_o=parse_reliable_log_key(key)
                 if (j,h,l)!=(job_id,handle,row.fields['stream']):
                     raise IDORError('历史归档日志对象归属不匹配')
                 result.append(ArchiveLogChunk(str(row.key.id),key,int(row.fields['sequence']),l,

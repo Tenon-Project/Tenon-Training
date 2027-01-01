@@ -292,6 +292,7 @@ def run_scheduler_tick_v3(
         deliver_core=adapter.deliver_core,
         deliver_runner=adapter.deliver_runner, durable_dispatch=True,
         on_core_ensured=notify_reserved,
+        verify_gpu_selection=adapter.verify_gpu_selection,
     )
     for item in result.delivery.items:
         if item.status in {"acknowledged", "ack_replayed"} and item.receipt is not None:

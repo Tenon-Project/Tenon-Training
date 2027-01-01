@@ -1252,7 +1252,11 @@ def assert_no_unverified_job_owned_legacy(data, job_id, project_id):
             filters=(DataFilter("job_id", "eq", job_id),),
             fields=(key_field,),
         ):
-            if not str(row.fields[key_field]).startswith("guarded/"):
+            key=str(row.fields[key_field])
+            if model=="TrainingJobLogChunk" and key.startswith("business-log:"):
+                # 精确索引/回执将在同一删除事务的可靠清理中核验。
+                continue
+            if not key.startswith("guarded/"):
                 raise Conflict("历史日志或归档缺少保护存储证明，任务清理保持待确认")
 
 
@@ -1454,14 +1458,14 @@ def can_delete_job(actor: ActorContext, job_id: str, *, data=None) -> bool:
 
 def _storage_pending(data, job_id, project_id):
     """判断任务是否还有未发布的受保护清理墓碑事件。"""
-    from ..repositories.reliable_output_retention import GUARDED_PURGE_EVENT
+    from ..repositories.reliable_output_retention import BUSINESS_OUTPUT_DELETE_EVENT, GUARDED_PURGE_EVENT
 
     return _exists(
         data,
         "JobOutboxEvent",
         DataFilter("aggregate_id", "eq", job_id),
         DataFilter("project_id", "eq", project_id),
-        DataFilter("event_type", "eq", GUARDED_PURGE_EVENT),
+        DataFilter("event_type", "in", (GUARDED_PURGE_EVENT,BUSINESS_OUTPUT_DELETE_EVENT)),
         DataFilter("published", "eq", False),
         select=("event_type",),
     )

@@ -88,9 +88,13 @@
           @click:clear="clearSearch"
         />
         <v-select
-          :model-value="selectedProjectId"
+          :model-value="selectedProjectIds"
           :items="projectSelectItems"
-          :placeholder="t('training_core.alerts.filters.project', '项目')"
+          :placeholder="t('training_core.alerts.filters.allProjects', '全部项目')"
+          multiple
+          clearable
+          persistent-placeholder
+          :label="t('training_core.alerts.filters.project', '项目')"
           :aria-label="t('training_core.alerts.filters.project', '项目')"
           :loading="projectState === 'loading'"
           :disabled="projectState !== 'ready'"
@@ -102,7 +106,7 @@
         <v-select
           :model-value="filters.status"
           :items="statusItems"
-          :placeholder="t('training_core.alerts.filters.status', '状态')"
+          :label="t('training_core.alerts.filters.allStatus', '全部状态')"
           :aria-label="t('training_core.alerts.filters.status', '状态')"
           :disabled="projectState !== 'ready' || loadingAlerts"
           density="compact"
@@ -114,7 +118,7 @@
         <v-select
           :model-value="filters.level"
           :items="levelItems"
-          :placeholder="t('training_core.alerts.filters.level', '级别')"
+          :label="t('training_core.alerts.filters.allLevel', '全部级别')"
           :aria-label="t('training_core.alerts.filters.level', '级别')"
           :disabled="projectState !== 'ready' || loadingAlerts"
           density="compact"
@@ -126,7 +130,7 @@
         <v-select
           :model-value="filters.alert_type"
           :items="alertTypeItems"
-          :placeholder="t('training_core.alerts.filters.type', '类型')"
+          :label="t('training_core.alerts.filters.allType', '全部类型')"
           :aria-label="t('training_core.alerts.filters.type', '类型')"
           :disabled="projectState !== 'ready' || loadingAlerts"
           density="compact"
@@ -232,7 +236,7 @@
               <v-icon :icon="levelIcon(item.level)" :color="levelColor(item.level)" size="24" />
               <span class="training-alerts__list-item-main">
                 <strong>{{ item.title }}</strong>
-                <small>{{ alertTypeLabel(item.alert_type) }}</small>
+                <small>{{ projectNames.get(item.project_id) }} · {{ alertTypeLabel(item.alert_type) }}</small>
                 <span class="training-alerts__chips">
                   <v-chip size="x-small" :color="statusColor(item.status)" variant="tonal">
                     {{ statusLabel(item.status) }}
@@ -273,7 +277,7 @@
                       {{ levelLabel(item.level) }}
                     </v-chip>
                   </span>
-                  <small>{{ alertTypeLabel(item.alert_type) }} · {{ formatTime(item.last_seen_at) }}</small>
+                  <small>{{ projectNames.get(item.project_id) }} · {{ alertTypeLabel(item.alert_type) }} · {{ formatTime(item.last_seen_at) }}</small>
                 </span>
                 <v-icon
                   class="training-alerts__mobile-card-chevron"
@@ -308,7 +312,13 @@
 
                 <section v-if="selectedAlert.content" class="training-alerts__detail-content">
                   <h3 class="text-subtitle-2">{{ t('training_core.alerts.detail.content', '详情') }}</h3>
-                  <p class="text-body-2 mb-0">{{ selectedAlert.content }}</p>
+                  <p class="text-body-2 mb-0">
+                    <template v-if="selectedAlert.job_id && selectedAlert.job_name">
+                      {{ t('training_core.alerts.detail.job', '训练任务') }}
+                      <router-link :to="`/plugins/training-core/jobs/${selectedAlert.job_id}`">{{ selectedAlert.job_name }}</router-link>
+                    </template>
+                    {{ selectedAlert.job_content ?? selectedAlert.content }}
+                  </p>
                 </section>
 
                 <v-alert v-if="resolveError" type="warning" variant="tonal" density="compact" class="mx-3 mb-3">
@@ -384,7 +394,13 @@
 
             <section v-if="selectedAlert.content" class="training-alerts__detail-content">
               <h3 class="text-subtitle-2">{{ t('training_core.alerts.detail.content', '详情') }}</h3>
-              <p class="text-body-2 mb-0">{{ selectedAlert.content }}</p>
+              <p class="text-body-2 mb-0">
+                <template v-if="selectedAlert.job_id && selectedAlert.job_name">
+                  {{ t('training_core.alerts.detail.job', '训练任务') }}
+                  <router-link :to="`/plugins/training-core/jobs/${selectedAlert.job_id}`">{{ selectedAlert.job_name }}</router-link>
+                </template>
+                {{ selectedAlert.job_content ?? selectedAlert.content }}
+              </p>
             </section>
 
             <v-alert v-if="resolveError" type="warning" variant="tonal" density="compact" class="mx-4 mb-4">
@@ -439,6 +455,11 @@ interface TrainingAlertProject {
 
 interface TrainingAlertItem {
   id: string
+  project_id: string
+  job_id?: string | null
+  job_name?: string | null
+  job_content?: string | null
+  can_resolve?: boolean
   alert_type: string
   title: string
   content?: string | null
@@ -482,7 +503,7 @@ const { t } = useTrainingI18n()
 
 const projectState = ref<ProjectState>('loading')
 const projects = ref<TrainingAlertProject[]>([])
-const selectedProjectId = ref('')
+const selectedProjectIds = ref<string[]>([])
 const items = ref<TrainingAlertItem[]>([])
 const selectedAlertId = ref('')
 const total = ref(0)
@@ -507,10 +528,11 @@ const filters = ref<AlertFilters>({
   alert_type: '',
 })
 
-const canResolve = computed(() => hasPermission('plugin.training-core.project.admin'))
+const canResolve = computed(() => hasPermission('plugin.training-core.project.admin') && selectedAlert.value?.can_resolve === true)
 const isRefreshing = computed(() => projectState.value === 'loading' || loadingAlerts.value)
-const hasActiveFilters = computed(() => Object.values(filters.value).some(Boolean))
+const hasActiveFilters = computed(() => selectedProjectIds.value.length > 0 || Object.values(filters.value).some(Boolean))
 const selectedAlert = computed(() => items.value.find((item) => item.id === selectedAlertId.value) ?? null)
+const projectNames = computed(() => new Map(projects.value.map(project => [project.id, project.name])))
 const projectSelectItems = computed<SelectItem[]>(() => projects.value.map((project) => ({
   title: project.name?.trim() || t('training_core.alerts.unknownProject', '未命名项目'),
   value: String(project.id),
@@ -599,28 +621,43 @@ function formatTime(iso: string | null | undefined): string {
   return iso ? fmtTime(iso) : t('training_core.common.empty', '—')
 }
 
-function queryProjectId(): string {
+function queryProjectIds(): string[] {
   const raw = route.query.projectId
-  if (Array.isArray(raw)) return raw[0] ? String(raw[0]) : ''
-  return raw ? String(raw) : ''
+  return (Array.isArray(raw) ? raw : raw ? [raw] : []).filter((id): id is string => typeof id === 'string')
+}
+
+function allowedProjectIds(ids: string[]): string[] {
+  const available = new Set(projects.value.map(project => project.id))
+  return [...new Set(ids)].filter(id => available.has(id)).slice(0, 200)
+}
+
+function sameProjects(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every(id => b.includes(id))
 }
 
 async function syncProjectQuery(): Promise<void> {
   await router.replace({
     query: {
       ...route.query,
-      projectId: selectedProjectId.value || undefined,
+      projectId: selectedProjectIds.value.length ? selectedProjectIds.value : undefined,
     },
   })
 }
 
 async function loadProjects(): Promise<void> {
   projectState.value = 'loading'
+  requestGeneration.value += 1
+  summaryRequestGeneration.value += 1
+  items.value = []
+  alertSummary.value = null
+  selectedAlertId.value = ''
+  loadingAlerts.value = false
+  summaryLoading.value = false
   try {
     const rows = await loadProjectPages<TrainingAlertProject>(
       (page) => apiCall<ProjectListPage<TrainingAlertProject>>(
         (client) => client.get<ProjectListPage<TrainingAlertProject>>(
-          trainingEndpoints.projects.list(),
+          trainingEndpoints.alerts.projects(),
           { params: { page, pageSize: 200 } },
         ),
         { silent: true },
@@ -629,7 +666,7 @@ async function loadProjects(): Promise<void> {
     )
     projects.value = rows
     if (!projects.value.length) {
-      selectedProjectId.value = ''
+      selectedProjectIds.value = []
       selectedAlertId.value = ''
       alertSummary.value = null
       summaryLoadError.value = ''
@@ -638,23 +675,13 @@ async function loadProjects(): Promise<void> {
       return
     }
 
-    const requestedProjectId = queryProjectId()
-    const requestedProjectExists = projects.value.some((project) => project.id === requestedProjectId)
-    const previousProjectExists = projects.value.some((project) => project.id === selectedProjectId.value)
-    const nextProjectId = requestedProjectExists
-      ? requestedProjectId
-      : previousProjectExists
-        ? selectedProjectId.value
-        : String(projects.value[0]?.id ?? '')
-
-    selectedProjectId.value = nextProjectId
+    const requested = queryProjectIds()
+    selectedProjectIds.value = allowedProjectIds(requested)
     projectState.value = 'ready'
-    if (requestedProjectId !== nextProjectId) {
-      await syncProjectQuery()
-    }
+    if (!sameProjects(requested, selectedProjectIds.value)) await syncProjectQuery()
   } catch {
     projects.value = []
-    selectedProjectId.value = ''
+    selectedProjectIds.value = []
     selectedAlertId.value = ''
     alertSummary.value = null
     summaryLoadError.value = ''
@@ -664,8 +691,7 @@ async function loadProjects(): Promise<void> {
 }
 
 async function loadAlerts(): Promise<void> {
-  const projectId = selectedProjectId.value
-  if (projectState.value !== 'ready' || !projectId) {
+  if (projectState.value !== 'ready') {
     items.value = []
     total.value = 0
     maxPage.value = 0
@@ -680,7 +706,8 @@ async function loadAlerts(): Promise<void> {
   alertLoadError.value = ''
   try {
     const response = await apiCall<ListResponse<TrainingAlertItem>>(
-      (client) => client.get<ListResponse<TrainingAlertItem>>(trainingEndpoints.alerts.list(projectId, {
+      (client) => client.get<ListResponse<TrainingAlertItem>>(trainingEndpoints.alerts.all({
+        project_ids: selectedProjectIds.value.join(','),
         status: filters.value.status,
         level: filters.value.level,
         alert_type: filters.value.alert_type,
@@ -733,8 +760,7 @@ function parseAlertSummary(value: unknown): AlertSummary {
 }
 
 async function loadAlertSummary(): Promise<void> {
-  const projectId = selectedProjectId.value
-  if (projectState.value !== 'ready' || !projectId) {
+  if (projectState.value !== 'ready') {
     alertSummary.value = null
     summaryLoadError.value = ''
     return
@@ -746,7 +772,7 @@ async function loadAlertSummary(): Promise<void> {
   summaryLoadError.value = ''
   try {
     const response = await apiCall<unknown>(
-      (client) => client.get<unknown>(trainingEndpoints.alerts.summary(projectId)),
+      (client) => client.get<unknown>(trainingEndpoints.alerts.allSummary({ project_ids: selectedProjectIds.value.join(',') })),
       { silent: true },
     )
     if (generation !== summaryRequestGeneration.value) return
@@ -786,9 +812,10 @@ function applyFilter(key: AlertFilterKey, value: unknown): void {
 }
 
 function onProjectChange(value: unknown): void {
-  if (typeof value !== 'string' || value === selectedProjectId.value) return
-  if (!projects.value.some((project) => project.id === value)) return
-  selectedProjectId.value = value
+  if (value !== null && !Array.isArray(value)) return
+  const ids = allowedProjectIds((value ?? []).filter((id: unknown): id is string => typeof id === 'string'))
+  if (sameProjects(ids, selectedProjectIds.value)) return
+  selectedProjectIds.value = ids
   currentPage.value = 1
   selectedAlertId.value = ''
   resolveError.value = ''
@@ -811,12 +838,15 @@ function onTypeChange(value: unknown): void {
 
 function resetFilters(): void {
   if (!hasActiveFilters.value) return
+  selectedProjectIds.value = []
+  void syncProjectQuery()
   filters.value = { query: '', status: '', level: '', alert_type: '' }
   searchDraft.value = ''
   currentPage.value = 1
   selectedAlertId.value = ''
   resolveError.value = ''
   void loadAlerts()
+  void loadAlertSummary()
 }
 
 function onSearch(): void {
@@ -844,7 +874,7 @@ function onPageChange(value: unknown): void {
 }
 
 async function onResolve(item: TrainingAlertItem): Promise<void> {
-  if (!canResolve.value || resolvingId.value || !selectedProjectId.value || item.status !== 'active') return
+  if (!canResolve.value || resolvingId.value || !item.project_id || item.status !== 'active') return
   const approved = await confirm(
     t('training_core.common.confirmAction', '确认操作'),
     t('training_core.alerts.confirm.resolve', '确定手动解决告警「{title}」？', { title: item.title }),
@@ -855,7 +885,7 @@ async function onResolve(item: TrainingAlertItem): Promise<void> {
   resolveError.value = ''
   try {
     await apiCall<TrainingAlertItem>((client) => client.post<TrainingAlertItem>(
-      trainingEndpoints.alerts.resolve(selectedProjectId.value, item.id),
+      trainingEndpoints.alerts.resolve(item.project_id, item.id),
     ), { silent: true })
     showSuccess(t('training_core.alerts.messages.resolved', '告警已解决'))
     // 解决动作会改变项目级统计，不应只刷新当前筛选列表而留下过期摘要。
@@ -870,15 +900,13 @@ async function onResolve(item: TrainingAlertItem): Promise<void> {
 
 watch(
   () => route.query.projectId,
-  (nextProjectId) => {
+  () => {
     if (projectState.value !== 'ready') return
-    const nextId = Array.isArray(nextProjectId) ? String(nextProjectId[0] ?? '') : String(nextProjectId ?? '')
-    if (!nextId || nextId === selectedProjectId.value) return
-    if (!projects.value.some((project) => project.id === nextId)) {
-      void syncProjectQuery()
-      return
-    }
-    selectedProjectId.value = nextId
+    const requested = queryProjectIds()
+    const ids = allowedProjectIds(requested)
+    if (sameProjects(ids, selectedProjectIds.value)) return
+    selectedProjectIds.value = ids
+    if (!sameProjects(requested, ids)) void syncProjectQuery()
     currentPage.value = 1
     selectedAlertId.value = ''
     resolveError.value = ''

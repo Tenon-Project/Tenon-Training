@@ -223,7 +223,7 @@
                   @click.stop @keydown.enter.stop
                 />
                 <div v-if="canManageQueue && canMutateQueueEntry(item)" class="training-queue-view__tablet-detail-actions">
-                  <v-btn variant="outlined" prepend-icon="mdi-arrow-up-down" @click.stop="adjustPriority(item)">{{ t('training_core.queue.actions.priority', '调整优先级') }}</v-btn>
+                  <v-btn v-if="canAdjustQueuePriority(item)" variant="outlined" prepend-icon="mdi-arrow-up-down" @click.stop="adjustPriority(item)">{{ t('training_core.queue.actions.priority', '调整优先级') }}</v-btn>
                   <v-btn variant="outlined" prepend-icon="mdi-reload" @click.stop="requeue(item)">{{ t('training_core.queue.actions.requeue', '重入队') }}</v-btn>
                   <v-btn color="error" variant="outlined" prepend-icon="mdi-cancel" @click.stop="cancelEntry(item)">{{ t('training_core.queue.actions.cancel', '取消排队') }}</v-btn>
                 </div>
@@ -349,7 +349,7 @@
                   @click.stop @keydown.enter.stop
                 />
                 <div v-if="canManageQueue && canMutateQueueEntry(item)" class="training-queue-view__mobile-inline-actions">
-                <v-btn variant="outlined" prepend-icon="mdi-arrow-up-down" @click.stop="adjustPriority(item)">
+                <v-btn v-if="canAdjustQueuePriority(item)" variant="outlined" prepend-icon="mdi-arrow-up-down" @click.stop="adjustPriority(item)">
                   {{ t('training_core.queue.actions.priority', '调整优先级') }}
                 </v-btn>
                 <v-btn variant="outlined" prepend-icon="mdi-reload" @click.stop="requeue(item)">
@@ -470,7 +470,7 @@
                   @click.stop @keydown.enter.stop
                 />
                 <div class="training-queue-view__detail-actions">
-          <v-btn v-if="canManageQueue && canMutateQueueEntry(selectedEntry)" block variant="outlined" prepend-icon="mdi-arrow-up-down" @click="adjustPriority(selectedEntry)">
+          <v-btn v-if="canManageQueue && canAdjustQueuePriority(selectedEntry)" block variant="outlined" prepend-icon="mdi-arrow-up-down" @click="adjustPriority(selectedEntry)">
             {{ t('training_core.queue.actions.priority', '调整优先级') }}
           </v-btn>
           <v-btn v-if="canManageQueue && canMutateQueueEntry(selectedEntry)" block variant="outlined" prepend-icon="mdi-reload" @click="requeue(selectedEntry)">
@@ -1325,8 +1325,12 @@ function canMutateQueueEntry(item: QueueEntryItem | null): boolean {
     && !['finalizing', 'artifact_collection_paused', 'completed', 'failed', 'cancelled', 'preempted'].includes(displayPhase(item))
 }
 
+function canAdjustQueuePriority(item: QueueEntryItem | null): boolean {
+  return item?.state === 'waiting' && canMutateQueueEntry(item)
+}
+
 function openActionDialog(item: QueueEntryItem, action: 'priority' | 'requeue' | 'cancel') {
-  if (!canManageQueue.value || !canMutateQueueEntry(item)) return
+  if (!canManageQueue.value || !(action === 'priority' ? canAdjustQueuePriority(item) : canMutateQueueEntry(item))) return
   actionEntry.value = item
   selectedEntry.value = item
   pendingAction.value = action
@@ -1353,6 +1357,10 @@ async function confirmAction() {
   const action = pendingAction.value
   if (!item || !action || actionSubmitting.value || !canManageQueue.value) return
   const current = items.value.find(row => jobKey(row) === jobKey(item))
+  if (action === 'priority' && !canAdjustQueuePriority(current ?? null)) {
+    closeActionDialog()
+    return
+  }
   if (!current || !canMutateQueueEntry(current)) return
   const priority = Number(pendingPriority.value)
   if (action === 'priority' && (!String(pendingPriority.value ?? '').trim() || !Number.isInteger(priority) || Math.abs(priority) > 1000)) {

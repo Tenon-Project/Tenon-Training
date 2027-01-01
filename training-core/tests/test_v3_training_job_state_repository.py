@@ -2813,3 +2813,54 @@ def test_ensure_malformed_host_dto_fails_closed_and_rolls_back(case: str) -> Non
     assert operations[-1] == "data:_transaction:rollback"
     assert not any("TrainingJobAttempt" in name for name in operations)
     assert not any("JobOutboxEvent" in name for name in operations)
+
+
+@pytest.mark.unit
+
+@pytest.mark.parametrize("blocker", ("none", "cancel", "identity", "ledger", "attempt", "cursor",
+                                        "no_witness", "wrong_project", "wrong_node", "stale_version"))
+def test_preissue_requeue_proof_is_fail_closed(monkeypatch, blocker):
+    from types import SimpleNamespace
+    from backend.repositories import cancellation_fence, dispatch_ledger
+
+    intent = SimpleNamespace(entry_id="queue", job_id="job", project_id="project", node_uuid="node",
+        runner_kind="venv", job_version=0, entry_version=5, transitioned_at=_TRANSITIONED_AT, allocations=())
+    entry = SimpleNamespace(id="queue", job_id="job", gang_id=None, state="allocating", version=5,
+        state_changed_at=_TRANSITIONED_AT, last_error="")
+    job = SimpleNamespace(version=1, fields={"project_id": "project", "state": "allocating",
+        "runner_kind": "venv", "runner_exec_handle": "dispatch-" + "a" * 64,
+        "assigned_node_uuids_json": ["node"], "assigned_gpu_alloc_ids_json": [],
+        "started_at": None, "finished_at": None, "exit_code": None})
+    witness = {"job_id": "job", "project_id": "project", "runner_kind": "venv",
+        "exec_handle": "dispatch-" + "a" * 64, "job_version": 1,
+        "node_uuid": "node", "allocation_ids": []}
+
+    if blocker == "wrong_project":
+        intent.project_id = "different"
+    elif blocker == "wrong_node":
+        intent.node_uuid = "different"
+    elif blocker == "stale_version":
+        entry.version = 6
+
+    def row(_tx, key, event):
+        if event == cancellation_fence._PREPARED_EVENT:
+            return None if blocker == "no_witness" else witness
+        if blocker == "identity" and event == cancellation_fence._DISPATCH_EVENT:
+            return object()
+        return None
+
+    monkeypatch.setattr(cancellation_fence, "_row", row)
+    monkeypatch.setattr(cancellation_fence, "_payload", lambda row, _: row)
+    monkeypatch.setattr(cancellation_fence, "pending_fence", lambda *_: object() if blocker == "cancel" else None)
+    monkeypatch.setattr(cancellation_fence, "cleanup_receipt", lambda *_: None)
+    monkeypatch.setattr(dispatch_ledger, "_lookup", lambda *_: object() if blocker == "ledger" else None)
+
+    class Transaction:
+        def repository(self, model):
+            if model == "TrainingJob":
+                return SimpleNamespace(get=lambda **_: job)
+            blocked = (blocker, model) in {("attempt", "TrainingJobAttempt"), ("cursor", "TrainingReliableOutputCursor")}
+            return SimpleNamespace(list=lambda _: SimpleNamespace(total=int(blocked), records=(object(),) if blocked else ()))
+
+    result = cancellation_fence.preissue_requeue_proof(Transaction(), entry=entry, intent=intent, dispatch_id="b"*64)
+    assert result == ("dispatch-" + "a"*64 if blocker == "none" else None)

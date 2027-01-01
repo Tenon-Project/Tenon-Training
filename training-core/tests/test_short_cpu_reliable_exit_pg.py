@@ -14,7 +14,8 @@ from backend.repositories.log_ingest import LogIngestRepository
 from backend.services.reliable_logs import ReliableLogStore,ReliableOutputScope
 pytestmark=pytest.mark.django_db(transaction=True)
 
-def test_real_cpu_fast_exit_dispatching_before_running_projection(monkeypatch,guarded):
+@pytest.mark.parametrize("race", [False, True])
+def test_real_cpu_fast_exit_dispatching_before_running_projection(monkeypatch,guarded,race):
  import importlib,backend
  from backend.services import artifact_delivery as D, guarded_artifacts as G
  from backend.services.log_ingest_v3 import LogIngestV3Service
@@ -34,10 +35,21 @@ def test_real_cpu_fast_exit_dispatching_before_running_projection(monkeypatch,gu
  assert proc.returncode==0 and stdout==b'cpu fast exit\n' and not stderr
  finished=int(time.time())
  resource=f'pid:{proc.pid}'
- def runner(_,__,___,payload):
+ launches=[]; core_commits=[]
+ def runner(_,api,___,payload):
+  launches.append(api)
   return {**_runner(job,'venv',payload,node=NODE),'resource_id':resource}
- delivered=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=core,deliver_runner=runner,durable_dispatch=True)
+ def racing_core(api,payload):
+  if api=='training.job.dispatch.commit.v3':
+   core_commits.append(payload['expected_job_version'])
+   if race and len(core_commits)==1:
+    from backend.services.job_deletion import touch_job
+    with data.transaction() as tx:
+     touch_job(tx,str(job.id),str(job.project_id),dispatch_source='tracking-run')
+  return core(api,payload)
+ delivered=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=racing_core,deliver_runner=runner,durable_dispatch=True)
  assert delivered.counts.acknowledged==1
+ assert launches==['training.runner.dispatch.v3'] and len(core_commits)==(2 if race else 1)
  job.refresh_from_db()
  assert job.state=='dispatching' and job.started_at is None
  F.bind_declared_worker_plugin(monkeypatch)

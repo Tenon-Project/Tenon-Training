@@ -142,6 +142,7 @@ def _alert_to_response(row) -> dict:
     }
 
 
+list_alert_projects = _operations.list_alert_projects
 list_alerts = _operations.list_alerts
 summarize_alerts = _operations.summarize_alerts
 resolve_alert = _operations.resolve_alert

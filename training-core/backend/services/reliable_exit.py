@@ -62,6 +62,20 @@ def exit_from_attempt(job, attempt):
     return dict(facts)
 
 
+def confirmed_successful_exit(facts):
+    """Only a ledger-validated, quiescent successful process may outlive an incomplete capture."""
+    if not facts or facts.get("released") is not True:
+        return False
+    process = facts.get("process") or {}
+    proof = process.get("quiescence_receipt")
+    return bool(isinstance(proof, Mapping) and process.get("status") == "completed"
+                and type(process.get("exit_code")) is int and process["exit_code"] == 0
+                and proof.get("status") == "completed"
+                and type(proof.get("exit_code")) is int and proof["exit_code"] == 0
+                and facts.get("handle") and proof.get("exec_handle_id") == facts["handle"]
+                and proof.get("attempt_id") == facts["handle"])
+
+
 def current_exit_for_id(data, job_id):
     """按任务 id 读取活动状态任务的可靠退出凭证；不适用返回 None。"""
     job = JobQueryRepository(data).get(job_id)
@@ -270,14 +284,13 @@ def record_exit(data, scope, *, final_sequence, process):
         updated = {**original, "reliable_exit": facts}
         updates = {"artifact_delivery_json": updated}
         outputs = parse_artifact_outputs(job.repro_bundle.get("artifact_outputs", []))
-        if (facts["released"] and outputs and process["exit_code"] == 0 and
-                (process["status"] == "completed" or (process["status"] == "failed" and cursor["capture_incomplete"]))):
+        if outputs and confirmed_successful_exit(facts):
             if "process_terminal" not in updated:
                 event = {"job_id": scope.job_id, "handle_id": scope.exec_handle_id, "runner_kind":"venv",
                          "node_uuid":scope.node_uuid, "started_at":started, "finished_at":process["finished_at"],
                          "exit_code":0, "state":"completed", "ts":process["finished_at"]*1000}
                 if cursor["capture_incomplete"]:
-                    event.update(logs_incomplete=True, failure_type="logs_incomplete")
+                    event["logs_incomplete"] = True
                 updated["process_terminal"] = {"event":event, "staged_at":system_now().isoformat(),
                                                "event_id":uuid4().hex}
             updates["artifact_cleanup_pending"] = True

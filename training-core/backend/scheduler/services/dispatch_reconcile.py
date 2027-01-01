@@ -9,7 +9,7 @@ from src.plugin_sdk.errors import PluginConflictError
 from ...repositories import dispatch_ledger as ledger
 from ..repositories import SchedulerDataRepository
 from .scheduler_tick_v3 import SingleEntryDispatchIntent,DispatchAllocation,acknowledge_single_entry_dispatch
-from .scheduler_delivery_v3 import _envelope_payload,_receipt_from_runner_result,_core_request,_validate_core_result
+from .scheduler_delivery_v3 import _envelope_payload,_receipt_from_runner_result,_core_request,_commit_confirmed_dispatch
 
 API='training.runner.dispatch.reconcile.v3'
 _BACKOFF=(15,30,60,120,300)
@@ -225,9 +225,7 @@ def run_due_dispatch_reconciles(plugin,adapter,repository,*,now=None,limit=5):
                 receipt = _receipt_from_runner_result(result, envelope=envelope, intent=intent)
                 if intent.runner_kind == "venv":
                     _verify_venv_attempt(data, request, receipt)
-                adjusted=repository.rebase_dispatch_commit(request);callback={**adjusted,'allocation_ids':list(adjusted['allocation_ids'])}
-                committed=adapter.deliver_core('training.job.dispatch.commit.v3',callback)
-                _validate_core_result(committed,request=adjusted,callback_request=callback,operation='commit')
+                _commit_confirmed_dispatch(repository, adapter.deliver_core, request, durable_dispatch=True)
                 fresh=ledger.active(data,request['exec_handle_id'])
                 if fresh is None or fresh[1]['phase']!='committed':raise PluginConflictError('commit proof absent')
                 p=fresh[1]

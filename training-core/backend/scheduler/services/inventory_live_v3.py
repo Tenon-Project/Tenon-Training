@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import csv
 import io
+import math
+import re
+import time
 from dataclasses import replace
 
 from src.plugin_sdk.time import parse_datetime_value
+from src.plugin_sdk.system.nodes import NodeAcceleratorInventoryResponse, NodeAcceleratorInventorySnapshot, NodeAcceleratorObservation
 
 from ..repositories import GpuInventoryItem, SchedulerDataRepository
 from .inventory_v3 import UNKNOWN_VENDOR, refresh_inventory
@@ -15,6 +19,17 @@ NVIDIA_SMI_COMMAND = (
     "nvidia-smi --query-gpu=index,uuid,name,memory.total "
     "--format=csv,noheader,nounits"
 )
+
+# 每 60 秒一个轮次；控制宿主遥测调用和节点命令在途数量。
+_TELEMETRY_BATCH_SIZE = 32
+_MAX_TELEMETRY_NODES = 512
+_TELEMETRY_BUDGET_SECONDS = 10
+_ROUND_BUDGET_SECONDS = 25
+_COMMAND_WINDOW = 8
+_MAX_COMMANDS_PER_ROUND = 32
+_REFRESH_INTERVAL_SECONDS = 60
+_COMMAND_TIMEOUT_SECONDS = 20
+_COMMAND_OUTPUT_BYTES = 65_536
 
 
 def _text(value: object, *, default: str, maximum: int) -> str:
@@ -198,6 +213,14 @@ def telemetry_rows_to_gpu_indices(rows: object) -> dict[str, int]:
     return {key: latest[key][1] for key in sorted(latest)}
 
 
+_NVIDIA_GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def is_nvidia_gpu_uuid(value: str) -> bool:
+    """确认 UUID 为 NVIDIA 整卡标识。"""
+    return type(value) is str and _NVIDIA_GPU_UUID.fullmatch(value) is not None
+
+
 def nvidia_smi_to_items(node_uuid: str, raw: object, *, use_uuid: bool = False) -> tuple[GpuInventoryItem, ...]:
     """解析 nvidia-smi 的 CSV 输出为加速器清单项。
 
@@ -236,33 +259,108 @@ def nvidia_smi_to_items(node_uuid: str, raw: object, *, use_uuid: bool = False) 
     return tuple(items)
 
 
-def _run_nvidia_smi(plugin: object, node_uuid: str) -> str:
-    """在目标节点执行 nvidia-smi 并读取 stdout，无权限或执行失败时返回空串。"""
-    try:
-        handle = plugin.host_execute_command_on_node(
-            node_uuid=node_uuid,
-            shell=NVIDIA_SMI_COMMAND,
-            base_path="/",
-            timeout_seconds=20,
-            capture_stdout=True,
-            actor_context={"user_id": 1, "is_superuser": True},
-        )
-    except (PermissionError, ValueError):
-        return ""
-    if handle is None:
-        return ""
-    result = plugin.host_read_command_output(
-        handle.handle_id,
-        wait_seconds=15,
-        max_bytes=65_536,
+def _rotate_targets(targets: tuple[str, ...], *, epoch: int, step: int) -> tuple[str, ...]:
+    """按固定刷新轮次轮转起点，避免长清单尾部一直不能刷新。"""
+    if not targets:
+        return ()
+    # 与节点数互质，预算提前耗尽时也不会只遍历固定的余数类。
+    stride = max(1, min(step, len(targets) - 1))
+    while math.gcd(stride, len(targets)) != 1:
+        stride -= 1
+    offset = (epoch * stride) % len(targets)
+    return targets[offset:] + targets[:offset]
+
+
+def _query_nodes_accelerator_telemetry(plugin: object, nodes: tuple[str, ...]) -> dict[str, tuple[dict, ...]]:
+    """按一批精确在线节点读取 30 分钟内的遥测，节点间样本严格隔离。"""
+    from src.plugin_sdk.command import ActorContext
+    from src.plugin_sdk.telemetry import TelemetryFilter, TelemetryTimeRange
+
+    if not nodes:
+        return {}
+    now_ts = int(time.time())
+    rows = plugin.host_query_telemetry(
+        ActorContext(user_id=1, is_superuser=True, allowed_nodes=nodes),
+        "st_node_accelerator",
+        filters=(TelemetryFilter("node_uuid", "in", nodes),),
+        time_range=TelemetryTimeRange(start_ts=max(0, now_ts - 1800), end_ts=now_ts),
+        aggregation=None,
     )
-    if type(result) is dict:
-        return str(result.get("stdout") or "")
-    return str(result.stdout or "")
+    snapshots: dict[str, list[dict]] = {node: [] for node in nodes}
+    for row in rows:
+        tags = dict(row.tags)
+        values = dict(row.values)
+        node = tags.get("node_uuid")
+        if node not in snapshots or ("node_uuid" in values and values["node_uuid"] != node):
+            raise ValueError("GPU inventory 遥测节点不在查询范围")
+        snapshot = {"ts": row.ts, **tags, **values}
+        snapshots[node].append(snapshot)
+    return {node: tuple(samples) for node, samples in snapshots.items()}
 
 
-def refresh_inventory_handler_v3(plugin: object, payload: object = None) -> dict[str, int]:
-    """加速器清单刷新 worker 处理器：优先取遥测、缺失时回退节点直采，再落库。
+def _probe_nvidia_smi(plugin: object, nodes: tuple[str, ...], *, deadline: float) -> dict[str, str]:
+    """先派发一批有界命令句柄，再共用轮次等待预算收割终态输出。
+
+    超时、拒绝、截断或未确认的结果不构成可信盘点。若一批仍有在途命令，
+    本轮不继续发下一批；宿主原有命令超时继续兜底，避免生成无界并发。
+    """
+    outputs: dict[str, str] = {}
+    selected = nodes[:_MAX_COMMANDS_PER_ROUND]
+    for start in range(0, len(selected), _COMMAND_WINDOW):
+        handles: list[tuple[str, str]] = []
+        uncertain = False
+        for node in selected[start:start + _COMMAND_WINDOW]:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                handle = plugin.host_execute_command_on_node(
+                    node_uuid=node, shell=NVIDIA_SMI_COMMAND, base_path="/",
+                    timeout_seconds=_COMMAND_TIMEOUT_SECONDS, capture_stdout=True,
+                    actor_context={"user_id": 1, "is_superuser": True},
+                )
+            except (PermissionError, ValueError):
+                continue
+            except Exception:
+                # 无确定回复时无法证明命令未执行，本轮不再扩大探测范围。
+                uncertain = True
+                break
+            if handle is not None:
+                handles.append((node, handle.handle_id))
+        for node, handle_id in handles:
+            remaining = min(15, max(0, int(deadline - time.monotonic())))
+            try:
+                result = plugin.host_read_command_output(
+                    handle_id, wait_seconds=remaining, max_bytes=_COMMAND_OUTPUT_BYTES,
+                )
+                if type(result) is dict:
+                    status, exit_code = result.get("status"), result.get("exit_code")
+                    truncated, stdout = result.get("truncated"), result.get("stdout")
+                else:
+                    status, exit_code = result.status, result.exit_code
+                    truncated, stdout = result.truncated, result.stdout
+            except Exception:
+                uncertain = True
+                continue
+            if status not in {"completed", "failed", "cancelled"}:
+                uncertain = True
+                continue
+            if status == "completed" and exit_code == 0 and not truncated and type(stdout) is str:
+                outputs[node] = stdout
+        if uncertain or time.monotonic() >= deadline:
+            break
+    return outputs
+
+
+def _requires_nvidia_probe(items: tuple[GpuInventoryItem, ...]) -> bool:
+    """仅未知盘点或可能属于 NVIDIA 的缺失显存需回退节点命令。"""
+    return not items or any(
+        not item.total_memory_bytes and item.vendor.casefold() in {"nvidia", UNKNOWN_VENDOR.casefold()}
+        for item in items
+    )
+
+
+def refresh_inventory_handler_v3(plugin: object, payload: object = None) -> dict[str, int | str]:
+    """加速器清单刷新 worker 处理器：读取当前连接的部分观测，增量合并静态目录。
 
     Args:
         plugin: training-core 插件实例，提供节点清单、遥测查询与命令执行能力。
@@ -276,11 +374,27 @@ def refresh_inventory_handler_v3(plugin: object, payload: object = None) -> dict
         TypeError: node_uuids 不是字符串列表。
     """
     root = {} if payload is None else payload
-    if type(root) is not dict or set(root) - {"node_uuids"}:
+    if type(root) is not dict or set(root) - {"node_uuids", "refresh_physical_indices"}:
         raise ValueError("inventory payload 无效")
     requested = root.get("node_uuids", [])
     if type(requested) is not list or any(type(node) is not str for node in requested):
         raise TypeError("node_uuids 必须是字符串 list")
+    physical_refresh = root.get("refresh_physical_indices", False)
+    if type(physical_refresh) is not bool:
+        raise TypeError("refresh_physical_indices 必须是布尔值")
+    if physical_refresh:
+        if len(requested) != 1 or not requested[0] or requested[0] != requested[0].strip():
+            raise ValueError("物理索引刷新仅允许明确指定一个节点")
+        from src.plugin_sdk.errors import PluginConflictError, PluginRateLimitError, PluginUnavailableError
+        try:
+            result = plugin.ctx.nodes.collect_inventory_gpu_indices(node_id=requested[0])
+        except PluginConflictError:
+            return {"status":"pending_or_ready"}
+        except (PluginRateLimitError, PluginUnavailableError):
+            return {"status":"unavailable"}
+        if result.node_id != requested[0]:
+            raise ValueError("GPU 索引采集节点不匹配")
+        return {"status":"queued","node_id":result.node_id,"request_id":result.request_id}
     online = tuple(sorted({
         str(node.node_id).strip()
         for node in plugin.get_inventory_nodes()
@@ -290,39 +404,53 @@ def refresh_inventory_handler_v3(plugin: object, payload: object = None) -> dict
     if requested_set - set(online):
         raise ValueError("node_uuids 包含非在线节点")
     targets = tuple(node for node in online if not requested_set or node in requested_set)
-    snapshots: dict[str, tuple[GpuInventoryItem, ...]] = {}
-    from .. import _query_node_accelerator_telemetry
+    started = time.monotonic()
+    epoch = int(time.time()) // _REFRESH_INTERVAL_SECONDS
+    batch_size = 64
+    telemetry_step = _MAX_TELEMETRY_NODES if len(targets) > _MAX_TELEMETRY_NODES else batch_size
+    telemetry_targets = _rotate_targets(targets, epoch=epoch, step=telemetry_step)[:_MAX_TELEMETRY_NODES]
+    snapshots: dict[str, tuple[NodeAcceleratorObservation, ...]] = {}
+    for start in range(0,len(telemetry_targets),batch_size):
+        if time.monotonic() >= started + _TELEMETRY_BUDGET_SECONDS:
+            break
+        batch=telemetry_targets[start:start+batch_size]
+        try:
+            response=plugin.ctx.nodes.read_inventory_accelerators(node_ids=batch)
+            if type(response) is not NodeAcceleratorInventoryResponse or type(response.nodes) is not tuple:
+                raise TypeError("实时GPU库存响应类型错误")
+            if (len(response.nodes)!=len(batch) or tuple(item.node_id for item in response.nodes)!=batch):
+                raise ValueError("实时GPU库存响应节点不匹配")
+            batch_snapshots={}
+            for item in response.nodes:
+                if type(item) is not NodeAcceleratorInventorySnapshot or type(item.devices) is not tuple:
+                    raise TypeError("实时GPU库存项类型错误")
+                if item.status=="unknown" and not item.devices and not item.observed_at:
+                    continue
+                if item.status!="observed_partial" or not item.devices or not item.observed_at:
+                    raise ValueError("实时GPU库存状态无效")
+                if len(item.devices)>128 or any(type(device) is not NodeAcceleratorObservation for device in item.devices):
+                    raise ValueError("实时GPU库存设备项无效")
+                batch_snapshots[item.node_id]=item.devices
+            snapshots.update(batch_snapshots)
+        except (TypeError,ValueError,AttributeError,KeyError):
+            continue
+        except Exception:
+            # 实时缓存、授权或宿主短暂不可用不构成空盘点，也不访问历史库作替代。
+            continue
 
-    for node_uuid in targets:
-        rows = _query_node_accelerator_telemetry(plugin, node_uuid)
-        items = telemetry_rows_to_items(node_uuid, rows)
-        if not items:
-            items = nvidia_smi_to_items(node_uuid, _run_nvidia_smi(plugin, node_uuid))
-        elif any(not item.total_memory_bytes for item in items):
-            output = _run_nvidia_smi(plugin, node_uuid)
-            by_id = {
-                item.accelerator_id: item.total_memory_bytes
-                for use_uuid in (False, True)
-                for item in nvidia_smi_to_items(node_uuid, output, use_uuid=use_uuid)
-                if item.total_memory_bytes
-            }
-            items = tuple(
-                replace(item, total_memory_bytes=by_id[item.accelerator_id])
-                if not item.total_memory_bytes and item.accelerator_id in by_id else item
-                for item in items
-            )
-        snapshots[node_uuid] = items
-    result = refresh_inventory(
-        SchedulerDataRepository(plugin.ctx.data),
-        online_node_uuids=online,
-        snapshots=snapshots,
-    )
+    repository=SchedulerDataRepository(plugin.ctx.data)
+    stale_nodes_offlined=repository.mark_devices_outside_online_nodes(online)
+    matched=updated=deferred_devices=0
+    for node_id,items in snapshots.items():
+        merged=repository.merge_observed_gpu_inventory(node_uuid=node_id,items=items)
+        matched+=merged.matched
+        updated+=merged.updated
+        deferred_devices+=merged.deferred
     return {
-        "nodes": result.nodes,
-        "created": result.created,
-        "updated": result.updated,
-        "offlined": result.offlined,
-        "stale_nodes_offlined": result.stale_nodes_offlined,
+        "nodes":len(online), "created":0, "updated":updated, "offlined":0,
+        "stale_nodes_offlined":stale_nodes_offlined, "observed_nodes":len(snapshots),
+        "deferred_or_unknown_nodes":len(targets)-len(snapshots),
+        "matched_devices":matched, "deferred_devices":deferred_devices,
     }
 
 

@@ -126,6 +126,7 @@ class EnvPresetPage:
     version_counts: Mapping[str, int] | None = None
     job_counts: Mapping[str, int] | None = None
     statuses: Mapping[str, str] | None = None
+    other_version_status_counts: Mapping[str, Mapping[str, int]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +352,34 @@ class EnvPresetRepository:
             )
         return resolved
 
+    def other_version_status_counts(
+        self, latest_versions: Mapping[str, EnvPresetVersionRecord],
+        version_index: Mapping[str, tuple[str, int, str]],
+    ) -> dict[str, dict[str, int]]:
+        """Count older known runtime states from narrow version/build projections."""
+        older = {
+            version_id: (preset_id, kind)
+            for version_id, (preset_id, version, kind) in version_index.items()
+            if preset_id in latest_versions and version < latest_versions[preset_id].version
+        }
+        builds = WheelhouseRepository(self.__data).latest_status_by_version(
+            [version_id for version_id, (_, kind) in older.items() if kind == "venv"],
+        )
+        counts: dict[str, dict[str, int]] = {}
+        for version_id, (preset_id, kind) in older.items():
+            raw = builds.get(version_id)
+            if kind == "docker" or raw == "ready":
+                status = "available"
+            elif raw in {"pending", "building"}:
+                status = "building"
+            elif raw == "failed":
+                status = "failed"
+            else:
+                continue
+            bucket = counts.setdefault(preset_id, {})
+            bucket[status] = bucket.get(status, 0) + 1
+        return counts
+
     def latest_versions_for_presets(
         self, preset_ids: Sequence[str],
     ) -> dict[str, EnvPresetVersionRecord]:
@@ -400,17 +429,13 @@ class EnvPresetRepository:
                 latest[record.preset_id] = record
         return latest
 
-    def job_counts_by_preset(self, preset_ids: Sequence[str]) -> dict[str, int]:
-        """聚合每个预设被项目内任务引用的数量（任意版本、任意任务状态）。
-
-        两段只读：先收集预设版本集（200 一批 + 分页），再用命名聚合按版本
-        分组计数任务引用（400 一批，不超过命名查询 max_groups）。
-        """
+    def preset_version_index(self, preset_ids: Sequence[str]) -> dict[str, tuple[str, int, str]]:
+        """Read version identifiers and kind once for list reference/status projections."""
         ids = tuple(dict.fromkeys(str(item) for item in preset_ids if str(item)))
         if not ids:
             return {}
         versions_repo = self.__data.repository("EnvPresetVersion")
-        version_to_preset: dict[str, str] = {}
+        version_index: dict[str, tuple[str, int, str]] = {}
         for batch in _batches(ids):
             page = 1
             while True:
@@ -419,18 +444,25 @@ class EnvPresetRepository:
                     ordering=(DataSort("id"),),
                     page=page,
                     page_size=_VERSION_SCAN_PAGE_SIZE,
-                    select=("id", "preset_id"),
+                    select=("id", "preset_id", "version", "kind"),
                 ))
                 for value in result.records:
                     preset_id = str(value.fields.get("preset_id") or "")
                     if preset_id not in batch:
                         raise ValueError("环境预设版本聚合数据无效")
-                    version_to_preset[str(value.key.id)] = preset_id
+                    version_index[str(value.key.id)] = (preset_id, int(value.fields["version"]), str(value.fields["kind"]))
                 if page * _VERSION_SCAN_PAGE_SIZE >= result.total:
                     break
                 if page * _VERSION_SCAN_PAGE_SIZE >= _VERSION_SCAN_MAX_TOTAL:
                     raise ValueError("环境预设版本数超出引用计数扫描上限")
                 page += 1
+        return version_index
+
+    def job_counts_by_preset(self, preset_ids: Sequence[str], *, version_index=None) -> dict[str, int]:
+        """Count references by preset using the shared version index."""
+        if version_index is None:
+            version_index = self.preset_version_index(preset_ids)
+        version_to_preset = {version_id: row[0] for version_id, row in version_index.items()}
         if not version_to_preset:
             return {}
         counts: dict[str, int] = {}

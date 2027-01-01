@@ -226,6 +226,11 @@ class _FakePlugin(F.DeclaredWorkerPlugin):
         """列出属于指定逻辑前缀的测试对象。"""
         return [key for key in self._objects if key.startswith(prefix)]
 
+    def host_storage_list_page(self, prefix, *, cursor=None, limit=1000):
+        keys = sorted(key for key in self.host_storage_list(prefix) if cursor is None or key > cursor)
+        return {"items": [{"key": key} for key in keys[:limit]],
+                "next_cursor": keys[limit - 1] if len(keys) > limit else None}
+
     def host_storage_read(self, key: str, *, max_bytes: int | None = None) -> bytes:
         """读取测试对象并执行大小上限。"""
         data = self._objects.get(key, b'')

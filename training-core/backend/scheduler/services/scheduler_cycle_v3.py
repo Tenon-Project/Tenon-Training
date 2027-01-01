@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
-from ..repositories import SchedulerDataRepository
+from ..repositories import SchedulerDataRepository, GpuAllocationSelection
 from .fair_share_v3 import JobFairShareIdentity
 from .scheduler_delivery_v3 import (
     SchedulerDeliveryBatch,
@@ -59,6 +59,7 @@ def run_single_entry_scheduler_cycle(
     deliver_runner: Callable[[str, str, str, dict[str, object]], object],
     durable_dispatch: bool = False,
     on_core_ensured: Callable[[str], None] | None = None,
+    verify_gpu_selection: Callable[[str, tuple[GpuAllocationSelection, ...]], None] | None = None,
 ) -> SchedulerCycleResult:
     """执行一轮有界调度周期，所有外部副作用都通过回调注入。
 
@@ -94,7 +95,8 @@ def run_single_entry_scheduler_cycle(
         deliver_runner,
     )
     if (any(not callable(callback) for callback in callbacks)
-            or (on_core_ensured is not None and not callable(on_core_ensured))):
+            or (on_core_ensured is not None and not callable(on_core_ensured))
+            or (verify_gpu_selection is not None and not callable(verify_gpu_selection))):
         raise TypeError("scheduler cycle callbacks 必须可调用")
     planning = plan_scheduler_cycle(
         repository,
@@ -108,6 +110,7 @@ def run_single_entry_scheduler_cycle(
         repository,
         resolve_job=resolve_job,
         resolve_runner=resolve_runner,
+        **({"verify_gpu_selection":verify_gpu_selection} if verify_gpu_selection is not None else {}),
     )
     delivery = deliver_prepared_single_entries(
         preparation,

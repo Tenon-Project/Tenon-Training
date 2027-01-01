@@ -1,5 +1,14 @@
 {
   "training_core": {
+    "storageLabel": "存储空间（GiB）",
+    "storageHint": "默认 20 GiB（不含数据集）",
+    "storageInvalid": "存储空间请输入 1 到 1048576 之间的整数",
+    "poolCpu": "仅 CPU 算力",
+    "poolPure": "纯 CPU",
+    "poolConflict": "架构不兼容",
+    "poolTaken": "已分配",
+    "poolMemory": "内存",
+    "poolStorage": "存储",
     "personalQuota": {
       "title": "个人额度",
       "period": "本月度 GPU·小时用量",
@@ -45,7 +54,7 @@
       "refresh": "刷新代码快照",
       "upload": "上传代码压缩包",
       "readyCount": "已校验 {count} 个代码快照",
-      "archive": "选择 .tar.gz、.tgz 或 .zip 文件（最大 10 GiB）",
+      "archive": "选择 .tar.gz、.tgz 或 .zip 文件（最大 4 GiB）",
       "startUpload": "上传并校验",
       "cancel": "取消等待",
       "uploadInProgress": "代码包正在上传或校验，请稍候",
@@ -56,7 +65,7 @@
       "failed": "校验失败",
       "verifying": "待校验",
       "cancelled": "已取消等待，服务器将保留已完成的快照，可刷新查看。",
-      "invalidArchive": "请选择非空 .tar.gz、.tgz 或 .zip 文件，最大 10 GiB。",
+      "invalidArchive": "请选择非空 .tar.gz、.tgz 或 .zip 文件，最大 4 GiB。",
       "preparing": "正在申请上传地址…",
       "uploading": "正在上传代码包…",
       "checking": "上传完成，正在校验并生成不可变快照…",
@@ -161,6 +170,11 @@
       "fallback": "未知用户"
     },
     "log": {
+      "gapBytes": "[未采集 {count} 字节日志]",
+      "captureGap": "部分训练日志未能采集",
+      "attemptLabel": "运行 #{attempt}",
+      "executionScope": "运行记录",
+      "allExecutions": "全部运行记录",
       "preparation": {
         "prefix": "环境准备",
         "invalid": "无法识别的准备日志",
@@ -2343,6 +2357,7 @@
         "filteredCount": "{visible}/{total} 个",
         "search": "搜索任务",
         "searchPlaceholder": "入口、状态或提交人",
+        "contactSearchFailed": "邮箱搜索失败，请重试",
         "fallbackName": "未命名训练任务",
         "empty": "还没有训练任务",
         "headers": {
@@ -3085,7 +3100,8 @@
         "available": "可用",
         "building": "构建中",
         "failed": "构建失败",
-        "notBuilt": "未构建"
+        "notBuilt": "未构建",
+        "otherVersions": "{count} 个版本 · {status}"
       },
       "filters": {
         "searchLabel": "搜索环境预设",
@@ -3632,6 +3648,10 @@
         "resetFilters": "重置"
       },
       "filters": {
+        "allProjects": "全部项目",
+        "allStatus": "全部状态",
+        "allLevel": "全部级别",
+        "allType": "全部类型",
         "project": "项目",
         "status": "状态",
         "level": "级别",
@@ -3669,6 +3689,7 @@
         "filtered": "没有匹配当前筛选条件的告警。"
       },
       "detail": {
+        "job": "训练任务",
         "aria": "告警详情",
         "emptyTitle": "选择一条告警查看详情",
         "emptyDescription": "选择告警以查看状态与时间详情。",
@@ -3728,7 +3749,7 @@
     },
     "gpuPools": {
       "eyebrow": "训练资源",
-      "title": "GPU 资源池",
+      "title": "资源池",
       "empty": "暂无资源池",
       "summary": {
         "active": "活跃 {count}",
@@ -3779,7 +3800,7 @@
         "name": "名称",
         "description": "描述",
         "enabled": "启用调度",
-        "homogeneousRule": "同一资源池只能包含同一 GPU 厂商、架构、代际和 SDK family 的成员，保存时会由调度器校验。",
+        "homogeneousRule": "池内节点的 CPU 架构必须一致。显卡的计算后端、厂商、架构、代际和 SDK 系列也必须一致。",
         "nodeMembers": "整机成员",
         "nodeHint": "搜索节点 UUID，回车可添加新节点",
         "deviceMembers": "指定 GPU 成员",
@@ -3789,7 +3810,7 @@
         "title": "活跃分配：{pool}"
       },
       "messages": {
-        "memberRequired": "至少添加一台整机或一张指定 GPU",
+        "memberRequired": "请至少选择一个节点或一张显卡",
         "saved": "资源池已保存",
         "deleted": "资源池已删除",
         "adminRequired": "需要调度管理员权限",
@@ -3797,7 +3818,7 @@
         "stateUpdated": "状态已更新，影响 {count} 张 GPU"
       },
       "confirm": {
-        "delete": "删除 GPU 资源池 \"{name}\"？"
+        "delete": "删除资源池 \"{name}\"？"
       }
     },
     "runList": {
@@ -5994,11 +6015,11 @@
       "requestFailed": "操作失败，请稍后重试"
     },
     "gpuPools": {
-      "eyebrow": "GPU 资源池",
-      "title": "GPU 资源池",
+      "eyebrow": "资源池",
+      "title": "资源池",
       "subtitle": "查看节点 GPU 库存与调度状态",
-      "empty": "尚未配置 GPU 资源池",
-      "emptyDescription": "按整机节点或指定 GPU 划分逻辑资源池，用于隔离调度与容量统计。",
+      "empty": "尚未配置资源池",
+      "emptyDescription": "可按整机、仅 CPU 算力或指定 GPU 划分资源池。",
       "sectionTitle": "资源池列表",
       "poolCount": "{count} 个资源池",
       "actions": {
@@ -6022,10 +6043,10 @@
         "createPoolFromSelection": "新建资源池",
         "maintenance": "批量维护状态",
         "clearSelection": "取消选择",
-        "selectTargetPool": "选择目标 GPU 资源池",
+        "selectTargetPool": "选择目标资源池",
         "noGpuSelected": "所选节点均无 GPU，无法变更 GPU 状态",
-        "addedToPool": "已将 {count} 台 GPU 节点加入资源池“{pool}”",
-        "addedToPoolWithSkipped": "已将 {count} 台 GPU 节点加入资源池“{pool}”，已跳过 {skipped} 台已分配节点",
+        "addedToPool": "已将 {count} 台节点加入资源池“{pool}”",
+        "addedToPoolWithSkipped": "已将 {count} 台节点加入资源池“{pool}”，已跳过 {skipped} 台已分配节点",
         "alreadyAssigned": "所选节点已有 GPU 分配至其他资源池，不能重复加入",
         "skippedAssigned": "已自动跳过 {count} 台已分配至其他资源池的节点",
         "removedFromPool": "已从资源池“{pool}”移出 {count} 台节点",
@@ -6093,8 +6114,8 @@
         "onlineNodes": "在线 {count}"
       },
       "editor": {
-        "createTitle": "新建 GPU 资源池",
-        "editTitle": "编辑 GPU 资源池",
+        "createTitle": "新建资源池",
+        "editTitle": "编辑资源池",
         "basicInfo": "基本信息",
         "memberSelection": "调度成员",
         "slug": "资源池标识",
@@ -6106,11 +6127,11 @@
         "catalogUnavailable": "暂无可配置节点",
         "nodeMembers": "整机成员",
         "deviceMembers": "指定 GPU 成员",
-        "selectedSummary": "已选 {nodes} 台整机、{devices} 张指定 GPU",
+        "selectedSummary": "已选 {nodes} 个节点、{devices} 张指定 GPU",
         "selectAllOnline": "全选在线 GPU 节点",
         "clearNodes": "清空整机",
         "duplicate": "该标识已被使用，请换一个",
-        "whole": "按整机选择（包含节点上的全部 GPU）",
+        "whole": "节点成员",
         "individual": "单独选择 GPU",
         "addByModel": "{model} · {count} 张",
         "assignedToPool": "已分配至 {pools}"
@@ -6132,10 +6153,10 @@
       "messages": {
         "adminRequired": "需要调度管理员权限",
         "nameAndSlugRequired": "请填写资源池名称和标识",
-        "memberRequired": "至少添加一台整机或一张指定 GPU",
-        "saved": "GPU 资源池已保存",
-        "deleted": "GPU 资源池已删除",
-        "loadFailed": "无法加载 GPU 节点库存，请稍后重试。",
+        "memberRequired": "请至少选择一个节点或一张显卡",
+        "saved": "资源池已保存",
+        "deleted": "资源池已删除",
+        "loadFailed": "无法加载 节点库存，请稍后重试。",
         "managementLoadFailed": "资源池维护数据暂时不可用。",
         "allocationsLoadFailed": "无法加载活跃分配，请重试。",
         "retry": "重试",
@@ -6151,10 +6172,10 @@
           "schedulable": "可调度节点"
         },
         "lastSync": "最近同步：{time}",
-        "title": "GPU 节点库存",
+        "title": "节点库存",
         "subtitle": "实时汇总节点 GPU 与分配状态",
         "badge": "{count} 个节点",
-        "loading": "正在读取 GPU 节点库存…",
+        "loading": "正在读取 节点库存…",
         "quickFilters": {
           "all": "全部节点",
           "withGpu": "仅含 GPU",
@@ -6165,7 +6186,7 @@
           "aria": "GPU 库存筛选",
           "title": "节点库存",
           "count": "显示 {shown} / {total} 个节点",
-          "search": "搜索节点、型号或 GPU 资源池",
+          "search": "搜索节点、型号或资源池",
           "status": "节点状态",
           "allStatuses": "全部状态",
           "vendor": "厂商",
@@ -6176,8 +6197,8 @@
           "allSchedulability": "全部调度状态",
           "schedulable": "可调度",
           "unschedulable": "不可调度",
-          "resourcePool": "GPU 资源池",
-          "allResourcePools": "全部 GPU 资源池",
+          "resourcePool": "资源池",
+          "allResourcePools": "全部资源池",
           "open": "筛选",
           "dialogTitle": "筛选 GPU 节点",
           "apply": "应用筛选"
@@ -6191,7 +6212,7 @@
           "memory": "单卡显存",
           "capacity": "空闲 / 总数",
           "schedulability": "调度状态",
-          "resourcePool": "GPU 资源池",
+          "resourcePool": "资源池",
           "heartbeat": "最新心跳"
         },
         "actions": {
@@ -6202,7 +6223,7 @@
         "labels": {
           "physicalNode": "物理节点",
           "noHeartbeat": "心跳时间未知",
-          "unassignedPool": "未绑定 GPU 资源池",
+          "unassignedPool": "未绑定资源池",
           "unassignedShort": "未分配",
           "noGpuShort": "无 GPU",
           "idle": "空闲"
@@ -6221,7 +6242,7 @@
           "unknown": "暂无法确认节点调度状态，请稍后刷新重试。"
         },
         "empty": {
-          "title": "暂无 GPU 节点库存",
+          "title": "暂无 节点库存",
           "description": "节点上线并上报 GPU 后显示",
           "noMatchTitle": "没有匹配的节点",
           "noMatchDescription": "请调整搜索词或状态筛选。"
@@ -6240,7 +6261,7 @@
         "description": "选择节点或 GPU 组建调度资源池"
       },
       "confirm": {
-        "delete": "删除 GPU 资源池“{name}”？",
+        "delete": "删除资源池“{name}”？",
         "deviceStateTitle": "确认设备维护状态",
         "deviceState": "将 {target} 设为“{state}”？这会立即影响其调度状态。"
       }

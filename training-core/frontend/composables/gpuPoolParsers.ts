@@ -1,9 +1,45 @@
+interface Hardware {
+  cpu_model?: string
+  cpu_count?: number
+  architecture?: string
+  memory_bytes?: number
+  storage_total_bytes?: number
+  storage_free_bytes?: number
+  free_cpu_count?: number
+  free_memory_bytes?: number
+  free_storage_bytes?: number
+}
+interface ComputeCapacity {
+  total_cpu_count?: number
+  free_cpu_count?: number
+  total_memory_bytes?: number
+  free_memory_bytes?: number
+  total_storage_bytes?: number
+  free_storage_bytes?: number
+  cpu_architecture?: string
+  has_gpu_members?: boolean
+}
+const hardwareKeys = ['cpu_count', 'memory_bytes', 'storage_total_bytes', 'storage_free_bytes', 'free_cpu_count', 'free_memory_bytes', 'free_storage_bytes']
+const capacityKeys = ['total_cpu_count', 'total_memory_bytes', 'total_storage_bytes', ...hardwareKeys.slice(4)]
+function validHardware(row: Record<string, unknown>): boolean {
+  return hardwareKeys.every(key => !(key in row) || isNonNegativeInteger(row[key]))
+    && ['cpu_model', 'architecture'].every(key => !(key in row) || isString(row[key]))
+}
+function validCapacity(row: Record<string, unknown>): boolean {
+  return capacityKeys.every(key => !(key in row) || isNonNegativeInteger(row[key]))
+    && (!('cpu_architecture' in row) || isString(row.cpu_architecture))
+    && (!('has_gpu_members' in row) || typeof row.has_gpu_members === 'boolean')
+}
+export function gibRange(free?: number, total?: number): string {
+  return total && free !== undefined ? `${+(free / 2 ** 30).toFixed(1)} / ${+(total / 2 ** 30).toFixed(1)} GiB` : '—'
+}
+
 export interface PoolDevice {
   node_uuid: string
   accelerator_id: string
 }
 
-export interface ResourcePool {
+export interface ResourcePool extends ComputeCapacity {
   pool_id: string
   slug: string
   name: string
@@ -20,13 +56,14 @@ export interface ResourcePool {
   compute_capabilities: string[]
   max_gpus_per_node: number
   node_uuids: string[]
+  cpu_node_uuids?: string[]
   devices: PoolDevice[]
   total_capacity: number
   idle_capacity: number
   active_allocations: number
 }
 
-export interface CapacityItem {
+export interface CapacityItem extends ComputeCapacity {
   slug: string
   name: string
   total_capacity: number
@@ -34,13 +71,17 @@ export interface CapacityItem {
   active_allocations: number
 }
 
-export interface CatalogNode {
+export interface CatalogNode extends Hardware {
   node_id: string
   name: string
   status: string
 }
 
 export interface CatalogDevice {
+  architecture?: string
+  generation?: string
+  accelerator_backend?: string
+  sdk_family?: string
   node_id: string
   accelerator_id: string
   vendor: string
@@ -72,7 +113,7 @@ export interface GpuInventoryDevice {
   idle_count: number
 }
 
-export interface GpuInventoryNode {
+export interface GpuInventoryNode extends Hardware {
   node_id: string
   name: string
   status: string
@@ -85,7 +126,7 @@ export interface GpuInventoryNode {
   last_heartbeat: string | null
 }
 
-export interface GpuInventorySummary {
+export interface GpuInventorySummary extends ComputeCapacity {
   node_count: number
   gpu_total: number
   gpu_idle: number
@@ -152,6 +193,8 @@ function isResourcePool(value: unknown): value is Omit<ResourcePool, 'total_capa
     && Array.isArray(value.compute_capabilities)
     && value.compute_capabilities.every(isString)
     && isNonNegativeInteger(value.max_gpus_per_node)
+    && validCapacity(value)
+    && (value.cpu_node_uuids === undefined || (Array.isArray(value.cpu_node_uuids) && value.cpu_node_uuids.every(isNonEmptyString)))
     && Array.isArray(value.node_uuids)
     && value.node_uuids.every(isNonEmptyString)
     && Array.isArray(value.devices)
@@ -163,6 +206,7 @@ function isCapacityItem(value: unknown): value is CapacityItem {
   return isRecord(value)
     && isNonEmptyString(value.slug)
     && isString(value.name)
+    && validCapacity(value)
     && isNonNegativeInteger(value.total_capacity)
     && isNonNegativeInteger(value.idle_capacity)
     && isNonNegativeInteger(value.active_allocations)
@@ -170,6 +214,7 @@ function isCapacityItem(value: unknown): value is CapacityItem {
 
 function isCatalogNode(value: unknown): value is CatalogNode {
   return isRecord(value)
+    && validHardware(value)
     && isNonEmptyString(value.node_id)
     && isString(value.name)
     && isString(value.status)
@@ -208,10 +253,11 @@ function isGpuInventoryDevice(value: unknown): value is GpuInventoryDevice {
 
 function isGpuInventoryNode(value: unknown): value is GpuInventoryNode {
   if (!isRecord(value) || !hasExactKeys(value, [
+    ...[...hardwareKeys, 'cpu_model', 'architecture'].filter(key => key in value),
     'node_id', 'name', 'status', 'devices', 'total_gpus', 'idle_gpus',
     'schedulable', 'scheduling_reason', 'resource_pools', 'last_heartbeat',
   ])) return false
-  return isNonEmptyString(value.node_id)
+  return validHardware(value) && isNonEmptyString(value.node_id)
     && isString(value.name)
     && isString(value.status)
     && Array.isArray(value.devices)
@@ -227,7 +273,7 @@ function isGpuInventoryNode(value: unknown): value is GpuInventoryNode {
 }
 
 function isGpuInventorySummary(value: unknown): value is GpuInventorySummary {
-  if (!isRecord(value) || !hasExactKeys(value, ['node_count', 'gpu_total', 'gpu_idle', 'schedulable_node_count'])) return false
+  if (!isRecord(value) || !validCapacity(value) || !hasExactKeys(value, [...capacityKeys.filter(key => key in value), 'node_count', 'gpu_total', 'gpu_idle', 'schedulable_node_count'])) return false
   return isNonNegativeInteger(value.node_count)
     && isNonNegativeInteger(value.gpu_total)
     && isNonNegativeInteger(value.gpu_idle)

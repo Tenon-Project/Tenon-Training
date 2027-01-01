@@ -35,8 +35,97 @@ def _remove_dataset_prefix_index(by_name: dict[str, dict[str, object]]) -> None:
     model['indexes'] = [i for i in model['indexes'] if i.get('name') != 'dataset_file_version_path_pattern_idx']
 
 
+def _remove_field_with_access(model: dict[str, object], field: str) -> None:
+    """Reverse an added field and remove only its associated access entries."""
+    model['fields'].pop(field)
+    if model.get('access'):
+        access = copy.deepcopy(model['access'])
+        for key in ('readable_fields', 'writable_fields'):
+            access[key] = [name for name in access[key] if name != field]
+        model['access'] = access
+
+
+def _project_latest_access_to_0087(by_name: dict[str, dict[str, object]]) -> None:
+    """Reverse post-0087 access-only changes, which don't generate DDL migrations."""
+    if by_name['DatasetBlobGrant'].get('access'):
+        access = copy.deepcopy(by_name['DatasetBlobGrant']['access'])
+        access['operations'].remove('delete')
+        by_name['DatasetBlobGrant']['access'] = access
+    # Later batch lookups widened these specific equality predicates; the
+    # migration snapshots still contain the earlier single-value filters.
+    for name, field in (
+        ('DatasetQualityResult', 'dataset_version_id'),
+        ('DatasetQualityRule', 'dataset_id'),
+        ('DatasetSchema', 'dataset_version_id'),
+        ('DatasetVersion', 'dataset_id'),
+        ('GangRendezvousPortLease', 'owner_job_id'),
+        ('GpuAllocation', 'job_id'),
+        ('NodeComputeReservation', 'job_id'),
+        ('QueueEntry', 'job_id'),
+        ('TrainingAlertState', 'project_id'),
+        ('TrainingJobAttempt', 'job_id'),
+    ):
+        model = by_name.get(name)
+        if model and model.get('access'):
+            access = copy.deepcopy(model['access'])
+            assert access['filters'][field] == ['eq', 'in']
+            access['filters'][field] = ['eq']
+            model['access'] = access
+    if by_name['TrainingReliableOutputCursor'].get('access'):
+        access = copy.deepcopy(by_name['TrainingReliableOutputCursor']['access'])
+        fields = ('stdout_gap_end_offset', 'stderr_gap_end_offset')
+        access['readable_fields'] = [
+            name for name in access['readable_fields'] if name not in fields
+        ] + list(fields)
+        by_name['TrainingReliableOutputCursor']['access'] = access
+
+
+def _remove_0087_additions(by_name: dict[str, dict[str, object]]) -> None:
+    for field in ('stdout_gap_end_offset', 'stderr_gap_end_offset'):
+        _remove_field_with_access(by_name['TrainingReliableOutputCursor'], field)
+
+
+def _remove_0086_additions(by_name: dict[str, dict[str, object]]) -> None:
+    by_name.pop('TrainingReliableOutputBatchReceipt')
+    for field in ('metric_next_sequence', 'old_last_seq', 'stdout_diagnostic_tail'):
+        _remove_field_with_access(by_name['TrainingReliableOutputCursor'], field)
+
+
+def _remove_0085_additions(by_name: dict[str, dict[str, object]]) -> None:
+    _remove_field_with_access(by_name['DatasetUploadOperation'], 'total_files')
+
+
+def _remove_0084_additions(by_name: dict[str, dict[str, object]]) -> None:
+    by_name.pop('DatasetRunnerArchive')
+    for name in ('DatasetBlobGrant', 'DatasetFile', 'ProjectMember'):
+        model = by_name[name]
+        if not model.get('access'):
+            continue
+        access = copy.deepcopy(model['access'])
+        if name == 'DatasetBlobGrant':
+            access['operations'].remove('create_many')
+        elif name == 'DatasetFile':
+            access['operations'].remove('create_many')
+            access['filters']['path'] = ['eq', 'in']
+            access['filters'].pop('mime_type')
+            access['named_queries'] = [q for q in access['named_queries'] if q['name'] != 'version_file_counts']
+        else:
+            access['filters']['user_id'] = ['eq']
+        model['access'] = access
+
+
+def _remove_after_0083_additions(by_name: dict[str, dict[str, object]]) -> None:
+    """Reconstruct the 0083 declaration from independently known later changes."""
+    _project_latest_access_to_0087(by_name)
+    _remove_0087_additions(by_name)
+    _remove_0086_additions(by_name)
+    _remove_0085_additions(by_name)
+    _remove_0084_additions(by_name)
+
+
 def _remove_after_0068_additions(by_name: dict[str, dict[str, object]]) -> None:
     """Reverse explicit, later additive migrations for the historical schema tests."""
+    _remove_after_0083_additions(by_name)
     # 0083: version-scoped path prefix index.
     _remove_dataset_prefix_index(by_name)
     # 0082: nullable multi-pool binding. 0080: native SSH synchronization.
@@ -2205,13 +2294,9 @@ def test_project_multiple_resource_pool_migration_is_exact_and_generator_is_idem
     migration = _migration_assignments(current)
     expected = _safe_model_state(DATABASE_MODELS + SCHEDULER_DATABASE_MODELS)
     expected_by_name = {model['name']: model for model in expected}
+    _remove_after_0083_additions(expected_by_name)
     _remove_dataset_prefix_index(expected_by_name)
-    # DatasetFile paging grants were introduced after 0082. This migration
-    # changed the Project resource pool field and its access, not DatasetFile.
-    previous_dataset_file = next(model for model in old if model['name'] == 'DatasetFile')
-    expected_by_name['DatasetFile']['access'] = previous_dataset_file['access']
-    previous_blob_grant = next(model for model in old if model['name'] == 'DatasetBlobGrant')
-    expected_by_name['DatasetBlobGrant']['access'] = previous_blob_grant['access']
+    expected = sorted(expected_by_name.values(), key=lambda model: model['name'])
     assert normalize_database_models(migration['PLUGIN_MODEL_STATE']) == normalize_database_models(expected)
     assert migration['DEPENDENCIES'] == [prior.stem]
     assert migration['OPERATIONS'] == [{'operation': 'add_field', 'model': 'Project', 'field': 'default_resource_pools_json'}]
@@ -2245,13 +2330,58 @@ def test_dataset_path_prefix_migration_is_exact_and_generator_is_idempotent(tmp_
     assert migration['OPERATIONS'] == [{'operation': 'alter_indexes', 'model': 'DatasetFile'}]
     assert migration['PLUGIN_MODEL_STATE'] == expected
     assert build_model_migration_operations(prior_state, expected) == migration['OPERATIONS']
-    declared = normalize_database_models(DATABASE_MODELS + SCHEDULER_DATABASE_MODELS)
-    assert sorted(normalize_database_models(expected), key=lambda m: m['name']) == sorted(declared, key=lambda m: m['name'])
+    from src.apps.plugin.core.migrations import _safe_model_state
+    declared_by_name = {model['name']: model for model in _safe_model_state(DATABASE_MODELS + SCHEDULER_DATABASE_MODELS)}
+    _remove_after_0083_additions(declared_by_name)
+    declared = sorted(declared_by_name.values(), key=lambda m: m['name'])
+    assert expected == declared
+    assert normalize_database_models(expected) == normalize_database_models(declared)
     target = tmp_path / 'backend' / 'plugin_migrations'
     target.mkdir(parents=True)
     shutil.copy2(current, target / current.name)
-    assert generate_plugin_model_migration('training-core', tmp_path, DATABASE_MODELS + SCHEDULER_DATABASE_MODELS) == ''
+    assert generate_plugin_model_migration('training-core', tmp_path, declared) == ''
     assert list(target.iterdir()) == [target / current.name]
+
+
+@pytest.mark.parametrize(('number', 'operations'), [
+    (84, [{'operation': 'create_model', 'model': 'DatasetRunnerArchive'}]),
+    (85, [{'operation': 'add_field', 'model': 'DatasetUploadOperation', 'field': 'total_files'}]),
+    (86, [
+        {'operation': 'create_model', 'model': 'TrainingReliableOutputBatchReceipt'},
+        *[{'operation': 'add_field', 'model': 'TrainingReliableOutputCursor', 'field': field}
+          for field in ('metric_next_sequence', 'old_last_seq', 'stdout_diagnostic_tail')],
+    ]),
+    (87, [
+        {'operation': 'add_field', 'model': 'TrainingReliableOutputCursor', 'field': field}
+        for field in ('stderr_gap_end_offset', 'stdout_gap_end_offset')
+    ]),
+])
+def test_recent_output_and_archive_migrations_are_exact(tmp_path, number, operations):
+    from src.apps.plugin.core.migrations import _safe_model_state, build_model_migration_operations, generate_plugin_model_migration
+    from backend.model_definitions import DATABASE_MODELS
+    from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS
+
+    root = Path(__file__).resolve().parents[1] / 'backend' / 'plugin_migrations'
+    old_path = next(root.glob(f'{number - 1:04d}_*.py'))
+    path = next(root.glob(f'{number:04d}_*.py'))
+    earlier = _migration_assignments(old_path)['PLUGIN_MODEL_STATE']
+    stored = _migration_assignments(path)
+    live = _safe_model_state(DATABASE_MODELS + SCHEDULER_DATABASE_MODELS)
+    by_name = {model['name']: model for model in live}
+    _project_latest_access_to_0087(by_name)
+    for threshold, undo in ((87, _remove_0087_additions), (86, _remove_0086_additions), (85, _remove_0085_additions)):
+        if number < threshold:
+            undo(by_name)
+    expected = sorted(by_name.values(), key=lambda model: model['name'])
+    assert stored['DEPENDENCIES'] == [old_path.stem]
+    assert stored['OPERATIONS'] == operations
+    assert stored['PLUGIN_MODEL_STATE'] == expected
+    assert build_model_migration_operations(earlier, expected) == operations
+    target = tmp_path / 'backend' / 'plugin_migrations'
+    target.mkdir(parents=True)
+    shutil.copy2(path, target / path.name)
+    assert generate_plugin_model_migration('training-core', tmp_path, expected) == ''
+    assert list(target.iterdir()) == [target / path.name]
 
 
 def test_dispatch_durable_field_definitions_build_exact_django_fields():

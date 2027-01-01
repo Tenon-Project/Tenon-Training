@@ -14,7 +14,7 @@ from backend.services.v3_scheduler_job_api import _request,_response
 from backend.scheduler.repositories import SchedulerDataRepository,SingleEntryDispatchCandidate
 from backend.scheduler.services.scheduler_tick_v3 import (AuthoritativeSingleNodeJob,RunnerSelection,prepare_single_entry_dispatch)
 from backend.scheduler.services.scheduler_preparation_v3 import SchedulerPreparationBatch,SchedulerPreparationCounts
-from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
+from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries,_core_request
 from backend.scheduler.services.scheduler_runner_envelope_v3 import build_single_entry_runner_envelope,RunnerGpuIndexBinding
 from backend.scheduler.services.dispatch_reconcile import run_due_dispatch_reconciles,API
 from backend.services.reliable_logs import ReliableOutputScope
@@ -28,7 +28,9 @@ pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.postgresql]
 
 def _prepare(kind='docker',gpu=False,*,node='node-1'):
     project,exp,job=_facts('queued');job.runner_kind=kind;job.runner_exec_handle='';job.assigned_node_uuids_json=[]
-    job.save(update_fields=['runner_kind','runner_exec_handle','assigned_node_uuids_json'])
+    if gpu:
+        job.gpu_request_json={'kind':'gpu','count':1,'vendor':'nvidia','min_memory_gb':0}
+    job.save(update_fields=['runner_kind','runner_exec_handle','assigned_node_uuids_json','gpu_request_json'])
     if gpu:
         F.get_model('GpuDevice').objects.create(node_uuid=node,accelerator_id='gpu-0',vendor='nvidia',model='P4',total_memory_bytes=8*1024**3)
     data=_client();repo=SchedulerDataRepository(data);q=repo.enqueue_queue_entry(job_id=str(job.id),priority=0)
@@ -106,6 +108,104 @@ def test_real_pg_unknown_cas_blocks_commit():
     result=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=core,deliver_runner=runner,durable_dispatch=True)
     assert result.counts.core_commit_retryable==1
     job.refresh_from_db();assert job.state=='allocating' and repo.get_queue_entry_by_job(str(job.id)).state=='allocating'
+
+
+@pytest.mark.parametrize("kind", ["docker", "venv"])
+def test_real_pg_trusted_advance_between_rebase_and_commit_retries_only_core(kind):
+    data,repo,job,batch,build,core=_prepare(kind)
+    launches=[];commit_versions=[]
+    def runner(_plugin,api,_ref,payload):
+        launches.append(api)
+        return _runner(job,kind,payload)
+    def racing_core(api,payload):
+        if api=='training.job.dispatch.commit.v3':
+            commit_versions.append(payload['expected_job_version'])
+            if len(commit_versions) <= 2:
+                # A genuine Runner ingress CAS lands after Scheduler's rebase.
+                with data.transaction() as tx:
+                    touch_job(tx,str(job.id),str(job.project_id),dispatch_source='tracking-run')
+        return core(api,payload)
+    result=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=racing_core,
+        deliver_runner=runner,durable_dispatch=True)
+    assert result.counts.acknowledged==1,result.items
+    assert launches==['training.runner.dispatch.v3']
+    assert len(commit_versions)==3 and commit_versions==list(range(commit_versions[0],commit_versions[0]+3))
+    job.refresh_from_db()
+    assert job.state=='dispatching' and repo.get_queue_entry_by_job(str(job.id)).state=='dispatched'
+    p=ledger._payload(ledger._lookup(data,job.runner_exec_handle))
+    assert p['phase']=='done' and p['last_job_version']+1==job.version
+    assert F.get_model('TrainingJobAttempt').objects.filter(job_id=job.id,runner_exec_handle=job.runner_exec_handle).count()==1
+
+
+def test_real_pg_venv_exhausted_commit_race_is_due_and_reconciles_without_relaunch():
+    data,repo,job,batch,build,core=_prepare('venv')
+    launches=[];commit_versions=[]
+    def runner(_plugin,api,_ref,payload):
+        launches.append(api)
+        receipt=_runner(job,'venv',payload)
+        F.get_model('TrainingJobAttempt').objects.filter(job_id=job.id,runner_exec_handle=receipt['exec_handle_id']).update(
+            runner_resource_id=receipt['resource_id'],state='running')
+        return receipt
+    def racing_core(api,payload):
+        if api=='training.job.dispatch.commit.v3':
+            commit_versions.append(payload['expected_job_version'])
+            with data.transaction() as tx:
+                touch_job(tx,str(job.id),str(job.project_id),dispatch_source='tracking-run')
+        return core(api,payload)
+    result=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=racing_core,
+        deliver_runner=runner,durable_dispatch=True)
+    assert result.counts.core_commit_retryable==1
+    assert len(commit_versions)==3 and launches==['training.runner.dispatch.v3']
+    job.refresh_from_db(); handle=job.runner_exec_handle
+    row=ledger._lookup(data,handle)
+    assert ledger._payload(row)['phase']=='issued' and ledger.parse_datetime_value(row.fields['publish_claimed_at']) <= timezone.now()
+    assert job.state=='allocating'
+    probes=[]
+    class Plugin:
+        ctx=SimpleNamespace(data=data)
+        def host_issue_invocation_delegation(self,**kwargs):
+            assert kwargs['api_name']==API
+            return SimpleNamespace(reference='fresh-exact-reconcile')
+    class Adapter:
+        def build_envelope(self,intent):return build(intent)
+        def deliver_core(self,api,payload):return core(api,payload)
+        def deliver_runner(self,plugin,api,ref,payload):
+            assert api==API and ref=='fresh-exact-reconcile'
+            probes.append(payload['dispatch_id'])
+            return _receipt(payload,'venv')
+    # No artificial due-time change: the same ledger is already eligible.
+    assert run_due_dispatch_reconciles(Plugin(),Adapter(),repo)==1
+    assert launches==['training.runner.dispatch.v3'] and probes==[handle[9:]]
+    job.refresh_from_db()
+    assert job.state=='running' and repo.get_queue_entry_by_job(str(job.id)).state=='dispatched'
+    assert ledger._payload(ledger._lookup(data,handle))['phase']=='done'
+    assert F.get_model('TrainingJobAttempt').objects.filter(job_id=job.id,runner_exec_handle=handle).count()==1
+    assert run_due_dispatch_reconciles(Plugin(),Adapter(),repo)==0
+
+
+def test_real_pg_expedite_does_not_steal_claim_or_touch_stale_dispatch():
+    data,repo,job,batch,build,core=_prepare('venv')
+    result=deliver_prepared_single_entries(batch,repo,build_envelope=build,deliver_core=core,
+        deliver_runner=lambda _a,_b,_c,p:_runner(job,'venv',p,lose=True),durable_dispatch=True)
+    assert result.counts.uncertain==1
+    job.refresh_from_db();handle=job.runner_exec_handle
+    model=F.get_model('JobOutboxEvent')
+    event=model.objects.get(aggregate_id=job.id,event_type=ledger.EVENT)
+    future=timezone.now()+timedelta(minutes=5)
+    model.objects.filter(pk=event.pk).update(publish_claim_token='dispatch-reconcile:active',publish_claimed_at=future)
+    repo.expedite_dispatch_reconcile(handle)
+    event.refresh_from_db()
+    assert event.publish_claim_token=='dispatch-reconcile:active' and event.publish_claimed_at==future
+    model.objects.filter(pk=event.pk).update(publish_claim_token='')
+    F.get_model('TrainingJob').objects.filter(pk=job.id).update(runner_exec_handle='dispatch-'+'b'*64)
+    repo.expedite_dispatch_reconcile(handle)
+    event.refresh_from_db()
+    assert event.publish_claimed_at==future
+    F.get_model('TrainingJob').objects.filter(pk=job.id).update(runner_exec_handle=handle)
+    repo.expedite_dispatch_reconcile(handle)
+    event.refresh_from_db()
+    assert event.publish_claimed_at<=timezone.now() and event.publish_claim_token==''
+    assert ledger._payload(ledger._lookup(data,handle))['phase']=='issued'
 
 
 @pytest.mark.parametrize("kind", ["docker", "venv"])
@@ -262,3 +362,62 @@ def test_real_pg_commit_lost_ack_then_fast_terminal_retires_exact_cleaned_attemp
     job.refresh_from_db();assert job.state=='completed' and repo.get_queue_entry_by_job(str(job.id)).state=='done'
     assert ledger._payload(ledger._lookup(data,handle))['phase']=='done'
     assert run_due_dispatch_reconciles(Plugin(),Adapter(),repo)==0
+
+
+@pytest.mark.parametrize("gpu,blocker", [(False, "none"), (True, "none"),
+                                        (False, "identity"), (False, "historical"),
+                                        (False, "cancel")])
+def test_real_pg_preissue_witness_allows_only_unissued_requeue(gpu, blocker):
+    from dataclasses import replace
+    from backend.services.job_query import update_state
+    from backend.repositories.cancellation_fence import _PREPARED_EVENT
+
+    data, repo, job, batch, build, core = _prepare("venv", gpu)
+    initial = batch.outcomes[0].intent
+    old_envelope = build(initial)
+    original = _core_request(intent=initial, envelope=old_envelope)
+    core("training.job.dispatch.ensure.v3", original)
+    job.refresh_from_db()
+    old_handle = job.runner_exec_handle
+    assert old_handle == "dispatch-" + old_envelope.dispatch_id
+    assert F.get_model("JobOutboxEvent").objects.filter(
+        aggregate_id=job.id, event_type=_PREPARED_EVENT, published=True,
+    ).count() == 1
+
+    if blocker == "identity":
+        repo.record_venv_dispatch_identity(entry_id=initial.entry_id, job_id=initial.job_id,
+            project_id=initial.project_id, dispatch_id=old_envelope.dispatch_id,
+            node_uuid=initial.node_uuid, queue_entry_version=initial.entry_version)
+    elif blocker == "historical":
+        F.get_model("JobOutboxEvent").objects.filter(aggregate_id=job.id, event_type=_PREPARED_EVENT).delete()
+    elif blocker == "cancel":
+        repo.cancel_queue_entry(job_id=str(job.id))
+
+    # Simulate a legacy queue update between the prepared transaction and RPC.
+    F.get_model("QueueEntry").objects.filter(pk=initial.entry_id).update(version=initial.entry_version + 1)
+    replay = replace(initial, entry_version=initial.entry_version + 1)
+    new_envelope = build(replay)
+    assert new_envelope.dispatch_id != old_envelope.dispatch_id
+    resets = []
+
+    def reset(transaction):
+        resets.append(True)
+        update_state(caller_plugin_id="training-scheduler", job_id=str(job.id),
+            new_state="queued", runner_exec_handle="", runner_kind="",
+            assigned_node_uuids=(), assigned_gpu_alloc_ids=(),
+            version_expected=initial.job_version + 1, transaction=transaction)
+
+    repaired = repo.recover_venv_preissue_dispatch(intent=replay,
+        dispatch_id=new_envelope.dispatch_id, sync_job=reset)
+    job.refresh_from_db()
+    queue = repo.get_queue_entry_by_job(str(job.id))
+    if blocker == "none":
+        assert repaired and resets == [True]
+        assert job.state == "queued" and job.runner_exec_handle == "" and queue.state == "waiting"
+        assert not job.assigned_node_uuids_json and not job.assigned_gpu_alloc_ids_json
+        assert all(item.state == "released" for item in repo.list_job_gpu_allocations(str(job.id)))
+        assert repo.recover_venv_preissue_dispatch(intent=replay, dispatch_id=new_envelope.dispatch_id, sync_job=reset) is False
+        assert resets == [True] and ledger._lookup(data, old_handle) is None
+    else:
+        assert repaired is False and resets == []
+        assert job.state == "allocating" and job.runner_exec_handle == old_handle and queue.state == "allocating"

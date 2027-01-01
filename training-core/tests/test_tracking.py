@@ -688,3 +688,197 @@ def test_list_runs_bounded_single_page_raises_beyond_limit():
     # limit 覆盖总数时正常返回全部
     rows = tracking.list_runs(actor, str(project.id), limit=100)
     assert len(rows) == 25
+
+
+@pytest.mark.django_db(transaction=True)
+def test_tracking_unknown_size_defaults_to_supported_single_object_bound(monkeypatch):
+    """缺省大小和越界大小分别按真实宿主上限签发和拒绝。"""
+    from backend.services import artifacts
+    from backend.services.storage_limits import MAX_SIGNED_SINGLE_OBJECT_BYTES
+    project, exp, job = _submitted_job(719)
+    tracking = _tracking_service()
+    started = tracking.start_run(F.actor(719), str(project.id), str(exp.id),
+        job_id=str(job.id), issue_token=True)
+    token = str(started["tracking_token"]["token"])
+    calls = []
+
+    class Storage:
+        def presigned_put(self, key, *, expires_seconds, content_type, max_size_bytes):
+            calls.append(max_size_bytes)
+            return {"url": "https://s3.test/test-object", "headers": {"Content-Type": content_type},
+                    "expires_at": expires_seconds, "max_size_bytes": max_size_bytes, "content_type": content_type}
+
+    monkeypatch.setattr(artifacts, "_artifact_storage", lambda: Storage())
+    with pytest.raises(_exceptions().ValidationError):
+        tracking.prepare_artifact_upload_with_token(token, file_name="model.pt",
+            size_bytes=MAX_SIGNED_SINGLE_OBJECT_BYTES + 1)
+    assert calls == []
+    tracking.prepare_artifact_upload_with_token(token, file_name="model.pt")
+    assert calls == [MAX_SIGNED_SINGLE_OBJECT_BYTES]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_runner_execution_register_reuses_exact_attempt_not_latest_anonymous():
+    """同一个 handle 的登记不得覆盖另一个未绑定的执行尝试。"""
+    _project, _exp, job = _submitted_job(781)
+    tracking = _tracking_service()
+    handle = 'dispatch-' + 'a' * 64
+    exact = tracking.ensure_attempt_for_job(
+        F.actor(781), str(job.id), runner_exec_handle=handle,
+        runner_kind='venv', assigned_node_uuids=('node-a',), state='running',
+    )
+    anonymous = tracking.ensure_attempt_for_job(
+        F.actor(781), str(job.id), runner_kind='venv', state='running',
+    )
+    from backend.services.job_query import update_state
+    update_state(
+        caller_plugin_id='training-scheduler', job_id=str(job.id), new_state='allocating',
+        runner_exec_handle=handle, runner_kind='venv', assigned_node_uuids=('node-a',),
+    )
+    with F.sdk_call_context(caller_plugin_id='training-runner-venv',
+                            callable_name='training.runner.execution.register'):
+        result = tracking.api_register_runner_execution(
+            job_id=str(job.id), exec_handle_id=handle, resource_id='pid:123',
+            node_uuid='node-a', runner_kind='venv',
+        )
+    attempts = F.get_model('TrainingJobAttempt')
+    assert result['id'] == exact['id']
+    assert attempts.objects.filter(job_id=job.id, runner_exec_handle=handle).count() == 1
+    assert attempts.objects.get(pk=anonymous['id']).runner_exec_handle == ''
+    assert attempts.objects.get(pk=exact['id']).runner_resource_id == 'pid:123'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_scheduler_attempt_update_rejects_explicit_mismatched_handle():
+    """显式尝试标识不得与其他执行句柄冲突。"""
+    _project, _exp, job = _submitted_job(782)
+    tracking = _tracking_service()
+    first = tracking.ensure_attempt_for_job(
+        F.actor(782), str(job.id), runner_exec_handle='legacy-a', runner_kind='docker',
+    )
+    second = tracking.ensure_attempt_for_job(
+        F.actor(782), str(job.id), runner_exec_handle='legacy-b', runner_kind='docker',
+    )
+    with F.sdk_call_context(caller_plugin_id='training-scheduler',
+                            callable_name='training.tracking.update_attempt'):
+        with pytest.raises(_exceptions().Conflict):
+            tracking.api_update_attempt_lifecycle(
+                str(job.id), attempt_id=first['id'], state='failed',
+                runner_exec_handle='legacy-b', runner_kind='docker',
+            )
+    attempts = F.get_model('TrainingJobAttempt')
+    assert attempts.objects.get(pk=first['id']).runner_exec_handle == 'legacy-a'
+    assert attempts.objects.get(pk=second['id']).runner_exec_handle == 'legacy-b'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_formal_tracking_attempt_without_generation_proof_is_rejected():
+    """任务当前绑定不等于不可变派发世代证明，不可用它认领匿名行。"""
+    project, _exp, job = _submitted_job(783)
+    tracking = _tracking_service()
+    handle = 'dispatch-' + 'b' * 64
+    from backend.services.job_query import update_state
+    update_state(
+        caller_plugin_id='training-scheduler', job_id=str(job.id), new_state='allocating',
+        runner_exec_handle=handle, runner_kind='docker', assigned_node_uuids=('node-a',),
+    )
+    with F.sdk_call_context(caller_plugin_id='training-runner-docker',
+                            callable_name='training.tracking.start_run_for_job'):
+        with pytest.raises(_exceptions().Conflict):
+            tracking.api_start_run_for_job(
+                str(job.id), runner_exec_handle=handle, runner_kind='docker',
+                project_id=str(project.id), node_uuid='node-a', attempt_generation=8,
+                issue_token=False,
+            )
+    assert not F.get_model('TrainingJobAttempt').objects.filter(job_id=job.id).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_runner_registration_revalidates_job_after_transaction_touch(monkeypatch):
+    """登记必须在写事务内重读任务，拒绝读写间改变的执行代次。"""
+    _project, _exp, job = _submitted_job(784)
+    tracking = _tracking_service()
+    handle = 'dispatch-' + 'd' * 64
+    exact = tracking.ensure_attempt_for_job(
+        F.actor(784), str(job.id), runner_exec_handle=handle,
+        runner_kind='docker', assigned_node_uuids=('node-a',),
+    )
+    from backend.services.job_query import update_state
+    from backend.services import job_deletion
+    update_state(
+        caller_plugin_id='training-scheduler', job_id=str(job.id), new_state='allocating',
+        runner_exec_handle=handle, runner_kind='docker', assigned_node_uuids=('node-a',),
+    )
+    original = job_deletion.touch_job
+    def replace_binding(data, *args, **kwargs):
+        original(data, *args, **kwargs)
+        F.get_model('TrainingJob').objects.filter(pk=job.id).update(
+            runner_exec_handle='dispatch-' + 'e' * 64,
+        )
+    monkeypatch.setattr(job_deletion, 'touch_job', replace_binding)
+    with F.sdk_call_context(caller_plugin_id='training-runner-docker',
+                            callable_name='training.runner.execution.register'):
+        with pytest.raises(_exceptions().Conflict):
+            tracking.api_register_runner_execution(
+                job_id=str(job.id), exec_handle_id=handle, resource_id='container-784',
+                node_uuid='node-a', runner_kind='docker',
+            )
+    attempt = F.get_model('TrainingJobAttempt').objects.get(pk=exact['id'])
+    assert attempt.runner_exec_handle == handle and attempt.runner_resource_id == ''
+    job.refresh_from_db()
+    assert job.runner_exec_handle == handle
+
+
+
+def test_tracking_mirror_is_bounded_and_keeps_original_sample_identity(monkeypatch):
+    tracking = _tracking_service()
+    plugin = F.DeclaredWorkerPlugin()
+    plugin.ctx = SimpleNamespace(telemetry=SimpleNamespace(enqueue_metrics=plugin.enqueue_historical_metrics))
+    monkeypatch.setattr(tracking, '_get_plugin', lambda: plugin)
+    run = SimpleNamespace(id='run-1', project_id='project-1')
+    rows = tuple({
+        'name': 'loss', 'step': i, 'value': '0.25', 'source': 'sdk', 'rank': 2,
+        'timestamp_ms': 1700000000000 + i,
+    } for i in range(513))
+    tracking._enqueue_raw_metric_stream(run, batch_id='batch', rows=rows)
+    assert [len(samples) for _, samples, _ in plugin.enqueued_history] == [256, 256, 1]
+    assert plugin.enqueued_tasks == []
+    points = [sample for _, samples, _ in plugin.enqueued_history for sample in samples]
+    assert [sample.sequence for sample in points] == list(range(513))
+    assert [sample.timestamp_ms for sample in points] == [1700000000000 + i for i in range(513)]
+    assert all((sample.entity_id, sample.metric_name, sample.partition, sample.numeric_value, sample.source)
+               == ('run-1', 'loss', 2, 0.25, 'sdk') for sample in points)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize('token_ingestion', [False, True])
+def test_tracking_history_failure_preserves_primary_rows_idempotency_and_sse(monkeypatch, _declared_submission_plugin, token_ingestion):
+    tracking = _tracking_service()
+    project, exp, job = _submitted_job(801 + int(token_ingestion))
+    actor = F.actor(801 + int(token_ingestion))
+    started = tracking.start_run(actor, str(project.id), str(exp.id), job_id=str(job.id), issue_token=True)
+    plugin = _declared_submission_plugin
+    monkeypatch.setattr(tracking, '_get_plugin', lambda: plugin)
+    from backend.services import job_telemetry_stream, view_realtime_stream
+    events = []
+    attempts = []
+    def fail(stream, samples, *, project_id):
+        assert F.get_model('TrackingMetricSample').objects.filter(run_id=started['id']).count() == 1
+        assert F.get_model('TrackingMetricAgg').objects.filter(run_id=started['id']).count() == 1
+        attempts.append((stream, samples, project_id))
+        raise ConnectionError('historical mirror unavailable')
+    monkeypatch.setattr(plugin.ctx.telemetry, 'enqueue_metrics', fail)
+    monkeypatch.setattr(job_telemetry_stream, 'publish_job_telemetry_update', lambda *a, **kw: events.append(('job', kw['kind'])))
+    monkeypatch.setattr(view_realtime_stream, 'publish_experiment_update', lambda *a, **kw: events.append(('experiment', kw['kind'])))
+    kwargs = {'batch_id':'isolated-history-failure', 'metrics':[{'name':'loss', 'value':'0.25', 'step':1}]}
+    def submit():
+        if token_ingestion:
+            return tracking.ingest_batch_with_token(started['tracking_token']['token'], **kwargs)
+        return tracking.flush_run(actor, str(started['id']), **kwargs)
+    first = submit()
+    replay = submit()
+    assert first['metrics_created'] == 1
+    assert replay['idempotency_replay'] is True
+    assert len(attempts) == 1
+    assert events == [('job','run_metric'), ('experiment','runs')]
+    assert not any(task[1] == 'training_core.tracking_metrics.write' for task in plugin.enqueued_tasks)

@@ -342,3 +342,15 @@ class TestProposeHpoTrials:
         })
         assert result['search_space_name'] == 'default'
         assert len(result['trials']) == 3
+
+
+def test_hpo_proposals_preserve_explicit_zero_estimate_and_budget():
+    space = {"params": {"x": {"type": "int", "low": 1, "high": 2}}}
+    zero = propose_hpo_trials({"search_space": space, "num_trials": 2,
+                               "max_total_gpu_hours": 0, "estimated_gpu_hours_per_trial": 0})
+    assert zero["estimated_total_gpu_hours"] == 0
+    assert zero["budget_ok"] is True
+    paid = propose_hpo_trials({"search_space": space, "num_trials": 2,
+                               "max_total_gpu_hours": 0, "estimated_gpu_hours_per_trial": 1})
+    assert paid["estimated_total_gpu_hours"] == 2
+    assert paid["budget_ok"] is False

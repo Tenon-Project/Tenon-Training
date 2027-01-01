@@ -122,8 +122,6 @@ def get_admin_telemetry_stream_ticket(request: HttpRequest) -> JsonResponse:
         if set(request.GET):
             raise WorkspaceValidationError("admin telemetry ticket query fields are invalid")
         H.parse_body(request, allowed=set(), required=set())
-        projects = tuple(H.list_visible_projects(actor))
-        H.access_service().require_admin_access(actor, projects=projects)
         from ..services.telemetry_stream import issue_admin_telemetry_stream_ticket
 
         return H.success(issue_admin_telemetry_stream_ticket(actor))

@@ -47,6 +47,36 @@ describe('任务日志尾部窗口', () => {
     buffer.append('1m错误\u001b[0m\n\u001b]8;;https://example.test\u0007链接\u001b]8;;\u0007\n<img>\n', 1)
     expect(buffer.snapshot().lines).toEqual(['错误', '链接', '<img>'])
   })
+  it('跨分片退格按可见字素回退并覆盖，不修改另一输出流', () => {
+    const buffer = new JobLogBuffer()
+    buffer.append('A😀中', 0, 'stdout')
+    buffer.append('\b\b', 1, 'stdout')
+    buffer.append('E\n', 2, 'stderr')
+    buffer.append('B\n', 3, 'stdout')
+    expect(buffer.snapshot().lines).toEqual(['E', 'AB中'])
+    buffer.reset()
+    buffer.append('a👩‍💻', 0)
+    buffer.append('\b', 1)
+    expect(buffer.snapshot().lines).toEqual(['a👩‍💻'])
+    buffer.append('新\n', 2)
+    expect(buffer.snapshot().lines).toEqual(['a新'])
+  })
+  it('execution switches flush partial lines and never attribute old text to another attempt', () => {
+    const buffer = new JobLogBuffer()
+    buffer.append('unknown', 0, 'stdout')
+    buffer.append('first', 1, 'stdout', false, 'exec-a')
+    buffer.append('\x1b[3', 2, 'stdout', false, 'exec-a')
+    buffer.append('fresh\n', 3, 'stdout', false, 'exec-b')
+    const records = buffer.snapshotWithSource().records
+    expect(records.map(row=>[row.text,row.executionId])).toEqual([
+      ['unknown',undefined],['first','exec-a'],['fresh','exec-b'],
+    ])
+    buffer.reset()
+    buffer.append('duplicate\n', 0)
+    expect(buffer.append('duplicate\n', 0, 'stdout', false, 'exec-a')).toBe(true)
+    expect(buffer.snapshotWithSource().records[0]?.executionId).toBe('exec-a')
+    expect(buffer.append('duplicate\n', 0, 'stdout', false, 'exec-b')).toBe(false)
+  })
   it('按偏移排序去重，正确拼接跨分片正文和CRLF', () => {
     const buffer = new JobLogBuffer()
     buffer.append('second\r', 6)

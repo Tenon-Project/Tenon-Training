@@ -6,6 +6,7 @@ from ...resource_pool_bindings import scoped_pool_slugs
 
 from collections.abc import Callable, Mapping
 
+from src.plugin_sdk.errors import PluginConflictError, PluginUnavailableError, PluginRateLimitError
 from src.plugin_sdk.workload import (
     JobSpecForRunner,
 )
@@ -13,7 +14,7 @@ from src.plugin_sdk.workload import (
 from ..compute_policy import apply_compute_limits, resolve_compute
 from ...cpu_identity import legacy_cpu_architecture, normalize_cpu_architecture
 from ..compute_resources import ComputeCapacityUnavailable, ComputePlacement, ComputeResources
-from ..repositories import SchedulerDataRepository
+from ..repositories import SchedulerDataRepository, GpuAllocationSelection
 from .fair_share_v3 import JobFairShareIdentity
 from .scheduler_ordering_v3 import CandidateFairShareIdentity
 from .scheduler_runner_envelope_v3 import (
@@ -23,6 +24,7 @@ from .scheduler_runner_envelope_v3 import (
 from .scheduler_tick_v3 import (
     AuthoritativeSingleNodeJob,
     RetryableDispatchResolutionError,
+    GpuIndexPendingError,
     RunnerSelection,
     SingleEntryDispatchIntent,
 )
@@ -84,6 +86,7 @@ class SchedulerHostAdapterV3:
 
     __slots__ = (
         "_plugin", "_repository", "_call_training_core", "_jobs", "_identity_jobs", "_gpu_indices_by_node",
+        "_gpu_snapshot_indices_by_node", "_gpu_collect_requested",
     )
 
     def __init__(
@@ -104,6 +107,8 @@ class SchedulerHostAdapterV3:
         self._jobs: dict[str, dict[str, object]] = {}
         self._identity_jobs: dict[str, dict[str, object]] = {}
         self._gpu_indices_by_node: dict[str, dict[str, int]] = {}
+        self._gpu_snapshot_indices_by_node: dict[str, dict[str, int]] = {}
+        self._gpu_collect_requested: set[str] = set()
 
     def _job_payload(self, job_id: str, *, include_dataset_refs: bool = True) -> dict[str, object] | None:
         """拉取任务 payload 并按周期缓存；代码镜像未就绪时返回 None。"""
@@ -223,6 +228,9 @@ class SchedulerHostAdapterV3:
         if slugs:
             scope = project_pool_scope(self._repository, slugs)
             pool_nodes = scope.nodes
+            if not pool_nodes:
+                from .scheduler_preparation_v3 import JobNotDispatchableError
+                raise JobNotDispatchableError("项目绑定的资源池已失效、停用或没有可用成员")
             online_nodes = tuple(node for node in online_nodes if node_key(node) in pool_nodes)
             if not online_nodes:
                 from .scheduler_preparation_v3 import JobNotDispatchableError
@@ -263,11 +271,11 @@ class SchedulerHostAdapterV3:
         if "compute" not in constraint:
             return None
         compute = constraint["compute"]
-        if type(compute) is not dict or set(compute) - {"cpu_cores", "memory_gib", "cpu_model", "cpu_architecture"}:
+        if type(compute) is not dict or set(compute) - {"cpu_cores", "memory_gib", "cpu_model", "cpu_architecture", "storage_gib", "storage_gb"}:
             raise TypeError("compute 资源规格无效")
         model = _text(compute.get("cpu_model", ""), field_name="cpu_model", maximum=256, allow_empty=True)
         arch = normalize_cpu_architecture(_text(compute.get("cpu_architecture", ""), field_name="cpu_architecture", maximum=64, allow_empty=True))
-        if "cpu_cores" not in compute and "memory_gib" not in compute and (model or arch):
+        if "cpu_cores" not in compute and "memory_gib" not in compute and (model or arch or "storage_gib" in compute or "storage_gb" in compute):
             return None, model, arch
         return (
             ComputeResources(
@@ -370,7 +378,7 @@ class SchedulerHostAdapterV3:
                 request = next(iter(values))
             else:
                 pool = payload.get("compute_pool_limits")
-                if type(pool) is not dict or set(pool) != {"cpu_cores_limit", "memory_gib_limit", "cpu_model"}:
+                if type(pool) is not dict or set(pool) - {"storage_gib_limit"} != {"cpu_cores_limit", "memory_gib_limit", "cpu_model"}:
                     raise ComputeCapacityUnavailable("项目资源池计算规格不可用")
                 pool_model = str(pool["cpu_model"] or "")
                 pool_arch = legacy_cpu_architecture(pool_model)
@@ -378,10 +386,14 @@ class SchedulerHostAdapterV3:
                     if arch and arch != pool_arch:
                         raise ComputeCapacityUnavailable("CPU 架构不符合用户资源池限制")
                     arch, pool_model = pool_arch, ""
+                constraints = payload.get("node_constraint_json", payload.get("node_constraint", {}))
+                spec = {**constraints, **constraints.get("compute", {})}
                 request, model = resolve_compute(
                     env_spec or self._env_spec(payload), explicit, model,
                     cpu_limit=pool["cpu_cores_limit"], memory_gib_limit=pool["memory_gib_limit"],
                     cpu_model_limit=pool_model,
+                    storage_gib=spec.get("storage_gib", spec.get("storage_gb", 20)),
+                    storage_gib_limit=pool.get("storage_gib_limit"),
                 )
         except ComputeCapacityUnavailable as exc:
             from .scheduler_preparation_v3 import JobNotDispatchableError
@@ -390,12 +402,16 @@ class SchedulerHostAdapterV3:
         online = self._filter_venv_compatible_nodes(online, catalog, env_spec)
         self._require_constrained_online(constrained, online)
         limits = tuple(
-            (node_id, ComputeResources(catalog[node_id].cpu_count, catalog[node_id].memory_bytes))
+            (node_id, ComputeResources(catalog[node_id].cpu_count, catalog[node_id].memory_bytes,
+                                       catalog[node_id].storage_total_bytes, catalog[node_id].storage_free_bytes))
             for node_id in online
             if (not model or catalog[node_id].cpu_model.casefold() == model.casefold())
             and (not arch or self._normalize_arch(catalog[node_id].architecture) == arch)
             and (not constrained or node_id in constrained)
         )
+        if limits and request.storage_bytes and not reserved and not any(cap.storage_bytes and cap.storage_free_bytes for _, cap in limits):
+            from .scheduler_preparation_v3 import JobNotDispatchableError
+            raise JobNotDispatchableError("节点未上报可用存储空间或磁盘已满")
         if not limits:
             # compute 型号/节点约束过滤后没有可放置节点：这是「暂时无容量」而不是
             # 数据非法。必须在这里给出可恢复的跳过语义，否则空 tuple 会一路传到
@@ -552,22 +568,66 @@ class SchedulerHostAdapterV3:
             raise ValueError("whole GPU accelerator_id 不能映射为 GPU index")
         return _exact_int(int(suffix), field_name="gpu index", minimum=0, maximum=65_535)
 
-    def _physical_gpu_index(self, node_uuid: str, accelerator_id: str) -> int:
-        """解析物理 GPU index：整卡直接映射，MIG 切片查节点遥测缓存。"""
+    def _physical_gpu_index(
+        self, node_uuid: str, accelerator_id: str, *, vendor: str = "", mig_slice: bool = False,
+    ) -> int:
+        """解析物理索引，整卡 NVIDIA UUID 使用可信实时快照，不依赖历史时序数据库。"""
         try:
             return self._gpu_index(accelerator_id)
         except ValueError:
             pass
+        from .inventory_live_v3 import is_nvidia_gpu_uuid
+
+        if vendor.casefold() == "nvidia" and not mig_slice and is_nvidia_gpu_uuid(accelerator_id):
+            if node_uuid not in self._gpu_snapshot_indices_by_node:
+                try:
+                    snapshot = self._plugin.ctx.nodes.get_inventory_gpu_indices(node_id=node_uuid)
+                except (PluginUnavailableError, PluginRateLimitError):
+                    snapshot = None
+                if snapshot is not None and snapshot.node_id != node_uuid:
+                    raise ValueError("宿主 GPU 快照节点不匹配")
+                indices = {}
+                for item in snapshot.devices if snapshot is not None else ():
+                    if (not is_nvidia_gpu_uuid(item.accelerator_id) or type(item.index) is not int
+                            or not 0 <= item.index <= 65_535 or item.accelerator_id in indices
+                            or item.index in indices.values()):
+                        raise ValueError("宿主 GPU 快照索引无效或冲突")
+                    indices[item.accelerator_id] = item.index
+                self._gpu_snapshot_indices_by_node[node_uuid] = indices
+            probed = self._gpu_snapshot_indices_by_node[node_uuid]
+            if accelerator_id in probed:
+                return probed[accelerator_id]
+            # 无可信索引时仅投递后台受控采集，普通调度周期不等待节点RPC。
+            if node_uuid not in self._gpu_collect_requested:
+                self._gpu_collect_requested.add(node_uuid)
+                try:
+                    result = self._plugin.ctx.nodes.collect_inventory_gpu_indices(node_id=node_uuid)
+                    if result.node_id != node_uuid:
+                        raise ValueError("宿主 GPU 采集节点不匹配")
+                except (PluginConflictError, PluginUnavailableError, PluginRateLimitError):
+                    pass
+            raise GpuIndexPendingError("等待节点可信 GPU 索引采集")
         if node_uuid not in self._gpu_indices_by_node:
             from .. import _query_node_accelerator_telemetry
             from .inventory_live_v3 import telemetry_rows_to_gpu_indices
 
             rows = _query_node_accelerator_telemetry(self._plugin, node_uuid)
             self._gpu_indices_by_node[node_uuid] = telemetry_rows_to_gpu_indices(rows)
-        try:
-            return self._gpu_indices_by_node[node_uuid][accelerator_id]
-        except KeyError as exc:
-            raise ValueError("whole GPU accelerator_id 缺少可信物理 GPU index") from exc
+        indices = self._gpu_indices_by_node[node_uuid]
+        if accelerator_id in indices:
+            return indices[accelerator_id]
+        raise ValueError("whole GPU accelerator_id 缺少可信物理 GPU index")
+
+    def verify_gpu_selection(self, node_uuid: str, selections: tuple[GpuAllocationSelection, ...]) -> None:
+        """在领取队列和预留GPU前完成可信物理索引校验。"""
+        from .inventory_live_v3 import is_nvidia_gpu_uuid
+        for selection in selections:
+            device = self._repository.get_gpu_device(selection.gpu_device_id)
+            if device is None or device.node_uuid != node_uuid or device.version != selection.expected_device_version:
+                raise GpuIndexPendingError("等待 GPU 设备库存更新")
+            if (device.vendor.casefold() == "nvidia" and not (selection.mig_slice_id or device.mig_parent_id or device.mig_enabled)
+                    and is_nvidia_gpu_uuid(device.accelerator_id)):
+                self._physical_gpu_index(node_uuid, device.accelerator_id, vendor=device.vendor)
 
     def build_envelope(self, intent: SingleEntryDispatchIntent):
         """为单条派发意图构建 Runner 信封：校验 payload 并组装 JobSpec 与 GPU 绑定。"""
@@ -657,7 +717,10 @@ class SchedulerHostAdapterV3:
                 allocation.gpu_device_id,
                 allocation.mig_slice_id,
                 intent.node_uuid,
-                self._physical_gpu_index(device.node_uuid, device.accelerator_id),
+                self._physical_gpu_index(
+                    device.node_uuid, device.accelerator_id, vendor=device.vendor,
+                    mig_slice=bool(allocation.mig_slice_id or device.mig_parent_id or device.mig_enabled),
+                ),
             ))
         return build_single_entry_runner_envelope(
             intent,

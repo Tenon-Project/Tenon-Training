@@ -58,6 +58,9 @@ def _project_dto_to_response(dto, *, actor=None, identities: dict[int, dict[str,
         'default_resource_pool_name': dto.default_resource_pool_name,
         'default_resource_pool': default_resource_pool,
         'default_resource_pools': default_resource_pools,
+        'resource_pool_slugs': list(dto.resource_pool_slugs),
+        'resource_pools': [{'slug': pool.slug, 'name': pool.name, 'cpu_architecture': pool.cpu_architecture,
+                            'has_gpu_members': pool.has_gpu_members} for pool in dto.resource_pool_bindings],
         'created_by_id': dto.created_by_id,
         'created_by': created_by,
         'created_at': dto.created_at.isoformat() if dto.created_at else None,
@@ -227,6 +230,32 @@ def update_resource_pool(request: HttpRequest, project_id) -> JsonResponse:
             str(project_id),
             resource_pool_slug=slug,
         )
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='settings', list_kind='project')
+        return H.json_response(_project_dto_to_response(dto, actor=actor))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def patch_project_pools(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(request, allowed={'resource_pool_slugs', 'default_resource_pool_slug', 'expected_resource_pool_slugs'})
+        if ('resource_pool_slugs' in body) == ('default_resource_pool_slug' in body):
+            raise ValidationError('请选择一种资源池配置方式')
+        current = project_service.get_project_for_user(actor, str(project_id))
+        if 'resource_pool_slugs' in body:
+            target = body['resource_pool_slugs']
+        else:
+            if len(current.resource_pool_slugs) > 1:
+                raise ValidationError('请使用多选资源池配置')
+            slug = body['default_resource_pool_slug']
+            target = [] if slug in ('', None) else [slug]
+        expected = body.get('expected_resource_pool_slugs', list(current.resource_pool_slugs))
+        if type(target) is not list or type(expected) is not list:
+            raise ValidationError('资源池必须使用数组')
+        dto = project_service.update_project_resource_settings(
+            actor, str(project_id), resource_pool_slugs=target, expected_resource_pool_slugs=expected)
         from ..services.view_realtime_stream import publish_project_update
         publish_project_update(str(project_id), kind='settings', list_kind='project')
         return H.json_response(_project_dto_to_response(dto, actor=actor))

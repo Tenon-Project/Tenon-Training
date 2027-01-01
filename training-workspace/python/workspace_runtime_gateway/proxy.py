@@ -495,7 +495,9 @@ class GatewayProxy:
             parsed_origin.scheme not in {"https", "http"}
             or (parsed_origin.scheme == "http" and not is_local_http)
             or not parsed_origin.hostname
-            or parsed_origin.port not in {None, 80, 443, 18443}
+            or (parsed_origin.port not in {None, 80, 443, 18443}
+                and not (parsed_origin.scheme == "https" and parsed_origin.port
+                         and workspace_url_style == "base_path" and workspace_origin == public_origin))
             or parsed_origin.username is not None
             or parsed_origin.password is not None
             or parsed_origin.path not in {"", "/"}

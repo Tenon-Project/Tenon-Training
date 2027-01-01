@@ -485,3 +485,57 @@ def test_transfer_budget_source_rejects_non_admin():
 
     with pytest.raises(IDORError):
         transfer_budget_source(F.actor(306), str(project.id), new_user_id=306)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_budget_precheck_cpu_negative_pool_does_not_admit_gpu():
+    import json
+    from types import SimpleNamespace
+    from django.test import RequestFactory
+    from backend.api.pools import budget_precheck
+
+    F.make_user_pool(user_id=220, total="0", used="1")
+    project = F.make_project(owner_user_id=220, pool_total="0", pool_used="0.000278", over_committed=True)
+
+    def precheck(request_gpu):
+        body = {"gpu_request": request_gpu, "max_runtime_seconds": 120}
+        request = RequestFactory().post('/budget-precheck', data=json.dumps(body), content_type='application/json')
+        request.data = body
+        request.context = SimpleNamespace(principal=SimpleNamespace(
+            user_id=220, username='quota-user', is_anonymous=False, is_superuser=False,
+        ))
+        response = budget_precheck(request, project.id)
+        assert response.status_code == 200, response.content
+        return json.loads(response.content)['data']
+
+    cpu = precheck({"kind": "cpu", "count": 1, "vendor": "cpu", "min_memory_gb": 0})
+    assert cpu["estimated_gpu_hours"] == "0.000000"
+    assert cpu["project_remaining_gpu_hours"] == "-0.000278"
+    assert cpu["user_pool_remaining_gpu_hours"] == "-1.000000"
+    assert cpu["over_committed"] is True
+    assert cpu["sufficient"] and cpu["project_sufficient"] and cpu["user_pool_sufficient"]
+    gpu = precheck({"kind": "gpu", "count": 1, "vendor": "nvidia", "min_memory_gb": 0})
+    assert not gpu["sufficient"] and not gpu["project_sufficient"] and not gpu["user_pool_sufficient"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_budget_precheck_requires_existing_resource_pool_for_cpu():
+    import json
+    from types import SimpleNamespace
+    from django.test import RequestFactory
+    from backend.api.pools import budget_precheck
+
+    project = F.make_project(owner_user_id=221, pool_total="0")
+    body = {"gpu_request": {"kind": "cpu", "count": 1, "vendor": "cpu", "min_memory_gb": 0},
+            "max_runtime_seconds": 120}
+    request = RequestFactory().post('/budget-precheck', data=json.dumps(body), content_type='application/json')
+    request.data = body
+    request.context = SimpleNamespace(principal=SimpleNamespace(
+        user_id=221, username='quota-user', is_anonymous=False, is_superuser=False,
+    ))
+    response = budget_precheck(request, project.id)
+    assert response.status_code == 200
+    result = json.loads(response.content)['data']
+    assert result["project_sufficient"] is True
+    assert result["user_pool_sufficient"] is False
+    assert result["sufficient"] is False

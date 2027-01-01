@@ -176,6 +176,39 @@ class TestTrialJobSubmission:
         assert str(job.env_preset_version_id) == setup['job_template']['env_preset_version_id']
 
     @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_cpu_trial_zero_gpu_budget_with_negative_gpu_remaining(self):
+        from decimal import Decimal
+        setup = _make_full_study(max_trials=1, max_concurrent=1)
+        hpo = _hpo()
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+        HpoStudy = F.get_model('HpoStudy')
+        UserResourcePool = F.get_model('UserResourcePool')
+        template = dict(setup['job_template'])
+        template['gpu_request'] = {'kind': 'cpu', 'count': 1, 'vendor': 'cpu', 'min_memory_gb': 0}
+        template['max_runtime_seconds'] = 0
+        HpoStudy.objects.filter(id=setup['study']['id']).update(job_template_json=template)
+        project = setup['project']
+        project.pool_total_gpu_hours = Decimal('0')
+        project.pool_used_gpu_hours = Decimal('0.000278')
+        project.over_committed = True
+        project.save(update_fields=['pool_total_gpu_hours', 'pool_used_gpu_hours', 'over_committed'])
+        UserResourcePool.objects.filter(user_id=301).update(total_gpu_hours_per_month=Decimal('0'), used_this_cycle=Decimal('1'))
+        hpo.start_study(setup['actor'], str(project.id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+        trial = HpoTrial.objects.get(study_id=setup['study']['id'])
+        assert trial.job_id is not None
+        job = TrainingJob.objects.get(id=trial.job_id)
+        assert job.gpu_request_json['kind'] == 'cpu'
+        assert job.estimated_gpu_hours == 0
+        assert job.reserved_gpu_hours == 0
+        assert job.max_runtime_seconds == 3600
+        project.refresh_from_db()
+        assert project.over_committed is True
+        assert project.pool_used_gpu_hours == Decimal('0.000278')
+        assert project.pool_reserved_gpu_hours == 0
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
     def test_missing_gpu_vendor_completed_from_unique_device(self):
         """E129：模板缺 vendor 时按唯一可见设备自动补全 vendor/model。"""
         setup = _make_full_study(max_trials=1, max_concurrent=1)

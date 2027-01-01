@@ -120,6 +120,39 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
   let fileAbort: AbortController | null = null
   let readmeAbort: AbortController | null = null
 
+  // 按不可变 commit SHA 缓存目录与文件内容（有界 LRU，仅限当前 project，跨分支复用、切换项目或销毁清空）。
+  const MAX_IMMUTABLE_TREE_CACHE = 128
+  const MAX_IMMUTABLE_FILE_CACHE = 64
+  const immutableTreeCache = new Map<string, CodeTreeEntry[]>()
+  const immutableFileCache = new Map<string, CodeFileContent>()
+
+  function cacheScopeKey(project: string, repoId: string, commit: string, path: string): string {
+    return `${project}:${repoId}:${commit}:${path}`
+  }
+
+  function lruGet<T>(map: Map<string, T>, key: string): T | undefined {
+    if (!map.has(key)) return undefined
+    const val = map.get(key)!
+    map.delete(key)
+    map.set(key, val)
+    return val
+  }
+
+  function lruSet<T>(map: Map<string, T>, key: string, value: T, maxSize: number): void {
+    if (map.has(key)) map.delete(key)
+    map.set(key, value)
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+    }
+  }
+
+  function clearImmutableCaches(): void {
+    immutableTreeCache.clear()
+    immutableFileCache.clear()
+  }
+
   function resetReadme(): void {
     readmeSerial += 1
     readmeAbort?.abort()
@@ -181,6 +214,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
   function reset(): void {
     catalogSerial += 1
     catalogAbort?.abort()
+    clearImmutableCaches()
     repositories.value = []
     provisioningFailed.value = false
     codePlatformUnavailable.value = false
@@ -254,6 +288,21 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     branchesReady.value = false
     branchesLoading.value = true
     branchesError.value = ''
+
+    // 当已知初始分支（preferredBranch 或仓库 default_branch）时，与 branches 并发拉取 commits，
+    // 消除“先等 branches 再发 commits”的串行瀑布；若 branches 返回实际默认分支不同则自动丢弃并切到目标分支。
+    const speculativeBranch = preferredBranch || target.default_branch || ''
+    let speculativeCommitPromise: Promise<unknown> | null = null
+    if (speculativeBranch) {
+      speculativeCommitPromise = apiCall<unknown>(
+        client => client.get(
+          trainingEndpoints.code.commits(target.id, project, { ref: speculativeBranch, limit: 30 }),
+          { signal: controller.signal, headers: { 'Cache-Control': 'no-cache' } },
+        ),
+        { silent: true },
+      ).catch(() => null)
+    }
+
     try {
       const response = await apiCall<unknown>(
         client => client.get(
@@ -272,11 +321,15 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
         || parsed.list.find(item => item.name === parsed.default_branch)
         || parsed.list[0]
       if (preferredBranch) {
-        await loadCommits(target, preferredBranch)
+        const preloaded = speculativeBranch === preferredBranch ? speculativeCommitPromise : null
+        await loadCommits(target, preferredBranch, 'switch', preloaded)
         if (current() && selectedCommit.value && !branches.value.some(item=>item.name===preferredBranch)) {
           branches.value = [...branches.value,{name:preferredBranch}]
         }
-      } else if (preferred) await loadCommits(target, preferred.name)
+      } else if (preferred) {
+        const preloaded = speculativeBranch === preferred.name ? speculativeCommitPromise : null
+        await loadCommits(target, preferred.name, 'switch', preloaded)
+      }
     } catch {
       if (current()) branchesError.value = t('training_core.codeWorkspace.errors.branchesFailed')
     } finally {
@@ -300,7 +353,12 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     requestedFilePath.value = ''
   }
 
-  async function loadCommits(target: CodeRepository, branch: string, mode: 'switch' | 'refresh' | 'latest' = 'switch'): Promise<void> {
+  async function loadCommits(
+    target: CodeRepository,
+    branch: string,
+    mode: 'switch' | 'refresh' | 'latest' = 'switch',
+    preloadedResponse?: Promise<unknown> | null,
+  ): Promise<void> {
     const project = options.projectId.value
     if (!project || destroyed || !options.active.value) return
     const sameBranch = selectedBranch.value === branch
@@ -328,11 +386,15 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     commitsLoading.value = true
     commitsError.value = ''
     try {
-      const response = await apiCall<unknown>(
-        client => client.get(trainingEndpoints.code.commits(target.id, project, { ref: branch, limit: 30 }),
-          { signal: controller.signal, headers: { 'Cache-Control': 'no-cache' } }),
-        { silent: true },
-      )
+      const preloaded = preloadedResponse ? await preloadedResponse : null
+      if (!current()) return
+      const response = preloaded !== null && preloaded !== undefined
+        ? preloaded
+        : await apiCall<unknown>(
+            client => client.get(trainingEndpoints.code.commits(target.id, project, { ref: branch, limit: 30 }),
+              { signal: controller.signal, headers: { 'Cache-Control': 'no-cache' } }),
+            { silent: true },
+          )
       if (!current()) return
       const parsed = parseCodeCommitList(response)
       if (parsed.ref !== branch) throw new Error('Commit branch scope invalid')
@@ -374,6 +436,19 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
       && selectedRepositoryId.value === target.id
       && selectedCommit.value === commit && selectedBranch.value === branch && currentPath.value === directory
       && options.active.value && !controller.signal.aborted
+
+    const fileCacheKey = cacheScopeKey(project, target.id, commit, path)
+    const cachedFile = lruGet(immutableFileCache, fileCacheKey)
+    if (cachedFile) {
+      try {
+        readmeContent.value = decodeUtf8Text(decodeBase64Bytes(cachedFile.content))
+      } catch {
+        readmeContent.value = null
+      }
+      readmeLoading.value = false
+      return
+    }
+
     readmeLoading.value = true
     readmeContent.value = null
     try {
@@ -384,9 +459,13 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
         ),
         { silent: true },
       )
-      if (!current()) return
       const parsed = parseCodeFileContent(response)
       if (parsed.commit !== commit || parsed.path !== path) throw new Error('README scope invalid')
+      // 不可变 commit 内容写入缓存前仅要求未销毁且项目/仓库匹配，不因分支切换污染视图态。
+      if (!destroyed && project === options.projectId.value) {
+        lruSet(immutableFileCache, fileCacheKey, parsed, MAX_IMMUTABLE_FILE_CACHE)
+      }
+      if (!current()) return
       const text = decodeUtf8Text(decodeBase64Bytes(parsed.content))
       readmeContent.value = text
     } catch {
@@ -404,6 +483,19 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     if (selectedCommit.value !== commit) resetSidebar()
     selectedCommit.value = commit
     currentPath.value = path
+
+    const treeCacheKey = cacheScopeKey(project, target.id, commit, path)
+    const cachedRows = lruGet(immutableTreeCache, treeCacheKey)
+    if (cachedRows) {
+      cacheTree(commit, path, cachedRows)
+      entries.value = cachedRows
+      treeReady.value = true
+      treeLoading.value = false
+      const readme = findCodeReadmeEntry(cachedRows)
+      if (readme && readme.size_bytes <= 512 * 1024) void loadReadme(target, commit, readme.path)
+      return
+    }
+
     const request = ++treeSerial
     const controller = new AbortController()
     treeAbort = controller
@@ -417,9 +509,12 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
         client => client.get(trainingEndpoints.code.tree(target.id, project, { commit, path }), { signal: controller.signal }),
         { silent: true },
       )
-      if (!current()) return
       const parsed = parseCodeTreeList(response)
       if (parsed.commit !== commit || parsed.path !== path) throw new Error('Tree scope invalid')
+      if (!destroyed && project === options.projectId.value) {
+        lruSet(immutableTreeCache, treeCacheKey, parsed.entries, MAX_IMMUTABLE_TREE_CACHE)
+      }
+      if (!current()) return
       cacheTree(commit, path, parsed.entries)
       entries.value = parsed.entries
       treeReady.value = true
@@ -439,6 +534,16 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     fileAbort?.abort()
     file.value = null
     requestedFilePath.value = path
+
+    const fileCacheKey = cacheScopeKey(project, target.id, commit, path)
+    const cachedFile = lruGet(immutableFileCache, fileCacheKey)
+    if (cachedFile) {
+      file.value = cachedFile
+      fileLoading.value = false
+      fileError.value = ''
+      return
+    }
+
     const request = ++fileSerial
     const controller = new AbortController()
     fileAbort = controller
@@ -456,9 +561,12 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
         ),
         { silent: true },
       )
-      if (!current()) return
       const parsed = parseCodeFileContent(response)
       if (parsed.commit !== commit || parsed.path !== path) throw new Error('File scope invalid')
+      if (!destroyed && project === options.projectId.value) {
+        lruSet(immutableFileCache, fileCacheKey, parsed, MAX_IMMUTABLE_FILE_CACHE)
+      }
+      if (!current()) return
       file.value = parsed
     } catch {
       if (current()) fileError.value = t('training_core.codeWorkspace.errors.fileFailed')
@@ -500,6 +608,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
   async function refreshHead(): Promise<void> {
     const target = repository.value
     if (!target || loading.value || branchesLoading.value || commitsLoading.value || treeLoading.value || fileLoading.value) return
+    clearImmutableCaches()
     if (selectedBranch.value) await loadCommits(target, selectedBranch.value, 'refresh')
     else if (emptyRepository.value) await loadBranches(target)
   }
@@ -528,6 +637,12 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     const project = options.projectId.value
     if (!target || !commit || !project || destroyed || !options.active.value || !treeReady.value || treeCacheCommit !== commit
       || (path && !hasTreeEntry(path, 'directory')) || Object.hasOwn(treeByPath.value, path) || sidebarRequests.has(path)) return
+    const treeCacheKey = cacheScopeKey(project, target.id, commit, path)
+    const cachedRows = lruGet(immutableTreeCache, treeCacheKey)
+    if (cachedRows) {
+      cacheTree(commit, path, cachedRows)
+      return
+    }
     const generation = sidebarGeneration
     const controller = new AbortController()
     sidebarRequests.set(path, controller)
@@ -539,9 +654,12 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
       const response = await apiCall<unknown>(client => client.get(
         trainingEndpoints.code.tree(target.id, project, { commit, path }), { signal: controller.signal },
       ), { silent: true })
-      if (!current()) return
       const parsed = parseCodeTreeList(response)
       if (parsed.commit !== commit || parsed.path !== path) throw new Error('Tree scope invalid')
+      if (!destroyed && project === options.projectId.value) {
+        lruSet(immutableTreeCache, treeCacheKey, parsed.entries, MAX_IMMUTABLE_TREE_CACHE)
+      }
+      if (!current()) return
       cacheTree(commit, path, parsed.entries)
     } catch {
       if (current()) sidebarErrors.value = [...sidebarErrors.value, path]
@@ -593,7 +711,26 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     const commit = selectedCommit.value, branch = selectedBranch.value, project = options.projectId.value
     if (!target || !commit || !treeReady.value || !hasTreeEntry(path, 'file')) return
     const parent = path.split('/').slice(0, -1).join('/')
-    if (parent !== currentPath.value) await loadTree(target, commit, parent)
+    if (parent !== currentPath.value) {
+      // 若父目录与目标文件均未命中 commit 缓存，并行预热文件内容，缩短目录+文件的串行等待。
+      const fileCacheKey = cacheScopeKey(project, target.id, commit, path)
+      const parentCacheKey = cacheScopeKey(project, target.id, commit, parent)
+      const shouldPrefetchFile = !immutableFileCache.has(fileCacheKey) && !immutableTreeCache.has(parentCacheKey)
+      const filePrefetch = shouldPrefetchFile
+        ? apiCall<unknown>(
+            client => client.get(trainingEndpoints.code.file(target.id, project, { commit, path })),
+            { silent: true },
+          )
+            .then((res) => {
+              const parsed = parseCodeFileContent(res)
+              if (parsed.commit === commit && parsed.path === path && !destroyed && project === options.projectId.value) {
+                lruSet(immutableFileCache, fileCacheKey, parsed, MAX_IMMUTABLE_FILE_CACHE)
+              }
+            })
+            .catch(() => undefined)
+        : Promise.resolve()
+      await Promise.all([loadTree(target, commit, parent), filePrefetch])
+    }
     if (!treeReady.value || !options.active.value || selectedBranch.value !== branch || options.projectId.value !== project
       || selectedCommit.value !== commit || target.id !== selectedRepositoryId.value || currentPath.value !== parent
       || !entries.value.some(item => item.path === path && item.kind === 'file')) return

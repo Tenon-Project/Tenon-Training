@@ -13,6 +13,7 @@ from src.plugin_sdk.runtime import get_node_action_origin
 
 from ..exceptions import Conflict, IDORError, NotFound, ValidationError
 from ..reliable_log_keys import reliable_log_key
+from .business_log_bridge import make_output_event_id
 from ._auth import _current_caller_plugin_id, caller_required
 
 FRAME_MAX_BYTES = 8192
@@ -23,11 +24,21 @@ _HASH = re.compile(r'[0-9a-f]{64}')
 _HANDLE = re.compile(r'[A-Za-z0-9_-]{1,128}')
 _EMPTY = hashlib.sha256(b'').hexdigest()
 _CURSOR_FIELDS = ('project_id','job_id','exec_handle_id','node_uuid','runner_kind','next_sequence',
-                  'stdout_offset','stderr_offset','stdout_tail_digest','stderr_tail_digest',
-                  'stdout_metric_tail','stdout_metric_discard','stderr_diagnostic_tail','terminal_final_sequence','terminal_ack_sequence','capture_incomplete')
+                  'stdout_offset','stderr_offset','stdout_tail_digest','stderr_tail_digest','stdout_gap_end_offset','stderr_gap_end_offset',
+                  'stdout_metric_tail','stdout_metric_discard','stdout_diagnostic_tail','stderr_diagnostic_tail','terminal_final_sequence','terminal_ack_sequence','capture_incomplete','old_last_seq','metric_next_sequence')
 _RECEIPT_FIELDS = ('cursor_id','project_id','job_id','sequence','stream','stream_offset',
                    'byte_size','prefix_length','prefix_digest','tail_digest','raw_digest',
                    'redacted_digest','object_key','state','log_sequence','history_only')
+
+
+def business_reference(project_id,job_id,handle,sequence):
+    return "business-log:"+make_output_event_id(str(project_id),str(job_id),handle,sequence)
+
+
+@dataclass(frozen=True, slots=True)
+class PendingFrame:
+    receipt_id: str
+    reference: str
 
 
 def _hash(value: bytes) -> str:
@@ -127,6 +138,44 @@ class ReliableFrame:
                 'redacted_digest':_hash(self.redacted),'object_key':self.object_key}
 
 
+@dataclass(frozen=True, slots=True)
+class ReliableGap:
+    """Authenticated report of an actually observed, uncaptured byte range."""
+    job_id: str
+    exec_handle_id: str
+    node_uuid: str
+    runner_kind: str
+    sequence: int
+    stream: str
+    stream_offset: int
+    gap_size: int
+    observed_from_ms: int
+    observed_to_ms: int
+
+    redacted = b""
+
+    @classmethod
+    def parse(cls, job_id, exec_handle_id, node_uuid, runner_kind, *, sequence,
+              stream, stream_offset, gap_size, observed_from_ms, observed_to_ms):
+        if (type(job_id) is not str or not job_id or _HANDLE.fullmatch(job_id) is None or len(job_id)>64
+                or type(exec_handle_id) is not str or _HANDLE.fullmatch(exec_handle_id) is None
+                or type(node_uuid) is not str or not node_uuid or len(node_uuid)>128
+                or runner_kind not in ("venv","docker") or stream not in ("stdout","stderr")):
+            raise ValidationError("可靠日志缺口身份非法")
+        offset=_int(stream_offset,"stream_offset",max_value=2**53-1)
+        length=_int(gap_size,"gap_size",max_value=2**53-1)
+        start=_int(observed_from_ms,"observed_from_ms",max_value=253402300799999)
+        end=_int(observed_to_ms,"observed_to_ms",max_value=253402300799999)
+        if not length or offset+length>2**53-1 or not start or end<start:
+            raise ValidationError("可靠日志缺口范围非法")
+        return cls(job_id,exec_handle_id,node_uuid,runner_kind,
+                   _int(sequence,"sequence",max_value=2**53-1),stream,offset,length,start,end)
+
+
+class _UnknownReliableOutputJob(NotFound):
+    """The authenticated output references no current durable job."""
+
+
 class ReliableLogStore:
     """先写回执再写外部存储，游标+日志块+回执同事务提交。
 
@@ -171,7 +220,7 @@ class ReliableLogStore:
         job=tx.repository('TrainingJob').get(key=RecordKey(frame.job_id),select=(
             'project_id','experiment_id','submitted_by_user_id','runner_kind','runner_exec_handle','assigned_node_uuids_json','state'))
         if job is None:
-            raise NotFound('训练任务不存在')
+            raise _UnknownReliableOutputJob('训练任务不存在')
         if cls._current(job,frame):
             return job
         if not allow_historical:
@@ -232,7 +281,7 @@ class ReliableLogStore:
                 'project_id':str(job.fields['project_id']),'job_id':frame.job_id,'exec_handle_id':frame.exec_handle_id,
                 'node_uuid':frame.node_uuid,'runner_kind':frame.runner_kind,'next_sequence':0,
                 'stdout_offset':0,'stderr_offset':0,'stdout_tail_digest':_EMPTY,'stderr_tail_digest':_EMPTY,
-                'stdout_metric_tail':'','stdout_metric_discard':False,'stderr_diagnostic_tail':'',
+                'stdout_metric_tail':'','stdout_metric_discard':False,'stdout_diagnostic_tail':'','stderr_diagnostic_tail':'',
                 'terminal_final_sequence':None,'terminal_ack_sequence':None,'capture_incomplete':False,
             }),idempotency_key=_stable_key('reliable-output',frame.job_id,frame.exec_handle_id,frame.node_uuid),
                 select=_CURSOR_FIELDS)
@@ -252,6 +301,8 @@ class ReliableLogStore:
             expected=frame.receipt_fields(cursor)
             for key in expected:
                 actual=row.fields.get(key)
+                if key=='object_key' and actual==business_reference(cursor.fields['project_id'],frame.job_id,frame.exec_handle_id,frame.sequence):
+                    continue
                 if key in ('cursor_id','project_id','job_id'):
                     actual=str(actual)
                 if actual!=expected[key]:
@@ -271,8 +322,13 @@ class ReliableLogStore:
             raise Conflict('日志帧超出已确认终态采集序号')
         if frame.sequence!=facts['next_sequence']:
             raise Conflict('日志帧全局序号未连续')
-        if (frame.stream_offset!=facts[f'{frame.stream}_offset']
-                or frame.prefix_length!=min(frame.stream_offset,OVERLAP_BYTES)
+        if frame.stream_offset!=facts[f'{frame.stream}_offset']:
+            raise Conflict('日志流偏移不连续')
+        if isinstance(frame,ReliableGap):
+            return
+        gap_end=facts.get(f'{frame.stream}_gap_end_offset')
+        expected_length=min(frame.stream_offset-(gap_end or 0),OVERLAP_BYTES)
+        if (expected_length<0 or frame.prefix_length!=expected_length
                 or frame.prefix_digest!=facts[f'{frame.stream}_tail_digest']):
             raise Conflict('日志流偏移或脱敏重叠前缀不连续')
 
@@ -305,6 +361,8 @@ class ReliableLogStore:
         with self.data.transaction() as tx:
             job=self._job(tx,frame,allow_historical=True)
             cursor=self._cursor(tx,frame,job,create=False)
+            if cursor.fields.get("old_last_seq") is not None:
+                raise Conflict("可靠日志已切换批次协议，请重试")
             receipt=self._receipt(tx,cursor,frame)
             if receipt is not None and receipt.fields['state']=='committed':
                 return self._ack(receipt,cursor,job)
@@ -313,14 +371,19 @@ class ReliableLogStore:
             tx.repository('TrainingReliableOutputCursor').update(cursor.key,
                 UpdateRecord({'next_sequence':cursor.fields['next_sequence']}),
                 expected_version=cursor.version,select=('next_sequence',))
+            reference=business_reference(cursor.fields['project_id'],frame.job_id,frame.exec_handle_id,frame.sequence)
+            receipt_repo=tx.repository('TrainingReliableOutputReceipt')
             if receipt is None:
-                from .log_ingest_v3 import encode_hot_log_text
-                tx.repository('TrainingReliableOutputReceipt').create(
-                    CreateRecord({**frame.receipt_fields(cursor),'state':'pending','log_sequence':None,
-                                  'history_only':False,'content_text':encode_hot_log_text(frame.redacted)}),
+                receipt=receipt_repo.create(
+                    CreateRecord({**frame.receipt_fields(cursor),'object_key':reference,
+                                  'state':'pending','log_sequence':None,'history_only':False,'content_text':None}),
                     idempotency_key=_stable_key('reliable-receipt',str(cursor.key.id),frame.sequence),
-                    select=('state',))
-            return None
+                    select=('state','object_key'))
+            elif receipt.fields['object_key']!=reference:
+                # 旧 pending 帧尚未获得ACK，重传切到新正文链路；存量S3不自动删除。
+                receipt=receipt_repo.update(receipt.key,UpdateRecord({'object_key':reference,'content_text':None}),
+                    expected_version=receipt.version,select=('state','object_key'))
+            return PendingFrame(str(receipt.key.id),reference)
 
     @staticmethod
     def _metrics_and_tail(cursor, frame):
@@ -401,10 +464,9 @@ class ReliableLogStore:
                         expected_version=job.version,select=('runner_exec_handle',))
                     from ..repositories.dispatch_ledger import record_advance
                     record_advance(tx,job_id=frame.job_id,handle=frame.exec_handle_id,previous=job.version,updated=updated_job.version,source='reliable-metrics')
-                from .log_ingest_v3 import encode_hot_log_text
-                result=self.logs.ingest_in_transaction(tx,job_id=frame.job_id,object_key=frame.object_key,
+                result=self.logs.ingest_in_transaction(tx,job_id=frame.job_id,object_key=receipt.fields['object_key'],
                     byte_size=len(frame.redacted),lines_count=_line_count(frame.redacted),level=frame.stream,
-                    metrics=metrics,content_text=encode_hot_log_text(frame.redacted))
+                    metrics=metrics,content_text=None)
                 framework_count=self.logs.record_framework_metrics_in_transaction(tx,frame.job_id,frame.exec_handle_id,framework)
                 telemetry_metrics_created=int(result.metrics_created or 0)+int(framework_count or 0)
                 log_sequence=result.seq
@@ -430,6 +492,10 @@ class ReliableLogStore:
                 'telemetry_owner_user_id':int(job.fields.get('submitted_by_user_id') or 0),
             }
 
+    def store_batch(self,frames):
+        from .reliable_batches import ReliableBatchStore
+        return ReliableBatchStore(self).store(tuple(frames))
+
     def store(self,frame):
         """完整存储流水线：认领（带重试）→ 不可变写 → 写后校验 → 提交。
 
@@ -442,6 +508,12 @@ class ReliableLogStore:
         Raises:
             Conflict: 认领、写入、校验或提交失败时抛出。
         """
+        with self.data.transaction() as tx:
+            job=self._job(tx,frame,allow_historical=True)
+            current_cursor=self._cursor(tx,frame,job,create=False)
+            batched=current_cursor.fields.get("old_last_seq") is not None
+        if batched:
+            return self.store_batch((frame,))
         acknowledgement=None
         for _ in range(3):
             try:
@@ -450,22 +522,18 @@ class ReliableLogStore:
                 continue
         else:
             raise Conflict('日志帧保留记录并发冲突')
-        if acknowledgement is not None:
-            # 已提交的重复帧只是 ACK 重放。经认证的终态采集被清理后，
-            # 绝不重新推送输出。
+        if not isinstance(acknowledgement,PendingFrame):
+            if acknowledgement is None:
+                raise Conflict('日志帧缺少写入凭证')
             return acknowledgement
-        # 并发的 pending worker 可能尝试同一写入。专用受保护 bucket 的
-        # 不可变条件 PUT 与持久墓碑围栏可阻止迟到的写入者复活已清理的日志字节。
-        digest = _hash(frame.redacted)
-        if self.deps.immutable_write is None or self.deps.immutable_read is None:
-            raise Conflict('可靠日志保护存储不可用')
-        result = self.deps.immutable_write(frame.object_key,frame.redacted,digest)
-        if (not isinstance(result,Mapping) or result.get('status') not in ('committed','exists_same')
-                or result.get('size_bytes')!=len(frame.redacted) or result.get('sha256')!=digest):
-            raise Conflict('可靠日志对象未获得不可变写入凭证')
-        confirmed = self.deps.immutable_read(frame.object_key,digest,len(frame.redacted))
-        if type(confirmed) is not bytes or len(confirmed)!=len(frame.redacted) or _hash(confirmed)!=digest:
-            raise Conflict('日志对象尚未通过写后校验')
+        if self.deps.business_commit_frame is None:
+            raise Conflict('业务日志存储不可用')
+        # 仅正式适配器或原子故障暂存确认后推进连续游标。入队、冲突、删除均不ACK。
+        accepted=self.deps.business_commit_frame(acknowledgement.receipt_id,acknowledgement.reference,frame.redacted)
+        if (not isinstance(accepted,Mapping) or accepted.get('event_id')!=acknowledgement.reference.removeprefix('business-log:')
+                or accepted.get('status') not in ('accepted','duplicate','staged')):
+            raise Conflict('业务日志帧未获得持久确认')
+        confirmed=frame.redacted
         for _ in range(3):
             try:
                 acknowledgement=self.finalize(frame);break
@@ -598,9 +666,17 @@ class ReliableLogStore:
                             UpdateRecord({"terminal_final_sequence":final_sequence,"capture_incomplete":incomplete,
                                           "terminal_ack_sequence":durable_ack}),
                             expected_version=cursor.version,select=_CURSOR_FIELDS)
-                    return {"sealed":True,"final_sequence":final_sequence,"capture_incomplete":incomplete,
+                    cleanup_id=None
+                    gap_id=None
+                    if incomplete:
+                        from .reliable_batches import enqueue_gap
+                        gap_id=enqueue_gap(tx,cursor)
+                    if (cursor.fields.get("old_last_seq") is not None and durable_ack==final_sequence==cursor.fields['next_sequence']-1):
+                        from .reliable_batches import enqueue_cleanup
+                        cleanup_id=enqueue_cleanup(tx,cursor)
+                    return {**({"cleanup_event_id":cleanup_id} if cleanup_id else {}),**({"gap_event_id":gap_id} if gap_id else {}),"sealed":True,"final_sequence":final_sequence,"capture_incomplete":incomplete,
                             "ack_global_seq":cursor.fields["next_sequence"]-1,"terminal_ack_sequence":durable_ack,
-                            "stdout_tail":base64.b64decode(cursor.fields.get("stdout_metric_tail") or "",validate=True)[-2048:].decode("utf-8","replace"),
+                            "stdout_tail":base64.b64decode(cursor.fields.get("stdout_diagnostic_tail") if cursor.fields.get("old_last_seq") is not None else cursor.fields.get("stdout_metric_tail") or "",validate=True)[-2048:].decode("utf-8","replace"),
                             "stderr_tail":base64.b64decode(cursor.fields.get("stderr_diagnostic_tail") or "",validate=True)[-2048:].decode("utf-8","replace")}
             except PluginConflictError:
                 continue
@@ -620,7 +696,8 @@ class ReliableLogStore:
             raise IDORError('日志推送凭证归属不匹配')
         expected=reliable_log_key(str(facts['job_id']),cursor.fields['exec_handle_id'],facts['stream'],
                                   facts['redacted_digest'],int(facts['stream_offset']))
-        if facts['object_key']!=expected:
+        reference=business_reference(facts['project_id'],facts['job_id'],cursor.fields['exec_handle_id'],facts['sequence'])
+        if facts['object_key'] not in (expected,reference):
             raise IDORError('日志推送对象路径非法')
         job=self.data.repository('TrainingJob').get(key=RecordKey(str(facts['job_id'])),
             select=('project_id','submitted_by_user_id','runner_exec_handle','assigned_node_uuids_json'))
@@ -635,13 +712,22 @@ class ReliableLogStore:
                 and _hash(raw_bytes)==expected_digest):
             raw=raw_bytes
         else:
-            if self.deps.immutable_read is None:
-                raise Conflict('可靠日志保护存储不可用')
-            raw=self.deps.immutable_read(expected,expected_digest,expected_size)
+            if facts['object_key']==reference:
+                if self.deps.business_read_frame is None:
+                    raise Conflict('业务日志存储不可用')
+                raw=self.deps.business_read_frame(str(facts['job_id']),reference).get('body')
+            else:
+                if self.deps.immutable_read is None:
+                    raise Conflict('可靠日志保护存储不可用')
+                raw=self.deps.immutable_read(expected,expected_digest,expected_size)
             if type(raw) is not bytes or len(raw)!=expected_size or _hash(raw)!=expected_digest:
                 raise Conflict('日志推送对象尚未完成校验')
-        self.deps.push_log(str(facts['job_id']),int(job.fields['submitted_by_user_id']),facts['stream'],
-                           int(facts['stream_offset']),raw,int(facts['log_sequence']))
+        if self.deps.push_reliable_log is not None:
+            self.deps.push_reliable_log(str(facts['job_id']),int(job.fields['submitted_by_user_id']),facts['stream'],
+                int(facts['stream_offset']),raw,int(facts['log_sequence']),cursor.fields['exec_handle_id'],facts['sequence'])
+        else:
+            self.deps.push_log(str(facts['job_id']),int(job.fields['submitted_by_user_id']),facts['stream'],
+                               int(facts['stream_offset']),raw,int(facts['log_sequence']))
         self.deps.enqueue_observability(str(facts['job_id']),'runner.log_chunk')
 
 
@@ -680,7 +766,54 @@ def api_commit_reliable_frame(job_id: str, *, exec_handle_id: str, sequence: int
         tail_digest=tail_digest,raw_digest=raw_digest,data_base64=data_base64)
     from .. import _get_plugin
     from .workers_live_v3 import log_ingest_service_v3
-    return log_ingest_service_v3(_get_plugin()).store_reliable_frame(frame)
+    try:
+        return log_ingest_service_v3(_get_plugin()).store_reliable_frame(frame)
+    except _UnknownReliableOutputJob:
+        # This is not an ACK. A restored job may accept the next replay.
+        return {'status': 'deferred', 'reason': 'unknown_job'}
+
+
+@caller_required('training-runner-venv','training-runner-docker')
+def api_commit_reliable_batch(job_id: str, *, exec_handle_id: str, frames: list[dict]) -> dict:
+    caller=_current_caller_plugin_id()
+    origin=get_node_action_origin()
+    if origin is None or origin[1]!=f'plugin:{caller}:output_batch':
+        raise IDORError('可靠日志批次缺少认证节点来源')
+    if type(frames) is not list or not 1<=len(frames)<=8:
+        raise ValidationError('可靠日志批次数量非法')
+    exact={'sequence','stream','stream_offset','prefix_length','prefix_digest','tail_digest','raw_digest','data_base64'}
+    kind={'training-runner-venv':'venv','training-runner-docker':'docker'}[caller]
+    parsed=[]
+    for raw in frames:
+        if type(raw) is not dict or set(raw)!=exact:
+            raise ValidationError('可靠日志批次字段非法')
+        parsed.append(ReliableFrame.parse(job_id,exec_handle_id,origin[0],kind,**raw))
+    from .. import _get_plugin
+    from .workers_live_v3 import log_ingest_service_v3
+    try:
+        return log_ingest_service_v3(_get_plugin()).store_reliable_batch(tuple(parsed))
+    except _UnknownReliableOutputJob:
+        return {'status':'deferred','reason':'unknown_job'}
+
+@caller_required('training-runner-venv','training-runner-docker')
+def api_commit_reliable_gap(job_id: str, *, exec_handle_id: str, gap: dict) -> dict:
+    caller=_current_caller_plugin_id()
+    origin=get_node_action_origin()
+    if origin is None or origin[1]!=f'plugin:{caller}:output_batch':
+        raise IDORError('可靠日志缺口缺少认证节点来源')
+    fields={'record_type','sequence','stream','stream_offset','gap_size','observed_from_ms','observed_to_ms'}
+    if type(gap) is not dict or set(gap)!=fields or gap['record_type']!='gap':
+        raise ValidationError('可靠日志缺口字段非法')
+    kind={'training-runner-venv':'venv','training-runner-docker':'docker'}[caller]
+    typed=ReliableGap.parse(job_id,exec_handle_id,origin[0],kind,
+                            **{k:v for k,v in gap.items() if k!='record_type'})
+    from .. import _get_plugin
+    from .workers_live_v3 import log_ingest_service_v3
+    try:
+        return log_ingest_service_v3(_get_plugin()).store_reliable_batch((typed,))
+    except _UnknownReliableOutputJob:
+        return {'status':'deferred','reason':'unknown_job'}
+
 
 @dataclass(frozen=True, slots=True)
 class ReliableOutputScope:
@@ -726,7 +859,7 @@ def api_existing_output_scope(job_id: str,*,exec_handle_id: str,node_uuid: str,p
 def api_reliable_output_scope(job_id: str, *, exec_handle_id: str, node_uuid: str) -> dict:
     """查询可靠输出范围（须来自已认证节点输出动作）。"""
     caller=_current_caller_plugin_id()
-    if get_node_action_origin()!=(node_uuid,f'plugin:{caller}:output_frame'):
+    if get_node_action_origin() not in ((node_uuid,f'plugin:{caller}:output_frame'),(node_uuid,f'plugin:{caller}:output_batch')):
         raise IDORError('可靠日志范围查询必须来自已认证节点输出动作')
     if (type(job_id) is not str or _HANDLE.fullmatch(job_id) is None or len(job_id)>64
             or type(exec_handle_id) is not str or re.fullmatch(r'dispatch-[0-9a-f]{64}',exec_handle_id) is None
@@ -735,7 +868,10 @@ def api_reliable_output_scope(job_id: str, *, exec_handle_id: str, node_uuid: st
     kind={'training-runner-venv':'venv','training-runner-docker':'docker'}[caller]
     from .. import _get_plugin
     from .workers_live_v3 import log_ingest_service_v3
-    return log_ingest_service_v3(_get_plugin()).reliable_output_scope(ReliableOutputScope(job_id,exec_handle_id,node_uuid,kind))
+    try:
+        return log_ingest_service_v3(_get_plugin()).reliable_output_scope(ReliableOutputScope(job_id,exec_handle_id,node_uuid,kind))
+    except _UnknownReliableOutputJob:
+        return {'status': 'deferred', 'reason': 'unknown_job'}
 
 
 @caller_required("training-runner-venv","training-runner-docker")
@@ -763,7 +899,7 @@ def api_seal_reliable_output(job_id: str, *, exec_handle_id: str, node_uuid: str
     """
     caller=_current_caller_plugin_id()
     origin=get_node_action_origin()
-    late=origin==(node_uuid,f"plugin:{caller}:output_frame")
+    late=origin in ((node_uuid,f"plugin:{caller}:output_frame"),(node_uuid,f"plugin:{caller}:output_batch"))
     if origin is not None and not late and origin!=(node_uuid,f"plugin:{caller}:state_changed"):
         raise IDORError("终态日志证明节点身份不匹配")
     if late and ack_sequence is None:
@@ -786,6 +922,14 @@ def api_seal_reliable_output(job_id: str, *, exec_handle_id: str, node_uuid: str
     plugin = _get_plugin()
     result = log_ingest_service_v3(plugin).seal_reliable_output(scope,final_sequence,capture_incomplete,ack_sequence,
         allow_create=False,no_capture=no_capture,late_ack=late)
+    for field in ("cleanup_event_id","gap_event_id"):
+        event_id=result.pop(field,None)
+        if event_id:
+            try:
+                plugin.host_enqueue_task("default","training_core.publish_outbox_events",{"event_id":event_id},
+                    idempotency_key=f"reliable-output-wake:{event_id}")
+            except Exception:
+                pass  # Durable outbox periodic retry covers enqueue failure.
     if terminal_process is not None:
         from .reliable_exit import record_exit
         result["reliable_exit"] = record_exit(plugin.ctx.data, scope,

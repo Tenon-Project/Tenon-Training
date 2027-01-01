@@ -518,7 +518,8 @@ class ExperimentRepository:
             if any(str(item.fields["state"]) not in _TERMINAL_STATES for item in job_page.records):
                 raise Conflict("实验下仍有未结束任务，无法删除")
             versions = {str(job.key.id): purge_guarded_owned_job_objects(transaction,
-                project_id=locked.project_id, job_id=str(job.key.id), state=job.fields['state'], version=job.version)
+                project_id=locked.project_id, job_id=str(job.key.id), state=job.fields['state'], version=job.version,
+                deletion_scope={'type':'experiment','id':locked.id,'approval_id':approval_id})
                 for job in job_page.records}
             assert_scope_no_retained_artifacts(transaction, project_id=locked.project_id, experiment_id=locked.id)
             from .deletion_batches import delete_unversioned

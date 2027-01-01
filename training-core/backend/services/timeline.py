@@ -727,7 +727,13 @@ def _read_log_chunk_tail_text(log_chunks: Sequence[TimelineLogChunk], *, max_chu
         read_limit = max(_LOG_TAIL_READ_BYTES, chunk_size) if chunk_size > 0 else _LOG_TAIL_READ_BYTES
         guarded = is_guarded_key(key)
         try:
-            if guarded:
+            if key.startswith('business-log:'):
+                info=plugin.ctx.business_logs.execution_read_frame(job_id=str(chunk.job_id),reference=key)
+                raw=info.get('body')
+                if (type(raw) is not bytes or len(raw)!=chunk_size or info.get('stream')!=chunk.level
+                        or hashlib.sha256(raw).hexdigest()!=info.get('digest')):
+                    raise ValueError("business log content mismatch")
+            elif guarded:
                 stored_job, _handle, _source, stored_stream, digest, _offset = parse_guarded_log_key(key)
                 if stored_job != str(chunk.job_id) or stored_stream != chunk.level or chunk_size <= 0:
                     raise ValueError("guarded log scope mismatch")

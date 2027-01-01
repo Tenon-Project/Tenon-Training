@@ -72,8 +72,11 @@ def test_gpu_inventory_uses_one_visible_node_page_without_redundant_audited_deta
     monkeypatch.setattr(SystemServiceDispatcher, 'dispatch', system_dispatch)
     monkeypatch.setattr(PluginDataRepository, 'dispatch', data_dispatch)
 
+    from src.apps.audit.models import Audit, AuditDelivery
+    before = (Audit.objects.count(), AuditDelivery.objects.count())
     url = '/api/plugins/training-core/gpu-inventory'
     response = get_with_token(Client(), url, token=token)
+    assert (Audit.objects.count(), AuditDelivery.objects.count()) == before
     assert response.status_code == 200, response.content
     result = response.json()['data']
     assert {node['node_id'] for node in result['nodes']} == visible_ids
@@ -83,8 +86,8 @@ def test_gpu_inventory_uses_one_visible_node_page_without_redundant_audited_deta
         assert node['last_heartbeat'] is None
     assert all(hidden_id not in response.content.decode() for hidden_id in hidden_ids)
     print('GPU inventory authorized calls', dict(system_reads), dict(data_reads))
-    # visible.list is sensitive-read audited once. Current detail.read cannot
-    # supply a heartbeat, and GPU pool names do not need a second capabilities load.
+    # One ordinary ACL-scoped visible.list call, without operation audit.
+    # Current detail.read cannot supply a heartbeat.
     assert system_reads == Counter({'visible.list': 1})
     assert data_reads['GpuDevice'] == 1
     assert data_reads['GpuAllocation'] == 1
@@ -98,6 +101,12 @@ def test_gpu_inventory_uses_one_visible_node_page_without_redundant_audited_deta
     assert empty['summary']['node_count'] == empty['summary']['gpu_total'] == 0
     assert system_reads == Counter({'visible.list': 1})
     assert not data_reads
+    assert (Audit.objects.count(), AuditDelivery.objects.count()) == before
+
+    system_reads.clear(); data_reads.clear()
+    catalog = get_with_token(Client(), '/api/plugins/training-core/gpu-catalog', token=token)
+    assert catalog.status_code == 200, catalog.content
+    assert (Audit.objects.count(), AuditDelivery.objects.count()) == before
 
 
 @pytest.mark.django_db(transaction=True)

@@ -32,6 +32,27 @@ def identity():
     return {"user_id": 1, "username": "", "is_superuser": False}
 
 
+@pytest.mark.parametrize("invalid", [
+    {"page": True}, {"page": 0}, {"page_size": 201}, {"project_id": "bad"},
+    {"dataset_id": 123}, {"actor_context": {"is_superuser": True}},
+])
+def test_dataset_query_rejects_invalid_parameters(mock_plugin, actor, invalid):
+    args = {"project_id": "3ef4e99a-37c2-4064-9724-98fa236db9cd",
+            "dataset_id": "8c25b9ae-97de-43a5-b625-7b2abf2eb89c", **invalid}
+    result = execute_operation("training.list_dataset_versions", args, actor, mock_plugin)
+    assert result == {"success": False, "error": "invalid_arguments"}
+    mock_plugin.call_plugin_api.assert_not_called()
+
+
+def test_dataset_versions_forward_scoped_identity_and_page(mock_plugin, actor, identity):
+    args = {"project_id": "3ef4e99a-37c2-4064-9724-98fa236db9cd",
+            "dataset_id": "8c25b9ae-97de-43a5-b625-7b2abf2eb89c", "page": 2, "page_size": 5}
+    mock_plugin.call_plugin_api.return_value = {"versions": [], "total": 5}
+    result = execute_operation("training.list_dataset_versions", args, actor, mock_plugin)
+    assert result == {"success": True, "versions": [], "total": 5}
+    mock_plugin.call_plugin_api.assert_called_once_with("training.dataset.versions", actor_context=identity, **args)
+
+
 class TestListProjects:
     """training.list_projects 适配器分发测试。"""
 

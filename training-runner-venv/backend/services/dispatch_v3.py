@@ -160,6 +160,9 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             plugin,
             job_payload,
             runner_kind=RUNNER_KIND,
+            runner_exec_handle=deterministic_handle,
+            node_uuid=allocation_payload["assignments"][0]["node_uuid"],
+            attempt_generation=generation,
         )
         redactions = tuple(secret_redactions) + tuple(tracking_redactions)
         repro = job_payload.get("repro_bundle") or {}
@@ -515,6 +518,8 @@ def dispatch_runner_envelope_v3(
             resource_id=receipt.resource_id,
             node_uuid=receipt.node_uuid,
             runner_kind=RUNNER_KIND,
+            project_id=payload["job_spec"]["project_id"],
+            attempt_generation=payload["queue_entry_version"],
             **started_kwargs,
         )
     except Exception:

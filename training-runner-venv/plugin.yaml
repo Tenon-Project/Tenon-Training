@@ -256,6 +256,20 @@ permissions:
     effect:
       zh-CN: 仅限已绑定当前任务的执行句柄和节点，按序写入已脱敏日志
       en: Restricted to ordered redacted output from the assigned node and execution handle
+  - permission: plugin.api:training-core.training.logs.commit_batch
+    purpose:
+      zh-CN: 认证节点训练进程输出并接收持久化确认
+      en: Commit authenticated training output and receive a durable receipt
+    effect:
+      zh-CN: 仅限已绑定当前任务的执行句柄和节点，按序写入已脱敏日志
+      en: Restricted to ordered redacted output from the assigned node and execution handle
+  - permission: plugin.api:training-core.training.logs.commit_gap
+    purpose:
+      zh-CN: 记录当前节点执行已实际丢弃的输出范围
+      en: Record an observed gap in the current node execution
+    effect:
+      zh-CN: 仅允许已绑定节点和执行上报日志缺口，不写入推测正文
+      en: Only the assigned node and execution can report a measured gap; no text is fabricated
   - permission: plugin.api:training-core.training.logs.store_chunk
     purpose:
       zh-CN: 把当前任务日志分块交付到 training-core 自有对象命名空间

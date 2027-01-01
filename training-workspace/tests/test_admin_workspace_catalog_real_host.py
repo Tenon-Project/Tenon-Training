@@ -99,7 +99,7 @@ def test_admin_catalog_batches_actual_gateway_calls_without_expanding_scope(work
     assert {row["id"] for row in observed} == {str(row.id) for row in fixtures if
         not row.deleted_at and str(row.project_id) != hidden and
         (str(row.project_id) != member or row.owner_user_id == 7)}
-    assert previous_roles == len(roles) + 3
+    assert previous_roles == len(roles)  # Per-request role cache deduplicates the first project.
     assert catalog_calls == [7] and not role_calls
     assert previous_owners == len(roles) and len(owner_calls) == 1
     assert len(gateway.calls) < previous_calls
@@ -168,3 +168,37 @@ def test_workspace_project_predicate_does_not_add_approval_capability():
     workspace = next(model for model in previous["database_models"] if model["name"] == "Workspace")
     workspace["access"]["filters"]["project_id"].remove("in")
     assert set(get_manifest_approval_ids(manifest)) == set(get_manifest_approval_ids(previous))
+
+
+def test_unsigned_runtime_template_targets_respect_declared_page_limit(workspace_database, monkeypatch):
+    from backend.repositories import WorkspaceAccessRepository
+    from backend.repositories.environment import EnvironmentRepository
+    from test_v3_image_rollout import _template_row
+
+    templates = workspace_database["WorkspaceRuntimeTemplateVersion"]
+    targets = workspace_database["WorkspaceEnvTarget"]
+    sources = {}
+    template_rows, target_rows = [], []
+    for version in range(1, 106):
+        artifact_id, revision_id = str(uuid4()), str(uuid4())
+        fields = _template_row(template_id=artifact_id, version=version, state="active")
+        fields.update(signature_ref="", release_key_id="", attestation_hash=None)
+        template_rows.append(templates(**fields))
+        sources[artifact_id] = revision_id
+        target_rows.append(targets(
+            id=uuid4(), revision_id=revision_id, arch="x86_64",
+            artifact_id=artifact_id, source_revision_id=revision_id, selection="built",
+            image_digest=fields["image_digest"], idempotency_key=f"page-limit:{version}",
+        ))
+    templates.objects.bulk_create(template_rows)
+    targets.objects.bulk_create(target_rows)
+
+    def verify_digest(data, target):
+        assert target.source_revision_id == sources[target.artifact_id]
+        return "sha256:" + "a" * 64
+
+    monkeypatch.setattr(EnvironmentRepository, "_target_digest", staticmethod(verify_digest))
+    gateway = _CountingGateway()
+    result = WorkspaceAccessRepository(DataClient(gateway)).list_runtime_templates()
+    assert {row["id"] for row in result} == set(sources)
+    assert gateway.calls.count(("WorkspaceEnvTarget", "list")) == 2

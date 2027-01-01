@@ -545,15 +545,15 @@ def _preheat_progress_line(progress: Mapping[str, object]) -> str:
     if type(total) is int and total > 0:
         received = min(received, total)
         line += f' {_format_transfer_bytes(received)} / {_format_transfer_bytes(total)} ({received / total:.1%})'
+        if progress.get('stage') == 'fetch_file':
+            filled = received * 24 // total
+            line += ' [' + '█' * filled + '░' * (24 - filled) + ']'
     elif received > 0:
         line += f' {_format_transfer_bytes(received)}'
     if progress.get('stage') == 'fetch_file':
         speed = progress.get('download_bps')
-        workers = progress.get('download_workers')
         if type(speed) in (int, float) and 0 <= speed < 2**40:
-            line += f' · {_format_transfer_bytes(speed)}/s'
-        if type(workers) is int and 2 <= workers <= 32:
-            line += f' · 最多 {workers} 路并发'
+            line += f'  {_format_transfer_bytes(speed)}/s'
     return line + '\n'
 
 

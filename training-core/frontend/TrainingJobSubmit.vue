@@ -113,6 +113,9 @@
                 data-test="job-submit-resource-skeleton"
               />
               <JobResourceSelector v-else v-model="resourceSelection" :capacity="clusterCapacity" :loading="loadingCapacity" :resource-error="resourceError" />
+              <v-text-field v-model="storageGib" class="mt-4" name="storage_gib" type="number" min="1" step="1"
+                :label="t('training_core.storageLabel', '存储空间（GiB）')" :placeholder="t('training_core.storageHint', '默认 20 GiB（不含数据集）')"
+                variant="outlined" density="comfortable" hide-details="auto" />
             </v-card-text>
           </v-card>
 
@@ -665,6 +668,11 @@ interface RetryPolicyPayload {
   failure_types: string[]
 }
 
+type JobComputeConstraint =
+  | { cpu_cores: number; memory_gib: number; cpu_model?: string; cpu_architecture?: string }
+  | { cpu_cores?: never; memory_gib?: never; cpu_model: string; cpu_architecture?: string }
+  | { cpu_cores?: never; memory_gib?: never; cpu_model?: string; cpu_architecture: string }
+
 interface SubmitJobPayload {
   idempotency_key: string
   code_git_ref?: { repository_id: string; commit_sha: string }
@@ -683,7 +691,8 @@ interface SubmitJobPayload {
   node_constraint?: {
     node_uuids?: string[]
     gpu_counts?: Record<string, number>
-    compute?: { cpu_cores: number; memory_gib: number; cpu_model?: string }
+    compute?: JobComputeConstraint
+    storage_gib?: number
   }
   max_runtime_seconds: number
   priority: number
@@ -739,6 +748,7 @@ const clusterCapacity = ref<ClusterCapacitySnapshot>({
   cpu_nodes: 0,
   by_node: [],
 })
+const storageGib = ref('')
 const resourceSelection = ref<JobResourceSelection>({
   kind: 'gpu',
   gpuCount: 1,
@@ -809,6 +819,7 @@ const computeRequested = computed(() => {
   return cpuCores !== undefined || memoryGib !== undefined || Boolean(cpuModel || cpuArchitecture)
 })
 const computeError = computed(() => {
+  if (storageGib.value && (!Number.isInteger(Number(storageGib.value)) || Number(storageGib.value) < 1 || Number(storageGib.value) > 1048576)) return t('training_core.storageInvalid', '存储空间请输入 1 到 1048576 之间的整数')
   if (!computeRequested.value) return ''
   const { cpuCores, memoryGib } = resourceSelection.value
   const version = envVersions.value.find(item => item.id === form.value.envPresetVersionId)
@@ -1483,11 +1494,15 @@ async function submit(): Promise<void> {
       }
     }
     const { cpuCores, memoryGib, cpuModel, cpuArchitecture } = resourceSelection.value
-    if (computeRequested.value) {
-      payload.node_constraint = {
-        ...payload.node_constraint,
-        compute: { ...(cpuCores !== undefined && memoryGib !== undefined ? { cpu_cores: cpuCores, memory_gib: memoryGib } : {}), ...(cpuModel ? { cpu_model: cpuModel } : {}), ...(cpuArchitecture ? { cpu_architecture: cpuArchitecture } : {}) },
-      }
+    const cpuIdentity = { ...(cpuModel ? { cpu_model: cpuModel } : {}), ...(cpuArchitecture ? { cpu_architecture: cpuArchitecture } : {}) }
+    const compute: JobComputeConstraint | undefined = cpuCores !== undefined && memoryGib !== undefined
+      ? { cpu_cores: cpuCores, memory_gib: memoryGib, ...cpuIdentity }
+      : cpuModel
+        ? { cpu_model: cpuModel, ...(cpuArchitecture ? { cpu_architecture: cpuArchitecture } : {}) }
+        : cpuArchitecture ? { cpu_architecture: cpuArchitecture } : undefined
+    if (storageGib.value) payload.node_constraint = { ...payload.node_constraint, storage_gib: Number(storageGib.value) }
+    if (compute) {
+      payload.node_constraint = { ...payload.node_constraint, compute }
     }
     if (!selectedProfileId.value) {
       payload.entrypoint = normalizedEntrypoint

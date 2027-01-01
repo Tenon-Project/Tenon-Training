@@ -208,14 +208,9 @@ class TrackingExperimentContext:
 
 
 def get_tracking_context(actor: ActorContext, experiment_id: str, *, data=None) -> TrackingExperimentContext:
-    """读取实验的 Tracking 上下文并写审计。"""
+    """读取已授权实验的最小 Tracking 上下文。"""
     record = _get_record(actor, experiment_id, data=data)
-    context = TrackingExperimentContext(str(record.id), str(record.project_id), record.name)
-    _get_plugin().write_audit(
-        int(actor.user_id), 'training.tracking.context.read', 'TrainingTracking',
-        f'project_id={context.project_id}; experiment_id={context.id}',
-    )
-    return context
+    return TrackingExperimentContext(str(record.id), str(record.project_id), record.name)
 
 
 def _bounded_points(value: int | None) -> int:

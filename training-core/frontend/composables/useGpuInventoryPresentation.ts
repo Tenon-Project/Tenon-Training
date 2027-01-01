@@ -40,7 +40,7 @@ export function useGpuInventoryPresentation() {
     return memories.join(' / ') || t('training_scheduler.gpuPools.labels.memoryUnknown', '显存未知')
   }
   function resourcePoolLabel(node: GpuInventoryNode): string {
-    return node.resource_pools.length ? node.resource_pools.join(' / ') : t('training_scheduler.gpuPools.inventory.labels.unassignedPool', '未绑定 GPU 资源池')
+    return node.resource_pools.length ? node.resource_pools.join(' / ') : t('training_scheduler.gpuPools.inventory.labels.unassignedPool', '未绑定 资源池')
   }
 
   return { statusLabel, statusColor, schedulingReasonLabel, formatMemory, formatHeartbeat, nodeVendor, nodeModels, nodeMemories, resourcePoolLabel }

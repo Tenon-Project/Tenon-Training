@@ -370,7 +370,8 @@ def test_preheat_progress_formats_measured_transfer():
                 'download_bps': 4 * 1024**2, 'download_workers': 4}
     line = W._preheat_progress_line(progress)
     assert '32.00 MiB / 768.00 MiB (4.2%)' in line
-    assert '4.00 MiB/s' in line and '最多 4 路并发' in line
+    assert '[█' + '░' * 23 + ']' in line
+    assert '4.00 MiB/s' in line and '并发' not in line
     progress.pop('download_bps')
     progress.pop('download_workers')
     progress['received_bytes'] = 0

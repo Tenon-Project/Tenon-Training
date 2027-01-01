@@ -195,7 +195,7 @@ describe('EnvPresetVersions', () => {
     const { wrapper } = await mountPanel({ canWrite: true })
 
     expect(buttonWithText(wrapper, '新版本').exists()).toBe(true)
-    expect(buttonWithText(wrapper, '构建 wheel 缓存').exists()).toBe(true)
+    expect(buttonWithText(wrapper, '预热 PyPI 依赖').exists()).toBe(true)
     expect(wrapper.text()).not.toContain('删除版本')
   })
 
@@ -216,7 +216,7 @@ describe('EnvPresetVersions', () => {
     let resolvePost: (value: unknown) => void = () => {}
     const post = vi.fn(() => new Promise((resolve) => { resolvePost = resolve }))
     const { wrapper } = await mountPanel({ canWrite: true, post })
-    const buildButton = buttonWithText(wrapper, '构建 wheel 缓存')
+    const buildButton = buttonWithText(wrapper, '预热 PyPI 依赖')
 
     await buildButton.trigger('click')
     await flushPromises()
@@ -239,7 +239,7 @@ describe('EnvPresetVersions', () => {
     const { wrapper } = await mountPanel({ canWrite: true, post })
     expect(wrapper.find('[data-test="wheelhouse-log-dialog"]').exists()).toBe(false)
 
-    await buttonWithText(wrapper, '构建 wheel 缓存').trigger('click')
+    await buttonWithText(wrapper, '预热 PyPI 依赖').trigger('click')
     await flushPromises()
 
     // 提交成功必须自动打开日志弹窗，否则用户看不到任何构建进展。

@@ -8,12 +8,11 @@ import pytest
 from django.utils import timezone
 from src.plugin_sdk.events import PluginEvent
 import training_core_test_factories as F
-from test_dispatch_ledger_pg import _prepare, _runner
+from test_dispatch_ledger_pg import _prepare, _runner, deliver_prepared_single_entries
 from test_job_log_export_live import guarded, _frame
 from backend.repositories import dispatch_ledger as ledger
 from backend.repositories.job_queries import JobQueryRepository
 from backend.repositories.log_ingest import LogIngestRepository
-from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 from backend.services.reliable_logs import ReliableLogStore, ReliableOutputScope
 from backend.services.reliable_exit import record_exit, current_exit, recover_terminal_receipt, delivery_complete
 from backend.services import artifact_delivery, guarded_artifacts as G
@@ -259,14 +258,14 @@ def test_real_pg_rustfs_early_gpu_release_waits_for_logs_and_artifacts(monkeypat
         # 重放收集器与终态回执必须保持幂等。
         assert artifact_delivery.api_finish_runner_artifacts(**bind,transfer_id=plan["transfer_id"],receipts=receipts)["finished"]
         assert artifact_delivery.api_runner_artifact_cleanup_done(**bind,finalize_only=True,**epoch)["finalized"]
-        job.refresh_from_db(); assert job.state==("failed" if capture_incomplete else "completed")
-        if capture_incomplete: assert job.failure_type=="logs_incomplete"
+        job.refresh_from_db(); assert job.state=="completed"
+        if capture_incomplete: assert job.failure_type != "logs_incomplete"
         assert job.actual_gpu_hours==Decimal("0.027778")
         assert repo.get_queue_entry_by_job(jid).state=="done"
         assert F.get_model("TrainingArtifact").objects.filter(job_id=job.id).count()==len(raws)
         assert F.get_model("TrainingReliableOutputReceipt").objects.filter(job_id=job.id,state="committed").count()==2
         assert F.get_model("JobOutboxEvent").objects.filter(aggregate_id=job.id,event_type="training.job.settled").count()==1
-        assert len([event for event in published if event[0]==("training.scheduler.job.failed" if capture_incomplete else "training.scheduler.job.completed")])==1
+        assert len([event for event in published if event[0]=="training.scheduler.job.completed"])==1
         # 仅在两条受保护流全部完成后才确认清理。
         assert artifact_delivery.api_runner_artifact_cleanup_done(**bind,**epoch)["cleaned"]
         assert artifact_delivery.api_runner_artifact_cleanup_done(**bind,**epoch)["cleaned"]

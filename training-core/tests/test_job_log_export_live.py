@@ -38,6 +38,31 @@ def _frame(job, handle, node, seq, stream, offset, body, prefix=b""):
         raw_digest=sha256(body).hexdigest(), data_base64=base64.b64encode(body).decode())
 
 
+def _store_pre_cutover_receipt(job, frame, deps, *, log_sequence=None):
+    """Seed an old committed receipt + actual guarded object; never use the new write path to manufacture old data."""
+    from types import SimpleNamespace
+
+    cursor = F.get_model('TrainingReliableOutputCursor').objects.get(
+        job_id=job.id, exec_handle_id=frame.exec_handle_id, node_uuid=frame.node_uuid)
+    assert cursor.next_sequence == frame.sequence
+    body = frame.redacted
+    digest = sha256(body).hexdigest()
+    deps.immutable_write(frame.object_key, body, digest)
+    assert deps.immutable_read(frame.object_key, digest, len(body)) == body
+    facts = frame.receipt_fields(SimpleNamespace(key=SimpleNamespace(id=cursor.pk),
+                                                 fields={'project_id': job.project_id, 'job_id': job.id}))
+    F.get_model('TrainingReliableOutputReceipt').objects.create(
+        **facts, id=uuid4(), idempotency_key=f'legacy-receipt-{uuid4()}', state='committed',
+        log_sequence=log_sequence if log_sequence is not None else -1, history_only=log_sequence is None)
+    if log_sequence is not None:
+        F.get_model('TrainingJobLogChunk').objects.create(
+            job_id=job.id, project_id=job.project_id, seq=log_sequence, object_key=frame.object_key,
+            byte_size=len(body), level=frame.stream, lines_count=body.count(b'\n'),
+            idempotency_key=f'legacy-chunk-{uuid4()}')
+    F.get_model('TrainingReliableOutputCursor').objects.filter(pk=cursor.pk).update(**{
+        'next_sequence': frame.sequence + 1, f'{frame.stream}_offset': frame.stream_offset + len(body)})
+
+
 def _seed_receipts(job, project, exp, deps):
     from backend.services.reliable_logs import ReliableLogStore, ReliableOutputScope
     from backend.repositories.log_ingest import LogIngestRepository
@@ -46,7 +71,7 @@ def _seed_receipts(job, project, exp, deps):
     old = ReliableOutputScope(str(job.id), 'execution-1', 'node-1', 'venv')
     store.open(old)
     first = _frame(job, 'execution-1', 'node-1', 0, 'stdout', 0, b'first guarded output\n')
-    store.store(first)
+    _store_pre_cutover_receipt(job, first, deps, log_sequence=0)
     store.seal(old, 1, False, ack_sequence=0)
     F.get_model('TrainingJobAttempt').objects.create(
         id=uuid4(), job_id=job.id, project_id=project.id, experiment_id=exp.id,
@@ -57,12 +82,12 @@ def _seed_receipts(job, project, exp, deps):
     job.runner_exec_handle = 'execution-2'; job.assigned_node_uuids_json = ['node-2']; job.version += 1
     job.save(update_fields=['runner_exec_handle', 'assigned_node_uuids_json', 'version'])
     late = _frame(job, 'execution-1', 'node-1', 1, 'stderr', 0, b'prior execution late error\n')
-    store.store(late)
+    _store_pre_cutover_receipt(job, late, deps)
     assert store.output_scope(old)['history_only']
     current = ReliableOutputScope(str(job.id), 'execution-2', 'node-2', 'venv')
     store.open(current)
     new = _frame(job, 'execution-2', 'node-2', 0, 'stdout', 0, b'current guarded output\n')
-    store.store(new)
+    _store_pre_cutover_receipt(job, new, deps, log_sequence=1)
     assert F.get_model('TrainingJobLogChunk').objects.filter(job_id=job.id).count() == 2
     assert F.get_model('TrainingReliableOutputReceipt').objects.filter(job_id=job.id, history_only=True).count() == 1
     return first, late, new
@@ -497,7 +522,7 @@ def test_receipt_seek_is_bounded_during_actual_concurrent_append(monkeypatch, gu
     scope = ReliableOutputScope(str(job.id), 'execution-1', 'node-1', 'venv')
     store.open(scope)
     frame = _frame(job, 'execution-1', 'node-1', 0, 'stdout', 0, b'original guarded line\n')
-    store.store(frame)
+    _store_pre_cutover_receipt(job, frame, deps, log_sequence=0)
     cursor = F.get_model('TrainingReliableOutputCursor').objects.get(job_id=job.id)
     model = F.get_model('TrainingReliableOutputReceipt')
     empty = sha256(b'').hexdigest()

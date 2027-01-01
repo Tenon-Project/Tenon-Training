@@ -387,7 +387,7 @@ def parse_compute_request(value: Any) -> dict:
         ValidationError: 型号或架构含控制符 / 首尾空白、架构互相冲突、配额越界。
     """
     obj = dict(parse_json_object(value, 'node_constraint.compute'))
-    unknown = set(obj) - {'cpu_cores', 'memory_gib', 'cpu_model', 'cpu_architecture'}
+    unknown = set(obj) - {'cpu_cores', 'memory_gib', 'cpu_model', 'cpu_architecture', 'storage_gib', 'storage_gb'}
     if unknown:
         raise UnknownFieldError({f'node_constraint.compute.{key}' for key in unknown})
     model = parse_str(obj.get('cpu_model', ''), 'node_constraint.compute.cpu_model', max_length=256, allow_blank=True)
@@ -402,6 +402,14 @@ def parse_compute_request(value: Any) -> dict:
         legacy_arch = legacy_cpu_architecture(model)
         if legacy_arch and obj['cpu_architecture'] != legacy_arch:
             raise ValidationError('CPU 架构约束互相冲突')
+    if 'storage_gb' in obj:
+        if 'storage_gib' in obj:
+            raise ValidationError('存储空间不能重复设置')
+        obj['storage_gib'] = obj.pop('storage_gb')
+    if 'storage_gib' in obj and (type(obj['storage_gib']) is not int or not 1 <= obj['storage_gib'] <= 1048576):
+        raise ValidationError('存储空间必须为正整数 GiB')
+    if 'storage_gib' in obj and 'cpu_cores' not in obj and 'memory_gib' not in obj:
+        return obj
     if 'cpu_cores' not in obj and 'memory_gib' not in obj and (model or arch):
         return {**({'cpu_model': model} if model else {}), **({'cpu_architecture': obj['cpu_architecture']} if arch else {})}
     for name, maximum in [('cpu_cores', 65536), ('memory_gib', 1048576)]:
@@ -432,11 +440,17 @@ def parse_job_node_constraint(value: Any) -> dict:
         'node_uuids', 'gpu_counts', 'compute',
         'cpu_cores', 'min_cpu_cores', 'cores', 'cpu_count', 'cpu_model', 'processor_model',
         'memory_gb', 'min_memory_gb', 'ram_gb', 'min_ram_gb',
-        'storage_gb', 'min_storage_gb', 'disk_gb', 'min_disk_gb',
+        'storage_gib', 'storage_gb', 'min_storage_gb', 'disk_gb', 'min_disk_gb',
     }
     if unknown:
         raise UnknownFieldError({f'node_constraint.{key}' for key in unknown})
     result = dict(obj)
+    for key in ('storage_gib', 'storage_gb'):
+        if key in obj:
+            if type(obj[key]) is not int or not 1 <= obj[key] <= 1048576:
+                raise ValidationError('存储空间必须为正整数 GiB')
+            if key == 'storage_gb' and 'storage_gib' in obj or isinstance(obj.get('compute'), dict) and {'storage_gib', 'storage_gb'}.intersection(obj['compute']):
+                raise ValidationError('存储空间不能重复设置')
     if 'node_uuids' in obj:
         nodes = [str(uuid.UUID(node)) for node in parse_uuid_list(obj['node_uuids'], 'node_constraint.node_uuids', max_items=500)]
         if len(nodes) != len(set(nodes)):

@@ -219,6 +219,8 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             plugin,
             job_payload,
             runner_kind=RUNNER_KIND,
+            **({"runner_exec_handle": deterministic_handle, "node_uuid": assignment["node_uuid"],
+                "attempt_generation": generation} if rendezvous is None else {}),
         )
         prepare_stage = "code_snapshot"
         job_payload, code_redactions = _inject_code_snapshot_ref(
@@ -720,6 +722,9 @@ def dispatch_runner_envelope_v3(
             resource_id=receipt.resource_id,
             node_uuid=receipt.node_uuid,
             runner_kind=RUNNER_KIND,
+            **({"project_id": payload["job_spec"]["project_id"],
+                "attempt_generation": payload["queue_entry_version"]}
+               if payload["allocation"]["assignments"][0]["rendezvous"] is None else {}),
             **started_kwargs,
         )
     except Exception as exc:

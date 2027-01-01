@@ -29,9 +29,9 @@ from .model_definitions import SCHEDULER_DATABASE_MODELS_BY_NAME
     component_type='page',
     name='SchedulerGpuPools',
     entry='SchedulerGpuPools.vue',
-    frontend_version='resource-pool-exclusive-membership-v1',
-    route='/plugins/training-core/gpu-pools',
-    menu_title='GPU 资源池',
+    frontend_version='resource-pools-v2',
+    route='/plugins/training-core/resource-pools',
+    menu_title='资源池',
     menu_title_key='training_scheduler.gpuPools.title',
     menu_icon='mdi-memory',
     menu_order=98,
@@ -45,8 +45,18 @@ from .model_definitions import SCHEDULER_DATABASE_MODELS_BY_NAME
     menu_parent_order=97,
 )
 def _frontend_scheduler_gpu_pools():
-    """声明 GPU 资源池管理前端页面组件。"""
+    """声明 资源池管理前端页面组件。"""
     pass
+
+
+@frontend_component(
+    component_type='page', name='LegacyGpuPools', entry='LegacyGpuPools.vue',
+    route='/plugins/training-core/gpu-pools', frontend_version='resource-pools-v2',
+    menu_active_route='/plugins/training-core/resource-pools', title='资源池',
+    required_permission='plugin.training-core.training.scheduler.read', frontend_dependencies=['vue-router'],
+)
+def _legacy_gpu_pools():
+    """资源池旧地址。"""
 
 
 def _require_plugin():
@@ -266,15 +276,15 @@ def _plugin_api_7_scheduler_cluster_capacity(*args, **kwargs):
     from .services.plugin_apis_v3 import api_cluster_capacity as _handler
     return _handler(*args, **kwargs)
 
-@plugin_api(name='scheduler.resource_pool.upsert', description='创建或替换 GPU 资源池成员')
+@plugin_api(name='scheduler.resource_pool.upsert', description='创建或替换 资源池成员')
 def _plugin_api_8_scheduler_resource_pool_upsert(*args, **kwargs):
     """资源池成员创建/替换 plugin API。"""
     from .services.plugin_apis_v3 import api_resource_pool_upsert as _handler
     return _handler(*args, **kwargs)
 
-@plugin_api(name='scheduler.resource_pool.list', description='列出 GPU 资源池')
+@plugin_api(name='scheduler.resource_pool.list', description='列出 资源池')
 def _plugin_api_9_scheduler_resource_pool_list(*args, **kwargs):
-    """GPU 资源池列表 plugin API。"""
+    """资源池列表 plugin API。"""
     from .services.plugin_apis_v3 import api_resource_pool_list as _handler
     return _handler(*args, **kwargs)
 
@@ -284,19 +294,19 @@ def _plugin_api_9a_scheduler_resource_pool_assignment_options(*args, **kwargs):
     from .services.plugin_apis_v3 import api_resource_pool_assignment_options as _handler
     return _handler(*args, **kwargs)
 
-@plugin_api(name='scheduler.resource_pool.delete', description='删除 GPU 资源池')
+@plugin_api(name='scheduler.resource_pool.delete', description='删除 资源池')
 def _plugin_api_10_scheduler_resource_pool_delete(*args, **kwargs):
-    """删除 GPU 资源池 plugin API。"""
+    """删除 资源池 plugin API。"""
     from .services.plugin_apis_v3 import api_resource_pool_delete as _handler
     return _handler(*args, **kwargs)
 
-@plugin_api(name='scheduler.resource_pool.capacity', description='查看 GPU 资源池容量和活跃分配统计')
+@plugin_api(name='scheduler.resource_pool.capacity', description='查看 资源池容量和活跃分配统计')
 def _plugin_api_11_scheduler_resource_pool_capacity(*args, **kwargs):
     """资源池容量与活跃分配统计 plugin API。"""
     from .services.plugin_apis_v3 import api_resource_pool_capacity as _handler
     return _handler(*args, **kwargs)
 
-@plugin_api(name='scheduler.resource_pool.allocations', description='查看指定 GPU 资源池活跃分配')
+@plugin_api(name='scheduler.resource_pool.allocations', description='查看指定 资源池活跃分配')
 def _plugin_api_12_scheduler_resource_pool_allocations(*args, **kwargs):
     """资源池活跃分配查询 plugin API。"""
     from .services.plugin_apis_v3 import api_resource_pool_allocations as _handler
@@ -343,14 +353,14 @@ def _audit_5aa_scheduler_gpu_inventory_read() -> None:
     """声明节点库存读取审计动作。"""
     pass
 
-@audit_action(action='scheduler.resource_pool.upsert', module='TrainingScheduler', description='创建或更新 GPU 资源池')
+@audit_action(action='scheduler.resource_pool.upsert', module='TrainingScheduler', description='创建或更新 资源池')
 def _audit_5b_scheduler_resource_pool_upsert():
-    """声明创建或更新 GPU 资源池审计动作。"""
+    """声明创建或更新 资源池审计动作。"""
     pass
 
-@audit_action(action='scheduler.resource_pool.delete', module='TrainingScheduler', description='删除 GPU 资源池')
+@audit_action(action='scheduler.resource_pool.delete', module='TrainingScheduler', description='删除 资源池')
 def _audit_5c_scheduler_resource_pool_delete():
-    """声明删除 GPU 资源池审计动作。"""
+    """声明删除 资源池审计动作。"""
     pass
 
 @audit_action(action='scheduler.queue.adjust_priority', module='TrainingScheduler', description='用户调整队列条目优先级')

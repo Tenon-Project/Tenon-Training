@@ -466,12 +466,15 @@ def list_presets(
     )
     preset_ids = [record.id for record in result.records]
     latest_versions = repository.latest_versions_for_presets(preset_ids)
+    version_counts = repository.version_counts_by_preset(preset_ids)
+    version_index = repository.preset_version_index(preset_ids)
     return replace(
         result,
         project_name=project_name,
         latest_versions=latest_versions,
-        version_counts=repository.version_counts_by_preset(preset_ids),
-        job_counts=repository.job_counts_by_preset(preset_ids),
+        version_counts=version_counts,
+        other_version_status_counts=repository.other_version_status_counts(latest_versions, version_index),
+        job_counts=repository.job_counts_by_preset(preset_ids, version_index=version_index),
         statuses=repository.preset_statuses(result.records, latest_versions),
     )
 

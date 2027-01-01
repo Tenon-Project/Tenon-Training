@@ -4,6 +4,7 @@ export interface EnvPresetSummary {
   archived?: boolean
   kind?: 'docker' | 'venv' | string | null
   status?: 'available' | 'building' | 'failed' | 'not_built' | 'archived' | null
+  other_version_status_counts?: Partial<Record<'available' | 'building' | 'failed' | 'not_built' | 'archived', number>>
 }
 export interface WheelhouseSummary {
   /** 构建记录 ID，用于订阅构建日志实时流。 */

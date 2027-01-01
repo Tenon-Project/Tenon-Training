@@ -136,7 +136,7 @@ def test_loader_registers_tools_and_catalog_applies_grants():
 
     stored = AgentOperationModule.objects.get(module_id="training-core")
     assert stored.source_plugin_id == "training-core"
-    assert len(stored.operations) == 22
+    assert len(stored.operations) == 24
 
     PermissionSeedService().sync_tables(apply_default_groups=False)
     observer = User.objects.create(userName="training-observer", passwordSalt="observer-salt")
@@ -155,6 +155,15 @@ def test_loader_registers_tools_and_catalog_applies_grants():
     )
     member_model.objects.create(project_id=project.pk, user_id=observer.pk, role="owner")
     context = ToolContext(user=observer, user_id=observer.pk, username=observer.userName)
+    datasets = tools["training.list_datasets"].handler
+    versions = tools["training.list_dataset_versions"].handler
+    assert datasets({"project_id": str(project.pk)}, context)["datasets"] == []
+    foreign = project_model.objects.create(
+        id=uuid4(), name="其他项目", owner_user_id=observer.pk + 1,
+        budget_source_user_id=observer.pk + 1, created_by_id=observer.pk + 1,
+    )
+    assert datasets({"project_id": str(foreign.pk)}, context)["outcome"] == "failed"
+    assert versions({"project_id": str(project.pk), "dataset_id": str(uuid4())}, context)["outcome"] == "failed"
     experiments = tools["training.list_experiments"].handler
     assert experiments({"project_id": str(project.pk)}, context)["experiments"] == []
     assert experiments({"project_id": str(uuid4())}, context)["outcome"] == "failed"

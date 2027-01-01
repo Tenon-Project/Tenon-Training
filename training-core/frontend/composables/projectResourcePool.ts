@@ -2,6 +2,8 @@ import { sameUuid } from '../utils/uuid.ts'
 
 export interface ProjectResourcePoolBinding { slug: string; name: string }
 export interface ProjectResourcePoolOption extends ProjectResourcePoolBinding {
+  cpu_architecture?: string
+  has_gpu_members?: boolean
   enabled: boolean
   accelerator_backend: string
   vendor: string
@@ -27,7 +29,10 @@ export function parseProjectResourcePoolOptions(value: unknown): ProjectResource
     const row = record(item), id = slug(row.slug), name = text(row.name, 200)
     if (!name || typeof row.enabled !== 'boolean' || ids.has(id)) throw new Error('Invalid resource pool option')
     ids.add(id)
-    return { slug: id, name, enabled: row.enabled, accelerator_backend: text(row.accelerator_backend, 32), vendor: text(row.vendor, 32) }
+    const cpu_architecture = text(row.cpu_architecture ?? '', 64)
+    const has_gpu_members = row.has_gpu_members !== false
+    const label = [name, has_gpu_members ? 'GPU' : 'CPU', cpu_architecture].filter(Boolean).join(' · ')
+    return { slug: id, name: label, cpu_architecture, has_gpu_members, enabled: row.enabled, accelerator_backend: text(row.accelerator_backend, 32), vendor: text(row.vendor, 32) }
   }).filter(item => item.enabled)
 }
 export function parseProjectResourcePoolBinding(value: unknown, projectId: string, selected?: string | null): ProjectResourcePoolBinding | null {
@@ -45,7 +50,7 @@ export function canonicalResourcePoolSlugs(value: readonly string[]): string[] {
   if (!Array.isArray(value) || value.length > MAX_PROJECT_RESOURCE_POOLS) throw new Error('Invalid project resource pool list')
   const result = value.map(item => slug(item))
   if (new Set(result).size !== result.length) throw new Error('Duplicate project resource pool')
-  return result.sort()
+  return result
 }
 export function sameResourcePoolSlugs(left: readonly string[], right: readonly string[]): boolean {
   return JSON.stringify(canonicalResourcePoolSlugs(left)) === JSON.stringify(canonicalResourcePoolSlugs(right))

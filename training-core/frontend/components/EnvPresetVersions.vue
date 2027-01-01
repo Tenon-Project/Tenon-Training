@@ -208,7 +208,6 @@
         :preset-id="props.preset?.id ?? ''"
         :version-id="selectedVersion.id"
         :build-id="selectedVersion.wheelhouse.id"
-        :version-number="selectedVersion.version"
         @finished="onBuildLogFinished"
       />
     </template>

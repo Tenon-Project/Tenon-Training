@@ -153,10 +153,10 @@ def write_resource_samples(payload: Mapping[str, object]) -> dict[str, object]:
     if not metric_samples:
         return {'written': 0, 'skipped_reason': 'no_valid_samples'}
 
-    written = plugin.host_write_telemetry_metrics(
-        str(job.project_id),
+    written = plugin.ctx.telemetry.write_history_metrics(
         RESOURCE_STREAM,
         tuple(metric_samples),
+        project_id=str(job.project_id),
     )
     if int(written) > 0:
         try:

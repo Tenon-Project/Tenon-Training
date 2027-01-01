@@ -185,7 +185,10 @@ def test_dispatch_binding_still_rejects_duplicate_allocations() -> None:
         )
 
 
-def test_submission_uow_accepts_zero_estimated_cpu_submission() -> None:
+@pytest.mark.parametrize(('project_total', 'user_total', 'over_committed'), [
+    ('100', '100', False), ('0', '0', False), ('0', '0', True),
+])
+def test_submission_uow_accepts_zero_estimated_cpu_submission(project_total, user_total, over_committed) -> None:
     """CPU 任务 estimated=0 可入库且不产生任何 GPU·h 预留更新。"""
     from backend.repositories.submission import SubmissionUnitOfWork, SubmissionWrite
     from test_v3_submission_uow import _facts, _host, _experiment_id
@@ -205,7 +208,8 @@ def test_submission_uow_accepts_zero_estimated_cpu_submission() -> None:
         idempotency_field='idempotency_key',
         auto_now_add_fields=('submitted_at',),
     )
-    project_id, _pool_id = _facts(host)
+    project_id, _pool_id = _facts(host, project_total=project_total, user_total=user_total)
+    host.gateway.declared_v3_models['Project'].rows[0]['over_committed'] = over_committed
     uow = SubmissionUnitOfWork(host.context().data)
 
     write = SubmissionWrite(
@@ -230,10 +234,18 @@ def test_submission_uow_accepts_zero_estimated_cpu_submission() -> None:
     result = uow.submit(write)
 
     assert result.replayed is False
+    assert uow.submit(write).replayed is True
+    from dataclasses import replace
+    from backend.exceptions import ValidationError
+    with pytest.raises(ValidationError):
+        uow.submit(replace(write, node_constraint={'cpu_model': 'x86', 'cpu_cores': 9}, idempotency_key='cpu-over-limit'))
+    with pytest.raises(ValueError):
+        uow.submit(replace(write, estimated_gpu_hours=Decimal('1'), idempotency_key='cpu-nonzero'))
     project = host.gateway.declared_v3_models['Project'].rows[0]
     pool = host.gateway.declared_v3_models['UserResourcePool'].rows[0]
     # CPU 任务不做 +0 预留：项目池与用户池预留值维持创建时的 2。
     assert Decimal(str(project['pool_reserved_gpu_hours'])) == Decimal('2')
+    assert project['over_committed'] is over_committed
     assert Decimal(str(pool['reserved_this_cycle'])) == Decimal('2')
     job = host.gateway.declared_v3_models['TrainingJob'].rows[0]
     assert Decimal(str(job['estimated_gpu_hours'])) == Decimal('0')

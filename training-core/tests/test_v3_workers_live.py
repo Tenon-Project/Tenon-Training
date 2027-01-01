@@ -28,6 +28,11 @@ class _Plugin:
         """按前缀子串匹配返回对象键列表。"""
         return tuple(key for key in self.objects if prefix in key)
 
+    def host_storage_list_page(self, prefix, *, cursor=None, limit=1000):
+        keys = sorted(key for key in self.host_storage_list(prefix) if cursor is None or key > cursor)
+        return {"items": [{"key": key} for key in keys[:limit]],
+                "next_cursor": keys[limit - 1] if len(keys) > limit else None}
+
     def host_storage_read(self, key: str, *, max_bytes: int | None = None):
         """读取对象内容，缺失时返回空字节，可按 max_bytes 截断。"""
         value = self.objects.get(key, b"")

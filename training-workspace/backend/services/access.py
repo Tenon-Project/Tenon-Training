@@ -193,6 +193,8 @@ class WorkspaceAccessService:
         self._list_user_summaries = list_user_summaries
         self._resolve_runtime_placement = resolve_runtime_placement
         self._stop_intents = stop_intents
+        # 单次服务实例（单次请求）内复用已校验的 (actor, project_id) 角色，避免重复跨插件鉴权。
+        self._role_cache: dict[tuple[int | None, bool, str], str] = {}
 
     def _attach_owner_summaries(
         self, rows: tuple[dict[str, object], ...]
@@ -255,10 +257,14 @@ class WorkspaceAccessService:
         return _utc_aware(value)
 
     def _role(self, actor: ActorContext, project_id: object) -> tuple[str, str]:
-        """校验操作者对项目归属并返回规范化项目 id 与角色。"""
+        """校验操作者对项目归属并返回规范化项目 id 与角色（单次请求内复用结果）。"""
         if not isinstance(actor, ActorContext) or actor.is_anonymous:
             raise WorkspaceForbidden("authentication required")
         normalized_project_id = _uuid(project_id, "project_id")
+        cache_key = (actor.user_id, bool(actor.is_superuser), normalized_project_id)
+        cached_role = self._role_cache.get(cache_key)
+        if cached_role is not None:
+            return normalized_project_id, cached_role
         try:
             role = self._resolve_project_role(actor, normalized_project_id)
         except WorkspaceForbidden:
@@ -267,7 +273,27 @@ class WorkspaceAccessService:
             raise WorkspaceForbidden("project access denied") from error
         if role not in _PROJECT_ROLES:
             raise WorkspaceProtocolError("project role is invalid")
+        self._role_cache[cache_key] = role
         return normalized_project_id, role
+
+    def _assert_workspace_accessible(
+        self, actor: ActorContext, *, project_id: str, role: str, workspace_id: str
+    ) -> dict[str, object]:
+        """轻量校验工作区存在且在当前操作者可见范围内，避免冗余 RPC 与重型详情装配。"""
+        owner_scope = None if role in _ADMIN_ROLES else actor.user_id
+        try:
+            row = self._repo().get_workspace(
+                project_id=project_id,
+                workspace_id=workspace_id,
+                owner_user_id=owner_scope,
+            )
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        if row is None or row.get("deleted_at") is not None or row.get("project_id") != project_id:
+            raise WorkspaceNotFound("workspace not found")
+        if owner_scope is not None and row.get("owner_user_id") != owner_scope:
+            raise WorkspaceNotFound("workspace not found")
+        return row
 
     def _available_pools(
         self,
@@ -485,7 +511,19 @@ class WorkspaceAccessService:
             admin_ids = tuple(project["id"] for project in normalized_projects if roles[project["id"]] in _ADMIN_ROLES)
             member_ids = tuple(project["id"] for project in normalized_projects if roles[project["id"]] not in _ADMIN_ROLES)
             for project_ids, owner in ((admin_ids, None), (member_ids, actor.user_id)):
-                for row in repository.list_workspaces_for_projects(project_ids=project_ids, owner_user_id=owner):
+                rows_iter = (
+                    repository.list_workspaces_for_projects(
+                        project_ids=project_ids,
+                        owner_user_id=owner,
+                        include_runtime_bindings=False,
+                    )
+                    if telemetry_only
+                    else repository.list_workspaces_for_projects(
+                        project_ids=project_ids,
+                        owner_user_id=owner,
+                    )
+                )
+                for row in rows_iter:
                     project_id = row.get("project_id")
                     if project_id not in project_ids or (owner is not None and row.get("owner_user_id") != owner):
                         raise WorkspaceProtocolError("workspace project scope is invalid")
@@ -546,11 +584,6 @@ class WorkspaceAccessService:
         """返回管理员卡片视图所需的各工作区真实资源遥测快照（存储 + 流量 + 预留配额）。"""
         catalog = self.list_admin_workspaces(actor, projects=projects, telemetry_only=True)
         sampled_at = self._now().astimezone(timezone.utc).isoformat()
-        workspace_ids = tuple(str(workspace["id"]) for workspace in catalog["items"])
-        try:
-            reservation_limits = self._repo().reservation_limits_by_workspace(workspace_ids)
-        except (PluginError, TypeError, ValueError):
-            reservation_limits = {}
         pairs = tuple((str(row["id"]), str(row["project_id"])) for row in catalog["items"])
         try:
             traffic_totals = self._repo().traffic_by_workspace(pairs)
@@ -568,7 +601,8 @@ class WorkspaceAccessService:
                 if storage_quota > 0
                 else None
             )
-            cpu_limit, memory_limit = reservation_limits.get(workspace_id, (None, None))
+            cpu_limit = workspace.get("reservation_cpu_millicores")
+            memory_limit = workspace.get("reservation_memory_bytes")
             telemetry_items.append(
                 {
                     "workspace_id": workspace_id,
@@ -720,11 +754,11 @@ class WorkspaceAccessService:
         self, actor: ActorContext, *, project_id: str, workspace_id: str, limit: int = 20
     ) -> tuple[dict[str, object], ...]:
         """返回工作区的操作记录列表（校验归属与数量上限）。"""
-        project_id, _ = self._role(actor, project_id)
+        project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         if type(limit) is not int or not 1 <= limit <= 100:
             raise WorkspaceValidationError("operation limit must be between 1 and 100")
-        self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        self._assert_workspace_accessible(actor, project_id=project_id, role=role, workspace_id=workspace_id)
         try:
             rows = self._repo().list_operations(workspace_id=workspace_id, limit=limit)
         except (PluginError, TypeError, ValueError) as error:
@@ -733,9 +767,9 @@ class WorkspaceAccessService:
 
     def traffic_summary(self, actor: ActorContext, *, project_id: str, workspace_id: str) -> dict[str, object]:
         """返回工作区的网络流量摘要。"""
-        project_id, _ = self._role(actor, project_id)
+        project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
-        self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        self._assert_workspace_accessible(actor, project_id=project_id, role=role, workspace_id=workspace_id)
         try:
             summary = self._repo().traffic_summary(workspace_id=workspace_id, project_id=project_id)
         except (PluginError, TypeError, ValueError) as error:

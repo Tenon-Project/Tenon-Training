@@ -37,7 +37,7 @@ def _decode(value, limit):
         raise ValueError("noncanonical log bytes")
     return data
 
-def parse_frame(payload):
+def parse_frame(payload, *, batch=False):
     """严格校验并解析单帧可靠日志，返回解构后的帧内容。
 
     Args:
@@ -49,7 +49,7 @@ def parse_frame(payload):
     Raises:
         ValueError: 字段集合、身份格式、位置范围、长度或摘要任一校验失败时抛出。
     """
-    if not isinstance(payload,Mapping) or set(payload) not in (FIELDS, DELTA_FIELDS) or payload["phase"]!="launch":
+    if not isinstance(payload,Mapping) or set(payload) not in ((FIELDS, DELTA_FIELDS, DELTA_FIELDS | {"prefix_length"}) if batch else (FIELDS, DELTA_FIELDS)) or payload["phase"]!="launch":
         raise ValueError("invalid Venv output frame")
     job,handle,stream=payload["job_id"],payload["request_id"],payload["stream"]
     if not isinstance(job,str) or str(UUID(job))!=job:
@@ -65,7 +65,9 @@ def parse_frame(payload):
     raw = _decode(payload["bytes_b64"], FRAME_BYTES)
     if not raw or _digest(raw) != payload["raw_digest"]:
         raise ValueError("source frame digest mismatch")
-    prefix_length = min(offset, PREFIX_BYTES)
+    prefix_length = payload.get("prefix_length", min(offset, PREFIX_BYTES))
+    if type(prefix_length) is not int or not 0 <= prefix_length <= min(offset, PREFIX_BYTES):
+        raise ValueError("invalid source prefix length")
     if "overlap_b64" in payload:
         overlap = _decode(payload["overlap_b64"], PREFIX_BYTES)
         if len(overlap) != prefix_length or _digest(overlap) != payload["overlap_digest"]:
@@ -77,11 +79,11 @@ def parse_frame(payload):
         for value in (tail_digest, payload["overlap_digest"]):
             if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
                 raise ValueError("invalid stream digest")
-        if offset == 0 and (payload["overlap_digest"] != _digest(b"") or tail_digest != _digest(raw)):
+        if prefix_length == 0 and (payload["overlap_digest"] != _digest(b"") or tail_digest != _digest(raw)):
             raise ValueError("invalid initial stream digest")
     return job, handle, stream, seq, offset, raw, overlap, tail_digest
 
-def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
+def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor, batch=False):
     """处理单帧可靠日志：校验来源与执行域，脱敏后提交 Core，再向节点回 ACK。
 
     Args:
@@ -98,11 +100,41 @@ def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
         PermissionError: 来源动作、执行域或终态序号越界时抛出。
         RuntimeError: 脱敏不可用、提交回执非法或 ACK 未落定时抛出。
     """
-    if not isinstance(origin,tuple) or len(origin)!=2 or origin[1]!="plugin:training-runner-venv:output_frame":
+    action = "plugin:training-runner-venv:" + ("output_batch" if batch else "output_frame")
+    if not isinstance(origin,tuple) or len(origin)!=2 or origin[1]!=action:
         raise PermissionError("authenticated Venv log action required")
     node_uuid=origin[0]
-    job,handle,stream,seq,offset,raw,overlap,tail_digest=parse_frame(payload)
+    frames = payload.get("frames") if batch and isinstance(payload, Mapping) and set(payload)=={"frames"} else [payload] if not batch else None
+    if not isinstance(frames, list) or not 1 <= len(frames) <= 8:
+        raise ValueError("invalid reliable output batch size")
+    gap = None
+    if any(isinstance(item, Mapping) and item.get("record_type") == "gap" for item in frames):
+        if not batch or len(frames) != 1:
+            raise ValueError("gap requires an exclusive output batch")
+        item, = frames
+        if set(item) != {"request_id","job_id","phase","seq","stream","stream_offset",
+                         "record_type","gap_size","observed_from_ms","observed_to_ms"} or item["phase"] != "launch":
+            raise ValueError("invalid gap fields")
+        job, handle, stream, seq, offset = (item[k] for k in ("job_id","request_id","stream","seq","stream_offset"))
+        size, start, end = (item[k] for k in ("gap_size","observed_from_ms","observed_to_ms"))
+        if (type(job) is not str or str(UUID(job)) != job or type(handle) is not str or not re.fullmatch(r"dispatch-[0-9a-f]{64}",handle)
+                or stream not in ("stdout","stderr") or any(type(n) is not int for n in (seq, offset, size, start, end))
+                or not 0 <= seq <= 2**53-1 or min(offset,size-1) < 0 or offset+size > 2**53-1
+                or not 1 <= start <= end <= 253402300799999):
+            raise ValueError("invalid capture gap")
+        gap = dict(record_type="gap", sequence=seq, stream=stream, stream_offset=offset, gap_size=size,
+                   observed_from_ms=start, observed_to_ms=end)
+        parsed = [(job, handle, stream, seq)]
+    else:
+        parsed = [parse_frame(item, batch=batch) for item in frames]
+    job, handle = parsed[0][:2]
+    first = parsed[0][3]
+    if any(row[:2] != (job, handle) or row[3] != first+i for i,row in enumerate(parsed)):
+        raise ValueError("inconsistent output batch")
+    seq = parsed[-1][3]
     execution=load_execution(handle,job,node_uuid)
+    if execution == {'status': 'deferred', 'reason': 'unknown_job'}:
+        return dict(execution)  # Keep the node journal unacknowledged.
     if (not isinstance(execution,Mapping) or execution.get("job_id")!=job or
             execution.get("node_uuid")!=node_uuid or execution.get("handle_id")!=handle
             or execution.get("reliable_output") is not True):
@@ -111,20 +143,31 @@ def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
         final_seq = execution.get("reliable_output_final_seq")
         if type(final_seq) is not int or seq > final_seq:
             raise PermissionError("Venv output exceeds terminal captured sequence")
-    redactor=load_redactor(handle)
-    if redactor is None or redactor.overlap>PREFIX_BYTES:
+    redactor=load_redactor(handle) if gap is None else None
+    if gap is None and (redactor is None or redactor.overlap>PREFIX_BYTES):
         raise RuntimeError("bounded deterministic log redaction unavailable")
-    redacted = redactor.redact(overlap + raw, skip=len(overlap)) if redactor.needles else raw
-    if len(redacted)!=len(raw):
-        raise RuntimeError("redaction changed byte positions")
-    receipt=plugin.call_plugin_api("training-core","training.logs.commit_frame",job,
-        exec_handle_id=handle,sequence=seq,stream=stream,stream_offset=offset,
-        prefix_length=min(offset, PREFIX_BYTES),prefix_digest=payload["overlap_digest"],
-        tail_digest=tail_digest,raw_digest=_digest(raw),
-        data_base64=base64.b64encode(redacted).decode("ascii"))
+    items = []
+    for item, (_, _, stream, seq, offset, raw, overlap, tail_digest) in (() if gap else zip(frames, parsed)):
+        redacted = redactor.redact(overlap+raw, skip=len(overlap)) if redactor.needles else raw
+        if redactor.needles and offset and "overlap_b64" not in item:
+            redacted = redactor.protect_unknown_prefix(raw, redacted, offset)
+        if len(redacted) != len(raw):
+            raise RuntimeError("redaction changed byte positions")
+        items.append(dict(sequence=seq, stream=stream, stream_offset=offset, prefix_length=item.get("prefix_length",min(offset,PREFIX_BYTES)),
+                          prefix_digest=item["overlap_digest"], tail_digest=tail_digest, raw_digest=_digest(raw),
+                          data_base64=base64.b64encode(redacted).decode("ascii")))
+    if gap is not None:
+        receipt = plugin.call_plugin_api("training-core","training.logs.commit_gap",job,exec_handle_id=handle,gap=gap)
+    elif batch:
+        receipt = plugin.call_plugin_api("training-core","training.logs.commit_batch",job,exec_handle_id=handle,frames=items)
+    else:
+        receipt = plugin.call_plugin_api("training-core","training.logs.commit_frame",job,exec_handle_id=handle,**items[0])
+    if receipt == {'status': 'deferred', 'reason': 'unknown_job'}:
+        return dict(receipt)  # A durable commit did not occur.
     if (not isinstance(receipt,Mapping) or type(receipt.get("ack_global_seq")) is not int or
-            receipt["ack_global_seq"]<seq):
+            receipt["ack_global_seq"]<first):
         raise RuntimeError("invalid durable log commit receipt")
+    seq = min(seq, receipt["ack_global_seq"])
     # ACK 命令可借由重复的幂等帧提交重试。
     # 绝不在入队成功或 Core 提交失败时就确认。
     result=plugin.host_dispatch_node_action(dict(execution.get("actor_context") or {}),

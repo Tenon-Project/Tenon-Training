@@ -82,6 +82,8 @@ def execute_operation(
             return _list_projects(plugin, actor)
         if operation_id == "training.list_experiments":
             return _list_experiments(plugin, args, actor)
+        if operation_id in ("training.list_datasets", "training.list_dataset_versions"):
+            return _dataset_page(operation_id, args, actor)
         if operation_id == "training.list_jobs":
             return _list_jobs(plugin, args, actor)
         if operation_id == "training.describe_job":
@@ -118,6 +120,32 @@ def _list_experiments(
         project_id=args["project_id"],
     )
     return {"success": True, "experiments": result}
+
+
+def _dataset_page(operation_id: str, args: dict, actor: dict) -> dict:
+    from uuid import UUID
+
+    versions = operation_id == "training.list_dataset_versions"
+    identifiers = ("project_id", "dataset_id") if versions else ("project_id",)
+    page, size = args.get("page", 1), args.get("page_size", 20)
+    if (set(args).difference(identifiers, {"page", "page_size"})
+            or type(page) is not int or page < 1 or type(size) is not int or not 1 <= size <= 200):
+        return {"success": False, "error": "invalid_arguments"}
+    try:
+        ids = {key: str(UUID(args[key])) for key in identifiers if isinstance(args.get(key), str)}
+        if len(ids) != len(identifiers):
+            return {"success": False, "error": "invalid_arguments"}
+    except ValueError:
+        return {"success": False, "error": "invalid_arguments"}
+    try:
+        result = _call_core(
+            "training.dataset.versions" if versions else "training.dataset.list",
+            actor_context=_identity_payload(actor), page=page, page_size=size, **ids,
+        )
+    except Exception as exc:
+        Log.warning(f"[training-core] {operation_id} failed: {type(exc).__name__}")
+        return {"success": False, "error": "dataset_query_failed"}
+    return {"success": True, **result}
 
 
 def _list_jobs(

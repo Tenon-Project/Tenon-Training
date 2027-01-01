@@ -49,7 +49,10 @@ TASK_TYPE = 'training_core.dataset_upload_batch'
 RECOVERY_TASK_TYPE = 'training_core.dataset_upload_recovery'
 _PROCESS_API = 'training.dataset.upload.process'
 _FIELDS = ('id', 'project_id', 'dataset_id', 'actor_user_id', 'actor_was_superuser', 'phase', 'state',
-    'request_json', 'result_json', 'processed_files', 'claim_until', 'attempts', 'error_message', 'row_version')
+    'request_json', 'result_json', 'processed_files', 'total_files', 'claim_until', 'attempts', 'error_message', 'row_version')
+_PUBLIC_FIELDS = ('id', 'project_id', 'dataset_id', 'actor_user_id', 'phase', 'state',
+    'processed_files', 'total_files', 'error_message')
+_RECOVERY_FIELDS = ('id', 'phase', 'state', 'total_files', 'claim_until', 'attempts', 'row_version')
 # CAS 授权查询仍按 64 个一组；一次领取可推进多组，减少完整清单反复反序列化、
 # session 校验、数据库 CAS 更新及任务重新入队。领取租约为 120 秒，保留充分余量。
 _BATCH_SIZE = 64
@@ -84,23 +87,26 @@ def _repo(data=None):
     return (data or ds._data()).repository('DatasetUploadOperation')
 
 
-def _get(operation_id: str, data=None):
-    """按 ID 读取上传操作行；不存在时抛 NotFound。"""
-    row = _repo(data).get(key=RecordKey(operation_id), select=_FIELDS)
+def _get(operation_id: str, data=None, *, select=_FIELDS):
+    """按 ID 读取上传操作的指定字段；不存在时抛 NotFound。"""
+    row = _repo(data).get(key=RecordKey(operation_id), select=select)
     if row is None:
         raise NotFound('上传操作不存在')
     return row
 
 
-def _public(row) -> dict:
-    """序列化上传操作的公开状态（进度、结果与错误信息）。"""
-    fields = row.fields
-    request_data = fields['request_json']
+def _request_total(request_data: dict) -> int:
+    """根据旧版目录或 SFTP 请求计算文件数。"""
     files = request_data.get('files')
-    if isinstance(files, list):
-        total_files = len(files)
-    else:
-        total_files = int(request_data.get('total_files') or 0)
+    return len(files) if isinstance(files, list) else int(request_data.get('total_files') or 0)
+
+
+def _public(row) -> dict:
+    """序列化上传操作的公开状态；旧数据的总数从请求兼容计算。"""
+    fields = row.fields
+    total_files = fields.get('total_files')
+    if total_files is None:
+        total_files = _request_total(fields['request_json'])
     return {'operation_id': str(row.key.id), 'state': fields['state'],
         'processed_files': fields['processed_files'], 'total_files': total_files,
         'result': fields['result_json'] if fields['state'] == 'completed' else None,
@@ -169,6 +175,7 @@ def request_sftp_commit(
                     'request_json': payload,
                     'result_json': [],
                     'processed_files': 0,
+                    'total_files': 0,
                     'claim_until': 0,
                     'attempts': 0,
                     'error_message': '',
@@ -181,6 +188,7 @@ def request_sftp_commit(
                     'request_json': payload,
                     'result_json': [],
                     'processed_files': 0,
+                    'total_files': 0,
                 }), expected_version=row.version)
     except PluginConflictError:
         row = _get(operation_id)
@@ -242,10 +250,11 @@ def request(actor: ActorContext, *, phase: str, project_id: str, dataset_id: str
                 row = repository.create(CreateRecord({'project_id': project_id,
                     'dataset_id': dataset_id, 'actor_user_id': actor.user_id,
                     'actor_was_superuser': actor.is_superuser, 'phase': phase, 'state': 'queued',
-                    'request_json': payload, 'result_json': [], 'processed_files': 0, 'claim_until': 0,
+                    'request_json': payload, 'result_json': [], 'processed_files': 0, 'total_files': len(normalized), 'claim_until': 0,
                     'attempts': 0, 'error_message': ''}), idempotency_key=key, key=RecordKey(operation_id))
             elif row.fields['state'] == 'failed':
-                row = repository.update(row.key, UpdateRecord({'state': 'queued', 'claim_until': 0, 'error_message': ''}), expected_version=row.version)
+                row = repository.update(row.key, UpdateRecord({'state': 'queued', 'claim_until': 0, 'error_message': '',
+                    'total_files': len(normalized)}), expected_version=row.version)
     except PluginConflictError:
         row = _get(operation_id)
     if row.fields['state'] in {'queued', 'running'}:
@@ -371,13 +380,31 @@ def prepare_pack(actor, *, project_id, dataset_id, version, session_id, pack_id)
         'headers': {'Content-Type': 'application/octet-stream'}}
 
 
-def read(actor: ActorContext, *, project_id: str, dataset_id: str, operation_id: str) -> dict:
-    """读取上传操作状态；跨项目或非本人操作抛 IDOR。"""
-    ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
-    row = _get(operation_id)
-    if (str(row.fields['project_id']) != project_id or str(row.fields['dataset_id']) != dataset_id
-        or row.fields['actor_user_id'] != actor.user_id or row.fields['phase'] == 'pack_index'):
+def _require_public_row(row, *, actor: ActorContext, project_id: str, dataset_id: str) -> None:
+    """校验公开操作的归属，拒绝读取内部文件包索引。"""
+    fields = row.fields
+    if (str(fields['project_id']) != project_id or str(fields['dataset_id']) != dataset_id
+        or fields['actor_user_id'] != actor.user_id or fields['phase'] == 'pack_index'):
         raise IDORError('无权读取该上传操作')
+
+
+def read(actor: ActorContext, *, project_id: str, dataset_id: str, operation_id: str) -> dict:
+    """读取上传进度；仅完成时读取结果，旧行无总数时读取原请求。"""
+    ds._require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    row = _get(operation_id, select=_PUBLIC_FIELDS)
+    _require_public_row(row, actor=actor, project_id=project_id, dataset_id=dataset_id)
+    extra_fields = ()
+    if row.fields['total_files'] is None:
+        extra_fields += ('request_json',)
+    if row.fields['state'] == 'completed':
+        extra_fields += ('result_json',)
+    if extra_fields:
+        row = _get(operation_id, select=_PUBLIC_FIELDS + extra_fields)
+        _require_public_row(row, actor=actor, project_id=project_id, dataset_id=dataset_id)
+        # 旧行读取清单时，worker 可能恰好完成了操作；此时重新读取终态结果。
+        if row.fields['state'] == 'completed' and 'result_json' not in extra_fields:
+            row = _get(operation_id, select=_PUBLIC_FIELDS + extra_fields + ('result_json',))
+            _require_public_row(row, actor=actor, project_id=project_id, dataset_id=dataset_id)
     return _public(row)
 
 
@@ -543,6 +570,7 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
         return {
             'state': 'queued',
             'processed_files': len(processed_paths),
+            'total_files': len(entries),
             'claim_until': 0,
             'result_json': result,
             'request_json': request_data,
@@ -641,6 +669,7 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
     return {
         'state': 'completed',
         'processed_files': len(result),
+        'total_files': len(entries),
         'claim_until': 0,
         'result_json': payload,
         'request_json': request_data,
@@ -729,8 +758,11 @@ def process(payload: object) -> dict:
                 return _public(row)
             if row.fields['state'] == 'running' and row.fields['claim_until'] > now:
                 return _public(row)
-            row = _repo(transaction).update(row.key, UpdateRecord({'state': 'running',
-                'claim_until': now + claim_seconds, 'attempts': row.fields['attempts'] + 1}), expected_version=row.version)
+            claim = {'state': 'running', 'claim_until': now + claim_seconds,
+                     'attempts': row.fields['attempts'] + 1}
+            if row.fields['total_files'] is None:
+                claim['total_files'] = _request_total(row.fields['request_json'])
+            row = _repo(transaction).update(row.key, UpdateRecord(claim), expected_version=row.version)
     except PluginConflictError:
         return {'state': 'superseded'}
     fields = row.fields
@@ -815,18 +847,26 @@ def recover(payload: object = None) -> dict:
         raise ValidationError('上传恢复参数无效')
     now = int(time.time())
     candidates = _repo().list(DataQuery(filters=(DataFilter('state', 'in', ('queued', 'running')),
-        DataFilter('claim_until', 'lte', now)), ordering=(DataSort('updated_at'),), page_size=100, select=_FIELDS))
+        DataFilter('claim_until', 'lte', now)), ordering=(DataSort('updated_at'),), page_size=100, select=_RECOVERY_FIELDS))
     recovered = 0
     plugin = ds._storage_plugin()
     for candidate in candidates.records:
         try:
             with ds._data().transaction() as transaction:
-                row = _get(str(candidate.key.id), transaction)
+                row = _get(str(candidate.key.id), transaction, select=_RECOVERY_FIELDS)
                 if row.version != candidate.version or row.fields['claim_until'] > now:
                     continue
-                exhausted = row.fields['attempts'] >= max(1000, len(row.fields['request_json']['files']) + 128)
+                total_files = row.fields['total_files']
+                if total_files is None:
+                    row = _get(str(candidate.key.id), transaction, select=_RECOVERY_FIELDS + ('request_json',))
+                    if row.version != candidate.version or row.fields['claim_until'] > now:
+                        continue
+                    total_files = _request_total(row.fields['request_json'])
+                exhausted = row.fields['attempts'] >= max(1000, total_files + 128)
                 row = _repo(transaction).update(row.key, UpdateRecord({'state': 'failed' if exhausted else 'queued',
-                    'claim_until': now + 120, 'error_message': '上传处理重试次数已达上限' if exhausted else ''}), expected_version=row.version)
+                    'total_files': total_files, 'claim_until': now + 120,
+                    'error_message': '上传处理重试次数已达上限' if exhausted else ''}),
+                    expected_version=row.version, select=_RECOVERY_FIELDS)
             if not exhausted:
                 _enqueue(plugin, row)
                 recovered += 1

@@ -410,7 +410,7 @@ def handle_output(plugin, payload: object) -> dict[str, object]:
     return {"request_id": request_id, "stream": stream, "size_bytes": size}
 
 
-def handle_output_frame(plugin, payload):
+def handle_output_frame(plugin, payload, *, batch=False):
     """处理可靠日志帧入口：恢复脱敏器并交由 reliable_log_ingress 提交。
 
     执行身份优先取缓存中的可靠输出执行；缓存缺失或非可靠输出时，向
@@ -444,6 +444,8 @@ def handle_output_frame(plugin, payload):
         # 来源建立，而非可变的 Redis 缓存。
         scope=plugin.call_plugin_api("training-core","training.logs.output_scope",job,
             exec_handle_id=handle,node_uuid=node_uuid)
+        if scope == {'status': 'deferred', 'reason': 'unknown_job'}:
+            return scope
         if (not isinstance(scope,Mapping) or scope.get("job_id")!=job or scope.get("exec_handle_id")!=handle
                 or scope.get("node_uuid")!=node_uuid or scope.get("runner_kind")!="venv"
                 or type(scope.get("owner_user_id")) is not int or scope["owner_user_id"]<=0
@@ -456,7 +458,7 @@ def handle_output_frame(plugin, payload):
                 "actor_context":{"user_id":scope["owner_user_id"]},
                 **({"reliable_output_ack_pending":True,"reliable_output_final_seq":final} if type(final) is int else {})}
     return on_output_frame(plugin, payload, origin=get_node_action_origin(),
-                           load_execution=execution, load_redactor=redactor)
+                           load_execution=execution, load_redactor=redactor, batch=batch)
 
 
 __all__ = ["handle_state_changed", "handle_output", "handle_output_frame"]

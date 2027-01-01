@@ -43,7 +43,7 @@ const stubs = {
   VDataTable: {
     props: ['items', 'modelValue'],
     emits: ['update:modelValue'],
-    template: '<section><article v-for="item in items" :key="item.node_id || item.slug"><slot name="item.node" :item="item" /><slot name="item.active_allocations" :item="item" /><slot name="item.members" :item="item" /></article><slot name="no-data" /></section>',
+    template: '<section><article v-for="item in items" :key="item.node_id || item.slug"><slot name="item.node" :item="item" /><slot name="item.cpu" :item="item" /><slot name="item.memory" :item="item" /><slot name="item.storage" :item="item" /><slot name="item.active_allocations" :item="item" /><slot name="item.members" :item="item" /></article><slot name="no-data" /></section>',
   },
   VDialog: {
     props: ['modelValue'],
@@ -91,7 +91,7 @@ function mountPage(canManage: boolean, options: {
         data: {
           nodes: [
             {
-              node_id: 'node-a', name: 'gpu-node-a', status: 'online', devices: [{
+              node_id: 'node-a', name: 'gpu-node-a', cpu_model: 'Xeon Gold', cpu_count: 8, storage_total_bytes: 32 * 2 ** 30, free_storage_bytes: 21 * 2 ** 30, status: 'online', devices: [{
                 vendor: 'NVIDIA', model: 'A100', memory_gb: 80, total_count: 1, idle_count: 1,
               }], total_gpus: 1, idle_gpus: 1, schedulable: true, scheduling_reason: 'schedulable', resource_pools: ['NVIDIA 主池'], last_heartbeat: null,
             },
@@ -112,8 +112,8 @@ function mountPage(canManage: boolean, options: {
         status: 1,
         data: {
           nodes: [
-            { node_id: 'node-a', name: 'gpu-node-a', status: 'online' },
-            { node_id: 'node-b', name: 'cpu-node-b', status: 'offline' },
+            { node_id: 'node-a', name: 'gpu-node-a', status: 'online', architecture: 'amd64' },
+            { node_id: 'node-b', name: 'cpu-node-b', status: 'offline', architecture: 'arm64' },
           ],
           devices: [
             { node_id: 'node-a', accelerator_id: 'gpu-0', vendor: 'NVIDIA', model: 'A100', total_memory_bytes: 80 * 1024 ** 3, state: 'online' },
@@ -149,11 +149,30 @@ function mountPage(canManage: boolean, options: {
 }
 
 describe('SchedulerGpuPools', () => {
+  it('keeps CPU-only pools separate and locks the selected CPU architecture', async () => {
+    const { wrapper } = mountPage(true, { pools: [{
+      pool_id: 'cpu-id', slug: 'cpu', name: 'ARM', description: '', enabled: true,
+      accelerator_backend: '', vendor: '', architecture: '', generation: '', sdk_family: '',
+      min_sdk_version: '', min_compute_capability: '', sdk_versions: [], compute_capabilities: [],
+      max_gpus_per_node: 0, node_uuids: [], devices: [], cpu_node_uuids: ['node-b'],
+      has_gpu_members: false, cpu_architecture: 'arm64', total_cpu_count: 8, free_cpu_count: 4,
+    }] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('纯 CPU')
+    expect(wrapper.text()).toContain('4 / 8 vCPU')
+    expect(wrapper.find('.scheduler-gpu-pools__pool-capacity-num').exists()).toBe(false)
+    await wrapper.get('button[aria-label="编辑"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('select[aria-label="仅 CPU 算力"] option[value="node-b"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('select[aria-label="整机成员"] option[value="node-a"]').text()).toContain('架构不兼容')
+    expect(wrapper.get('select[aria-label="指定 GPU 成员"] option[value="gpu-0"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
   it('keeps one set of filters when expanding, collapsing and clearing conditions', async () => {
     const post = vi.fn()
     const { wrapper, get } = mountPage(false, { post })
     await flushPromises()
-    const fields = ['节点状态', '厂商', 'GPU 型号', '调度状态', 'GPU 资源池']
+    const fields = ['节点状态', '厂商', 'GPU 型号', '调度状态', '资源池']
     for (const label of fields) expect(wrapper.findAll(`select[aria-label="${label}"]`)).toHaveLength(1)
     const reads = get.mock.calls.length
     const toggle = wrapper.get('.scheduler-gpu-pools__mobile-filter-toggle')
@@ -181,7 +200,7 @@ describe('SchedulerGpuPools', () => {
   it('restores the inventory after the clearable search emits null', async () => {
     const { wrapper } = mountPage(false)
     await flushPromises()
-    const search = wrapper.findAllComponents({ name: 'VTextField' }).find(item => item.props('placeholder') === '搜索节点、型号或 GPU 资源池')!
+    const search = wrapper.findAllComponents({ name: 'VTextField' }).find(item => item.props('placeholder') === '搜索节点、型号或资源池')!
     search.vm.$emit('update:modelValue', 'missing-node')
     await flushPromises()
     expect(wrapper.find('.scheduler-gpu-pools__mobile-list').text()).toContain('没有匹配的节点')
@@ -195,9 +214,11 @@ describe('SchedulerGpuPools', () => {
     const { wrapper, get } = mountPage(false)
     await flushPromises()
 
-    expect(wrapper.text()).toContain('GPU 资源池')
+    expect(wrapper.text()).toContain('资源池')
     expect(wrapper.text()).toContain('NVIDIA 主池')
-    expect(wrapper.text()).toContain('GPU 节点库存')
+    expect(wrapper.text()).toContain('节点库存')
+    expect(wrapper.text()).toContain('Xeon Gold')
+    expect(wrapper.text()).toContain('21 / 32 GiB')
     expect(get.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
       '/api/plugins/training-core/gpu-inventory',
       '/api/plugins/training-core/gpu-pools?include_disabled=1',
@@ -232,7 +253,8 @@ describe('SchedulerGpuPools', () => {
     const members = wrapper.get('select[aria-label="整机成员"]')
     expect(members.text()).toContain('gpu-node-a')
     expect(members.text()).toContain('cpu-node-b')
-    expect(members.get('option[value="node-b"]').attributes('disabled')).toBeUndefined()
+    expect(members.get('option[value="node-b"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('select[aria-label="仅 CPU 算力"] option[value="node-b"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get('select[aria-label="指定 GPU 成员"]').text()).not.toContain('cpu-node-b')
   })
 
@@ -419,7 +441,7 @@ describe('SchedulerGpuPools', () => {
     const batchAddBtn = wrapper.find('.scheduler-gpu-pools__batch-bar').findAll('button').find(btn => btn.text().includes('批量加入资源池'))!
     await batchAddBtn.trigger('click')
     await flushPromises()
-    await wrapper.get('select[aria-label="选择目标 GPU 资源池"]').setValue('pool-b')
+    await wrapper.get('select[aria-label="选择目标资源池"]').setValue('pool-b')
     await wrapper.findAll('button').find(btn => btn.text().trim() === '保存')!.trigger('click')
     await flushPromises()
     expect(post).not.toHaveBeenCalled()

@@ -314,10 +314,12 @@ def update_project_resource_settings(
             options = {} if not target else {item.slug: item for item in list_resource_pool_assignment_options(actor) if item.enabled}
             if any(slug not in options for slug in target):
                 raise NotFound('资源池不存在、已停用或当前不可绑定')
-            snapshots = [{'slug': slug, 'name': options[slug].name} for slug in target]
+            snapshots = [{'slug': slug, 'name': options[slug].name,
+                          'cpu_architecture': options[slug].cpu_architecture,
+                          'has_gpu_members': options[slug].has_gpu_members} for slug in target]
             changes.update(default_resource_pool_slug=target[0] if target else '',
                            default_resource_pool_name=snapshots[0]['name'] if snapshots else '',
-                           default_resource_pools_json=snapshots)
+                           default_resource_pools_json=snapshots, resource_pool_slugs=list(target))
             events.append(('training.project.resource_pool.updated', {
                 'project_id': project.id, 'previous_resource_pool_slug': project.default_resource_pool_slug,
                 'resource_pool_slug': changes['default_resource_pool_slug'],
@@ -539,7 +541,7 @@ def list_members(actor: ActorContext, project_id: str) -> list[dict]:
     _require_member(repository, project, actor)
     members = repository.members(project_id)
     from .identity import user_summary_map
-    user_map = user_summary_map([member.user_id for member in members])
+    user_map = user_summary_map([member.user_id for member in members], include_contact=True)
     return [
         {
             'user_id': member.user_id,

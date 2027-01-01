@@ -1017,6 +1017,9 @@ def _inject_tracking_env_vars(
     job_spec_payload: Mapping,
     *,
     runner_kind: str,
+    runner_exec_handle: str = "",
+    node_uuid: str = "",
+    attempt_generation: int | None = None,
 ) -> tuple[dict, tuple[str, ...]]:
     """为训练进程注入 Tracking Run 环境变量。"""
     from .services.docker_spec import (
@@ -1032,6 +1035,11 @@ def _inject_tracking_env_vars(
     if not job_id:
         raise ValueError("tracking run 需要 job_id")
 
+    binding = {} if attempt_generation is None else {
+        "runner_exec_handle": runner_exec_handle, "node_uuid": node_uuid,
+        "project_id": str(payload.get("project_id") or ""),
+        "attempt_generation": attempt_generation,
+    }
     result = plugin.call_plugin_api(
         "training-core",
         "training.tracking.start_run_for_job",
@@ -1040,6 +1048,7 @@ def _inject_tracking_env_vars(
         framework=_tracking_framework(payload),
         name=f"{runner_kind}:{job_id}",
         issue_token=True,
+        **binding,
     )
     if not isinstance(result, Mapping):
         raise ValueError("TrackingRun 创建结果格式错误")

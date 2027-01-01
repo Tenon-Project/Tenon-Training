@@ -31,7 +31,7 @@ const stubs = {
   VPagination: { template: '<nav><slot /></nav>' },
   VProgressLinear: { template: '<div class="progress" />' },
   VSkeletonLoader: { template: '<div class="skeleton" />' },
-  VSelect: { props: ['modelValue'], template: '<select :value="modelValue" />' },
+  VSelect: { name: 'VSelect', props: ['modelValue', 'label', 'placeholder', 'multiple'], emits: ['update:modelValue'], template: '<select :aria-label="label || placeholder" :data-label="label" :multiple="multiple" />' },
   VTextField: {
     props: ['modelValue'],
     emits: ['update:modelValue', 'keydown', 'click:clear'],
@@ -49,7 +49,7 @@ async function mountAlerts(
 ) {
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/', component: defineComponent({ template: '<div />' }) }],
+    routes: [{ path: '/', component: defineComponent({ template: '<div />' }) }, { path: '/plugins/training-core/jobs/:jobId', component: defineComponent({ template: '<div />' }) }],
   })
   await router.push('/')
   await router.isReady()
@@ -156,6 +156,8 @@ describe('TrainingAlerts', () => {
         data: {
           list: [{
             id: 'alert-1',
+            project_id: 'project-1',
+            can_resolve: true,
             entity_id: 'internal-entity-id',
             job_id: 'internal-job-id',
             alert_type: 'job.failed',
@@ -194,6 +196,8 @@ describe('TrainingAlerts', () => {
         data: {
           list: [{
             id: 'alert-1',
+            project_id: 'project-1',
+            can_resolve: true,
             alert_type: 'job.failed',
             title: '训练任务失败',
             content: '镜像拉取失败。',
@@ -227,6 +231,8 @@ describe('TrainingAlerts', () => {
     let summaryCalls = 0
     const activeAlert = {
       id: 'alert-1',
+            project_id: 'project-1',
+            can_resolve: true,
       alert_type: 'job.failed',
       title: '训练任务失败',
       content: '镜像拉取失败。',
@@ -286,4 +292,31 @@ describe('TrainingAlerts', () => {
     expect(wrapper.text()).toContain('错误级别')
     expect(wrapper.text()).toContain('7')
   })
+  it('defaults to all projects, filters multiple projects, and links actual job names', async () => {
+    const ids = ['p1', 'p2']
+    const get = vi.fn((url: string) => {
+      if (url.endsWith('/alerts/projects')) return { status: 1, data: { list: ids.map(id => ({ id, name: id })), currentPage: 1, maxPage: 1 } }
+      if (url.includes('/alerts/summary')) return defaultSummary
+      return { status: 1, data: { list: [{
+        id: 'alert-1', project_id: 'p1', job_id: 'job-1', job_name: '真实任务名称',
+        job_content: '运行失败。', title: '失败', alert_type: 'job.failed', status: 'active', level: 'error',
+        content: '训练任务 旧名称（UUID：job-1）运行失败。',
+      }], total: 1 } }
+    })
+    const wrapper = await mountAlerts(get)
+    await flushPromises()
+    expect(get.mock.calls.some(([url]) => url.includes('/alerts?page=') && !url.includes('project_ids='))).toBe(true)
+    expect(wrapper.text()).not.toContain('UUID')
+    expect(wrapper.get('a').attributes('href')).toBe('/plugins/training-core/jobs/job-1')
+    expect(wrapper.get('a').text()).toBe('真实任务名称')
+    expect(wrapper.findAll('select').map(element => element.attributes('data-label'))).toEqual(['项目', '全部状态', '全部级别', '全部类型'])
+    const select = wrapper.findAllComponents({ name: 'VSelect' })[0]
+    select.vm.$emit('update:modelValue', ids)
+    await flushPromises()
+    expect(get.mock.calls.some(([url]) => url.includes('project_ids=p1%2Cp2'))).toBe(true)
+    select.vm.$emit('update:modelValue', [])
+    await flushPromises()
+    expect(get.mock.calls.at(-1)?.[0]).not.toContain('project_ids=')
+  })
+
 })

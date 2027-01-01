@@ -803,6 +803,44 @@ def test_v3_allocation_page_rejects_non_exact_node_uuid_before_data_access(
     assert not [name for name, _args, _kwargs in host.gateway.calls if name.startswith("data:")]
 
 
+def test_v3_allocation_pages_and_pool_capacity_include_rows_beyond_500() -> None:
+    """跨池分配超过一页时，按完整快照计算容量和分页总数。"""
+    from backend.scheduler.repositories import SchedulerDataRepository
+
+    host = _host()
+    repository = SchedulerDataRepository(host.context().data)
+    for index in range(500):
+        device = repository.save_gpu_device(_device(node_uuid="node-a", accelerator_id=f"gpu-{index}"))
+        repository.reserve_gpu_allocation(job_id=f"job-a-{index}", gpu_device_id=device.id, mig_slice_id="")
+    host.freeze_time(host.gateway.fixed_time + 1)
+    for index in range(2):
+        device = repository.save_gpu_device(_device(node_uuid="node-b", accelerator_id=f"gpu-{index}"))
+        repository.reserve_gpu_allocation(job_id=f"job-b-{index}", gpu_device_id=device.id, mig_slice_id="")
+        host.freeze_time(host.gateway.fixed_time + 1)
+    repository.save_gpu_device(_device(node_uuid="node-b", accelerator_id="gpu-free"))
+    repository.upsert_resource_pool_with_members(
+        slug="later",
+        name="Later",
+        node_members=(("node-b", ""),),
+        device_members=(),
+        created_by_user_id=7,
+    )
+
+    all_page = repository.list_active_gpu_allocation_page(node_uuid=None, limit=2, offset=500)
+    assert all_page.total == 502
+    assert [item.allocation.job_id for item in all_page.items] == ["job-b-0", "job-b-1"]
+    node_page = repository.list_active_gpu_allocation_page(node_uuid="node-b", limit=1, offset=1)
+    assert node_page.total == 2
+    assert [item.allocation.job_id for item in node_page.items] == ["job-b-1"]
+    pool_page = repository.list_resource_pool_allocation_page(slug="later", limit=1, offset=1)
+    assert pool_page.total == 2
+    assert [item.allocation.job_id for item in pool_page.items] == ["job-b-1"]
+    capacity = repository.list_resource_pool_management_snapshots()
+    assert len(capacity) == 1
+    assert capacity[0].total_capacity == 3
+    assert capacity[0].idle_capacity == 1
+
+
 @pytest.mark.parametrize(
     ("slug", "limit", "offset"),
     (

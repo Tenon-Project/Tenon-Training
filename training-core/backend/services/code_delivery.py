@@ -33,6 +33,7 @@ def _normalized_project_id(project_id: str, field_name: str = 'project_id') -> s
     return normalized
 from . import _common as _C
 from ._auth import actor_required, caller_required
+from .storage_limits import MAX_SIGNED_SINGLE_OBJECT_BYTES
 
 
 _ARCHIVE_SUFFIXES: tuple[tuple[str, str], ...] = (
@@ -43,7 +44,7 @@ _ARCHIVE_SUFFIXES: tuple[tuple[str, str], ...] = (
 _REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/\-]{0,254}$')
 _HASH_RE = re.compile(r'^[0-9a-f]{64}$')
 _COMMIT_SHA_RE = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
-_MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024
+_MAX_UPLOAD_BYTES = MAX_SIGNED_SINGLE_OBJECT_BYTES
 _SNAPSHOT_READY = 'ready'
 _SNAPSHOT_PENDING = 'pending'
 _UPLOAD_PENDING = 'pending_upload'
@@ -718,7 +719,7 @@ def prepare_upload_package(
         raise ValidationError('source_filename 格式非法')
     archive_format = _archive_format(filename)
     if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or not 0 < size_bytes <= _MAX_UPLOAD_BYTES:
-        raise ValidationError('size_bytes 必须在 1 到 10GiB 之间')
+        raise ValidationError('size_bytes 必须在 1 到 4 GiB 之间')
     supplied_hash = str(content_hash or '').strip()
     digest = _validate_content_hash(supplied_hash) if supplied_hash else ''
     upload_id = str(uuid_mod.uuid4())

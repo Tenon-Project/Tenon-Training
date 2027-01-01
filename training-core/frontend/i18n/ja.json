@@ -1,5 +1,14 @@
 {
   "training_core": {
+    "storageLabel": "ストレージ（GiB）",
+    "storageHint": "既定値 20 GiB（データセットを除く）",
+    "storageInvalid": "1 から 1048576 までの整数を入力してください",
+    "poolCpu": "CPU のみ",
+    "poolPure": "CPU のみ",
+    "poolConflict": "アーキテクチャが異なります",
+    "poolTaken": "割り当て済み",
+    "poolMemory": "メモリ",
+    "poolStorage": "ストレージ",
     "personalQuota": {
       "title": "個人クォータ",
       "period": "今月の GPU 時間使用量",
@@ -45,7 +54,7 @@
       "refresh": "コードスナップショットを更新",
       "upload": "コードアーカイブをアップロード",
       "readyCount": "検証済みスナップショット {count} 件",
-      "archive": ".tar.gz、.tgz または .zip ファイル（最大 10 GiB）を選択",
+      "archive": ".tar.gz、.tgz または .zip ファイル（最大 4 GiB）を選択",
       "startUpload": "アップロードして検証",
       "cancel": "待機をキャンセル",
       "uploadInProgress": "コードをアップロードまたは検証しています。お待ちください。",
@@ -56,7 +65,7 @@
       "failed": "検証失敗",
       "verifying": "検証待ち",
       "cancelled": "待機を中止しました。完了済みスナップショットは保持されます。更新して確認してください。",
-      "invalidArchive": "10 GiB 以下の空でない .tar.gz、.tgz または .zip を選択してください。",
+      "invalidArchive": "4 GiB 以下の空でない .tar.gz、.tgz または .zip を選択してください。",
       "preparing": "アップロード先を準備中…",
       "uploading": "コードアーカイブをアップロード中…",
       "checking": "アップロード完了。検証して不変スナップショットを生成中…",
@@ -161,6 +170,11 @@
       "fallback": "不明なユーザー"
     },
     "log": {
+      "gapBytes": "[ログ {count} バイト未収集]",
+      "captureGap": "一部のトレーニングログを収集できませんでした",
+      "attemptLabel": "実行 #{attempt}",
+      "executionScope": "実行履歴",
+      "allExecutions": "すべての実行履歴",
       "preparation": {
         "prefix": "環境準備",
         "invalid": "認識できない準備ログ",
@@ -2343,6 +2357,7 @@
         "filteredCount": "{visible}/{total} 件",
         "search": "ジョブを検索",
         "searchPlaceholder": "エントリーポイント、状態、または送信者",
+        "contactSearchFailed": "メール検索に失敗しました。再試行してください。",
         "fallbackName": "無題のトレーニングジョブ",
         "empty": "トレーニングジョブはまだありません",
         "headers": {
@@ -3085,7 +3100,8 @@
         "available": "利用可能",
         "building": "ビルド中",
         "failed": "ビルド失敗",
-        "notBuilt": "未ビルド"
+        "notBuilt": "未ビルド",
+        "otherVersions": "{count} バージョン · {status}"
       },
       "filters": {
         "searchLabel": "環境プリセットを検索",
@@ -3632,6 +3648,10 @@
         "resetFilters": "リセット"
       },
       "filters": {
+        "allProjects": "すべてのプロジェクト",
+        "allStatus": "すべての状態",
+        "allLevel": "すべてのレベル",
+        "allType": "すべての種類",
         "project": "プロジェクト",
         "status": "ステータス",
         "level": "レベル",
@@ -3669,6 +3689,7 @@
         "filtered": "現在のフィルター条件に一致するアラートはありません。"
       },
       "detail": {
+        "job": "トレーニングジョブ",
         "aria": "アラート詳細",
         "emptyTitle": "アラートを選択して詳細を表示",
         "emptyDescription": "アラートを選択すると状態とタイムスタンプを確認できます。",
@@ -3728,7 +3749,7 @@
     },
     "gpuPools": {
       "eyebrow": "学習リソース",
-      "title": "GPU リソースプール",
+      "title": "リソースプール",
       "empty": "リソースプールがありません",
       "summary": {
         "active": "アクティブ {count}",
@@ -3779,7 +3800,7 @@
         "name": "名前",
         "description": "説明",
         "enabled": "スケジューリングを有効化",
-        "homogeneousRule": "1 つのリソースプールに含められるのは、同一 GPU ベンダー・アーキテクチャ・世代・SDK family のメンバーのみです。保存時にスケジューラが検証します。",
+        "homogeneousRule": "CPU アーキテクチャを統一してください。GPU はバックエンド、ベンダー、アーキテクチャ、世代、SDK ファミリーも一致する必要があります。",
         "nodeMembers": "ノード全体メンバー",
         "nodeHint": "ノード UUID を検索し、Enter キーで新しいノードを追加できます",
         "deviceMembers": "指定 GPU メンバー",
@@ -3789,7 +3810,7 @@
         "title": "アクティブ割り当て: {pool}"
       },
       "messages": {
-        "memberRequired": "ノード全体または指定 GPU を少なくとも 1 つ追加してください",
+        "memberRequired": "ノードまたは GPU を 1 つ以上選択してください",
         "saved": "リソースプールを保存しました",
         "deleted": "リソースプールを削除しました",
         "adminRequired": "スケジューラ管理者権限が必要です",
@@ -3797,7 +3818,7 @@
         "stateUpdated": "状態を更新しました（影響 GPU: {count} 基）"
       },
       "confirm": {
-        "delete": "GPU リソースプール「{name}」を削除しますか？"
+        "delete": "リソースプール「{name}」を削除しますか？"
       }
     },
     "runList": {
@@ -5994,11 +6015,11 @@
       "requestFailed": "操作に失敗しました。しばらくしてから再試行してください。"
     },
     "gpuPools": {
-      "eyebrow": "GPU リソースプール",
-      "title": "GPU リソースプール",
+      "eyebrow": "リソースプール",
+      "title": "リソースプール",
       "subtitle": "ノードの GPU インベントリとスケジューリング状態を確認します。",
-      "empty": "GPU リソースプールが設定されていません",
-      "emptyDescription": "ノード全体または特定の GPU を論理スケジューリングプールにまとめ、使用状況を追跡します。",
+      "empty": "リソースプールが設定されていません",
+      "emptyDescription": "ノード全体、CPU のみ、または指定した GPU でリソースプールを作成できます。",
       "sectionTitle": "リソースプール一覧",
       "poolCount": "{count} プール",
       "actions": {
@@ -6024,8 +6045,8 @@
         "clearSelection": "選択を解除",
         "selectTargetPool": "対象 GPU プールを選択",
         "noGpuSelected": "選択したノードに GPU を報告しているものがありません",
-        "addedToPool": "{count} 台の GPU ノードをプール「{pool}」に追加しました",
-        "addedToPoolWithSkipped": "{count} 台の GPU ノードをプール「{pool}」に追加しました（割り当て済み {skipped} 台をスキップ）",
+        "addedToPool": "{count} 台の ノードをプール「{pool}」に追加しました",
+        "addedToPoolWithSkipped": "{count} 台の ノードをプール「{pool}」に追加しました（割り当て済み {skipped} 台をスキップ）",
         "alreadyAssigned": "選択したノードには既に別のプールへ割り当て済みの GPU があります",
         "skippedAssigned": "別プールに割り当て済みの {count} 台のノードをスキップしました",
         "removedFromPool": "プール「{pool}」から {count} 台のノードを削除しました",
@@ -6093,8 +6114,8 @@
         "onlineNodes": "オンライン {count}"
       },
       "editor": {
-        "createTitle": "GPU リソースプールを作成",
-        "editTitle": "GPU リソースプールを編集",
+        "createTitle": "リソースプールを作成",
+        "editTitle": "リソースプールを編集",
         "basicInfo": "基本情報",
         "memberSelection": "プールメンバー",
         "slug": "プール識別子",
@@ -6110,7 +6131,7 @@
         "selectAllOnline": "オンライン GPU ノードを全選択",
         "clearNodes": "ノードをクリア",
         "duplicate": "この識別子は使用中です",
-        "whole": "ノード単位で選択（すべての GPU を含む）",
+        "whole": "ノード",
         "individual": "GPU を個別に選択",
         "addByModel": "{model} · {count} 枚",
         "assignedToPool": "{pools} に割り当て済み"
@@ -6132,10 +6153,10 @@
       "messages": {
         "adminRequired": "スケジューラ管理者権限が必要です",
         "nameAndSlugRequired": "プール名と識別子を入力してください",
-        "memberRequired": "少なくとも 1 台のノードまたは 1 枚の特定 GPU を追加してください",
-        "saved": "GPU リソースプールを保存しました",
-        "deleted": "GPU リソースプールを削除しました",
-        "loadFailed": "GPU ノードインベントリを読み込めませんでした。しばらくしてから再試行してください。",
+        "memberRequired": "ノードまたは GPU を 1 つ以上選択してください",
+        "saved": "リソースプールを保存しました",
+        "deleted": "リソースプールを削除しました",
+        "loadFailed": "ノードインベントリを読み込めませんでした。しばらくしてから再試行してください。",
         "managementLoadFailed": "リソースプール管理データが一時的に利用できません。",
         "allocationsLoadFailed": "アクティブな割り当てを読み込めませんでした。再試行してください。",
         "retry": "再試行",
@@ -6151,10 +6172,10 @@
           "schedulable": "スケジュール可能ノード"
         },
         "lastSync": "最終同期: {time}",
-        "title": "GPU ノードインベントリ",
+        "title": "ノードインベントリ",
         "subtitle": "ノードの GPU と割り当て状況のリアルタイムサマリーです。",
         "badge": "{count} ノード",
-        "loading": "GPU ノードインベントリを読み込み中…",
+        "loading": "ノードインベントリを読み込み中…",
         "quickFilters": {
           "all": "すべてのノード",
           "withGpu": "GPU 搭載のみ",
@@ -6165,7 +6186,7 @@
           "aria": "GPU インベントリフィルター",
           "title": "ノードインベントリ",
           "count": "{total} 件中 {shown} ノードを表示中",
-          "search": "ノード、モデル、または GPU リソースプールを検索",
+          "search": "ノード、モデル、または リソースプールを検索",
           "status": "ノード状態",
           "allStatuses": "すべての状態",
           "vendor": "ベンダー",
@@ -6176,8 +6197,8 @@
           "allSchedulability": "すべてのスケジューリング状態",
           "schedulable": "スケジュール可能",
           "unschedulable": "スケジュール不可",
-          "resourcePool": "GPU リソースプール",
-          "allResourcePools": "すべての GPU リソースプール",
+          "resourcePool": "リソースプール",
+          "allResourcePools": "すべての リソースプール",
           "open": "絞り込み",
           "dialogTitle": "GPU ノードを絞り込み",
           "apply": "フィルターを適用"
@@ -6191,7 +6212,7 @@
           "memory": "1 GPU あたり VRAM",
           "capacity": "空き / 合計",
           "schedulability": "スケジューリング",
-          "resourcePool": "GPU リソースプール",
+          "resourcePool": "リソースプール",
           "heartbeat": "最新ハートビート"
         },
         "actions": {
@@ -6202,7 +6223,7 @@
         "labels": {
           "physicalNode": "物理ノード",
           "noHeartbeat": "ハートビート時刻不明",
-          "unassignedPool": "GPU リソースプール未割り当て",
+          "unassignedPool": "リソースプール未割り当て",
           "unassignedShort": "未割り当て",
           "noGpuShort": "GPU なし",
           "idle": "空き"
@@ -6221,7 +6242,7 @@
           "unknown": "スケジューリング可否を現在判定できません。更新して再度確認してください。"
         },
         "empty": {
-          "title": "GPU ノードインベントリがありません",
+          "title": "ノードインベントリがありません",
           "description": "ノードがオンラインになり GPU を報告すると表示されます。",
           "noMatchTitle": "一致するノードがありません",
           "noMatchDescription": "検索語句または状態フィルターを変更してください。"
@@ -6240,7 +6261,7 @@
         "description": "ノードまたは GPU を選択してリソースプールを構成します。"
       },
       "confirm": {
-        "delete": "GPU リソースプール「{name}」を削除しますか？",
+        "delete": "リソースプール「{name}」を削除しますか？",
         "deviceStateTitle": "デバイスメンテナンス状態の確認",
         "deviceState": "{target} を「{state}」に設定しますか？スケジューリングに即時影響します。"
       }

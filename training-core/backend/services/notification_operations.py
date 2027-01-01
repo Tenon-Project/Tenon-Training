@@ -51,27 +51,74 @@ def _project_access(actor: ActorContext, project_id: str, *, admin: bool = False
     return project
 
 
+def _alert_scope(actor, repository, project_id, project_ids):
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    if project_id is not None:
+        _project_access(actor, project_id)
+        project_ids = (project_id,)
+    roles = repository.alert_project_scope(actor.user_id, actor.is_superuser, project_ids)
+    if roles is None:
+        return None, None
+    roles = {key: role for key, role in roles.items() if role in ProjectRole.ALL}
+    if project_ids is not None and set(project_ids) != set(roles):
+        raise IDORError('不是项目成员')
+    return tuple(roles), roles
+
+
+def _alert_response(row, job_names, *, can_resolve, include_job_link):
+    result = facade._alert_to_response(row)
+    result['can_resolve'] = can_resolve
+    name = job_names.get((row.project_id, row.job_id)) if row.job_id else None
+    if row.job_id:
+        # 兼容事件告警的「名称（UUID：…）」及定时扫描告警的裸 UUID。
+        if row.content.startswith('训练任务 '):
+            for identifier in (str(row.job_id), uuid.UUID(str(row.job_id)).hex):
+                _start, sep, tail = row.content.partition(f'（UUID：{identifier}）')
+                bare = f'训练任务 {identifier}'
+                if sep or row.content.startswith(bare):
+                    content = tail.strip() if sep else row.content[len(bare):].strip()
+                    result['job_content'] = content if name is not None and include_job_link else f'训练任务 {content}'
+                    break
+        if name is not None and include_job_link:
+            result['job_name'] = name.strip() or '未命名任务'
+    return result
+
+
 def list_alerts(
-    actor: ActorContext, project_id: str, *, status: str | None = None,
-    alert_type: str | None = None, level: str | None = None, search: str = "",
-    page: int = 1, page_size: int = 50,
+    actor: ActorContext, project_id: str | None = None, *, project_ids: tuple[str, ...] | None = None,
+    status: str | None = None, alert_type: str | None = None, level: str | None = None,
+    search: str = "", page: int = 1, page_size: int = 50, include_job_link: bool = True,
 ) -> dict:
-    """分页列出项目告警，支持状态、类型、级别过滤与关键词搜索。"""
-    _project_access(actor, project_id)
-    rows, total = repo().alerts_page(
-        project_id, status=status, alert_type=alert_type, level=level, search=search,
+    """分页列出授权项目告警，支持跨项目过滤与关键词搜索。"""
+    repository = repo()
+    scope, roles = _alert_scope(actor, repository, project_id, project_ids)
+    rows, total = repository.alerts_page(
+        scope, status=status, alert_type=alert_type, level=level, search=search,
         page=max(1, page), page_size=page_size,
     )
+    names = repository.alert_job_names(rows) if include_job_link else {}
     return {
-        'items': [facade._alert_to_response(row) for row in rows],
+        'items': [_alert_response(row, names, can_resolve=actor.is_superuser or (
+            roles is not None and roles.get(row.project_id) in {ProjectRole.OWNER, ProjectRole.ADMIN}),
+            include_job_link=include_job_link) for row in rows],
         'total': total, 'page': page, 'page_size': page_size,
     }
 
 
-def summarize_alerts(actor: ActorContext, project_id: str) -> dict:
-    """返回项目告警的状态计数汇总。"""
-    _project_access(actor, project_id)
-    return repo().alert_counts(project_id)
+def list_alert_projects(actor: ActorContext, *, page: int, page_size: int):
+    """告警筛选器的轻量分页项目列表。"""
+    repository = repo()
+    scope, _roles = _alert_scope(actor, repository, None, None)
+    return repository.alert_projects_page(scope, page=page, page_size=page_size)
+
+
+def summarize_alerts(actor: ActorContext, project_id: str | None = None, *,
+                     project_ids: tuple[str, ...] | None = None) -> dict:
+    """返回授权项目告警状态计数。"""
+    repository = repo()
+    scope, _roles = _alert_scope(actor, repository, project_id, project_ids)
+    return repository.alert_counts(scope)
 
 
 def resolve_alert(actor: ActorContext, project_id: str, alert_id: str) -> dict:

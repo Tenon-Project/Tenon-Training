@@ -73,6 +73,8 @@ def test_effective_manifest_predeclares_the_v2_scheduler_data_contract(manifest)
         ('nodes', 'count.read'),
         ('nodes', 'detail.read'),
         ('nodes', 'inventory.online.list'),
+        ('nodes', 'inventory.gpu_indices.read'),
+        ('nodes', 'inventory.gpu_indices.collect'),
         ('nodes', 'visible.list'),
     }
     assert scheduler_system_operations.issubset({

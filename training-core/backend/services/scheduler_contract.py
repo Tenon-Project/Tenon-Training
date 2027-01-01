@@ -24,6 +24,8 @@ class ResourcePoolAssignmentOption:
     enabled: bool
     accelerator_backend: str
     vendor: str
+    cpu_architecture: str = ""
+    has_gpu_members: bool = False
 
 
 def _actor_payload(actor: ActorContext) -> dict[str, object]:
@@ -46,7 +48,7 @@ def _option_mapping(value: object) -> Mapping[str, object]:
         data = dict(value)
     else:
         raise ValidationError('Scheduler 资源池候选返回类型无效')
-    if set(data) != _OPTION_FIELDS:
+    if set(data) - {'cpu_architecture', 'has_gpu_members'} != _OPTION_FIELDS:
         raise ValidationError('Scheduler 资源池候选字段无效')
     return data
 
@@ -65,7 +67,8 @@ def _parse_options(value: object) -> tuple[ResourcePoolAssignmentOption, ...]:
         backend = data['accelerator_backend']
         vendor = data['vendor']
         if (
-            type(slug) is not str or not slug or len(slug) > 64
+            type(data.get('cpu_architecture', '')) is not str or type(data.get('has_gpu_members', False)) is not bool
+            or type(slug) is not str or not slug or len(slug) > 64
             or any(not (char.isalnum() or char in {'_', '-'}) for char in slug)
             or slug in seen
             or type(name) is not str or not name or len(name) > 128
@@ -81,6 +84,8 @@ def _parse_options(value: object) -> tuple[ResourcePoolAssignmentOption, ...]:
             enabled=enabled,
             accelerator_backend=backend,
             vendor=vendor,
+            cpu_architecture=data.get('cpu_architecture', ''),
+            has_gpu_members=data.get('has_gpu_members', bool(backend or vendor)),
         ))
     return tuple(sorted(options, key=lambda item: (item.name.casefold(), item.slug)))
 

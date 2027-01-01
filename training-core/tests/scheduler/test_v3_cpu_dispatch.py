@@ -117,6 +117,10 @@ def test_v3_cpu_node_selection_is_deterministic_and_respects_constraints() -> No
         online_node_uuids=("node-b", "node-a"),
     )
     assert _select_single_node_cpu_node(request) == "node-a"
+    from dataclasses import replace
+    from backend.scheduler.services.pool_scope import PoolScope
+    scope = PoolScope(frozenset({"nodea"}), frozenset(), frozenset({"nodeb"}))
+    assert _select_single_node_cpu_node(replace(request, scope=scope)) == "node-b"
 
     constrained = SingleNodeGpuAllocationRequest(
         job_id="job-a",
@@ -153,6 +157,7 @@ def test_v3_waiting_cpu_entry_prepares_zero_allocation_intent() -> None:
         candidate=candidate,
         resolve_job=lambda job_id: _cpu_job(job_id),
         resolve_runner=lambda job: _runner(job.job_id, runner_kind="venv"),
+        verify_gpu_selection=lambda *_: pytest.fail("CPU job must not verify GPU selection"),
     )
 
     assert outcome.status == "prepared"

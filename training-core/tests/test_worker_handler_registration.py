@@ -54,6 +54,7 @@ class WorkerHandlerRegistrationTests(TestCase):
         "ARTIFACT_CLEANUP_TASK_TYPE": "training_core.cleanup_artifacts",
         "CODE_UPLOAD_CLEANUP_TASK_TYPE": "training_core.cleanup_code_uploads",
         "CODE_SNAPSHOT_RECOVERY_TASK_TYPE": "training_core.recover_code_snapshots",
+        "RELIABLE_METRIC_TASK_TYPE": "training_core.reliable_metric_reconcile",
         "AUTO_RETRY_TASK_TYPE": "training_core.scan_auto_retries",
         "BUDGET_ALERT_SCAN_TASK_TYPE": "training_core.scan_budget_alerts",
         "JOB_STALL_ALERT_SCAN_TASK_TYPE": "training_core.scan_job_stall_alerts",
@@ -364,3 +365,13 @@ class TestWorkerHandlerRuntimeRegistrationE38:
             '插件加载后 worker 注册表缺失 task_type（疑似 E38 回归）: '
             + ', '.join(missing)
         )
+
+
+@pytest.mark.django_db
+def test_reliable_metric_handler_registered_at_runtime():
+    """The actual plugin lifecycle must register the async metric consumer."""
+    from src.apps.workers.task_queue import get_handler, get_handler_owner
+
+    task = "training_core.reliable_metric_reconcile"
+    assert callable(get_handler(task))
+    assert get_handler_owner(task) == "training-core"

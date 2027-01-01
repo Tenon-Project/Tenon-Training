@@ -7,10 +7,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 import hashlib
 from src.plugin_sdk.data import CreateRecord, DataFilter, DataQuery, RecordKey, UpdateRecord
-from src.plugin_sdk.errors import PluginConflictError
+from src.plugin_sdk.errors import PluginConflictError, PluginUnavailableError
 from ..exceptions import Conflict, IDORError, NotFound
 from ..reliable_log_keys import (PLATFORM_LOG_INTENT_EVENT, PLATFORM_LOG_PUSH_EVENT,
-    DOCKER_PREPARATION_STAGES, platform_log_key, validate_platform_intent)
+    DOCKER_PREPARATION_STAGES, platform_business_reference, validate_platform_intent)
 
 _FIELDS=('aggregate_id','project_id','event_type','payload_json','published')
 def _sha(data):
@@ -29,11 +29,9 @@ def _one(repo,identity):
 
 
 class GuardedPlatformLogStore:
-    """平台日志的受保护写入存储：意图登记、不可变写与 outbox 推送。
+    """平台日志的持久化意图、统一业务日志确认与 outbox 推送。
 
-    每次写入先在事务内登记幂等的写入意图（含内容摘要与偏移），随后
-    经保护存储完成不可变写入与回读校验，最后提交意图并登记 outbox
-    推送事件；全程以 CAS 版本号防并发冲突。
+    历史对象保持只读兼容，新的正文不再写入对象存储。
     """
 
     def __init__(self,data,logs,deps):
@@ -73,10 +71,11 @@ class GuardedPlatformLogStore:
             NotFound: 任务不存在。
             IDORError: 任务归属或意图身份不匹配。
         """
-        digest=_sha(body); key=platform_log_key(job_id,handle,source,stream,digest,offset)
+        digest=_sha(body)
         identity=_key('guarded-platform-log',job_id,handle,source,stream,offset)
         with self.data.transaction() as tx:
             job=self._job(tx,job_id,handle,runner_kind);project=str(job.fields['project_id'])
+            key=platform_business_reference(project,job_id,handle,source,stream,digest,offset)
             expected={'job_id':job_id,'project_id':project,'handle':handle,'runner_kind':runner_kind,
                 'source':source,'stream':stream,'offset':offset,'digest':digest,'size':len(body),'key':key,
                 'state':'pending','log_sequence':None,'chunk_id':None}
@@ -93,7 +92,7 @@ class GuardedPlatformLogStore:
             else:
                 self._validate_row(row,job_id,project)
                 actual=row.fields['payload_json']
-                if any(actual[k]!=value for k,value in expected.items() if k not in ('state','log_sequence','chunk_id')):
+                if any(actual[k]!=value for k,value in expected.items() if k not in ('state','log_sequence','chunk_id','key')):
                     raise Conflict('同一平台日志偏移的写入内容不一致')
             return row
 
@@ -135,11 +134,12 @@ class GuardedPlatformLogStore:
             repo=tx.repository('JobOutboxEvent'); row=repo.get(key=RecordKey(row_id),select=_FIELDS)
             if row is None:raise Conflict('平台日志写入意图已失效')
             f=self._validate_row(row,payload['job_id'],str(job.fields['project_id']))
-            if any(f[k]!=payload[k] for k in f if k not in ('state','log_sequence','chunk_id')):
+            state_fields=('state','log_sequence','chunk_id')
+            if {k:v for k,v in f.items() if k not in state_fields}!={k:v for k,v in payload.items() if k not in state_fields}:
                 raise Conflict('平台日志写入意图已改变')
             if f['state']=='committed':return self._result(f,False,lines),None
             from .log_ingest_v3 import encode_hot_log_text
-            hot_text = encode_hot_log_text(body) if body is not None else None
+            hot_text = encode_hot_log_text(body) if body is not None and not f['key'].startswith('business-log:') else None
             result=self.logs.ingest_in_transaction(tx,job_id=f['job_id'],object_key=f['key'],byte_size=f['size'],
                 lines_count=lines,level=f['stream'],metrics=(),content_text=hot_text)
             f={**f,'state':'committed','log_sequence':result.seq,'chunk_id':result.chunk_id}
@@ -149,8 +149,27 @@ class GuardedPlatformLogStore:
                 idempotency_key=_key('guarded-platform-log-push',row_id),select=('event_type',))
             return self._result(f,result.created,lines),str(event.key.id)
 
+    def _upgrade_missing(self,row_id,payload):
+        """CAS an exact replay of a verified absent legacy intent onto business storage."""
+        with self.data.transaction() as tx:
+            job=self._job(tx,payload['job_id'],payload['handle'],payload['runner_kind'])
+            repo=tx.repository('JobOutboxEvent');row=repo.get(key=RecordKey(row_id),select=_FIELDS)
+            if row is None:raise Conflict('平台日志历史意图已失效')
+            current=self._validate_row(row,payload['job_id'],str(job.fields['project_id']))
+            if any(current[k]!=payload[k] for k in payload if k not in ('state','log_sequence','chunk_id','key')):
+                raise Conflict('平台日志历史意图已改变')
+            if current['state']=='committed' or current['key'].startswith('business-log:'):
+                return current
+            if current!=payload:raise Conflict('平台日志历史意图已改变')
+            key=platform_business_reference(current['project_id'],current['job_id'],current['handle'],current['source'],
+                current['stream'],current['digest'],current['offset'])
+            upgraded={**current,'legacy_key':current['key'],'key':key}
+            validate_platform_intent(upgraded,job=current['job_id'],project=current['project_id'])
+            repo.update(row.key,UpdateRecord({'payload_json':upgraded}),expected_version=row.version,select=('event_type',))
+            return upgraded
+
     def store(self,*,job_id,handle,runner_kind,source,stream,offset,body):
-        """写入一条受保护的平台日志（登记意图→不可变写→提交）。
+        """写入平台日志（登记意图、持久确认、提交）。
 
         Docker 准备日志只允许已认可的固定阶段内容；写入意图并发冲突
         时重试三次；保护存储不可用或校验失败均抛冲突。
@@ -182,15 +201,28 @@ class GuardedPlatformLogStore:
         else:raise Conflict('平台日志写入意图并发冲突')
         p=row.fields['payload_json'];lines=_line_count(body)
         if p['state']=='committed':return self._result(p,False,lines)
-        if self.deps.immutable_write is None or self.deps.immutable_read is None:
-            raise Conflict('平台日志保护存储不可用')
-        result=self.deps.immutable_write(p['key'],body,p['digest'])
-        if (not isinstance(result,Mapping) or result.get('status') not in ('committed','exists_same')
-                or result.get('sha256')!=p['digest'] or result.get('size_bytes')!=len(body)):
-            raise Conflict('平台日志未获得不可变写入凭证')
-        confirmed=self.deps.immutable_read(p['key'],p['digest'],p['size'])
-        if type(confirmed) is not bytes or len(confirmed)!=p['size'] or _sha(confirmed)!=p['digest']:
-            raise Conflict('平台日志写入后校验失败')
+        if not p['key'].startswith('business-log:'):
+            # Only an authoritative guarded-object 404 permits changing a pending
+            # pre-cutover intent. Unavailability/conflict must not masquerade as absent.
+            if self.deps.immutable_read is None:raise Conflict('历史平台日志保护存储不可用')
+            try:
+                confirmed=self.deps.immutable_read(p['key'],p['digest'],p['size'])
+            except PluginUnavailableError as exc:
+                if exc.code!='GUARDED_OBJECT_MISSING':raise
+                for _ in range(3):
+                    try:p=self._upgrade_missing(str(row.key.id),p);break
+                    except PluginConflictError:continue
+                else:raise Conflict('平台日志历史意图切换并发冲突')
+                if p['state']=='committed':return self._result(p,False,lines)
+            else:
+                if type(confirmed) is not bytes or len(confirmed)!=p['size'] or _sha(confirmed)!=p['digest']:
+                    raise Conflict('历史平台日志写入后校验失败')
+        if p['key'].startswith('business-log:'):
+            if self.deps.business_commit_platform is None:raise Conflict('平台业务日志存储不可用')
+            result=self.deps.business_commit_platform(str(row.key.id),body)
+            if (not isinstance(result,Mapping) or result.get('event_id')!=p['key'][len('business-log:platform:'):]
+                    or result.get('status') not in ('accepted','duplicate','staged')):
+                raise Conflict('平台业务日志尚未获得持久化凭证')
         for _ in range(3):
             try: result,event_id=self._finalize(str(row.key.id),p,lines,body=body);break
             except PluginConflictError:continue
@@ -203,9 +235,9 @@ class GuardedPlatformLogStore:
         return result
 
     def push(self,intent_id):
-        """按意图 ID 读取受保护对象并推送到实时日志通道。
+        """按意图 ID 读取业务日志或历史对象并发送到实时日志通道。
 
-        校验意图归属与任务执行身份后读取不可变对象并校验摘要；任务
+        校验意图归属、任务执行身份与正文摘要；任务
         已切换执行身份时静默跳过，推送成功后登记可观测性任务。
 
         Args:
@@ -223,8 +255,15 @@ class GuardedPlatformLogStore:
             'runner_exec_handle','runner_kind'))
         if job is None or str(job.fields['project_id'])!=project:raise IDORError('平台日志推送任务归属不匹配')
         if job.fields['runner_exec_handle']!=p['handle'] or job.fields['runner_kind']!=p['runner_kind']:return
-        if self.deps.immutable_read is None:raise Conflict('平台日志保护存储不可用')
-        body=self.deps.immutable_read(p['key'],p['digest'],p['size'])
+        if p['key'].startswith('business-log:'):
+            if self.deps.business_read_frame is None:raise Conflict('平台业务日志存储不可用')
+            info=self.deps.business_read_frame(job_id,p['key'])
+            body=info.get('body')
+            if info.get('platform_source')!=p['source'] or info.get('stream')!=p['stream'] or info.get('offset')!=p['offset']:
+                raise Conflict('平台业务日志推送身份校验失败')
+        else:
+            if self.deps.immutable_read is None:raise Conflict('平台日志保护存储不可用')
+            body=self.deps.immutable_read(p['key'],p['digest'],p['size'])
         if type(body) is not bytes or len(body)!=p['size'] or _sha(body)!=p['digest']:
             raise Conflict('平台日志推送对象校验失败')
         push=self.deps.push_preparation_log if p['source']=='prep' and self.deps.push_preparation_log else self.deps.push_log

@@ -75,6 +75,9 @@ permissions:
   - permission: plugin.api:training-core.training.logs.commit_frame
     purpose: { zh-CN: 持久写入已认证训练日志帧, en: Commit authenticated training log frames }
     effect: { zh-CN: 仅本Runner绑定执行的连续已脱敏日志, en: Only contiguous redacted logs of bound executions }
+  - permission: plugin.api:training-core.training.logs.commit_batch
+    purpose: { zh-CN: 持久写入已认证训练日志帧, en: Commit authenticated training log frames }
+    effect: { zh-CN: 仅本Runner绑定执行的连续已脱敏日志, en: Only contiguous redacted logs of bound executions }
   - permission: node.action
     purpose: { zh-CN: 注册已签名训练日志节点动作, en: Register signed training log actions }
     effect: { zh-CN: 仅本Runner动作命名空间, en: Only this runner's action namespace }

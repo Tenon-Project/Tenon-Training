@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { gibRange } from '../composables/gpuPoolParsers.ts'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { PluginExpandableTitle, PluginSheetHandle } from '@tenon/plugin-ui'
 import { useSchedulerI18n } from '../composables/useSchedulerI18n.ts'
@@ -103,6 +104,9 @@ onBeforeUnmount(() => media?.removeEventListener('change', updateViewport))
           <PluginSheetHandle v-if="mobile" :label="t('training_scheduler.sheet.close', '向下拖动或点击关闭')" @close="emit('update:modelValue', false)" />
           <div class="gpu-node-detail__heading">
             <PluginExpandableTitle :title="node.name || t('training_scheduler.gpuPools.labels.unnamedNode', '未命名节点')" :reset-key="node.node_id" collapsible :expand-label="t('training_scheduler.sheet.expandTitle', '展开完整标题')" :collapse-label="t('training_scheduler.sheet.collapseTitle', '收起标题')" />
+            <div class="text-body-2">{{ node.cpu_model || node.architecture || '—' }} · {{ node.cpu_count || '—' }} vCPU</div>
+            <div class="text-caption">{{ t('training_core.poolMemory', '内存') }} {{ gibRange(node.free_memory_bytes, node.memory_bytes) }}</div>
+            <div class="text-caption">{{ t('training_core.poolStorage', '存储') }} {{ gibRange(node.free_storage_bytes, node.storage_total_bytes) }}</div>
           </div>
           <v-btn icon="mdi-close" variant="text" size="small" :aria-label="t('training_scheduler.common.close', '关闭')" @click="emit('update:modelValue', false)" />
         </header>
@@ -119,7 +123,7 @@ onBeforeUnmount(() => media?.removeEventListener('change', updateViewport))
               <div><dt>{{ t('training_scheduler.gpuPools.inventory.headers.capacity', '空闲 / 总数') }}</dt><dd class="font-weight-semibold">{{ node.idle_gpus }} / {{ node.total_gpus }}</dd></div>
               <div><dt>{{ t('training_scheduler.gpuPools.inventory.headers.heartbeat', '最新心跳') }}</dt><dd>{{ displayHeartbeat(node.last_heartbeat) }}</dd></div>
               <div class="gpu-node-detail__wide">
-                <dt>{{ t('training_scheduler.gpuPools.inventory.headers.resourcePool', 'GPU 资源池') }}</dt>
+                <dt>{{ t('training_scheduler.gpuPools.inventory.headers.resourcePool', '资源池') }}</dt>
                 <dd>
                   <div v-if="node.resource_pools.length" class="gpu-node-detail__status mt-1">
                     <v-chip v-for="pool in node.resource_pools" :key="pool" size="small" variant="tonal" color="primary" class="cursor-pointer" @click="emit('filter-pool', pool)">{{ pool }}</v-chip>

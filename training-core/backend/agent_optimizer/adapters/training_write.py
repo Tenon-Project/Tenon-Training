@@ -271,7 +271,7 @@ def _submit_job(plugin: Any, args: dict, actor: dict) -> dict:
     # 自动批准条件：阈值已设置 AND estimated_gpu_hours <= threshold AND 预算充足
     if threshold is not None and estimated is not None:
         if estimated <= threshold:
-            budget_err = _check_budget(plugin, actor, project_id, estimated)
+            budget_err = _check_budget(plugin, actor, project_id, estimated, cpu_only=_cpu_only_config(args))
             if budget_err:
                 return budget_err
             return _do_submit_job(plugin, args, actor)
@@ -280,7 +280,24 @@ def _submit_job(plugin: Any, args: dict, actor: dict) -> dict:
     return _request_approval(plugin, args, actor, "training.submit_job", str(project_id))
 
 
-def _check_budget(plugin: Any, actor: dict, project_id: str, estimated_gpu_hours: Decimal) -> dict | None:
+def _cpu_only_config(args: dict) -> bool:
+    """仅依据与 core 提交一致的 CPU 请求格式，不信任零估算本身。"""
+    config = args.get("config")
+    if not isinstance(config, Mapping):
+        return False
+    request = config.get("gpu_request")
+    if request is None:
+        count = config.get("gpu_count")
+        return type(count) in {int, str} and str(count).strip() == "0"
+    from ...exceptions import ValidationError
+    from ...serializers import parse_gpu_request
+    try:
+        return parse_gpu_request(request).get("kind") == "cpu"
+    except (ValidationError, TypeError, ValueError):
+        return False
+
+
+def _check_budget(plugin: Any, actor: dict, project_id: str, estimated_gpu_hours: Decimal, *, cpu_only: bool = False) -> dict | None:
     """检查项目预算是否充足。返回错误 dict 或 None（通过）。"""
     try:
         snapshot = _call_core(
@@ -305,7 +322,7 @@ def _check_budget(plugin: Any, actor: dict, project_id: str, estimated_gpu_hours
         }
 
     remaining = _to_decimal(snapshot.get("pool_remaining_gpu_hours"))
-    if remaining is not None and remaining < estimated_gpu_hours:
+    if not (cpu_only and estimated_gpu_hours == 0) and remaining is not None and remaining < estimated_gpu_hours:
         _emit_budget_exhausted(plugin, actor, project_id, estimated_gpu_hours, remaining)
         return {
             "success": False,
@@ -742,7 +759,7 @@ def execute_approved_operation(
             project_id = args.get("project_id")
             estimated = _to_decimal(args.get("estimated_gpu_hours"))
             if project_id and estimated is not None:
-                budget_err = _check_budget(plugin, actor, project_id, estimated)
+                budget_err = _check_budget(plugin, actor, project_id, estimated, cpu_only=_cpu_only_config(args))
                 if budget_err:
                     return budget_err
             return _do_submit_job(plugin, args, actor)

@@ -8,6 +8,7 @@ import { useSchedulerPresentation } from './composables/useSchedulerPresentation
 import GpuInventoryNodeDetail, { type NodeDeviceTargetState } from './components/GpuInventoryNodeDetail.vue'
 import { useGpuInventoryPresentation } from './composables/useGpuInventoryPresentation.ts'
 import {
+  gibRange,
   parseGpuCatalog,
   parseGpuInventory,
   parseResourcePoolAllocations,
@@ -45,6 +46,7 @@ interface PoolForm {
   name: string
   description: string
   enabled: boolean
+  cpuMembers: string[]
   nodeMembers: string[]
   deviceMembers: DeviceOption[]
 }
@@ -99,7 +101,7 @@ const allocationPool = ref<ResourcePool | null>(null)
 const allocations = ref<Allocation[]>([])
 const allocationError = ref('')
 const copiedJobId = ref('')
-const form = ref<PoolForm>({ slug: '', name: '', description: '', enabled: true, nodeMembers: [], deviceMembers: [] })
+const form = ref<PoolForm>({ slug: '', name: '', description: '', enabled: true, cpuMembers: [], nodeMembers: [], deviceMembers: [] })
 const deviceState = ref<{ node_uuid: string; accelerator_id: string; state: DeviceState }>({ node_uuid: '', accelerator_id: '', state: 'drain' })
 
 const canManage = computed(() => hasPermission('plugin.training-core.training.scheduler.admin'))
@@ -133,7 +135,7 @@ const modelOptions = computed(() => [
   ...Array.from(new Set(nodes.value.flatMap(node => node.devices.map(device => device.model.trim()).filter(Boolean)))).sort((left, right) => left.localeCompare(right)).map(value => ({ title: value, value })),
 ])
 const resourcePoolOptions = computed(() => [
-  { title: t('training_scheduler.gpuPools.inventory.filters.allResourcePools', '全部 GPU 资源池'), value: '' },
+  { title: t('training_scheduler.gpuPools.inventory.filters.allResourcePools', '全部资源池'), value: '' },
   ...Array.from(new Set([
     ...nodes.value.flatMap(node => node.resource_pools.map(pool => pool.trim()).filter(Boolean)),
     ...pools.value.map(pool => (pool.name || pool.slug).trim()).filter(Boolean),
@@ -206,10 +208,13 @@ const statusOptions = computed(() => [
 ])
 const headers = computed(() => [
   { title: t('training_scheduler.gpuPools.inventory.headers.node', '节点'), key: 'node', sortable: false },
+  { title: 'CPU', key: 'cpu', sortable: false },
+  { title: t('training_core.poolMemory', '内存'), key: 'memory', sortable: false },
+  { title: t('training_core.poolStorage', '存储'), key: 'storage', sortable: false },
   { title: t('training_scheduler.gpuPools.inventory.headers.spec', 'GPU 规格'), key: 'spec', sortable: false },
   { title: t('training_scheduler.gpuPools.inventory.headers.capacity', '空闲 / 总数'), key: 'capacity', sortable: false },
   { title: t('training_scheduler.gpuPools.inventory.headers.schedulability', '调度状态'), key: 'schedulability', sortable: false },
-  { title: t('training_scheduler.gpuPools.inventory.headers.resourcePool', 'GPU 资源池'), key: 'resource_pools', sortable: false },
+  { title: t('training_scheduler.gpuPools.inventory.headers.resourcePool', '资源池'), key: 'resource_pools', sortable: false },
   { title: t('training_scheduler.gpuPools.inventory.headers.heartbeat', '最新心跳'), key: 'last_heartbeat', sortable: false },
   { title: '', key: 'actions', sortable: false, align: 'end' as const },
 ])
@@ -230,7 +235,7 @@ const selectableNodeOptions = computed<NodeOption[]>(() => catalogNodes.value.ma
 const nodeOptions = computed<NodeOption[]>(() => {
   const options = [...selectableNodeOptions.value]
   const knownIds = new Set(options.map(option => canonicalNodeId(option.value)))
-  for (const nodeId of pools.value.flatMap(pool => [...pool.node_uuids, ...pool.devices.map(device => device.node_uuid)])) {
+  for (const nodeId of pools.value.flatMap(pool => [...pool.node_uuids, ...(pool.cpu_node_uuids || []), ...pool.devices.map(device => device.node_uuid)])) {
     const canonical = canonicalNodeId(nodeId)
     if (knownIds.has(canonical)) continue
     knownIds.add(canonical)
@@ -282,8 +287,57 @@ const occupiedNodePools = computed(() => {
   }
   return map
 })
+const archByNode = computed(() => {
+  const aliases: Record<string, string> = { amd64: 'x86_64', x64: 'x86_64', aarch64: 'arm64', loong64: 'loongarch64' }
+  return new Map(catalogNodes.value.map(node => {
+    const arch = node.architecture?.trim().toLowerCase() || ''
+    return [canonicalNodeId(node.node_id), aliases[arch] || arch] as const
+  }))
+})
+const cardsByNode = computed(() => {
+  const result = new Map<string, CatalogDevice[]>()
+  for (const card of catalogDevices.value) {
+    const key = canonicalNodeId(card.node_id)
+    const cards = result.get(key) || []
+    cards.push(card)
+    result.set(key, cards)
+  }
+  return result
+})
+function cpuArch(id: string): string {
+  return archByNode.value.get(canonicalNodeId(id)) || ''
+}
+function nodeCards(id: string) {
+  return cardsByNode.value.get(canonicalNodeId(id)) || []
+}
+function incompatible(id: string, cards: CatalogDevice[]) {
+  const { nodeMembers, cpuMembers, deviceMembers } = form.value
+  const ids = [...nodeMembers, ...cpuMembers, ...deviceMembers.map(card => card.node_id), id]
+  if (new Set(ids.map(cpuArch)).size > 1) return true
+  const all = [...nodeMembers.flatMap(nodeCards), ...deviceMembers, ...cards]
+  const keys = ['accelerator_backend', 'vendor', 'architecture', 'generation', 'sdk_family'] as const
+  return keys.some(key => new Set(all.map(card => card[key]?.trim().toLowerCase()).filter(Boolean)).size > 1)
+}
+function conflict<T extends NodeOption | DeviceOption>(item: T) {
+  return { ...item, disabled: true, title: item.title + ' · ' + t('training_core.poolConflict', '架构不兼容') }
+}
+const cpuOptions = computed(() => nodeOptions.value.map(item => {
+  const occupied = otherPoolsForEditor.value.some(pool => pool.cpu_node_uuids?.some(id => canonicalNodeId(id) === canonicalNodeId(item.value)))
+  if (occupied) return { ...item, disabled: true, title: item.title + ' · ' + t('training_core.poolTaken', '已分配') }
+  return incompatible(item.value, []) ? conflict(item) : item
+}))
+function cpuNodeMemberItemProps(item: NodeOption) {
+  return { disabled: Boolean(item.disabled) && !form.value.cpuMembers.some(id => canonicalNodeId(id) === canonicalNodeId(item.value)) }
+}
+function setCpuNodes(ids: string[]) {
+  form.value.cpuMembers = normalizeNodeMembers(ids)
+  const chosen = new Set(ids.map(canonicalNodeId))
+  form.value.nodeMembers = form.value.nodeMembers.filter(id => !chosen.has(canonicalNodeId(id)))
+  form.value.deviceMembers = form.value.deviceMembers.filter(card => !chosen.has(canonicalNodeId(card.node_id)))
+}
 const editorNodeOptions = computed<NodeOption[]>(() => nodeOptions.value.map(option => {
-  if (option.disabled) return option
+  if (option.disabled || !nodeCards(option.value).length) return { ...option, disabled: true }
+  if (incompatible(option.value, nodeCards(option.value))) return conflict(option)
   const assignedPools = occupiedNodePools.value.get(canonicalNodeId(option.value))
   if (!assignedPools?.length) return option
   return {
@@ -307,6 +361,7 @@ const availableDevices = computed(() => {
     .filter(device => (!device.disabled || selectedKeys.has(device.key)) && !whole.has(canonicalNodeId(device.node_id)))
     .map(device => {
       if (device.disabled) return device
+      if (incompatible(device.node_id, [device])) return conflict(device)
       const assignedPools = deviceAssignedPools(device.node_id, device.accelerator_id, otherPoolsForEditor.value)
       if (!assignedPools.length) return device
       return {
@@ -547,7 +602,7 @@ async function load(): Promise<void> {
   } catch {
     inventory.value = null
     selectedNodeIds.value = []
-    loadError.value = t('training_scheduler.gpuPools.messages.loadFailed', '无法加载 GPU 节点库存，请稍后重试。')
+    loadError.value = t('training_scheduler.gpuPools.messages.loadFailed', '无法加载 节点库存，请稍后重试。')
   } finally {
     loadingPage.value = false
   }
@@ -594,7 +649,7 @@ const slugError = computed(() => {
     : ''
 })
 const canSavePool = computed(() => Boolean(form.value.name.trim() && poolSlug.value && !slugError.value &&
-  (form.value.nodeMembers.length || form.value.deviceMembers.length)))
+  (form.value.cpuMembers.length || form.value.nodeMembers.length || form.value.deviceMembers.length)))
 function openCreate(initialNodeIds: string[] | Event = []): void {
   if (!requireSchedulerAdmin()) return
   if (managementError.value) {
@@ -609,7 +664,13 @@ function openCreate(initialNodeIds: string[] | Event = []): void {
       nodeId => validNodeSet.has(canonicalNodeId(nodeId)) && !isNodeOccupiedByPools(nodeId, pools.value),
     )
     : []
-  form.value = { slug: '', name: '', description: '', enabled: true, nodeMembers: presetNodes, deviceMembers: [] }
+  form.value = { slug: '', name: '', description: '', enabled: true, cpuMembers: [], nodeMembers: [], deviceMembers: [] }
+  for (const id of presetNodes) {
+    const cards = nodeCards(id)
+    if (incompatible(id, cards)) continue
+    if (cards.length) form.value.nodeMembers.push(id)
+    else if (!cpuOptions.value.find(option => option.value === id)?.disabled) form.value.cpuMembers.push(id)
+  }
   editorOpen.value = true
 }
 function openEdit(pool: ResourcePool): void {
@@ -619,7 +680,7 @@ function openEdit(pool: ResourcePool): void {
   const resolvedNodeMembers = normalizeNodeMembers(
     pool.node_uuids.map(nodeId => catalogByCanonical.get(canonicalNodeId(nodeId)) ?? nodeId),
   )
-  form.value = { slug: pool.slug, name: pool.name, description: pool.description || '', enabled: pool.enabled, nodeMembers: resolvedNodeMembers, deviceMembers: pool.devices.map(poolDeviceOption) }
+  form.value = { slug: pool.slug, name: pool.name, description: pool.description || '', enabled: pool.enabled, cpuMembers: [...(pool.cpu_node_uuids || [])], nodeMembers: resolvedNodeMembers, deviceMembers: pool.devices.map(poolDeviceOption) }
   editorOpen.value = true
 }
 function clonePool(pool: ResourcePool): void {
@@ -632,7 +693,7 @@ function clonePool(pool: ResourcePool): void {
     name: `${pool.name || pool.slug} (${suffix})`,
     description: pool.description || '',
     enabled: pool.enabled,
-    nodeMembers: [],
+    cpuMembers: [], nodeMembers: [],
     deviceMembers: [],
   }
   editorOpen.value = true
@@ -646,7 +707,9 @@ function selectAllOnlineNodes(): void {
         && !occupiedNodePools.value.has(canonicalNodeId(node.node_id)),
     )
     .map(node => node.node_id)
-  setWholeNodes([...form.value.nodeMembers, ...onlineIds])
+  for (const id of onlineIds) {
+    if (!incompatible(id, nodeCards(id))) setWholeNodes([...form.value.nodeMembers, id])
+  }
 }
 function setWholeNodes(ids: string[]): void {
   const currentSet = new Set(form.value.nodeMembers.map(canonicalNodeId))
@@ -654,9 +717,11 @@ function setWholeNodes(ids: string[]): void {
     nodeId => currentSet.has(canonicalNodeId(nodeId)) || !occupiedNodePools.value.has(canonicalNodeId(nodeId)),
   )
   const whole = new Set(form.value.nodeMembers.map(canonicalNodeId))
+  form.value.cpuMembers = form.value.cpuMembers.filter(id => !whole.has(canonicalNodeId(id)))
   form.value.deviceMembers = form.value.deviceMembers.filter(device => !whole.has(canonicalNodeId(device.node_id)))
 }
 function setDeviceMembers(devices: DeviceOption[]): void {
+  form.value.cpuMembers = form.value.cpuMembers.filter(id => !devices.some(card => canonicalNodeId(card.node_id) === canonicalNodeId(id)))
   const currentKeys = new Set(form.value.deviceMembers.map(device => device.key))
   form.value.deviceMembers = devices.filter(
     device => currentKeys.has(device.key) || !device.disabled,
@@ -665,9 +730,9 @@ function setDeviceMembers(devices: DeviceOption[]): void {
 function addDevicesByModel(model: string): void {
   const selected = new Map(form.value.deviceMembers.map(device => [device.key, device]))
   for (const device of availableDevices.value) {
-    if (!device.disabled && gpuModel(device) === model) selected.set(device.key, device)
+    if (!device.disabled && gpuModel(device) === model && !incompatible(device.node_id, [...selected.values(), device])) selected.set(device.key, device)
   }
-  form.value.deviceMembers = [...selected.values()]
+  setDeviceMembers([...selected.values()])
 }
 function clearNodeSelection(): void {
   selectedNodeIds.value = []
@@ -721,11 +786,12 @@ async function quickTogglePoolEnabled(pool: ResourcePool, nextEnabled: boolean):
       name: pool.name,
       description: pool.description || '',
       enabled: nextEnabled,
+      cpu_node_uuids: pool.cpu_node_uuids,
       node_uuids: pool.node_uuids,
       devices: pool.devices.map(device => ({ node_uuid: device.node_uuid, accelerator_id: device.accelerator_id })),
     }))
     if (!saved) return
-    notify(t('training_scheduler.gpuPools.messages.saved', 'GPU 资源池已保存'), 'success')
+    notify(t('training_scheduler.gpuPools.messages.saved', '资源池已保存'), 'success')
     await load()
   } finally {
     togglingPoolSlug.value = ''
@@ -735,17 +801,21 @@ async function applyBatchPoolMembership(): Promise<void> {
   if (batchBusy.value || !requireSchedulerAdmin()) return
   const pool = pools.value.find(item => item.slug === batchTargetPoolSlug.value)
   if (!pool) return
+  let nextCpuNodes = pool.cpu_node_uuids || []
   let nextNodeUuids: string[] = []
   let nextDevices: Array<{ node_uuid: string; accelerator_id: string }> = []
   let changedCount = 0
   let skippedOccupiedCount = 0
   if (batchPoolAction.value === 'add') {
     const otherPools = pools.value.filter(item => item.slug !== pool.slug)
-    const existingSet = new Set(pool.node_uuids.map(canonicalNodeId))
-    const occupiedIds = selectedPoolNodeIds.value.filter(id => isNodeOccupiedByPools(id, otherPools))
+    const existingSet = new Set([...pool.node_uuids, ...nextCpuNodes].map(canonicalNodeId))
+    const cpuOnly = (id: string) => pool.has_gpu_members === false || !nodeCards(id).length
+    const occupiedIds = selectedPoolNodeIds.value.filter(id => cpuOnly(id)
+      ? otherPools.some(other => other.cpu_node_uuids?.some(node => canonicalNodeId(node) === canonicalNodeId(id)))
+      : isNodeOccupiedByPools(id, otherPools))
     skippedOccupiedCount = occupiedIds.length
     const eligibleAdditions = selectedPoolNodeIds.value.filter(
-      id => !existingSet.has(canonicalNodeId(id)) && !isNodeOccupiedByPools(id, otherPools),
+      id => !existingSet.has(canonicalNodeId(id)) && !occupiedIds.includes(id),
     )
     if (!eligibleAdditions.length) {
       if (skippedOccupiedCount > 0) {
@@ -755,13 +825,16 @@ async function applyBatchPoolMembership(): Promise<void> {
       return
     }
     changedCount = eligibleAdditions.length
-    nextNodeUuids = normalizeNodeMembers([...pool.node_uuids, ...eligibleAdditions])
+    nextCpuNodes = normalizeNodeMembers([...nextCpuNodes, ...eligibleAdditions.filter(cpuOnly)])
+    nextNodeUuids = normalizeNodeMembers([...pool.node_uuids, ...eligibleAdditions.filter(id => !cpuOnly(id))])
     const wholeSet = new Set(nextNodeUuids.map(canonicalNodeId))
+    nextCpuNodes = nextCpuNodes.filter(id => !wholeSet.has(canonicalNodeId(id)))
     nextDevices = pool.devices
       .filter(device => !wholeSet.has(canonicalNodeId(device.node_uuid)))
       .map(device => ({ node_uuid: device.node_uuid, accelerator_id: device.accelerator_id }))
   } else {
     const removeSet = new Set(selectedNodeIds.value.map(canonicalNodeId))
+    nextCpuNodes = nextCpuNodes.filter(id => !removeSet.has(canonicalNodeId(id)))
     nextNodeUuids = pool.node_uuids.filter(id => !removeSet.has(canonicalNodeId(id)))
     nextDevices = pool.devices
       .filter(device => !removeSet.has(canonicalNodeId(device.node_uuid)))
@@ -769,12 +842,12 @@ async function applyBatchPoolMembership(): Promise<void> {
     changedCount = selectedNodeIds.value.filter(
       id => {
         const canonical = canonicalNodeId(id)
-        return pool.node_uuids.some(nodeId => canonicalNodeId(nodeId) === canonical)
+        return [...pool.node_uuids, ...(pool.cpu_node_uuids || [])].some(nodeId => canonicalNodeId(nodeId) === canonical)
           || pool.devices.some(device => canonicalNodeId(device.node_uuid) === canonical)
       },
     ).length
-    if (!nextNodeUuids.length && !nextDevices.length) {
-      notify(t('training_scheduler.gpuPools.messages.memberRequired', '至少添加一台整机或一张指定 GPU'), 'warning')
+    if (!nextCpuNodes.length && !nextNodeUuids.length && !nextDevices.length) {
+      notify(t('training_scheduler.gpuPools.messages.memberRequired', '请至少选择一个节点或一张显卡'), 'warning')
       return
     }
   }
@@ -785,6 +858,7 @@ async function applyBatchPoolMembership(): Promise<void> {
       name: pool.name,
       description: pool.description || '',
       enabled: pool.enabled,
+      cpu_node_uuids: nextCpuNodes,
       node_uuids: nextNodeUuids,
       devices: nextDevices,
     }))
@@ -794,8 +868,8 @@ async function applyBatchPoolMembership(): Promise<void> {
     notify(
       batchPoolAction.value === 'add'
         ? (skippedOccupiedCount > 0
-          ? t('training_scheduler.gpuPools.batch.addedToPoolWithSkipped', '已将 {count} 台 GPU 节点加入资源池“{pool}”，已跳过 {skipped} 台已分配节点', { count: changedCount, pool: pool.name || pool.slug, skipped: skippedOccupiedCount })
-          : t('training_scheduler.gpuPools.batch.addedToPool', '已将 {count} 台 GPU 节点加入资源池“{pool}”', { count: changedCount, pool: pool.name || pool.slug }))
+          ? t('training_scheduler.gpuPools.batch.addedToPoolWithSkipped', '已将 {count} 台节点加入资源池“{pool}”，已跳过 {skipped} 台已分配节点', { count: changedCount, pool: pool.name || pool.slug, skipped: skippedOccupiedCount })
+          : t('training_scheduler.gpuPools.batch.addedToPool', '已将 {count} 台节点加入资源池“{pool}”', { count: changedCount, pool: pool.name || pool.slug }))
         : t('training_scheduler.gpuPools.batch.removedFromPool', '已从资源池“{pool}”移出 {count} 台节点', { count: changedCount, pool: pool.name || pool.slug }),
       skippedOccupiedCount > 0 ? 'warning' : 'success',
     )
@@ -878,26 +952,26 @@ async function savePool(): Promise<void> {
   const nodeUuids = normalizeNodeMembers(form.value.nodeMembers)
   const devices = form.value.deviceMembers.map(device => ({ node_uuid: device.node_id, accelerator_id: device.accelerator_id }))
   if (!slug || !name) { notify(t('training_scheduler.gpuPools.messages.nameAndSlugRequired', '请填写资源池名称和标识'), 'warning'); return }
-  if (!nodeUuids.length && !devices.length) { notify(t('training_scheduler.gpuPools.messages.memberRequired', '至少添加一台整机或一张指定 GPU'), 'warning'); return }
+  if (!form.value.cpuMembers.length && !nodeUuids.length && !devices.length) { notify(t('training_scheduler.gpuPools.messages.memberRequired', '请至少选择一个节点或一张显卡'), 'warning'); return }
   savingPool.value = true
   try {
-    const saved = await apiCall(client => client.post(schedulerEndpoints.gpuPools.upsert(), { slug, name, description: form.value.description.trim(), enabled: form.value.enabled, node_uuids: nodeUuids, devices }))
+    const saved = await apiCall(client => client.post(schedulerEndpoints.gpuPools.upsert(), { slug, name, description: form.value.description.trim(), enabled: form.value.enabled, node_uuids: nodeUuids, cpu_node_uuids: form.value.cpuMembers, devices }))
     if (!saved) return
     editorOpen.value = false
-    notify(t('training_scheduler.gpuPools.messages.saved', 'GPU 资源池已保存'), 'success')
+    notify(t('training_scheduler.gpuPools.messages.saved', '资源池已保存'), 'success')
     await load()
   } finally { savingPool.value = false }
 }
 async function removePool(pool: ResourcePool): Promise<void> {
   if (deletingPoolSlug.value || !requireSchedulerAdmin()) return
-  const approved = await confirm(t('training_scheduler.common.confirm', '确认操作'), t('training_scheduler.gpuPools.confirm.delete', '删除 GPU 资源池“{name}”？', { name: pool.name || t('training_scheduler.gpuPools.labels.unknownPool', '未命名资源池') }), 'error')
+  const approved = await confirm(t('training_scheduler.common.confirm', '确认操作'), t('training_scheduler.gpuPools.confirm.delete', '删除资源池“{name}”？', { name: pool.name || t('training_scheduler.gpuPools.labels.unknownPool', '未命名资源池') }), 'error')
   if (!approved) return
   deletingPoolSlug.value = pool.slug
   try {
     const deleted = await apiCall(client => client.post(schedulerEndpoints.gpuPools.delete(pool.slug), {}))
     if (!deleted) return
     if (isPoolFilterActive(pool)) resourcePoolFilter.value = ''
-    notify(t('training_scheduler.gpuPools.messages.deleted', 'GPU 资源池已删除'), 'success')
+    notify(t('training_scheduler.gpuPools.messages.deleted', '资源池已删除'), 'success')
     await load()
   } finally { deletingPoolSlug.value = '' }
 }
@@ -957,7 +1031,7 @@ onMounted(() => { void load() })
   <v-container fluid class="scheduler-gpu-pools pa-0">
     <header class="scheduler-gpu-pools__header">
       <div class="scheduler-gpu-pools__header-copy">
-        <h1 class="scheduler-gpu-pools__title">{{ t('training_scheduler.gpuPools.title', 'GPU 资源池') }}</h1>
+        <h1 class="scheduler-gpu-pools__title">{{ t('training_scheduler.gpuPools.title', '资源池') }}</h1>
         <span v-if="lastSyncAt" class="scheduler-gpu-pools__sync">
           <v-icon icon="mdi-clock-outline" size="14" aria-hidden="true" />
           {{ t('training_scheduler.gpuPools.inventory.lastSync', '最近同步：{time}', { time: formatHeartbeat(lastSyncAt) }) }}
@@ -987,7 +1061,7 @@ onMounted(() => { void load() })
             <div class="scheduler-gpu-pools__summary-label">{{ card.label }}</div>
             <div class="scheduler-gpu-pools__summary-value-row">
               <div v-if="inventory" class="text-h5 scheduler-gpu-pools__summary-value">{{ card.value }}</div>
-              <v-progress-circular v-else indeterminate size="18" width="2" color="primary" :aria-label="t('training_scheduler.gpuPools.inventory.loading', '正在读取 GPU 节点库存…')" />
+              <v-progress-circular v-else indeterminate size="18" width="2" color="primary" :aria-label="t('training_scheduler.gpuPools.inventory.loading', '正在读取 节点库存…')" />
               <span v-if="inventory && card.hint" class="scheduler-gpu-pools__summary-hint">{{ card.hint }}</span>
             </div>
           </div>
@@ -1017,8 +1091,8 @@ onMounted(() => { void load() })
           <div class="scheduler-gpu-pools__pools-empty-copy">
             <StateIllustration name="no-resource-pools" :width="88" />
             <div>
-              <div class="font-weight-medium text-body-2">{{ t('training_scheduler.gpuPools.empty', '尚未配置 GPU 资源池') }}</div>
-              <div class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.emptyDescription', '按整机节点或指定 GPU 划分逻辑资源池，用于隔离调度与容量统计。') }}</div>
+              <div class="font-weight-medium text-body-2">{{ t('training_scheduler.gpuPools.empty', '尚未配置资源池') }}</div>
+              <div class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.emptyDescription', '可按整机、仅 CPU 算力或指定 GPU 划分资源池。') }}</div>
             </div>
           </div>
           <v-btn v-if="canManage" rounded="lg" size="small" color="primary" variant="tonal" prepend-icon="mdi-plus" @click="openCreate">{{ t('training_scheduler.gpuPools.actions.create', '新建资源池') }}</v-btn>
@@ -1055,7 +1129,15 @@ onMounted(() => { void load() })
             </div>
 
             <div class="scheduler-gpu-pools__pool-capacity">
-              <div class="scheduler-gpu-pools__pool-capacity-row">
+              <div class="d-flex flex-wrap ga-1">
+                <v-chip v-if="pool.has_gpu_members === false" size="small">{{ t('training_core.poolPure', '纯 CPU') }}</v-chip>
+                <v-chip v-if="pool.cpu_architecture" size="small">{{ pool.cpu_architecture }}</v-chip>
+                <v-chip v-if="pool.architecture" size="small">{{ pool.architecture }}</v-chip>
+              </div>
+              <div v-if="pool.total_cpu_count" class="text-body-2">{{ pool.free_cpu_count }} / {{ pool.total_cpu_count }} vCPU</div>
+              <div class="text-caption">{{ t('training_core.poolMemory', '内存') }} {{ gibRange(pool.free_memory_bytes, pool.total_memory_bytes) }}</div>
+              <div class="text-caption">{{ t('training_core.poolStorage', '存储') }} {{ gibRange(pool.free_storage_bytes, pool.total_storage_bytes) }}</div>
+              <div v-if="pool.has_gpu_members !== false" class="scheduler-gpu-pools__pool-capacity-row">
                 <span class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.headers.capacity', '空闲 / 总数') }}</span>
                 <span class="scheduler-gpu-pools__pool-capacity-num">
                   <strong :class="pool.idle_capacity > 0 ? 'text-success' : 'text-medium-emphasis'">{{ pool.idle_capacity }}</strong>
@@ -1064,14 +1146,15 @@ onMounted(() => { void load() })
                   <span class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.summary.activeAllocations', '活跃分配 {count}', { count: pool.active_allocations }) }}</span>
                 </span>
               </div>
-              <v-progress-linear :model-value="poolIdlePercent(pool)" :color="pool.enabled ? 'primary' : 'default'" height="5" rounded />
+              <v-progress-linear v-if="pool.has_gpu_members !== false" :model-value="poolIdlePercent(pool)" :color="pool.enabled ? 'primary' : 'default'" height="5" rounded />
             </div>
 
             <div class="scheduler-gpu-pools__members">
+              <v-chip v-if="pool.cpu_node_uuids?.length" size="x-small" variant="outlined">{{ t('training_core.poolCpu', '仅 CPU 算力') }} · {{ pool.cpu_node_uuids.length }}</v-chip>
               <v-chip v-if="pool.node_uuids.length" size="x-small" variant="outlined">{{ t('training_scheduler.gpuPools.labels.nodeMemberCount', '{count} 台整机', { count: pool.node_uuids.length }) }}</v-chip>
               <v-chip v-if="pool.devices.length" size="x-small" variant="outlined">{{ t('training_scheduler.gpuPools.labels.deviceMemberCount', '{count} 张 GPU', { count: pool.devices.length }) }}</v-chip>
               <v-chip v-for="label in inventoryLabels(pool)" :key="label" size="x-small" color="info" variant="tonal">{{ label }}</v-chip>
-              <span v-if="!inventoryLabels(pool).length && !pool.node_uuids.length && !pool.devices.length" class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.labels.noMembers', '暂无成员') }}</span>
+              <span v-if="!pool.cpu_node_uuids?.length && !inventoryLabels(pool).length && !pool.node_uuids.length && !pool.devices.length" class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.labels.noMembers', '暂无成员') }}</span>
             </div>
 
             <div class="scheduler-gpu-pools__pool-actions">
@@ -1091,7 +1174,7 @@ onMounted(() => { void load() })
       <v-card variant="outlined" class="scheduler-gpu-pools__inventory-card">
         <div class="scheduler-gpu-pools__inventory-title">
           <div class="d-flex align-center flex-wrap ga-2 min-w-0">
-            <h2 class="scheduler-gpu-pools__section-title">{{ t('training_scheduler.gpuPools.inventory.title', 'GPU 节点库存') }}</h2>
+            <h2 class="scheduler-gpu-pools__section-title">{{ t('training_scheduler.gpuPools.inventory.title', '节点库存') }}</h2>
             <v-chip size="x-small" variant="tonal" color="primary">
               {{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.filters.count', '显示 {shown} / {total} 个节点', { shown: filteredNodes.length, total: nodes.length }) : t('training_scheduler.gpuPools.inventory.badge', '{count} 个节点', { count: filteredNodes.length }) }}
             </v-chip>
@@ -1116,8 +1199,8 @@ onMounted(() => { void load() })
               v-model="search"
               class="scheduler-gpu-pools__search"
               prepend-inner-icon="mdi-magnify"
-              :placeholder="t('training_scheduler.gpuPools.inventory.filters.search', '搜索节点、型号或 GPU 资源池')"
-              :aria-label="t('training_scheduler.gpuPools.inventory.filters.search', '搜索节点、型号或 GPU 资源池')"
+              :placeholder="t('training_scheduler.gpuPools.inventory.filters.search', '搜索节点、型号或资源池')"
+              :aria-label="t('training_scheduler.gpuPools.inventory.filters.search', '搜索节点、型号或资源池')"
               variant="outlined"
               density="compact"
               hide-details
@@ -1172,7 +1255,7 @@ onMounted(() => { void load() })
                 v-model="resourcePoolFilter"
                 class="scheduler-gpu-pools__pool-filter"
                 :items="resourcePoolOptions"
-                :aria-label="t('training_scheduler.gpuPools.inventory.filters.resourcePool', 'GPU 资源池')"
+                :aria-label="t('training_scheduler.gpuPools.inventory.filters.resourcePool', '资源池')"
                 item-title="title"
                 item-value="value"
                 variant="outlined"
@@ -1216,6 +1299,9 @@ onMounted(() => { void load() })
               <span class="text-caption text-medium-emphasis">{{ statusLabel(item.status) }}</span>
             </button>
           </template>
+          <template #[`item.cpu`]="{ item }">{{ item.cpu_model || item.architecture || '—' }}<div v-if="item.cpu_count" class="text-caption">{{ item.cpu_count }} vCPU</div></template>
+          <template #[`item.memory`]="{ item }">{{ gibRange(item.free_memory_bytes, item.memory_bytes) }}</template>
+          <template #[`item.storage`]="{ item }">{{ gibRange(item.free_storage_bytes, item.storage_total_bytes) }}</template>
           <template #[`item.spec`]="{ item }">
             <span v-if="hasGpuDevices(item)" class="scheduler-gpu-pools__wrap-text font-weight-medium">{{ displaySpecSummary(item) }}</span>
             <span v-else class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.inventory.labels.noGpuShort', '无 GPU') }}</span>
@@ -1260,7 +1346,7 @@ onMounted(() => { void load() })
           <template #no-data>
             <div class="scheduler-gpu-pools__empty pa-8">
               <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-nodes'" :width="124" />
-              <div class="text-subtitle-1 font-weight-medium">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchTitle', '没有匹配的节点') : t('training_scheduler.gpuPools.inventory.empty.title', '暂无 GPU 节点库存') }}</div>
+              <div class="text-subtitle-1 font-weight-medium">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchTitle', '没有匹配的节点') : t('training_scheduler.gpuPools.inventory.empty.title', '暂无 节点库存') }}</div>
               <div class="text-body-2 text-medium-emphasis mt-2">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchDescription', '请调整搜索词或状态筛选。') : t('training_scheduler.gpuPools.inventory.empty.description', '节点上线并上报 GPU 后显示') }}</div>
               <v-btn v-if="hasActiveFilters" variant="text" color="primary" rounded="lg" class="mt-3" @click="clearFilters">{{ t('training_scheduler.gpuPools.inventory.actions.clearFilters', '清除筛选') }}</v-btn>
             </div>
@@ -1268,10 +1354,10 @@ onMounted(() => { void load() })
         </v-data-table>
 
         <div class="scheduler-gpu-pools__mobile-list">
-          <v-alert v-if="loadingPage" type="info" variant="tonal" density="compact">{{ t('training_scheduler.gpuPools.inventory.loading', '正在读取 GPU 节点库存…') }}</v-alert>
+          <v-alert v-if="loadingPage" type="info" variant="tonal" density="compact">{{ t('training_scheduler.gpuPools.inventory.loading', '正在读取 节点库存…') }}</v-alert>
           <div v-else-if="!filteredNodes.length" class="scheduler-gpu-pools__empty pa-6">
             <StateIllustration :name="hasActiveFilters ? 'no-search-results' : 'no-nodes'" :width="124" />
-            <div class="text-subtitle-1 font-weight-medium">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchTitle', '没有匹配的节点') : t('training_scheduler.gpuPools.inventory.empty.title', '暂无 GPU 节点库存') }}</div>
+            <div class="text-subtitle-1 font-weight-medium">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchTitle', '没有匹配的节点') : t('training_scheduler.gpuPools.inventory.empty.title', '暂无 节点库存') }}</div>
             <div class="text-body-2 text-medium-emphasis mt-2">{{ hasActiveFilters ? t('training_scheduler.gpuPools.inventory.empty.noMatchDescription', '请调整搜索词或状态筛选。') : t('training_scheduler.gpuPools.inventory.empty.description', '节点上线并上报 GPU 后显示') }}</div>
             <v-btn v-if="hasActiveFilters" variant="text" color="primary" rounded="lg" class="mt-2" @click="clearFilters">{{ t('training_scheduler.gpuPools.inventory.actions.clearFilters', '清除筛选') }}</v-btn>
           </div>
@@ -1298,7 +1384,7 @@ onMounted(() => { void load() })
               <div><dt>{{ t('training_scheduler.gpuPools.inventory.headers.model', 'GPU 型号') }}</dt><dd>{{ displayModels(node) }}</dd></div>
               <div><dt>{{ t('training_scheduler.gpuPools.inventory.headers.memory', '单卡显存') }}</dt><dd>{{ displayMemories(node) }}</dd></div>
               <div><dt>{{ t('training_scheduler.gpuPools.inventory.headers.capacity', '空闲 / 总数') }}</dt><dd>{{ hasGpuDevices(node) ? `${node.idle_gpus} / ${node.total_gpus}` : '—' }}</dd></div>
-              <div class="scheduler-gpu-pools__node-meta-wide"><dt>{{ t('training_scheduler.gpuPools.inventory.headers.resourcePool', 'GPU 资源池') }}</dt><dd>{{ node.resource_pools.length ? node.resource_pools.join(' / ') : t('training_scheduler.gpuPools.inventory.labels.unassignedShort', '未分配') }}</dd></div>
+              <div class="scheduler-gpu-pools__node-meta-wide"><dt>{{ t('training_scheduler.gpuPools.inventory.headers.resourcePool', '资源池') }}</dt><dd>{{ node.resource_pools.length ? node.resource_pools.join(' / ') : t('training_scheduler.gpuPools.inventory.labels.unassignedShort', '未分配') }}</dd></div>
               <div class="scheduler-gpu-pools__node-meta-wide"><dt>{{ t('training_scheduler.gpuPools.inventory.headers.heartbeat', '最新心跳') }}</dt><dd>{{ displayHeartbeat(node.last_heartbeat) }}</dd></div>
             </dl>
             <div class="scheduler-gpu-pools__node-card-footer">
@@ -1372,7 +1458,7 @@ onMounted(() => { void load() })
     <v-dialog v-model="editorOpen" scrollable max-width="760">
       <v-card>
         <v-card-title class="d-flex align-center justify-space-between flex-wrap ga-2">
-          <span>{{ editorMode === 'create' ? t('training_scheduler.gpuPools.editor.createTitle', '新建 GPU 资源池') : t('training_scheduler.gpuPools.editor.editTitle', '编辑 GPU 资源池') }}</span>
+          <span>{{ editorMode === 'create' ? t('training_scheduler.gpuPools.editor.createTitle', '新建资源池') : t('training_scheduler.gpuPools.editor.editTitle', '编辑资源池') }}</span>
           <v-switch class="flex-grow-0 text-body-2" v-model="form.enabled" color="primary" density="compact" inset hide-details :label="t('training_scheduler.gpuPools.editor.enabled', '启用调度')" />
         </v-card-title>
         <v-card-text class="scheduler-gpu-pools__editor">
@@ -1404,9 +1490,10 @@ onMounted(() => { void load() })
           <v-alert v-if="!selectableNodeOptions.length" type="warning" variant="tonal" density="compact">{{ t('training_scheduler.gpuPools.editor.catalogUnavailable', '暂无可配置节点') }}</v-alert>
           <div class="scheduler-gpu-pools__node-picker">
             <div class="d-flex align-center justify-space-between flex-wrap ga-1">
-              <strong class="text-body-2 font-weight-medium">{{ t('training_scheduler.gpuPools.editor.whole', '按整机选择（包含节点上的全部 GPU）') }}</strong>
+              <strong class="text-body-2 font-weight-medium">{{ t('training_scheduler.gpuPools.editor.whole', '节点成员') }}</strong>
               <v-btn v-if="selectableNodeOptions.length" size="small" rounded="lg" variant="tonal" color="primary" prepend-icon="mdi-check-all" :disabled="!hasSelectableOnlineGpuNodes" @click="selectAllOnlineNodes">{{ t('training_scheduler.gpuPools.editor.selectAllOnline', '全选在线 GPU 节点') }}</v-btn>
             </div>
+            <v-autocomplete prepend-inner-icon="mdi-cpu-64-bit" :model-value="form.cpuMembers" @update:model-value="setCpuNodes" :items="cpuOptions" :item-props="cpuNodeMemberItemProps" :label="t('training_core.poolCpu', '仅 CPU 算力')" item-title="title" item-value="value" variant="outlined" density="comfortable" hide-details="auto" multiple chips closable-chips clearable />
             <v-autocomplete prepend-inner-icon="mdi-server" :model-value="form.nodeMembers" @update:model-value="setWholeNodes" :items="editorNodeOptions" :item-props="nodeMemberItemProps" :label="t('training_scheduler.gpuPools.editor.nodeMembers', '整机成员')" item-title="title" item-value="value" variant="outlined" density="comfortable" hide-details="auto" multiple chips closable-chips clearable />
           </div>
           <div class="scheduler-gpu-pools__node-picker">
@@ -1428,7 +1515,7 @@ onMounted(() => { void load() })
           </div>
         </v-card-text>
         <v-card-actions class="flex-wrap">
-          <span aria-live="polite" class="text-caption text-medium-emphasis">{{ !form.nodeMembers.length && !form.deviceMembers.length ? t('training_scheduler.gpuPools.messages.memberRequired', '至少添加一台整机或一张指定 GPU') : t('training_scheduler.gpuPools.editor.selectedSummary', '已选 {nodes} 台整机、{devices} 张指定 GPU', { nodes: form.nodeMembers.length, devices: form.deviceMembers.length }) }}</span>
+          <span aria-live="polite" class="text-caption text-medium-emphasis">{{ !form.cpuMembers.length && !form.nodeMembers.length && !form.deviceMembers.length ? t('training_scheduler.gpuPools.messages.memberRequired', '请至少选择一个节点或一张显卡') : t('training_scheduler.gpuPools.editor.selectedSummary', '已选 {nodes} 个节点、{devices} 张指定 GPU', { nodes: form.nodeMembers.length + form.cpuMembers.length, devices: form.deviceMembers.length }) }}</span>
           <div class="d-flex ga-2 ms-auto">
             <v-btn variant="text" rounded="lg" :disabled="savingPool" @click="editorOpen = false">{{ t('training_scheduler.common.cancel', '取消') }}</v-btn>
             <v-btn color="primary" variant="flat" rounded="lg" :loading="savingPool" :disabled="savingPool || !canSavePool" @click="savePool">{{ t('training_scheduler.common.save', '保存') }}</v-btn>
@@ -1491,7 +1578,7 @@ onMounted(() => { void load() })
           <v-select
             v-model="batchTargetPoolSlug"
             :items="poolTargetOptions"
-            :label="t('training_scheduler.gpuPools.batch.selectTargetPool', '选择目标 GPU 资源池')"
+            :label="t('training_scheduler.gpuPools.batch.selectTargetPool', '选择目标资源池')"
             item-title="title"
             item-value="value"
             variant="outlined"

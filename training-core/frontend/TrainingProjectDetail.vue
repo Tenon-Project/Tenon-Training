@@ -1026,6 +1026,7 @@ useTrainingRealtimeStream<
       void summary.loadCode()
       refreshOrMarkPanel('code')
     }
+    if (activeTab.value === 'env-presets') refreshOrMarkPanel('env-presets')
   },
   onUpdate: (kind) => {
     if (kind === 'code') {

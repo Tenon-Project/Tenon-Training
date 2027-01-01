@@ -95,7 +95,7 @@ def test_structured_run_search_http_validates_and_filters(monkeypatch: pytest.Mo
     context = get_with_token(Client(), context_path, token=token)
     assert context.status_code == 200, context.content
     assert context.json()['data'] == {'id': str(experiment.id), 'project_id': str(project.id), 'name': experiment.name}
-    audit.assert_called_once_with(user.id, 'training.tracking.context.read', 'TrainingTracking', f'project_id={project.id}; experiment_id={experiment.id}')
+    audit.assert_not_called()
     assert get_with_token(Client(), f'/api/plugins/training-core/experiments/{experiment.id}', token=token).status_code == 403
     assert get_with_token(Client(), context_path, token=token).status_code == 200
     assert get_with_token(Client(), context_path + '?extra=1', token=token).status_code == 400
@@ -108,7 +108,7 @@ def test_structured_run_search_http_validates_and_filters(monkeypatch: pytest.Mo
     assert admin_read.status_code == 200, admin_read.content
     assert any(item['id'] == str(run['id']) for item in admin_read.json()['data']['items'])
     assert get_with_token(Client(), context_path, token=admin_token).status_code == 200
-    assert audit.call_count == 3
+    audit.assert_not_called()
 
     no_permission, no_permission_token = bootstrap_plain_user('run-search-no-permission')
     F.add_member(project.id, user_id=no_permission.id, role='viewer')
@@ -123,7 +123,7 @@ def test_structured_run_search_http_validates_and_filters(monkeypatch: pytest.Mo
         assert denied_context.status_code == 403, denied_context.content
         assert denied_context.json()['status'] == 0
         assert experiment.name not in denied_context.content.decode()
-    assert audit.call_count == 3
+    audit.assert_not_called()
     assert F.get_model('TrackingRun').objects.count() == 1
 
     for query in (

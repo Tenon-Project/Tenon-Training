@@ -219,6 +219,11 @@ def test_outbox_view_fanout_isolates_non_member_project_list_subscribers():
                 {"project_id": PROJ_ID},
                 project_id=PROJ_ID,
             )
+            for event in ("requested", "ready", "failed"):
+                _VIEW_STREAM.publish_outbox_view_updates(
+                    f"training.env.wheelhouse.{event}", {"project_id": PROJ_ID},
+                    project_id=PROJ_ID,
+                )
             _VIEW_STREAM.publish_outbox_view_updates(
                 "training.project.member.added",
                 {"project_id": PROJ_ID},
@@ -235,7 +240,7 @@ def test_outbox_view_fanout_isolates_non_member_project_list_subscribers():
     assert "users/20/projects-telemetry" not in stream_ids
     project_kinds = [item[2]["kind"] for item in pushed if item[0] == f"projects/{PROJ_ID}/telemetry"]
     assert "jobs" in project_kinds
-    assert "env_presets" in project_kinds
+    assert project_kinds.count("env_presets") == 4
     assert "members" in project_kinds
 
 

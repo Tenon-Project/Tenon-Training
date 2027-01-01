@@ -235,17 +235,17 @@ class WheelhouseRepository:
                 result = target.list(DataQuery(
                     filters=(DataFilter("env_preset_version_id", "in", batch),),
                     ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
-                    page=page, page_size=500, select=_BUILD_FIELDS,
+                    page=page, page_size=500, select=("env_preset_version_id", "status"),
                 ))
                 scanned += len(result.records)
                 if scanned > 20000:
                     raise Conflict("环境版本 wheelhouse 记录数超过安全上限")
                 for item in result.records:
-                    record = WheelhouseBuildRecord.from_dto(item)
-                    if record.env_preset_version_id not in batch:
+                    version_id = str(item.fields["env_preset_version_id"])
+                    if version_id not in batch:
                         raise ValueError("环境版本 wheelhouse 聚合数据无效")
-                    latest.setdefault(record.env_preset_version_id, record.status)
-                if page * 500 >= result.total:
+                    latest.setdefault(version_id, str(item.fields["status"]))
+                if page * 500 >= result.total or all(version_id in latest for version_id in batch):
                     break
                 page += 1
         return latest

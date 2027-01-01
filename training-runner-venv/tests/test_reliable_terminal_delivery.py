@@ -203,3 +203,31 @@ def test_exact_quiescence_proof_forwarded_without_trusting_wrong_binding(monkeyp
     signed["quiescence_receipt"]=q
     assert not monitor.poll_once(ctx,deps)["terminal_committed"]
     assert seen[0]["quiescence_receipt"]==q and seen[0]["finished_at"]==990
+
+def test_verified_success_and_failed_exit_stay_distinct_from_partial_capture(monkeypatch):
+    monkeypatch.setattr(monitor.time, "time", lambda: 1000.)
+    handle = "dispatch-" + "b" * 64
+    for status, code, expected, error in [
+            ("completed", 0, "completed", None), ("failed", 0, "failed", "process_exit"),
+            ("failed", 7, "failed", "process_exit")]:
+        fields = dict(pid=123, finished_at=990, status=status, exit_code=code,
+                      output_final_seq=4, output_capture_incomplete=True)
+        q = dict(version=1, workload_id="job", exec_handle_id=handle, attempt_id=handle,
+                 generation=7, **fields)
+        signed = dict(reliable_output=True, output_ack_seq=4, logs_incomplete=True,
+                      workload_quiescent=True, quiescence_receipt=q, **fields)
+        events = []
+        ctx = monitor.MonitorContext("job", handle, "node", "pid:123", 1000,
+                                     last_state="running", reliable_output=True)
+        def seal(end, partial, ack, *, terminal_process=None):
+            assert terminal_process["quiescence_receipt"] == q
+            return dict(sealed=True, final_sequence=end, ack_global_seq=ack,
+                        terminal_ack_sequence=ack, capture_incomplete=partial)
+        deps = monitor.MonitorDeps(lambda *_: signed, lambda *_: {},
+             lambda name, payload: events.append((name, payload)), lambda _: None,
+             lambda _: None, lambda: [], lambda *_: None, clock=lambda: 0,
+             seal_reliable_output=seal)
+        assert monitor.poll_once(ctx, deps)["terminal_committed"]
+        event, = [v for n, v in events if n == "runner.exec.state_changed"]
+        assert event["state"] == expected and event["logs_incomplete"] is True
+        assert event.get("failure_type") == error

@@ -389,16 +389,10 @@ def list_resource_pools(request: HttpRequest) -> JsonResponse:
 def resource_pool_catalog(request: HttpRequest) -> JsonResponse:
     """返回资源池目录的展示元数据；不接受任何查询参数。"""
     def run():
-        """执行目录读取并落审计。"""
+        """执行已授权的资源池目录读取。"""
         _check_query(request, frozenset())
         actor = _actor_context(request)
         result = _call_scheduler("scheduler.gpu.catalog", actor)
-        _write_audit(
-            actor,
-            "scheduler.gpu_catalog.read",
-            "TrainingSchedulerGpuCatalog",
-            {"operation": "read"},
-        )
         return json_response(result)
 
     return _handle(run)
@@ -407,18 +401,12 @@ def resource_pool_catalog(request: HttpRequest) -> JsonResponse:
 def gpu_inventory(request: HttpRequest) -> JsonResponse:
     """返回节点级 GPU 库存；不接受筛选参数，避免绕过宿主可见性边界。"""
     def run():
-        """执行库存读取并落审计。"""
+        """执行已授权的节点库存读取。"""
         if has_request_body(request):
             raise SchedulerFacadeError("库存读取不接受请求体", code="training.scheduler.unknown_field")
         _check_query(request, frozenset())
         actor = _actor_context(request)
         result = _call_scheduler("scheduler.gpu.inventory", actor)
-        _write_audit(
-            actor,
-            "scheduler.gpu_inventory.read",
-            "TrainingSchedulerGpuInventory",
-            {"operation": "read", "node_count": result.summary.node_count},
-        )
         return json_response(result)
 
     return _handle(run)
@@ -430,7 +418,7 @@ def upsert_resource_pool(request: HttpRequest) -> JsonResponse:
         """解析请求体、调用服务并记录审计。"""
         body = _parse_body(
             request,
-            allowed={"slug", "name", "description", "enabled", "node_uuids", "devices"},
+            allowed={"slug", "name", "description", "enabled", "node_uuids", "cpu_node_uuids", "devices"},
             required={"slug", "name"},
         )
         enabled = body.get("enabled", True)
@@ -447,8 +435,9 @@ def upsert_resource_pool(request: HttpRequest) -> JsonResponse:
             name=body.get("name"),
             description=body.get("description", ""),
             enabled=enabled,
-            node_uuids=body.get("node_uuids") or (),
-            devices=body.get("devices") or (),
+            node_uuids=body.get("node_uuids", ()),
+            cpu_node_uuids=body.get("cpu_node_uuids", ()),
+            devices=body.get("devices", ()),
         )
         _write_audit(
             actor,
@@ -458,6 +447,7 @@ def upsert_resource_pool(request: HttpRequest) -> JsonResponse:
                 "pool_id": result.pool_id,
                 "slug": result.slug,
                 "node_member_count": len(result.node_uuids),
+                "cpu_node_member_count": len(result.cpu_node_uuids),
                 "device_member_count": len(result.devices),
             },
         )

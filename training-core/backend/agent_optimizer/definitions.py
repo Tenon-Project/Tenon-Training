@@ -11,12 +11,14 @@ MODULE_ID = "training-core"
 PHASE_1A_READONLY_OPERATIONS = (
     "training.list_projects",
     "training.list_experiments",
+    "training.list_datasets",
+    "training.list_dataset_versions",
     "training.list_jobs",
     "training.describe_job",
     "training.get_job_metrics",
     "training.get_job_gpu_series",
     "training.get_budget",
-    # 调度器域只读：队列快照、GPU 资源池、节点 GPU 库存
+    # 调度器域只读：队列快照、资源池、节点 GPU 库存
     "training.list_queue",
     "training.list_gpu_pools",
     "training.get_gpu_inventory",

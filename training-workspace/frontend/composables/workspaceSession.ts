@@ -54,7 +54,7 @@ function workspaceEndpoint(
       || url.password
       || url.search
       || url.hash
-      || ![80, 443, 18443, 0].includes(url.port ? Number(url.port) : 0)) return null
+      || (url.origin !== window.location.origin && ![80, 443, 18443, 0].includes(url.port ? Number(url.port) : 0))) return null
 
     if (pathname === '/') {
       const isSubdomain = url.pathname === '/'

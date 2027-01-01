@@ -16,11 +16,12 @@ from ..reliable_log_keys import (
 
 LOG_FRAME_EVENT = 'training.job.reliable_log.committed'
 GUARDED_PURGE_EVENT = 'training.job.guarded_object.tombstone'
+BUSINESS_OUTPUT_DELETE_EVENT = 'training.job.business_output.delete'
 ARCHIVE_INTENT_EVENT = 'training.job.guarded_archive.write_intent'
 _MAX_ROWS = 100_000
 _TERMINAL = frozenset(('completed','failed','cancelled','preempted'))
 _CURSOR_FIELDS = ('job_id','project_id','exec_handle_id','node_uuid','runner_kind','next_sequence',
-                  'terminal_final_sequence','terminal_ack_sequence','capture_incomplete')
+                  'terminal_final_sequence','terminal_ack_sequence','capture_incomplete','old_last_seq')
 _RECEIPT_FIELDS = ('cursor_id','job_id','project_id','sequence','stream','stream_offset','byte_size',
                    'redacted_digest','object_key','state','log_sequence','history_only')
 _OUTBOX_FIELDS = ('aggregate_id','project_id','event_type','payload_json','published',
@@ -84,6 +85,10 @@ def _validate_receipt(cursor,receipt,job,project):
     size=bounded_int(r['byte_size'],lower=1,upper=LOG_LIMIT)
     digest=digest_text(r['redacted_digest'])
     key=reliable_log_key(job,c['exec_handle_id'],r['stream'],digest,r['stream_offset'])
+    from ..services.reliable_logs import business_reference
+    reference=business_reference(project,job,c['exec_handle_id'],r['sequence'])
+    if r['object_key']==reference:
+        return {'key':reference,'digest':digest,'size':size,'kind':'business_log','source_id':str(receipt.key.id)}
     if r['object_key']!=key:
         raise IDORError('可靠日志回收对象键不匹配')
     return {'key':key,'digest':digest,'size':size,'kind':'log','source_id':str(receipt.key.id)}
@@ -139,7 +144,7 @@ def _enqueue_tombstone(transaction, *, project,job,item):
     }),idempotency_key=identity,select=('event_type',))
 
 
-def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,version):
+def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,version,deletion_scope=None):
     """校验任务终态并登记全部受保护对象的销毁墓碑，返回当前任务 CAS 版本。
 
     仅供已通过审批的自有任务/项目/实验删除在同一事务内调用的共享助手，
@@ -164,7 +169,9 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
         raise Conflict('任务未结束，无法安全回收可靠日志')
     cursors=transaction.repository('TrainingReliableOutputCursor'); receipts=transaction.repository('TrainingReliableOutputReceipt')
     outbox=transaction.repository('JobOutboxEvent'); job_filter=(DataFilter('job_id','eq',job),)
-    scope=(DataFilter('aggregate_id','eq',job),DataFilter('event_type','in',(LOG_FRAME_EVENT,ARCHIVE_INTENT_EVENT,PLATFORM_LOG_INTENT_EVENT,PLATFORM_LOG_PUSH_EVENT)))
+    from ..services.reliable_batches import BATCH_EVENT,CLEANUP_EVENT,GAP_EVENT,BATCH_MODEL,FIELDS as BATCH_FIELDS,_batch_record
+    from ..services.reliable_logs import business_reference
+    scope=(DataFilter('aggregate_id','eq',job),DataFilter('event_type','in',(LOG_FRAME_EVENT,BATCH_EVENT,CLEANUP_EVENT,GAP_EVENT,ARCHIVE_INTENT_EVENT,PLATFORM_LOG_INTENT_EVENT,PLATFORM_LOG_PUSH_EVENT)))
     c0=cursors.list(DataQuery(filters=job_filter,page_size=1,select=('job_id',)))
     r0=receipts.list(DataQuery(filters=job_filter,page_size=1,select=('job_id',)))
     i0=outbox.list(DataQuery(filters=scope,page_size=1,select=('event_type',)))
@@ -186,7 +193,7 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
         group=grouped.get(str(receipt.fields['cursor_id']))
         if group is None: raise Conflict('可靠日志回执缺少所属游标')
         group.append(receipt)
-    purge=[]; expected_push={}
+    purge=[]; expected_push={}; business_refs={}; batch_cursors={}; compacted_batches=[]
     for cursor in cursor_rows:
         c=cursor.fields; final=c['terminal_final_sequence']; ack=c['terminal_ack_sequence']; count=c['next_sequence']
         if (str(c['job_id'])!=job or str(c['project_id'])!=project or type(final) is not int or final < -1
@@ -195,16 +202,45 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
         # 采集可能已被显式标记为不完整。只要最终捕获序号已被证明闭合并被
         # 节点完全确认，每个已捕获字节仍可安全销毁。
         group=sorted(grouped[str(cursor.key.id)],key=lambda r:r.fields['sequence'])
-        if len(group)!=count or any(r.fields['sequence']!=index for index,r in enumerate(group)):
+        boundary=c.get('old_last_seq')
+        old_count=count if boundary is None else boundary+1
+        if (type(old_count) is not int or not 0<=old_count<=count or len(group)!=old_count
+                or any(r.fields['sequence']!=index for index,r in enumerate(group))):
             raise Conflict('可靠日志回执序号不完整，无法安全删除')
+        if boundary is not None:
+            batch_cursors[str(cursor.key.id)]=c
+            pending_rows=_rows(transaction.repository(BATCH_MODEL),
+                (DataFilter("cursor_id","eq",str(cursor.key.id)),),BATCH_FIELDS,ordering=("first_seq","id"),page_size=200)
+            last=boundary
+            for batch in pending_rows:
+                meta=_batch_record(batch)
+                if meta[0]["state"]!="committed" or batch.fields["first_seq"]<=last or batch.fields["last_seq"]>=count:
+                    raise Conflict("终态批次回收范围无效")
+                last=batch.fields["last_seq"];compacted_batches.append(batch)
         offsets={'stdout':0,'stderr':0}
         for receipt in group:
             item=_validate_receipt(cursor,receipt,job,project); stream=receipt.fields['stream']
             if receipt.fields['stream_offset']!=offsets[stream]: raise Conflict('可靠日志流偏移不连续')
-            offsets[stream]+=item['size']; purge.append(item)
+            offsets[stream]+=item['size']
+            if item['kind']=='business_log':
+                if not receipt.fields['history_only']:
+                    business_refs[item['key']]=(receipt.fields['log_sequence'],stream,item['size'])
+            else:
+                purge.append(item)
             if not receipt.fields['history_only']:
                 expected_push[str(receipt.key.id)]=receipt
-    seen_push=set(); expected_platform={}; seen_platform=set(); platform_push=[]; manifests={}; retire=[]
+    chunks=_rows(transaction.repository('TrainingJobLogChunk'),job_filter,
+        ('job_id','project_id','object_key','seq','level','byte_size'),ordering=('seq','id'))
+    indexed={}
+    for chunk in chunks:
+        r=chunk.fields
+        if str(r['object_key']).startswith('business-log:'):
+            if (str(r['job_id'])!=job or str(r['project_id'])!=project or r['object_key'] in indexed):
+                raise IDORError('业务日志索引归属或唯一性无效')
+            indexed[r['object_key']]=(r['seq'],r['level'],r['byte_size'])
+    seen_push=set(); expected_platform={}; seen_platform=set(); platform_push=[]; manifests={}; retire=[]; batch_seen=set()
+    all_cursors={str(c.key.id):c.fields for c in cursor_rows}
+    gap_seen=set()
     for event in events:
         v=event.fields
         if (str(v['aggregate_id'])!=job or str(v['project_id'])!=project or v['published'] is not True
@@ -216,11 +252,55 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
                     or payload['receipt_id'] in seen_push):
                 raise Conflict('可靠日志发布回执范围不完整')
             seen_push.add(payload['receipt_id']); retire.append((event,{'receipt_id':payload['receipt_id'],'retired':True}))
+        elif v['event_type']==BATCH_EVENT:
+            if type(payload) is not dict or set(payload)!={"cursor_id","frames"} or payload["cursor_id"] not in batch_cursors:
+                raise Conflict("可靠批次发布回执范围无效")
+            c=batch_cursors[payload["cursor_id"]];frames=payload["frames"]
+            if type(frames) is not list or not 1<=len(frames)<=8:
+                raise Conflict("可靠批次发布回执格式无效")
+            for idx,m in enumerate(frames):
+                if (type(m) is not dict or m.get("state")!="committed" or m.get("history_only") is not False
+                        or type(m.get("sequence")) is not int or not c["old_last_seq"]<m["sequence"]<c["next_sequence"]
+                        or idx and m["sequence"]!=frames[idx-1]["sequence"]+1
+                        or (payload["cursor_id"],m["sequence"]) in batch_seen
+                        or m.get("reference")!=business_reference(project,job,c["exec_handle_id"],m["sequence"])
+                        or m.get("stream") not in ("stdout","stderr") or type(m.get("log_sequence")) is not int
+                        or m["log_sequence"]<0):
+                    raise Conflict("可靠批次发布回执内容无效")
+                batch_seen.add((payload["cursor_id"],m["sequence"]))
+                if m.get("record_type")=="gap":
+                    if (len(frames)!=1 or type(m.get("gap_size")) is not int or not 0<m["gap_size"]<=2**53-1
+                            or type(m.get("stream_offset")) is not int or m["stream_offset"]<0
+                            or m["stream_offset"]+m["gap_size"]>2**53-1
+                            or type(m.get("observed_from_ms")) is not int or type(m.get("observed_to_ms")) is not int
+                            or not 0<m["observed_from_ms"]<=m["observed_to_ms"]<=253402300799999):
+                        raise Conflict("可靠批次缺口回执内容无效")
+                    size=0
+                else:
+                    size=bounded_int(m.get("byte_size"),lower=1,upper=LOG_LIMIT)
+                business_refs[m["reference"]]=(m["log_sequence"],m["stream"],size)
+            retire.append((event,{"retired":True,"frame_count":len(frames)}))
+        elif v['event_type']==GAP_EVENT:
+            cid=payload.get("cursor_id") if type(payload) is dict and set(payload)=={"cursor_id"} else None
+            if cid not in all_cursors or cid in gap_seen or all_cursors[cid]["capture_incomplete"] is not True:
+                raise Conflict("可靠日志缺口意图范围无效")
+            gap_seen.add(cid)
+            retire.append((event,{"retired":True}))
+        elif v['event_type']==CLEANUP_EVENT:
+            if type(payload) is not dict or set(payload)!={"cursor_id"} or payload["cursor_id"] not in batch_cursors:
+                raise Conflict("可靠批次清理意图范围无效")
+            retire.append((event,{"retired":True}))
         elif v['event_type']==PLATFORM_LOG_INTENT_EVENT:
             try: p=validate_platform_intent(payload,job=job,project=project)
             except ValueError as exc:raise IDORError('平台日志销毁意图非法') from exc
             if p['state']=='committed':expected_platform[str(event.key.id)]=event
-            purge.append({'kind':'platform_log','source_id':str(event.key.id),'key':p['key'],'digest':p['digest'],'size':p['size']})
+            if p['key'].startswith('business-log:'):
+                if p['state']=='committed':
+                    business_refs[p['key']]=(p['log_sequence'],p['stream'],p['size'])
+                if 'legacy_key' in p:
+                    purge.append({'kind':'platform_log','source_id':str(event.key.id),'key':p['legacy_key'],'digest':p['digest'],'size':p['size']})
+            else:
+                purge.append({'kind':'platform_log','source_id':str(event.key.id),'key':p['key'],'digest':p['digest'],'size':p['size']})
             retire.append((event,{'retired':True,'state':p['state']}))
         elif v['event_type']==PLATFORM_LOG_PUSH_EVENT:
             if type(payload) is not dict or set(payload)!={'intent_id'} or payload['intent_id'] in seen_platform:
@@ -232,6 +312,22 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
             for item in (*parts,manifest):
                 purge.append({**item,'kind':'archive','source_id':str(event.key.id)})
             retire.append((event,{'retired':True,'object_count':len(parts)+1}))
+    if indexed!=business_refs:
+        raise Conflict('业务日志索引与可靠回执不一致')
+    if gap_seen or receipt_rows or any(e.fields['event_type']==PLATFORM_LOG_INTENT_EVENT and e.fields['payload_json'].get('key','').startswith('business-log:') for e in events) or any(c["old_last_seq"]<c["next_sequence"]-1 for c in batch_cursors.values()):
+        payload={'job_id':job,'project_id':project}
+        identity=_key('business-output-delete',project,job)
+        if deletion_scope is not None:
+            if (type(deletion_scope) is not dict or set(deletion_scope)!={'type','id','approval_id'}
+                    or deletion_scope['type'] not in ('experiment','project')
+                    or deletion_scope['type']=='project' and deletion_scope['id']!=project):
+                raise IDORError('业务日志级联销毁审批范围非法')
+            uuid_text(deletion_scope['id']);uuid_text(deletion_scope['approval_id'])
+            payload['deletion_scope']=deletion_scope
+            identity=_key('business-output-delete',project,job,deletion_scope['type'],deletion_scope['id'],deletion_scope['approval_id'])
+        outbox.create(CreateRecord({'aggregate_id':job,'project_id':project,
+            'event_type':BUSINESS_OUTPUT_DELETE_EVENT,'payload_json':payload,'published':False}),
+            idempotency_key=identity,select=('event_type',))
     if seen_push!=set(expected_push):
         raise Conflict('可靠日志发布尚未全部完成，无法安全删除')
     if seen_platform!=set(expected_platform):
@@ -258,6 +354,7 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
     for event,payload in retire:
         outbox.update(event.key,UpdateRecord({'payload_json':payload}),expected_version=event.version,select=('published',))
     for receipt in receipt_rows: receipts.delete(receipt.key,expected_version=receipt.version)
+    for batch in compacted_batches: transaction.repository(BATCH_MODEL).delete(batch.key)
     for cursor in cursor_rows: cursors.delete(cursor.key,expected_version=cursor.version)
     # 退役旧归档声明元数据（不含原始数据），且不新增宽泛的模型删除授权；
     # 受保护的完成路径会复查存活的活任务与精确声明版本。
@@ -273,9 +370,9 @@ def purge_reliable_output_for_job(transaction, *, project_id,job_id,state,versio
 
 
 def purge_guarded_owned_job_objects(transaction, *, project_id,job_id,state,version,
-                                    deleting_job_ids: frozenset[str] = frozenset()):
+                                    deleting_job_ids: frozenset[str] = frozenset(),deletion_scope=None):
     """项目/实验/单任务自有删除的统一顺序：先回收可靠日志，再回收受保护产物。"""
-    version=purge_reliable_output_for_job(transaction,project_id=project_id,job_id=job_id,state=state,version=version)
+    version=purge_reliable_output_for_job(transaction,project_id=project_id,job_id=job_id,state=state,version=version,deletion_scope=deletion_scope)
     from ..services.guarded_artifacts import purge_guarded_artifacts_for_job
     return purge_guarded_artifacts_for_job(transaction,project_id=project_id,job_id=job_id,state=state,version=version,
                                            deleting_job_ids=deleting_job_ids)

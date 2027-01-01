@@ -264,12 +264,71 @@ class LogIngestRepository:
             seq=result.seq, created=result.created, metrics_created=result.metrics_created,
         )
 
+    def ingest_reliable_batch_indices(self,transaction,*,job_id,items):
+        """Allocate a contiguous task log index range with one aggregate query.
+
+        Bodies and derived metrics are deliberately omitted. The enclosing
+        reliable cursor CAS owns the transaction and prevents duplicate ranges.
+        """
+        if type(items) is not tuple or not 1<=len(items)<=8:
+            raise ValueError("invalid reliable batch indices")
+        job=self._job(transaction.repository("TrainingJob"),job_id)
+        chunks=transaction.repository("TrainingJobLogChunk")
+        scalar=chunks.query_named(NamedQueryRequest(name=_MAX_SEQ_QUERY,
+            filters=DataPredicate.all_of(DataFilter("job_id","eq",job_id))))
+        if type(scalar) is not ScalarResultDTO or scalar.name!=_MAX_SEQ_QUERY:
+            raise ValueError("invalid reliable batch index high water")
+        if scalar.value is None:seq=0
+        elif type(scalar.value) is int and scalar.value>=0:seq=scalar.value+1
+        else:raise ValueError("invalid reliable batch sequence")
+        result=[]
+        for reference,size,lines,stream in items:
+            if not reference.startswith("business-log:") or stream not in ("stdout","stderr") or not 0<=size<=8192 or (size==0 and lines!=0):
+                raise ValueError("invalid reliable batch index")
+            record=chunks.create(CreateRecord({"job_id":job_id,"project_id":str(job.fields["project_id"]),
+                "seq":seq,"object_key":reference,"byte_size":size,"lines_count":lines,"level":stream,"content_text":None}),
+                idempotency_key=self._chunk_key(job_id,reference),select=tuple(sorted(_CHUNK_FIELDS)))
+            self._validate_replay(record,reference,size,stream)
+            if not record.created or record.fields["seq"]!=seq:
+                raise PluginConflictError("reliable batch index already committed")
+            result.append(seq);seq+=1
+        return tuple(result)
+
     @staticmethod
     def _validate_replay(chunk: RecordDTO, object_key: str, byte_size: int, level: str) -> None:
         """同一执行偏移的重放必须保持内容与长度一致。"""
         if (chunk.fields['object_key'] != object_key or chunk.fields['byte_size'] != byte_size
                 or chunk.fields['level'] != level):
             raise Conflict('同一日志偏移的内容不一致')
+
+    def record_reliable_json_metrics_in_transaction(
+        self, transaction, job_id: str, exec_handle_id: str,
+        observations: tuple[tuple[int, tuple[LogMetricDraft, ...]], ...],
+    ) -> int:
+        """Project completed JSON lines using the immutable execution/frame/index identity."""
+        if not observations:
+            return 0
+        job = self._job(transaction.repository("TrainingJob"), job_id)
+        repository = transaction.repository("TrainingJobMetric")
+        count = 0
+        for sequence, metrics in observations:
+            for index, metric in enumerate(metrics):
+                digest = hashlib.sha256(
+                    f"{job_id}\0{exec_handle_id}\0{sequence}\0{index}".encode()
+                ).hexdigest()
+                record = repository.create(CreateRecord({
+                    "job_id": job_id, "project_id": str(job.fields["project_id"]),
+                    "step": metric.step, "name": metric.name, "value": metric.value,
+                }), idempotency_key=f"reliable-json:{digest}", select=("step", "name", "value"))
+                if (
+                    type(record) is not RecordDTO
+                    or set(record.fields) != {"step", "name", "value"}
+                    or record.fields["step"] != metric.step or record.fields["name"] != metric.name
+                    or Decimal(str(record.fields["value"])) != metric.value
+                ):
+                    raise ValueError("TrainingJobMetric Host 返回字段无效")
+                count += int(record.created)
+        return count
 
     def record_framework_metrics(
         self, job_id: str, exec_handle_id: str, metrics: tuple[LogMetricDraft, ...],
@@ -283,7 +342,7 @@ class LogIngestRepository:
     def record_framework_metrics_in_transaction(
         self, transaction, job_id: str, exec_handle_id: str, metrics: tuple[LogMetricDraft, ...],
     ) -> int:
-        """在精确持久化日志回执的事务内原子投影框架指标。"""
+        """在调用方事务内幂等投影框架指标。"""
         if not metrics:
             return 0
         job = self._job(transaction.repository("TrainingJob"), job_id)

@@ -31,9 +31,9 @@ class _EnqueuePlugin:
         self.enqueues: list[dict] = []
         self.writes = writes if writes is not None else []
         self.fail = fail
-        self.ctx = SimpleNamespace(data=object())
+        self.ctx = SimpleNamespace(data=object(), telemetry=SimpleNamespace(write_history_metrics=self.write_history_metrics))
 
-    def host_enqueue_task(self, queue, task_type, payload, *, idempotency_key=None):
+    def host_enqueue_task(self, queue, task_type, payload, *, idempotency_key=None, coalesce_key=None):
         if self.fail:
             raise RuntimeError("queue unavailable")
         self.enqueues.append({
@@ -41,10 +41,11 @@ class _EnqueuePlugin:
             "task_type": task_type,
             "payload": payload,
             "idempotency_key": idempotency_key,
+            "coalesce_key": coalesce_key,
         })
         return str(uuid.uuid4())
 
-    def host_write_telemetry_metrics(self, project_id, stream, samples):
+    def write_history_metrics(self, stream, samples, *, project_id):
         self.writes.append((project_id, stream, samples))
         return len(samples)
 
@@ -96,6 +97,7 @@ def test_heartbeat_enqueues_resource_task(monkeypatch) -> None:
     assert len(plugin.enqueues) == 1
     entry = plugin.enqueues[0]
     assert entry["task_type"] == RESOURCE_SAMPLE_TASK_TYPE
+    assert entry["queue"] == "telemetry"
     assert entry["payload"]["job_id"] == JOB_ID
     assert entry["payload"]["exec_handle_id"] == HANDLE
     assert entry["payload"]["source"] == "docker"
@@ -121,6 +123,16 @@ def test_heartbeat_idempotency_key_buckets_by_1s(monkeypatch) -> None:
     assert keys[0] == keys[1]
     assert keys[0] != keys[2]
     assert keys[0] == f"job-resource:{JOB_ID}:{HANDLE}:{TS_MS // 1_000}"
+    coalesces = [entry["coalesce_key"] for entry in plugin.enqueues]
+    assert len(set(coalesces)) == 1
+    assert len(coalesces[0]) == len("job-resource:") + 64
+    _enqueue_resource_sample(_heartbeat(handle_id="different-handle"))
+    assert plugin.enqueues[-1]["coalesce_key"] != coalesces[0]
+    _enqueue_resource_sample(_heartbeat(job_id="different-job"))
+    assert plugin.enqueues[-1]["coalesce_key"] != coalesces[0]
+    resource = dict(_heartbeat()["resource"], source="venv")
+    _enqueue_resource_sample(_heartbeat(resource=resource))
+    assert plugin.enqueues[-1]["coalesce_key"] != coalesces[0]
 
 
 @pytest.mark.parametrize(
@@ -526,3 +538,75 @@ def test_cgroup_resource_rejects_different_plugin_provenance(monkeypatch):
                         data=_heartbeat(resource={"source": "venv_cgroup", "disk_write_bytes": 1000}))
     assert on_runner_heartbeat(event)["resource_enqueued"] is False
     assert plugin.enqueues == []
+
+
+
+@pytest.mark.parametrize("written", [0, 2])
+def test_resource_sse_requires_actual_written_history(monkeypatch, written):
+    plugin = _EnqueuePlugin()
+    job = SimpleNamespace(
+        id=JOB_ID, project_id=PROJECT_ID, state="running", submitted_by_user_id=1,
+        started_at=datetime.fromtimestamp((TS_MS-1000)/1000, tz=timezone.utc), finished_at=None,
+        runner_kind="docker", runner_exec_handle=HANDLE, node_constraint_json={},
+    )
+    _install_worker(monkeypatch, plugin, job=job)
+    from backend.services import job_telemetry_stream
+    updates = []
+    monkeypatch.setattr(plugin.ctx.telemetry, "write_history_metrics", lambda *args, **kwargs: written)
+    monkeypatch.setattr(job_telemetry_stream, "publish_job_telemetry_update",
+                        lambda *args, **kwargs: updates.append(kwargs))
+    result = write_resource_samples(_payload())
+    assert result["written"] == written
+    assert result["total"] == 3
+    assert len(updates) == int(written > 0)
+
+
+
+def test_resource_history_redis_coalesces_1000_pending_samples(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from src.apps.workers.keys import worker_queue_key, worker_claimed_queue_key, worker_delayed_queue_key
+    from src.apps.workers.task_queue import TaskQueue, _coalesce_reservation
+    from src.util.redis_client import get_redis_client
+    from django.core.exceptions import ImproperlyConfigured
+    import backend
+
+    try:
+        redis = get_redis_client(write=True)
+    except ImproperlyConfigured:
+        pytest.skip("requires isolated Redis")
+    namespace = "resource-history-" + uuid.uuid4().hex
+    monkeypatch.setenv("TENON_WORKER_QUEUE_NAMESPACE", namespace)
+    ids = []
+    reservations = set()
+    class Host:
+        def host_enqueue_task(self, queue, task_type, payload, *, idempotency_key, coalesce_key):
+            key = "training-core:" + coalesce_key
+            reservations.add(_coalesce_reservation(queue, task_type, key))
+            task_id = TaskQueue.enqueue(queue, task_type, payload,
+                idempotency_key=idempotency_key, coalesce_key=key,
+                producer_plugin_id="training-core")
+            ids.append(task_id)
+            return task_id
+    monkeypatch.setattr(backend, "_get_plugin", lambda: Host())
+
+    try:
+        with ThreadPoolExecutor(max_workers=50) as pool:
+            assert all(pool.map(lambda i: _enqueue_resource_sample(_heartbeat(ts=TS_MS+i*1000)), range(1000)))
+        assert len(ids)==1000 and len(set(ids))==1
+        assert redis.llen(worker_queue_key("telemetry"))==1
+        delivery=TaskQueue.claim("telemetry", timeout=1)
+        assert delivery.task["task_id"]==ids[0]
+        assert redis.llen(worker_queue_key("telemetry"))==0
+        # In-flight history also reserves the key; after ACK the next heartbeat is new.
+        assert _enqueue_resource_sample(_heartbeat(ts=TS_MS+1001000))
+        assert ids[-1]==ids[0] and redis.llen(worker_queue_key("telemetry"))==0
+        TaskQueue.acknowledge(delivery)
+        assert _enqueue_resource_sample(_heartbeat(ts=TS_MS+1002000))
+        assert ids[-1]!=ids[0] and redis.llen(worker_queue_key("telemetry"))==1
+        next_delivery=TaskQueue.claim("telemetry", timeout=1)
+        TaskQueue.acknowledge(next_delivery)
+        assert redis.llen(worker_queue_key("telemetry"))==0
+    finally:
+        # Only the unique per-test namespace is cleared.
+        keys = (worker_queue_key("telemetry"), worker_claimed_queue_key("telemetry"), worker_delayed_queue_key("telemetry"))
+        redis.delete(*keys, *reservations)
