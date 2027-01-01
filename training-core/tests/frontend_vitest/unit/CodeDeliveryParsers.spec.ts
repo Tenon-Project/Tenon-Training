@@ -8,7 +8,7 @@ import {
 const repository = {
   id: 'repo-public-id',
   project_id: 'project-1',
-  url: 'https://github.com/skyfsj/Tenon-UI.git',
+  url: 'https://github.com/Tenon-Project/Tenon-UI.git',
   credential_ref: '',
   default_branch: 'main',
   status: 'active',

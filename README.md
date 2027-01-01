@@ -1,6 +1,6 @@
 # Tenon-Training
 
-[Tenon](https://github.com/skyfsj/Tenon) 的模型训练与算力工作区插件组，覆盖数据集标注、交互式开发环境与训练任务调度。
+[Tenon](https://github.com/Tenon-Project/Tenon) 的模型训练与算力工作区插件组，覆盖数据集标注、交互式开发环境与训练任务调度。
 
 ## 包含插件
 
